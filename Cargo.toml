@@ -11,6 +11,8 @@ derive_more = { version = "2.1.1", default-features = false, features = ["as_ref
 hickory-proto = "0.26.3"
 hickory-resolver = { version = "0.26.3", default-features = false, features = ["tokio"] }
 hickory-server = "0.26.3"
+jiff = { version = "0.2.39", default-features = false, features = ["std"] }
+regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-case"] }
 thiserror = "2.0.21"
 tokio = "1.54.1"
 tracing = "0.1.44"

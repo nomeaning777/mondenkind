@@ -1,0 +1,100 @@
+//! Grants: permissions together with where they came from.
+
+use jiff::Timestamp;
+
+use crate::{Permission, PermissionSetId, Principal, UserId};
+
+/// How a permission was granted to an environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Provenance {
+    /// Declared in a permission set of the configuration, bound to a principal of the
+    /// environment.
+    Static {
+        permission_set: PermissionSetId,
+        /// The owner or additional group through which the environment received the set.
+        principal: Principal,
+    },
+    /// Granted by a user who approved a request made from the environment.
+    Approved {
+        approver: UserId,
+        approved_at: Timestamp,
+        /// The grant stops applying at this instant. `None` means it does not expire.
+        expires_at: Option<Timestamp>,
+    },
+}
+
+/// A [`Permission`] that applies to an environment, with its [`Provenance`].
+///
+/// The permission decides what is allowed; the provenance decides until when, and what to record
+/// in audit logs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Grant {
+    pub permission: Permission,
+    pub provenance: Provenance,
+}
+
+impl Grant {
+    /// Whether the grant applies at `now`.
+    ///
+    /// The instant is passed in rather than read from the clock so that evaluation stays a pure
+    /// function.
+    pub fn is_active_at(&self, now: Timestamp) -> bool {
+        match &self.provenance {
+            Provenance::Static { .. } => true,
+            Provenance::Approved { expires_at, .. } => expires_at.is_none_or(|expiry| now < expiry),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DomainMatcher, DomainName};
+
+    fn permission() -> Permission {
+        Permission::Domain(DomainMatcher::Exact(
+            DomainName::parse("example.com").unwrap(),
+        ))
+    }
+
+    fn at(value: &str) -> Timestamp {
+        value.parse().unwrap()
+    }
+
+    fn approved(expires_at: Option<Timestamp>) -> Grant {
+        Grant {
+            permission: permission(),
+            provenance: Provenance::Approved {
+                approver: UserId::new("alice").unwrap(),
+                approved_at: at("2026-11-05T10:00:00Z"),
+                expires_at,
+            },
+        }
+    }
+
+    #[test]
+    fn static_grants_never_expire() {
+        let grant = Grant {
+            permission: permission(),
+            provenance: Provenance::Static {
+                permission_set: PermissionSetId::new("nodejs").unwrap(),
+                principal: Principal::User(UserId::new("alice").unwrap()),
+            },
+        };
+        assert!(grant.is_active_at(at("2026-11-05T10:00:00Z")));
+        assert!(grant.is_active_at(at("2099-01-01T00:00:00Z")));
+    }
+
+    #[test]
+    fn approved_grants_without_expiry_never_expire() {
+        assert!(approved(None).is_active_at(at("2099-01-01T00:00:00Z")));
+    }
+
+    #[test]
+    fn approved_grants_expire_at_the_given_instant() {
+        let grant = approved(Some(at("2026-11-05T11:00:00Z")));
+        assert!(grant.is_active_at(at("2026-11-05T10:59:59Z")));
+        assert!(!grant.is_active_at(at("2026-11-05T11:00:00Z")));
+        assert!(!grant.is_active_at(at("2026-11-05T12:00:00Z")));
+    }
+}

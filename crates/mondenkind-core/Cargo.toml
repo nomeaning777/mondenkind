@@ -5,4 +5,6 @@ edition = "2024"
 
 [dependencies]
 derive_more = { workspace = true }
+jiff = { workspace = true }
+regex = { workspace = true }
 thiserror = { workspace = true }

@@ -113,6 +113,11 @@ id_type! {
     GroupId
 }
 
+id_type! {
+    /// Identifies a permission set declared in the configuration.
+    PermissionSetId
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
