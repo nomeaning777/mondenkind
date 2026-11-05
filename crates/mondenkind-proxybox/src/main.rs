@@ -11,7 +11,8 @@ use mondenkind_core::Policy;
 use mondenkind_dns::{HickoryResolver, HickoryServer, ServerOptions};
 use mondenkind_http::HttpProxy;
 use mondenkind_proxybox::SharedPolicy;
-use mondenkind_proxybox::config::{Config, ConfigError, DnsConfig, HttpConfig};
+use mondenkind_proxybox::api;
+use mondenkind_proxybox::config::{ApiConfig, Config, ConfigError, DnsConfig, HttpConfig};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
 use mondenkind_proxybox::http::PolicyConnectHandler;
 use tokio::net::{TcpListener, UdpSocket};
@@ -73,12 +74,15 @@ enum Error {
     Server(#[source] hickory_server::net::NetError),
     #[error("HTTP proxy failed: {0}")]
     Proxy(#[source] std::io::Error),
+    #[error("API server failed: {0}")]
+    Api(#[source] std::io::Error),
 }
 
 /// What `load` reads from the file besides the policy.
 struct Servers {
     dns: DnsConfig,
     http: HttpConfig,
+    api: ApiConfig,
 }
 
 fn main() -> ExitCode {
@@ -114,6 +118,7 @@ fn load(path: &Path) -> Result<(Servers, Policy), Error> {
     let servers = Servers {
         dns: config.dns.clone(),
         http: config.http.clone(),
+        api: config.api.clone(),
     };
     let policy = config.into_policy().map_err(|source| Error::Config {
         path: path.to_owned(),
@@ -188,12 +193,50 @@ async fn run(path: &Path) -> Result<(), Error> {
         tasks.join_next().await.expect("at least one listener")
     };
 
+    let mut api_servers = tokio::task::JoinSet::new();
+    for (addresses, router, what) in [
+        (
+            &servers.api.listen,
+            api::environment_router(policy.clone()),
+            "environment API",
+        ),
+        (
+            &servers.api.admin_listen,
+            api::admin_router(policy.clone()),
+            "admin API",
+        ),
+    ] {
+        for address in addresses {
+            let listener = TcpListener::bind(address)
+                .await
+                .map_err(|source| Error::Bind {
+                    address: *address,
+                    source,
+                })?;
+            info!(%address, "listening for {what} connections");
+            let service = router
+                .clone()
+                .into_make_service_with_connect_info::<SocketAddr>();
+            api_servers.spawn(async move { axum::serve(listener, service).await });
+        }
+    }
+    let serve_api = async {
+        if api_servers.is_empty() {
+            std::future::pending::<()>().await;
+        }
+        api_servers
+            .join_next()
+            .await
+            .expect("at least one listener")
+    };
+
     let sweep = expire_overdue_requests(policy.clone());
 
     tokio::select! {
         _ = sweep => unreachable!("the sweep never ends"),
         result = dns.block_until_done() => result.map_err(Error::Server)?,
         result = serve_http => result.expect("serve task panicked").map_err(Error::Proxy)?,
+        result = serve_api => result.expect("api task panicked").map_err(Error::Api)?,
         _ = tokio::signal::ctrl_c() => {
             info!("shutting down");
             dns.shutdown_gracefully().await.map_err(Error::Server)?;

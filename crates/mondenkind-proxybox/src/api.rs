@@ -1,0 +1,800 @@
+//! The HTTP API: environments submit permission requests, approvers decide them.
+//!
+//! Two routers share one implementation. The environment router identifies its caller by peer
+//! address and lets it see only its own requests. The admin router sees every request and
+//! performs decisions; it has no authentication yet, so it must listen on a private address.
+
+use std::net::{IpAddr, SocketAddr};
+
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use jiff::Timestamp;
+use mondenkind_api as api;
+use mondenkind_core::{
+    DomainMatcher, IsolatedEnvironment, Permission, PermissionRequest, PermissionSet,
+    PermissionSetId, Policy, PolicyError, RequestError, RequestId, RequestState, RequestedItem,
+    UserId,
+};
+use serde::Deserialize;
+use tracing::{info, warn};
+
+use crate::access::SharedPolicy;
+use crate::duration::{duration_to_span, span_to_duration};
+
+/// Routes for environments. Serve with `into_make_service_with_connect_info::<SocketAddr>()`.
+pub fn environment_router(policy: SharedPolicy) -> Router {
+    Router::new()
+        .route("/v1/environment", get(environment))
+        .route("/v1/requests", get(list_own_requests).post(submit_request))
+        .route("/v1/requests/{id}", get(get_own_request))
+        .with_state(policy)
+}
+
+/// Routes for approvers.
+pub fn admin_router(policy: SharedPolicy) -> Router {
+    Router::new()
+        .route("/v1/requests", get(list_all_requests))
+        .route("/v1/requests/{id}", get(get_any_request))
+        .route("/v1/requests/{id}/approve", post(approve))
+        .route("/v1/requests/{id}/deny", post(deny))
+        .route("/v1/requests/{id}/revoke", post(revoke))
+        .with_state(policy)
+}
+
+/// An error response: status plus the JSON body every client can read.
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub body: api::Error,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: api::ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            body: api::Error {
+                code,
+                message: message.into(),
+            },
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            api::ErrorCode::InvalidRequest,
+            message,
+        )
+    }
+
+    fn unknown_environment() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            api::ErrorCode::UnknownEnvironment,
+            "your address belongs to no environment",
+        )
+    }
+
+    fn unknown_request(id: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            api::ErrorCode::UnknownRequest,
+            format!("unknown request {id}"),
+        )
+    }
+}
+
+impl From<PolicyError> for ApiError {
+    fn from(error: PolicyError) -> Self {
+        use StatusCode as S;
+        use api::ErrorCode as Code;
+        let message = error.to_string();
+        let (status, code) = match error {
+            PolicyError::UnknownEnvironment(_) => (S::FORBIDDEN, Code::UnknownEnvironment),
+            PolicyError::UnknownRequest(_) => (S::NOT_FOUND, Code::UnknownRequest),
+            PolicyError::NotRequestable { .. } => (S::FORBIDDEN, Code::NotRequestable),
+            PolicyError::NoApprover(_) => (S::CONFLICT, Code::NoApprover),
+            PolicyError::NotAnApprover { .. } => (S::FORBIDDEN, Code::NotAnApprover),
+            PolicyError::ApprovalTooLong { .. } => (S::UNPROCESSABLE_ENTITY, Code::ApprovalTooLong),
+            PolicyError::ExpiryNotAfterApproval(_) => {
+                (S::UNPROCESSABLE_ENTITY, Code::InvalidRequest)
+            }
+            PolicyError::Request(RequestError::NotPending(_)) => (S::CONFLICT, Code::NotPending),
+            PolicyError::Request(RequestError::NotApproved(_)) => (S::CONFLICT, Code::NotApproved),
+            PolicyError::Request(_) => (S::UNPROCESSABLE_ENTITY, Code::InvalidRequest),
+            PolicyError::DuplicateRequest(_)
+            | PolicyError::DuplicatePermissionSet(_)
+            | PolicyError::DuplicateEnvironment(_)
+            | PolicyError::UnknownPermissionSet { .. }
+            | PolicyError::OverlappingAddresses { .. } => {
+                warn!(%error, "unexpected policy error in the API");
+                (S::INTERNAL_SERVER_ERROR, Code::Internal)
+            }
+        };
+        Self::new(status, code, message)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.body)).into_response()
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+fn read(policy: &SharedPolicy) -> std::sync::RwLockReadGuard<'_, Policy> {
+    policy
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn write(policy: &SharedPolicy) -> std::sync::RwLockWriteGuard<'_, Policy> {
+    policy
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The environment behind `peer`, or the error every environment route answers with.
+fn identify(policy: &Policy, peer: IpAddr) -> Result<&IsolatedEnvironment, ApiError> {
+    policy
+        .identify(peer)
+        .ok_or_else(ApiError::unknown_environment)
+}
+
+// ---- environment routes ----
+
+async fn environment(
+    State(policy): State<SharedPolicy>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> ApiResult<api::Environment> {
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let granted_sets = policy
+        .effective_grants(environment, Timestamp::now())
+        .filter_map(|grant| match grant.provenance {
+            mondenkind_core::Provenance::Static { permission_set, .. } => Some(permission_set),
+            _ => None,
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|id| policy.permission_set(&id).map(permission_set_view))
+        .collect();
+    Ok(Json(api::Environment {
+        id: environment.id.to_string(),
+        owner: environment.owner.to_string(),
+        granted_sets,
+        requestable_sets: policy
+            .requestable_sets(environment)
+            .map(permission_set_view)
+            .collect(),
+    }))
+}
+
+async fn submit_request(
+    State(policy): State<SharedPolicy>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<api::SubmitRequest>,
+) -> Result<(StatusCode, Json<api::PermissionRequest>), ApiError> {
+    let items = body
+        .items
+        .iter()
+        .map(requested_item)
+        .collect::<Result<Vec<_>, _>>()?;
+    let requested_for = body
+        .requested_for
+        .map(|span| span_to_duration(span).map_err(|e| ApiError::invalid(e.to_string())))
+        .transpose()?;
+    let id = RequestId::new(uuid::Uuid::new_v4().to_string()).expect("uuids are valid ids");
+
+    let mut policy = write(&policy);
+    let environment = identify(&policy, peer.ip())?.id.clone();
+    let request = PermissionRequest::new(
+        id.clone(),
+        environment.clone(),
+        items,
+        body.reason,
+        requested_for,
+        Timestamp::now(),
+    )
+    .map_err(|e| ApiError::invalid(e.to_string()))?;
+    policy.submit_request(request)?;
+    info!(%environment, request = %id, %peer, "permission request submitted");
+    let view = request_view(
+        &policy,
+        &policy.request(&id).expect("just inserted").clone(),
+    );
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn list_own_requests(
+    State(policy): State<SharedPolicy>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> ApiResult<Vec<api::PermissionRequest>> {
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?.id.clone();
+    Ok(Json(
+        policy
+            .requests_of(&environment)
+            .map(|request| request_view(&policy, request))
+            .collect(),
+    ))
+}
+
+async fn get_own_request(
+    State(policy): State<SharedPolicy>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+) -> ApiResult<api::PermissionRequest> {
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?.id.clone();
+    let request = find_request(&policy, &id)?;
+    if request.environment != environment {
+        // Not revealing other environments' requests, not even their existence.
+        return Err(ApiError::unknown_request(&id));
+    }
+    Ok(Json(request_view(&policy, request)))
+}
+
+// ---- admin routes ----
+
+#[derive(Debug, Deserialize)]
+struct ListQuery {
+    /// Only requests in this state, e.g. `pending`.
+    state: Option<String>,
+}
+
+async fn list_all_requests(
+    State(policy): State<SharedPolicy>,
+    Query(query): Query<ListQuery>,
+) -> ApiResult<Vec<api::PermissionRequest>> {
+    let policy = read(&policy);
+    let wanted = query.state.as_deref();
+    Ok(Json(
+        policy
+            .requests()
+            .filter(|request| wanted.is_none_or(|state| state_name(&request.state) == state))
+            .map(|request| request_view(&policy, request))
+            .collect(),
+    ))
+}
+
+async fn get_any_request(
+    State(policy): State<SharedPolicy>,
+    Path(id): Path<String>,
+) -> ApiResult<api::PermissionRequest> {
+    let policy = read(&policy);
+    let request = find_request(&policy, &id)?;
+    Ok(Json(request_view(&policy, request)))
+}
+
+async fn approve(
+    State(policy): State<SharedPolicy>,
+    Path(id): Path<String>,
+    Json(body): Json<api::ApproveRequest>,
+) -> ApiResult<api::PermissionRequest> {
+    let id = request_id(&id)?;
+    let by = user_id(&body.by)?;
+    let now = Timestamp::now();
+    let expires_at = body
+        .expires_in
+        .map(|span| span_to_duration(span).map_err(|e| ApiError::invalid(e.to_string())))
+        .transpose()?
+        .map(|duration| now + duration);
+    let mut policy = write(&policy);
+    policy.approve_request(&id, &by, now, expires_at)?;
+    info!(request = %id, %by, ?expires_at, "permission request approved");
+    Ok(Json(request_view(
+        &policy,
+        &policy.request(&id).expect("exists").clone(),
+    )))
+}
+
+async fn deny(
+    State(policy): State<SharedPolicy>,
+    Path(id): Path<String>,
+    Json(body): Json<api::DenyRequest>,
+) -> ApiResult<api::PermissionRequest> {
+    let id = request_id(&id)?;
+    let by = user_id(&body.by)?;
+    let mut policy = write(&policy);
+    policy.deny_request(&id, &by, Timestamp::now(), body.reason)?;
+    info!(request = %id, %by, "permission request denied");
+    Ok(Json(request_view(
+        &policy,
+        &policy.request(&id).expect("exists").clone(),
+    )))
+}
+
+async fn revoke(
+    State(policy): State<SharedPolicy>,
+    Path(id): Path<String>,
+    Json(body): Json<api::RevokeRequest>,
+) -> ApiResult<api::PermissionRequest> {
+    let id = request_id(&id)?;
+    let by = user_id(&body.by)?;
+    let mut policy = write(&policy);
+    policy.revoke_request(&id, &by, Timestamp::now())?;
+    info!(request = %id, %by, "permission request revoked");
+    Ok(Json(request_view(
+        &policy,
+        &policy.request(&id).expect("exists").clone(),
+    )))
+}
+
+// ---- conversions ----
+
+fn request_id(value: &str) -> Result<RequestId, ApiError> {
+    RequestId::new(value).map_err(|_| ApiError::unknown_request(value))
+}
+
+fn user_id(value: &str) -> Result<UserId, ApiError> {
+    UserId::new(value).map_err(|e| ApiError::invalid(format!("user {value:?}: {e}")))
+}
+
+fn find_request<'a>(policy: &'a Policy, id: &str) -> Result<&'a PermissionRequest, ApiError> {
+    policy
+        .request(&request_id(id)?)
+        .ok_or_else(|| ApiError::unknown_request(id))
+}
+
+fn requested_item(item: &api::RequestedItem) -> Result<RequestedItem, ApiError> {
+    Ok(match item {
+        api::RequestedItem::Set(id) => RequestedItem::Set(
+            PermissionSetId::new(id)
+                .map_err(|e| ApiError::invalid(format!("permission set {id:?}: {e}")))?,
+        ),
+        api::RequestedItem::Permission(api::Permission::Domain(written)) => {
+            let matcher: DomainMatcher = written
+                .parse()
+                .map_err(|e| ApiError::invalid(format!("domain {written:?}: {e}")))?;
+            RequestedItem::Permission(Permission::Domain(matcher))
+        }
+    })
+}
+
+fn item_view(item: &RequestedItem) -> api::RequestedItem {
+    match item {
+        RequestedItem::Set(id) => api::RequestedItem::Set(id.to_string()),
+        RequestedItem::Permission(Permission::Domain(matcher)) => {
+            api::RequestedItem::Permission(api::Permission::Domain(matcher.to_string()))
+        }
+    }
+}
+
+fn state_view(state: &RequestState) -> api::RequestState {
+    match state {
+        RequestState::Pending => api::RequestState::Pending,
+        RequestState::Approved { by, at, expires_at } => api::RequestState::Approved {
+            by: by.to_string(),
+            at: *at,
+            expires_at: *expires_at,
+        },
+        RequestState::Denied { by, at, reason } => api::RequestState::Denied {
+            by: by.to_string(),
+            at: *at,
+            reason: reason.clone(),
+        },
+        RequestState::Expired => api::RequestState::Expired,
+        RequestState::Revoked { by, at } => api::RequestState::Revoked {
+            by: by.to_string(),
+            at: *at,
+        },
+    }
+}
+
+fn state_name(state: &RequestState) -> &'static str {
+    match state {
+        RequestState::Pending => "pending",
+        RequestState::Approved { .. } => "approved",
+        RequestState::Denied { .. } => "denied",
+        RequestState::Expired => "expired",
+        RequestState::Revoked { .. } => "revoked",
+    }
+}
+
+fn request_view(policy: &Policy, request: &PermissionRequest) -> api::PermissionRequest {
+    api::PermissionRequest {
+        id: request.id.to_string(),
+        environment: request.environment.to_string(),
+        items: request.items.iter().map(item_view).collect(),
+        reason: request.reason.clone(),
+        requested_for: request.requested_for.map(duration_to_span),
+        requested_at: request.requested_at,
+        max_duration: policy.max_approval_duration(request).map(duration_to_span),
+        state: state_view(&request.state),
+    }
+}
+
+fn permission_set_view(set: &PermissionSet) -> api::PermissionSet {
+    api::PermissionSet {
+        id: set.id.to_string(),
+        description: set.description.clone(),
+        max_request_duration: set.max_request_duration.map(duration_to_span),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::net::Ipv4Addr;
+    use std::sync::{Arc, RwLock};
+
+    use axum::body::Body;
+    use axum::http::{Request, header};
+    use http_body_util::BodyExt;
+    use jiff::SignedDuration;
+    use mondenkind_core::{Attachment, DomainName, EnvironmentId, Principal, RequestLimits};
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    const DEV_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
+    const STRANGER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 6);
+
+    /// alice owns `dev` (10.0.0.5): granted `web` (example.com), may request `prod`
+    /// (prod.example.net, max 1h); bob owns `other`.
+    fn policy() -> SharedPolicy {
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        let bob = Principal::User(UserId::new("bob").unwrap());
+        let set = |id: &str, domain: &str| {
+            PermissionSet::new(
+                PermissionSetId::new(id).unwrap(),
+                vec![Permission::Domain(DomainMatcher::Suffix(
+                    DomainName::parse(domain).unwrap(),
+                ))],
+            )
+        };
+        let mut prod = set("prod", "prod.example.net");
+        prod.description = "Production".into();
+        prod.max_request_duration = Some(SignedDuration::from_hours(1));
+        let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
+        dev.addresses
+            .insert(format!("{DEV_IP}/32").parse().unwrap());
+        let mut other = IsolatedEnvironment::new(EnvironmentId::new("other").unwrap(), bob.clone());
+        other.addresses.insert("10.0.0.7/32".parse().unwrap());
+        let mut policy = Policy::new(
+            vec![set("web", "example.com"), prod],
+            BTreeMap::from([
+                (
+                    alice,
+                    Attachment {
+                        granted: vec![PermissionSetId::new("web").unwrap()],
+                        requestable: vec![PermissionSetId::new("prod").unwrap()],
+                    },
+                ),
+                (bob, Attachment::default()),
+            ]),
+            vec![dev, other],
+        )
+        .unwrap();
+        policy.set_request_limits(RequestLimits {
+            pending_timeout: SignedDuration::from_hours(1),
+            default_max_duration: Some(SignedDuration::from_mins(30)),
+        });
+        Arc::new(RwLock::new(policy))
+    }
+
+    async fn call(
+        router: Router,
+        peer: Ipv4Addr,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder().method(method).uri(path);
+        let body = match body {
+            Some(json) => {
+                request = request.header(header::CONTENT_TYPE, "application/json");
+                Body::from(json.to_string())
+            }
+            None => Body::empty(),
+        };
+        let mut request = request.body(body).unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((peer, 40000))));
+        let response = router.oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()))
+        };
+        (status, json)
+    }
+
+    async fn env(
+        policy: &SharedPolicy,
+        peer: Ipv4Addr,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        call(environment_router(policy.clone()), peer, method, path, body).await
+    }
+
+    async fn admin(
+        policy: &SharedPolicy,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        call(
+            admin_router(policy.clone()),
+            Ipv4Addr::LOCALHOST,
+            method,
+            path,
+            body,
+        )
+        .await
+    }
+
+    async fn submit(policy: &SharedPolicy, body: Value) -> String {
+        let (status, json) = env(policy, DEV_IP, "POST", "/v1/requests", Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{json}");
+        json["id"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn environment_describes_itself() {
+        let policy = policy();
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/environment", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["id"], "dev");
+        assert_eq!(json["owner"], "user:alice");
+        assert_eq!(json["granted_sets"][0]["id"], "web");
+        assert_eq!(json["requestable_sets"][0]["id"], "prod");
+        assert_eq!(json["requestable_sets"][0]["description"], "Production");
+        assert_eq!(json["requestable_sets"][0]["max_request_duration"], "PT1H");
+    }
+
+    #[tokio::test]
+    async fn unknown_peers_are_forbidden_everywhere() {
+        let policy = policy();
+        for (method, path, body) in [
+            ("GET", "/v1/environment", None),
+            ("GET", "/v1/requests", None),
+            ("GET", "/v1/requests/x", None),
+            (
+                "POST",
+                "/v1/requests",
+                Some(json!({"items": [{"set": "prod"}], "reason": ""})),
+            ),
+        ] {
+            let (status, json) = env(&policy, STRANGER_IP, method, path, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+            assert_eq!(json["code"], "unknown_environment");
+        }
+    }
+
+    #[tokio::test]
+    async fn submitted_requests_are_pending_and_visible_to_their_environment_only() {
+        let policy = policy();
+        let id = submit(
+            &policy,
+            json!({
+                "items": [{"set": "prod"}, {"permission": {"domain": "api.github.com"}}],
+                "reason": "deploy",
+                "requested_for": "45m",
+            }),
+        )
+        .await;
+
+        let (status, json) = env(&policy, DEV_IP, "GET", &format!("/v1/requests/{id}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["state"], "pending");
+        assert_eq!(json["environment"], "dev");
+        assert_eq!(
+            json["items"],
+            json!([{"set": "prod"}, {"permission": {"domain": "api.github.com"}}])
+        );
+        assert_eq!(json["requested_for"], "PT45M");
+        // prod allows 1h, the ad-hoc domain 30m: the shortest wins.
+        assert_eq!(json["max_duration"], "PT30M");
+
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/requests", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json.as_array().unwrap().len(), 1);
+
+        // bob's environment cannot see it.
+        let (status, json) = env(
+            &policy,
+            "10.0.0.7".parse().unwrap(),
+            "GET",
+            &format!("/v1/requests/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json["code"], "unknown_request");
+        let (_, json) = env(
+            &policy,
+            "10.0.0.7".parse().unwrap(),
+            "GET",
+            "/v1/requests",
+            None,
+        )
+        .await;
+        assert_eq!(json, json!([]));
+    }
+
+    #[tokio::test]
+    async fn invalid_submissions_are_rejected_with_a_reason() {
+        let policy = policy();
+        for (body, code) in [
+            (json!({"items": [], "reason": ""}), "invalid_request"),
+            (
+                json!({"items": [{"set": "Prod"}], "reason": ""}),
+                "invalid_request",
+            ),
+            (
+                json!({"items": [{"permission": {"domain": "regex:("}}], "reason": ""}),
+                "invalid_request",
+            ),
+            (
+                json!({"items": [{"set": "prod"}], "reason": "", "requested_for": "1mo"}),
+                "invalid_request",
+            ),
+            (
+                json!({"items": [{"set": "prod"}], "reason": "", "requested_for": "0s"}),
+                "invalid_request",
+            ),
+            (
+                json!({"items": [{"set": "web"}], "reason": ""}),
+                "not_requestable",
+            ),
+        ] {
+            let (status, json) =
+                env(&policy, DEV_IP, "POST", "/v1/requests", Some(body.clone())).await;
+            assert!(status.is_client_error(), "{body}: {status}");
+            assert_eq!(json["code"], code, "{body}: {json}");
+            assert!(!json["message"].as_str().unwrap().is_empty());
+        }
+        let (_, json) = env(&policy, DEV_IP, "GET", "/v1/requests", None).await;
+        assert_eq!(json, json!([]));
+    }
+
+    #[tokio::test]
+    async fn approval_flow_over_the_admin_api() {
+        let policy = policy();
+        let id = submit(
+            &policy,
+            json!({"items": [{"set": "prod"}], "reason": "deploy"}),
+        )
+        .await;
+
+        let (status, json) = admin(&policy, "GET", "/v1/requests?state=pending", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json[0]["id"], id);
+        let (_, json) = admin(&policy, "GET", "/v1/requests?state=approved", None).await;
+        assert_eq!(json, json!([]));
+
+        // bob is not the approver; a 2h approval exceeds the 1h limit; 1h is fine.
+        let path = format!("/v1/requests/{id}/approve");
+        let (status, json) = admin(
+            &policy,
+            "POST",
+            &path,
+            Some(json!({"by": "bob", "expires_in": "1h"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(json["code"], "not_an_approver");
+        let (status, json) = admin(
+            &policy,
+            "POST",
+            &path,
+            Some(json!({"by": "alice", "expires_in": "2h"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json["code"], "approval_too_long");
+        let (status, json) = admin(&policy, "POST", &path, Some(json!({"by": "alice"}))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        let (status, json) = admin(
+            &policy,
+            "POST",
+            &path,
+            Some(json!({"by": "alice", "expires_in": "1h"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["state"], "approved");
+        assert_eq!(json["by"], "alice");
+        assert!(json["expires_at"].is_string());
+
+        // The environment sees the decision and the grant is live.
+        let (_, json) = env(&policy, DEV_IP, "GET", &format!("/v1/requests/{id}"), None).await;
+        assert_eq!(json["state"], "approved");
+        let allowed = read(&policy)
+            .check_domain(
+                &EnvironmentId::new("dev").unwrap(),
+                &DomainName::parse("api.prod.example.net").unwrap(),
+                Timestamp::now(),
+            )
+            .is_allowed();
+        assert!(allowed);
+
+        // Deciding again conflicts; revoking works and ends the grant.
+        let (status, json) = admin(
+            &policy,
+            "POST",
+            &format!("/v1/requests/{id}/deny"),
+            Some(json!({"by": "alice"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(json["code"], "not_pending");
+        let (status, json) = admin(
+            &policy,
+            "POST",
+            &format!("/v1/requests/{id}/revoke"),
+            Some(json!({"by": "alice"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["state"], "revoked");
+        let allowed = read(&policy)
+            .check_domain(
+                &EnvironmentId::new("dev").unwrap(),
+                &DomainName::parse("api.prod.example.net").unwrap(),
+                Timestamp::now(),
+            )
+            .is_allowed();
+        assert!(!allowed);
+    }
+
+    #[tokio::test]
+    async fn denial_carries_its_reason_and_unknown_ids_are_not_found() {
+        let policy = policy();
+        let id = submit(
+            &policy,
+            json!({"items": [{"set": "prod"}], "reason": "deploy"}),
+        )
+        .await;
+
+        let (status, json) = admin(
+            &policy,
+            "POST",
+            &format!("/v1/requests/{id}/deny"),
+            Some(json!({"by": "alice", "reason": "not today"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["state"], "denied");
+        assert_eq!(json["reason"], "not today");
+        let (_, json) = env(&policy, DEV_IP, "GET", &format!("/v1/requests/{id}"), None).await;
+        assert_eq!(json["reason"], "not today");
+
+        for path in ["/v1/requests/nope", "/v1/requests/Not%20An%20Id"] {
+            let (status, json) = admin(&policy, "GET", path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert_eq!(json["code"], "unknown_request");
+        }
+        let (status, json) = admin(
+            &policy,
+            "POST",
+            "/v1/requests/nope/approve",
+            Some(json!({"by": "alice"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(json["code"], "unknown_request");
+        let (status, json) = admin(
+            &policy,
+            "POST",
+            &format!("/v1/requests/{id}/revoke"),
+            Some(json!({"by": "Alice"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(json["code"], "invalid_request");
+    }
+}

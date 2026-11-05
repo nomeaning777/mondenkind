@@ -1,0 +1,269 @@
+//! Mondenkind API
+//!
+//! The JSON types exchanged between ProxyBox and its clients: the environment client that
+//! submits permission requests, and the approver side that decides them. Only data lives here;
+//! the server and the clients each convert to and from the core model.
+//!
+//! Identifiers are plain strings. Durations are [`jiff::Span`]s, accepted in the friendly
+//! (`"1h 30m"`, `"2d"`) and ISO 8601 (`"PT1H30M"`) forms; a day is 24 hours. Instants are
+//! [`jiff::Timestamp`]s in RFC 3339.
+
+use jiff::{Span, Timestamp};
+use serde::{Deserialize, Serialize};
+
+/// Current version prefix of every path, as in `/v1/requests`.
+pub const VERSION_PREFIX: &str = "/v1";
+
+/// One permission, written as in the configuration file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    /// A domain to resolve and reach: exact, `*.` for a suffix, or `regex:` for a pattern.
+    Domain(String),
+}
+
+/// One thing a request asks for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestedItem {
+    /// A permission set the environment may request, by name.
+    Set(String),
+    /// A single permission proposed by the requester.
+    Permission(Permission),
+}
+
+/// Body of `POST /v1/requests`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmitRequest {
+    pub items: Vec<RequestedItem>,
+    /// Shown to the approver.
+    pub reason: String,
+    /// How long the grants should last. Omit to ask for grants that do not expire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_for: Option<Span>,
+}
+
+/// What became of a request.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum RequestState {
+    Pending,
+    Approved {
+        by: String,
+        at: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<Timestamp>,
+    },
+    Denied {
+        by: String,
+        at: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    Expired,
+    Revoked {
+        by: String,
+        at: Timestamp,
+    },
+}
+
+/// A request as the server reports it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PermissionRequest {
+    pub id: String,
+    pub environment: String,
+    pub items: Vec<RequestedItem>,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_for: Option<Span>,
+    pub requested_at: Timestamp,
+    /// Longest an approval may last, from the policy. `None` allows approvals without expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_duration: Option<Span>,
+    #[serde(flatten)]
+    pub state: RequestState,
+}
+
+/// A permission set as shown to requesters and approvers.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PermissionSet {
+    pub id: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_duration: Option<Span>,
+}
+
+/// What an environment learns about itself from `GET /v1/environment`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Environment {
+    pub id: String,
+    /// `user:<name>` or `group:<name>`.
+    pub owner: String,
+    /// Permission sets the environment holds without asking.
+    pub granted_sets: Vec<PermissionSet>,
+    /// Permission sets the environment may ask for.
+    pub requestable_sets: Vec<PermissionSet>,
+}
+
+/// Body of `POST /v1/requests/{id}/approve`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ApproveRequest {
+    /// The deciding user.
+    pub by: String,
+    /// How long the grants last from now. Omit for grants that do not expire, where allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<Span>,
+}
+
+/// Body of `POST /v1/requests/{id}/deny`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DenyRequest {
+    pub by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Body of `POST /v1/requests/{id}/revoke`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RevokeRequest {
+    pub by: String,
+}
+
+/// Machine-readable reason of a failed call. Clients must tolerate codes they do not know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    /// The body or a parameter could not be understood.
+    InvalidRequest,
+    /// The caller's address belongs to no environment.
+    UnknownEnvironment,
+    UnknownRequest,
+    /// The environment may not request one of the named permission sets.
+    NotRequestable,
+    /// The request is not in a state that allows the operation.
+    NotPending,
+    NotApproved,
+    /// The deciding user is not the environment's approver.
+    NotAnApprover,
+    /// The environment has nobody who can decide its requests.
+    NoApprover,
+    /// The approval would last longer than the policy allows.
+    ApprovalTooLong,
+    Internal,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Body of every error response.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Error {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn roundtrip<T: Serialize + for<'de> Deserialize<'de>>(value: &T) -> Value {
+        let json = serde_json::to_value(value).unwrap();
+        let back: T = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&back).unwrap(), json);
+        json
+    }
+
+    #[test]
+    fn submit_request_wire_format() {
+        let submit = SubmitRequest {
+            items: vec![
+                RequestedItem::Set("prod".into()),
+                RequestedItem::Permission(Permission::Domain("*.npmjs.org".into())),
+            ],
+            reason: "deploy".into(),
+            requested_for: Some("1h 30m".parse().unwrap()),
+        };
+        assert_eq!(
+            roundtrip(&submit),
+            json!({
+                "items": [{"set": "prod"}, {"permission": {"domain": "*.npmjs.org"}}],
+                "reason": "deploy",
+                "requested_for": "PT1H30M",
+            })
+        );
+
+        let minimal: SubmitRequest =
+            serde_json::from_value(json!({"items": [{"set": "prod"}], "reason": ""})).unwrap();
+        assert!(minimal.requested_for.is_none());
+        let friendly: SubmitRequest =
+            serde_json::from_value(json!({"items": [], "reason": "", "requested_for": "2d"}))
+                .unwrap();
+        assert_eq!(friendly.requested_for.unwrap().get_days(), 2);
+    }
+
+    #[test]
+    fn request_state_is_flattened_into_the_request() {
+        let request = PermissionRequest {
+            id: "r1".into(),
+            environment: "dev".into(),
+            items: vec![RequestedItem::Set("prod".into())],
+            reason: "deploy".into(),
+            requested_for: None,
+            requested_at: "2026-11-05T10:00:00Z".parse().unwrap(),
+            max_duration: Some("1h".parse().unwrap()),
+            state: RequestState::Denied {
+                by: "alice".into(),
+                at: "2026-11-05T10:05:00Z".parse().unwrap(),
+                reason: Some("not now".into()),
+            },
+        };
+        assert_eq!(
+            roundtrip(&request),
+            json!({
+                "id": "r1",
+                "environment": "dev",
+                "items": [{"set": "prod"}],
+                "reason": "deploy",
+                "requested_at": "2026-11-05T10:00:00Z",
+                "max_duration": "PT1H",
+                "state": "denied",
+                "by": "alice",
+                "at": "2026-11-05T10:05:00Z",
+                "reason": "not now",
+            })
+        );
+    }
+
+    #[test]
+    fn unit_states_serialize_as_a_tag_only() {
+        assert_eq!(
+            serde_json::to_value(RequestState::Pending).unwrap(),
+            json!({"state": "pending"})
+        );
+        assert_eq!(
+            serde_json::to_value(RequestState::Expired).unwrap(),
+            json!({"state": "expired"})
+        );
+    }
+
+    #[test]
+    fn unknown_error_codes_are_tolerated() {
+        let error: Error =
+            serde_json::from_value(json!({"code": "quota_exceeded", "message": "later"})).unwrap();
+        assert_eq!(error.code, ErrorCode::Unknown);
+        assert_eq!(
+            serde_json::to_value(ErrorCode::NotAnApprover).unwrap(),
+            json!("not_an_approver")
+        );
+    }
+
+    #[test]
+    fn approve_body_defaults() {
+        let approve: ApproveRequest = serde_json::from_value(json!({"by": "alice"})).unwrap();
+        assert!(approve.expires_in.is_none());
+        assert_eq!(
+            serde_json::to_value(&approve).unwrap(),
+            json!({"by": "alice"})
+        );
+    }
+}

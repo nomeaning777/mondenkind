@@ -4,6 +4,7 @@
 //! ASCII (IDNs are already in their punycode form on the wire), so this module accepts ASCII only
 //! and leaves the conversion of human-written names to the configuration layer.
 
+use std::fmt;
 use std::str::FromStr;
 
 /// Longest domain name accepted, in bytes, without the trailing dot.
@@ -130,7 +131,25 @@ impl PartialEq for DomainRegex {
 
 impl Eq for DomainRegex {}
 
+/// Prefix of the written form of a [`DomainMatcher::Suffix`].
+pub const SUFFIX_PREFIX: &str = "*.";
+/// Prefix of the written form of a [`DomainMatcher::Regex`].
+pub const REGEX_PREFIX: &str = "regex:";
+
+/// Reason a written domain matcher was rejected.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum DomainMatcherError {
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+    #[error("invalid regular expression: {0}")]
+    Regex(#[from] regex::Error),
+}
+
 /// Selects domain names.
+///
+/// The written form, used in configuration and requests, is the name itself for an exact match,
+/// `*.` followed by the name for a suffix (`*.example.com` matches `example.com` and every name
+/// below it), or `regex:` followed by the pattern.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DomainMatcher {
     /// Only the given name.
@@ -147,6 +166,30 @@ impl DomainMatcher {
             Self::Exact(exact) => exact == name,
             Self::Suffix(suffix) => name.is_within(suffix),
             Self::Regex(regex) => regex.is_match(name),
+        }
+    }
+}
+
+impl FromStr for DomainMatcher {
+    type Err = DomainMatcherError;
+
+    fn from_str(value: &str) -> Result<Self, DomainMatcherError> {
+        if let Some(pattern) = value.strip_prefix(REGEX_PREFIX) {
+            Ok(Self::Regex(DomainRegex::new(pattern)?))
+        } else if let Some(suffix) = value.strip_prefix(SUFFIX_PREFIX) {
+            Ok(Self::Suffix(DomainName::parse(suffix)?))
+        } else {
+            Ok(Self::Exact(DomainName::parse(value)?))
+        }
+    }
+}
+
+impl fmt::Display for DomainMatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exact(name) => f.write_str(name.as_str()),
+            Self::Suffix(name) => write!(f, "{SUFFIX_PREFIX}{name}"),
+            Self::Regex(regex) => write!(f, "{REGEX_PREFIX}{}", regex.pattern()),
         }
     }
 }
@@ -264,6 +307,46 @@ mod tests {
         assert!(matcher.matches(&name("b.example.com")));
         assert!(!matcher.matches(&name("b.example.com.evil.net")));
         assert!(!matcher.matches(&name("evil.a.example.com")));
+    }
+
+    #[test]
+    fn written_form_round_trips() {
+        for (written, expected) in [
+            ("example.com", DomainMatcher::Exact(name("example.com"))),
+            ("*.example.com", DomainMatcher::Suffix(name("example.com"))),
+            (
+                r"regex:cdn[0-9]+\.example\.com",
+                DomainMatcher::Regex(DomainRegex::new(r"cdn[0-9]+\.example\.com").unwrap()),
+            ),
+        ] {
+            let matcher: DomainMatcher = written.parse().unwrap();
+            assert_eq!(matcher, expected, "{written}");
+            assert_eq!(matcher.to_string(), written);
+        }
+        // Normalization applies to the name parts.
+        assert_eq!(
+            "*.Example.COM."
+                .parse::<DomainMatcher>()
+                .unwrap()
+                .to_string(),
+            "*.example.com"
+        );
+    }
+
+    #[test]
+    fn written_form_errors_name_the_part_that_failed() {
+        assert!(matches!(
+            "*.".parse::<DomainMatcher>(),
+            Err(DomainMatcherError::Domain(DomainError::Empty))
+        ));
+        assert!(matches!(
+            "bad domain".parse::<DomainMatcher>(),
+            Err(DomainMatcherError::Domain(_))
+        ));
+        assert!(matches!(
+            "regex:(".parse::<DomainMatcher>(),
+            Err(DomainMatcherError::Regex(_))
+        ));
     }
 
     #[test]

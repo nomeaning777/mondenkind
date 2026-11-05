@@ -14,7 +14,8 @@ mod principal;
 mod request;
 
 pub use domain::{
-    DomainError, DomainMatcher, DomainName, DomainRegex, MAX_DOMAIN_LEN, MAX_LABEL_LEN,
+    DomainError, DomainMatcher, DomainMatcherError, DomainName, DomainRegex, MAX_DOMAIN_LEN,
+    MAX_LABEL_LEN, REGEX_PREFIX, SUFFIX_PREFIX,
 };
 pub use environment::IsolatedEnvironment;
 pub use grant::{Grant, Provenance};

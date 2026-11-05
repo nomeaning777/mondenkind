@@ -4,12 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+axum = { workspace = true }
 clap = { workspace = true }
 hickory-proto = { workspace = true }
 hickory-resolver = { workspace = true }
 hickory-server = { workspace = true }
 ipnet = { workspace = true }
 jiff = { workspace = true }
+mondenkind-api = { path = "../mondenkind-api" }
 mondenkind-core = { path = "../mondenkind-core" }
 mondenkind-dns = { path = "../mondenkind-dns" }
 mondenkind-http = { path = "../mondenkind-http" }
@@ -20,3 +22,9 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-th
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
+uuid = { workspace = true }
+
+[dev-dependencies]
+http-body-util = { workspace = true }
+serde_json = { workspace = true }
+tower = { workspace = true, features = ["util"] }

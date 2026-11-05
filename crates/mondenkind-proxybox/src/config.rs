@@ -17,6 +17,10 @@
 //! pending_timeout = "1h"
 //! default_max_duration = "1d"
 //!
+//! [api]
+//! listen = ["0.0.0.0:8080"]          # for environments
+//! admin_listen = ["127.0.0.1:9090"]  # for approvers; no authentication yet
+//!
 //! [permission_sets.nodejs]
 //! description = "npm registry and Node.js downloads"
 //! domains = ["*.npmjs.org", "nodejs.org", "regex:cdn[0-9]+\\.example\\.com"]
@@ -50,17 +54,14 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use ipnet::IpNet;
-use jiff::{SignedDuration, Span, SpanRelativeTo};
+use jiff::{SignedDuration, Span};
 use mondenkind_core::{
-    Attachment, DomainMatcher, DomainName, EnvironmentId, GroupId, IsolatedEnvironment, Permission,
-    PermissionSet, PermissionSetId, Policy, Principal, RequestLimits, UserId,
+    Attachment, DomainMatcher, DomainMatcherError, EnvironmentId, GroupId, IsolatedEnvironment,
+    Permission, PermissionSet, PermissionSetId, Policy, Principal, RequestLimits, UserId,
 };
 use serde::Deserialize;
 
-/// Prefix marking a domain entry as a regular expression.
-const REGEX_PREFIX: &str = "regex:";
-/// Prefix marking a domain entry as a suffix.
-const SUFFIX_PREFIX: &str = "*.";
+use crate::duration::{DurationError, span_to_duration};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -79,21 +80,14 @@ pub enum ConfigError {
         set: String,
         entry: String,
         #[source]
-        source: mondenkind_core::DomainError,
+        source: DomainMatcherError,
     },
-    #[error("permission set {set}: domain {entry:?}: {source}")]
-    Regex {
-        set: String,
-        entry: String,
-        #[source]
-        source: regex::Error,
-    },
-    #[error("{field} {duration}: {reason}")]
+    #[error("{field}: {source}")]
     Duration {
         /// Where the duration was written, such as `permission set a: max_request_duration`.
         field: String,
-        duration: Span,
-        reason: String,
+        #[source]
+        source: DurationError,
     },
     #[error(
         "environment {environment}: owner {owner:?} must be \"user:<name>\" or \"group:<name>\""
@@ -113,6 +107,8 @@ pub struct Config {
     pub http: HttpConfig,
     #[serde(default)]
     pub requests: RequestsConfig,
+    #[serde(default)]
+    pub api: ApiConfig,
     #[serde(default)]
     pub permission_sets: BTreeMap<String, PermissionSetConfig>,
     #[serde(default)]
@@ -165,6 +161,36 @@ impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             listen: default_http_listen(),
+        }
+    }
+}
+
+/// The HTTP API.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ApiConfig {
+    /// Addresses environments reach the API on. Empty disables it.
+    #[serde(default = "default_api_listen")]
+    pub listen: Vec<SocketAddr>,
+    /// Addresses approvers reach the API on. There is no authentication yet, so keep these
+    /// private. Empty disables it.
+    #[serde(default = "default_admin_listen")]
+    pub admin_listen: Vec<SocketAddr>,
+}
+
+fn default_api_listen() -> Vec<SocketAddr> {
+    vec![SocketAddr::from(([0, 0, 0, 0], 8080))]
+}
+
+fn default_admin_listen() -> Vec<SocketAddr> {
+    vec![SocketAddr::from(([127, 0, 0, 1], 9090))]
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            listen: default_api_listen(),
+            admin_listen: default_admin_listen(),
         }
     }
 }
@@ -297,43 +323,20 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
     Ok(permission_set)
 }
 
-/// Converts a configured span to a duration, treating a day as 24 hours.
-fn duration(field: &str, span: Span) -> Result<SignedDuration, ConfigError> {
-    let error = |reason: String| ConfigError::Duration {
-        field: field.to_owned(),
-        duration: span,
-        reason,
-    };
-    let duration = span
-        .to_duration(SpanRelativeTo::days_are_24_hours())
-        .map_err(|e| error(e.to_string()))?;
-    if duration.is_zero() || duration.is_negative() {
-        return Err(error("must be positive".to_owned()));
-    }
-    Ok(duration)
+fn domain_matcher(set: &str, entry: &str) -> Result<DomainMatcher, ConfigError> {
+    entry.parse().map_err(|source| ConfigError::Domain {
+        set: set.to_owned(),
+        entry: entry.to_owned(),
+        source,
+    })
 }
 
-fn domain_matcher(set: &str, entry: &str) -> Result<DomainMatcher, ConfigError> {
-    let domain = |value: &str| {
-        DomainName::parse(value).map_err(|source| ConfigError::Domain {
-            set: set.to_owned(),
-            entry: entry.to_owned(),
-            source,
-        })
-    };
-    if let Some(pattern) = entry.strip_prefix(REGEX_PREFIX) {
-        let regex =
-            mondenkind_core::DomainRegex::new(pattern).map_err(|source| ConfigError::Regex {
-                set: set.to_owned(),
-                entry: entry.to_owned(),
-                source,
-            })?;
-        Ok(DomainMatcher::Regex(regex))
-    } else if let Some(suffix) = entry.strip_prefix(SUFFIX_PREFIX) {
-        Ok(DomainMatcher::Suffix(domain(suffix)?))
-    } else {
-        Ok(DomainMatcher::Exact(domain(entry)?))
-    }
+/// Converts a configured span to a duration, naming `field` in the error.
+fn duration(field: &str, span: Span) -> Result<SignedDuration, ConfigError> {
+    span_to_duration(span).map_err(|source| ConfigError::Duration {
+        field: field.to_owned(),
+        source,
+    })
 }
 
 fn attachment(principal: PrincipalConfig) -> Result<Attachment, ConfigError> {
@@ -382,7 +385,7 @@ mod tests {
     use std::net::IpAddr;
 
     use jiff::Timestamp;
-    use mondenkind_core::{Decision, Provenance};
+    use mondenkind_core::{Decision, DomainName, Provenance};
 
     use super::*;
 
@@ -397,6 +400,10 @@ listen = ["127.0.0.1:3128"]
 [requests]
 pending_timeout = "30m"
 default_max_duration = "1d"
+
+[api]
+listen = ["127.0.0.1:8080"]
+admin_listen = []
 
 [permission_sets.nodejs]
 description = "npm registry"
@@ -559,6 +566,19 @@ addresses = ["10.1.0.0/16"]
     }
 
     #[test]
+    fn api_section_is_parsed_with_defaults() {
+        let config = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(config.api.listen, vec!["127.0.0.1:8080".parse().unwrap()]);
+        assert!(config.api.admin_listen.is_empty());
+        let config = Config::parse("").unwrap();
+        assert_eq!(config.api.listen, vec!["0.0.0.0:8080".parse().unwrap()]);
+        assert_eq!(
+            config.api.admin_listen,
+            vec!["127.0.0.1:9090".parse().unwrap()]
+        );
+    }
+
+    #[test]
     fn request_limits_are_read_with_defaults() {
         let configured = policy(EXAMPLE).unwrap();
         assert_eq!(
@@ -602,6 +622,7 @@ addresses = ["10.1.0.0/16"]
             "[dns]\nupstreams = []",
             "[http]\nport = 3128",
             "[requests]\ntimeout = \"1h\"",
+            "[api]\nadmin = []",
         ] {
             assert!(matches!(policy(text), Err(ConfigError::Toml(_))), "{text}");
         }
@@ -659,7 +680,7 @@ addresses = ["10.1.0.0/16"]
 
         let error = policy("[permission_sets.a]\ndomains = [\"regex:(\"]\n").unwrap_err();
         assert!(
-            matches!(error, ConfigError::Regex { ref entry, .. } if entry == "regex:("),
+            matches!(error, ConfigError::Domain { ref entry, source: DomainMatcherError::Regex(_), .. } if entry == "regex:("),
             "{error}"
         );
     }

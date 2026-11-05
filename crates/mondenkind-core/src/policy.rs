@@ -234,6 +234,11 @@ impl Policy {
         self.requests.get(id)
     }
 
+    /// Every request, in id order.
+    pub fn requests(&self) -> impl Iterator<Item = &PermissionRequest> + '_ {
+        self.requests.values()
+    }
+
     /// Requests made from `environment`, in id order.
     pub fn requests_of<'a>(
         &'a self,
