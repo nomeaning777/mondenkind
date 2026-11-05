@@ -1,0 +1,8 @@
+[tools]
+dprint = "0.50.1"
+pre-commit = "4.5.1"
+rust = "1.99.1"
+
+[settings]
+pin = true
+lockfile = true

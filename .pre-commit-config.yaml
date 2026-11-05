@@ -1,0 +1,14 @@
+repos:
+  - repo: local
+    hooks:
+      - id: dprint
+        name: dprint fmt
+        entry: dprint fmt --allow-no-files
+        language: system
+        files: \.(md|toml|rs)$
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --workspace --all-targets --locked -- -D warnings
+        language: system
+        files: (\.rs|(^|/)Cargo\.(toml|lock))$
+        pass_filenames: false
