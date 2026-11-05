@@ -20,7 +20,7 @@ http-body-util = "0.1.5"
 hyper = { version = "1.12.0", features = ["client", "http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 ipnet = { version = "2.12.2", features = ["serde"] }
-jiff = { version = "0.2.39", default-features = false, features = ["std"] }
+jiff = { version = "0.2.39", default-features = false, features = ["std", "serde"] }
 regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-case"] }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"

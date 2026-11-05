@@ -59,8 +59,8 @@ pub(crate) mod tests {
     use std::net::Ipv4Addr;
 
     use mondenkind_core::{
-        DomainMatcher, IsolatedEnvironment, Permission, PermissionSet, PermissionSetId, Principal,
-        Provenance, UserId,
+        Attachment, DomainMatcher, IsolatedEnvironment, Permission, PermissionSet, PermissionSetId,
+        Principal, Provenance, UserId,
     };
 
     use super::*;
@@ -82,7 +82,13 @@ pub(crate) mod tests {
             .insert(format!("{DEV_IP}/32").parse().unwrap());
         let policy = Policy::new(
             vec![set],
-            BTreeMap::from([(alice, vec![PermissionSetId::new("web").unwrap()])]),
+            BTreeMap::from([(
+                alice,
+                Attachment {
+                    granted: vec![PermissionSetId::new("web").unwrap()],
+                    requestable: Vec::new(),
+                },
+            )]),
             vec![dev],
         )
         .unwrap();

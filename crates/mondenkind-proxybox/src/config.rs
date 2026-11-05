@@ -13,11 +13,22 @@
 //! [http]
 //! listen = ["0.0.0.0:3128"]
 //!
+//! [requests]
+//! pending_timeout = "1h"
+//! default_max_duration = "1d"
+//!
 //! [permission_sets.nodejs]
+//! description = "npm registry and Node.js downloads"
 //! domains = ["*.npmjs.org", "nodejs.org", "regex:cdn[0-9]+\\.example\\.com"]
+//!
+//! [permission_sets.prod]
+//! description = "Production API"
+//! max_request_duration = "1h"
+//! domains = ["api.prod.example.com"]
 //!
 //! [users.alice]
 //! permission_sets = ["nodejs"]
+//! requestable_permission_sets = ["prod"]
 //!
 //! [groups.infra]
 //! permission_sets = ["cloud"]
@@ -31,14 +42,18 @@
 //! A domain is matched exactly, unless it starts with `*.`, which also matches every name below
 //! it (`*.example.com` matches `example.com` and `api.example.com`), or with `regex:`, which
 //! matches the whole name against the regular expression.
+//!
+//! Durations use units of hours and smaller, days and weeks (`"30m"`, `"1h 30m"`, `"7d"`,
+//! `"2w"`); a day is always 24 hours. Months and years are not accepted.
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
 use ipnet::IpNet;
+use jiff::{SignedDuration, Span, SpanRelativeTo};
 use mondenkind_core::{
-    DomainMatcher, DomainName, EnvironmentId, GroupId, IsolatedEnvironment, Permission,
-    PermissionSet, PermissionSetId, Policy, Principal, UserId,
+    Attachment, DomainMatcher, DomainName, EnvironmentId, GroupId, IsolatedEnvironment, Permission,
+    PermissionSet, PermissionSetId, Policy, Principal, RequestLimits, UserId,
 };
 use serde::Deserialize;
 
@@ -73,6 +88,13 @@ pub enum ConfigError {
         #[source]
         source: regex::Error,
     },
+    #[error("{field} {duration}: {reason}")]
+    Duration {
+        /// Where the duration was written, such as `permission set a: max_request_duration`.
+        field: String,
+        duration: Span,
+        reason: String,
+    },
     #[error(
         "environment {environment}: owner {owner:?} must be \"user:<name>\" or \"group:<name>\""
     )]
@@ -82,13 +104,15 @@ pub enum ConfigError {
 }
 
 /// The whole configuration file.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub dns: DnsConfig,
     #[serde(default)]
     pub http: HttpConfig,
+    #[serde(default)]
+    pub requests: RequestsConfig,
     #[serde(default)]
     pub permission_sets: BTreeMap<String, PermissionSetConfig>,
     #[serde(default)]
@@ -145,10 +169,41 @@ impl Default for HttpConfig {
     }
 }
 
-/// Permissions of a set, listed per kind.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+/// Limits on permission requests.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestsConfig {
+    /// A pending request nobody decides within this time expires.
+    #[serde(default = "default_pending_timeout")]
+    pub pending_timeout: Span,
+    /// Longest approval of a single permission proposed by the requester. Omit to allow
+    /// approvals without expiry.
+    #[serde(default)]
+    pub default_max_duration: Option<Span>,
+}
+
+fn default_pending_timeout() -> Span {
+    Span::new().hours(1)
+}
+
+impl Default for RequestsConfig {
+    fn default() -> Self {
+        Self {
+            pending_timeout: default_pending_timeout(),
+            default_max_duration: None,
+        }
+    }
+}
+
+/// A permission set: its permissions listed per kind, plus what approvers need to know.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionSetConfig {
+    #[serde(default)]
+    pub description: String,
+    /// Longest approval of a request for this set. Omit to allow approvals without expiry.
+    #[serde(default)]
+    pub max_request_duration: Option<Span>,
     #[serde(default)]
     pub domains: Vec<String>,
 }
@@ -157,8 +212,12 @@ pub struct PermissionSetConfig {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PrincipalConfig {
+    /// Granted without asking.
     #[serde(default)]
     pub permission_sets: Vec<String>,
+    /// Obtainable through an approved request.
+    #[serde(default)]
+    pub requestable_permission_sets: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -188,11 +247,11 @@ impl Config {
         let mut attachments = BTreeMap::new();
         for (name, principal) in self.users {
             let id = UserId::new(&name).map_err(|e| ConfigError::UserId(name, e))?;
-            attachments.insert(Principal::User(id), permission_set_ids(principal)?);
+            attachments.insert(Principal::User(id), attachment(principal)?);
         }
         for (name, principal) in self.groups {
             let id = GroupId::new(&name).map_err(|e| ConfigError::GroupId(name, e))?;
-            attachments.insert(Principal::Group(id), permission_set_ids(principal)?);
+            attachments.insert(Principal::Group(id), attachment(principal)?);
         }
 
         let environments = self
@@ -201,7 +260,18 @@ impl Config {
             .map(|(name, env)| environment(&name, env))
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(Policy::new(permission_sets, attachments, environments)?)
+        let limits = RequestLimits {
+            pending_timeout: duration("requests: pending_timeout", self.requests.pending_timeout)?,
+            default_max_duration: self
+                .requests
+                .default_max_duration
+                .map(|span| duration("requests: default_max_duration", span))
+                .transpose()?,
+        };
+
+        let mut policy = Policy::new(permission_sets, attachments, environments)?;
+        policy.set_request_limits(limits);
+        Ok(policy)
     }
 }
 
@@ -213,7 +283,34 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
         .iter()
         .map(|entry| domain_matcher(name, entry).map(Permission::Domain))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(PermissionSet::new(id, permissions))
+    let mut permission_set = PermissionSet::new(id, permissions);
+    permission_set.description = set.description;
+    permission_set.max_request_duration = set
+        .max_request_duration
+        .map(|span| {
+            duration(
+                &format!("permission set {name}: max_request_duration"),
+                span,
+            )
+        })
+        .transpose()?;
+    Ok(permission_set)
+}
+
+/// Converts a configured span to a duration, treating a day as 24 hours.
+fn duration(field: &str, span: Span) -> Result<SignedDuration, ConfigError> {
+    let error = |reason: String| ConfigError::Duration {
+        field: field.to_owned(),
+        duration: span,
+        reason,
+    };
+    let duration = span
+        .to_duration(SpanRelativeTo::days_are_24_hours())
+        .map_err(|e| error(e.to_string()))?;
+    if duration.is_zero() || duration.is_negative() {
+        return Err(error("must be positive".to_owned()));
+    }
+    Ok(duration)
 }
 
 fn domain_matcher(set: &str, entry: &str) -> Result<DomainMatcher, ConfigError> {
@@ -239,9 +336,15 @@ fn domain_matcher(set: &str, entry: &str) -> Result<DomainMatcher, ConfigError> 
     }
 }
 
-fn permission_set_ids(principal: PrincipalConfig) -> Result<Vec<PermissionSetId>, ConfigError> {
-    principal
-        .permission_sets
+fn attachment(principal: PrincipalConfig) -> Result<Attachment, ConfigError> {
+    Ok(Attachment {
+        granted: permission_set_ids(principal.permission_sets)?,
+        requestable: permission_set_ids(principal.requestable_permission_sets)?,
+    })
+}
+
+fn permission_set_ids(names: Vec<String>) -> Result<Vec<PermissionSetId>, ConfigError> {
+    names
         .into_iter()
         .map(|name| PermissionSetId::new(&name).map_err(|e| ConfigError::PermissionSetId(name, e)))
         .collect()
@@ -291,14 +394,24 @@ upstream = ["1.1.1.1:53"]
 [http]
 listen = ["127.0.0.1:3128"]
 
+[requests]
+pending_timeout = "30m"
+default_max_duration = "1d"
+
 [permission_sets.nodejs]
+description = "npm registry"
 domains = ["*.npmjs.org", "nodejs.org", "regex:cdn[0-9]+\\.example\\.com"]
 
 [permission_sets.cloud]
 domains = ["*.amazonaws.com"]
 
+[permission_sets.prod]
+max_request_duration = "1h 30m"
+domains = ["api.prod.example.com"]
+
 [users.alice]
 permission_sets = ["nodejs"]
+requestable_permission_sets = ["prod"]
 
 [groups.infra]
 permission_sets = ["cloud"]
@@ -315,6 +428,10 @@ addresses = ["10.1.0.0/16"]
 
     fn policy(text: &str) -> Result<Policy, ConfigError> {
         Config::parse(text)?.into_policy()
+    }
+
+    fn policy_from(text: &str) -> Result<Policy, ConfigError> {
+        policy(text)
     }
 
     fn name(value: &str) -> DomainName {
@@ -390,6 +507,81 @@ addresses = ["10.1.0.0/16"]
     }
 
     #[test]
+    fn set_metadata_and_requestable_sets_are_kept() {
+        let policy = policy(EXAMPLE).unwrap();
+        let nodejs = policy
+            .permission_set(&PermissionSetId::new("nodejs").unwrap())
+            .unwrap();
+        assert_eq!(nodejs.description, "npm registry");
+        assert_eq!(nodejs.max_request_duration, None);
+        let prod = policy
+            .permission_set(&PermissionSetId::new("prod").unwrap())
+            .unwrap();
+        assert_eq!(
+            prod.max_request_duration,
+            Some(SignedDuration::from_mins(90))
+        );
+
+        // Requestable, not granted.
+        assert!(allowed(&policy, "10.0.0.5", "api.prod.example.com").is_none());
+        let dev = policy.identify(ip("10.0.0.5")).unwrap();
+        let requestable: Vec<_> = policy
+            .requestable_sets(dev)
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(requestable, vec!["prod"]);
+    }
+
+    #[test]
+    fn durations_accept_days_and_reject_calendar_units_and_non_positive_values() {
+        let set = |d: &str| format!("[permission_sets.a]\nmax_request_duration = \"{d}\"\n");
+        let max = |d: &str| {
+            policy(&set(d))
+                .unwrap()
+                .permission_set(&PermissionSetId::new("a").unwrap())
+                .unwrap()
+                .max_request_duration
+        };
+        assert_eq!(max("7d"), Some(SignedDuration::from_hours(7 * 24)));
+        assert_eq!(max("2w"), Some(SignedDuration::from_hours(14 * 24)));
+        assert_eq!(max("30m"), Some(SignedDuration::from_mins(30)));
+        for bad in ["1mo", "1y", "0s", "-1h"] {
+            let error = policy(&set(bad)).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::Duration { .. }),
+                "{bad}: {error}"
+            );
+        }
+        assert!(matches!(
+            policy(&set("soon")).unwrap_err(),
+            ConfigError::Toml(_)
+        ));
+    }
+
+    #[test]
+    fn request_limits_are_read_with_defaults() {
+        let configured = policy(EXAMPLE).unwrap();
+        assert_eq!(
+            configured.request_limits(),
+            RequestLimits {
+                pending_timeout: SignedDuration::from_mins(30),
+                default_max_duration: Some(SignedDuration::from_hours(24)),
+            }
+        );
+
+        let defaults = policy("").unwrap();
+        assert_eq!(defaults.request_limits(), RequestLimits::default());
+
+        let error = policy_from("[requests]\npending_timeout = \"1mo\"\n").unwrap_err();
+        assert!(
+            matches!(error, ConfigError::Duration { ref field, .. } if field == "requests: pending_timeout"),
+            "{error}"
+        );
+        let error = policy_from("[requests]\ndefault_max_duration = \"0s\"\n").unwrap_err();
+        assert!(matches!(error, ConfigError::Duration { .. }), "{error}");
+    }
+
+    #[test]
     fn empty_file_is_an_empty_policy_with_default_dns() {
         let config = Config::parse("").unwrap();
         assert_eq!(config.dns.listen, vec!["0.0.0.0:53".parse().unwrap()]);
@@ -404,10 +596,12 @@ addresses = ["10.1.0.0/16"]
         for text in [
             "[permission_sets.a]\ndomain = []",
             "[users.alice]\npermission_set = []",
+            "[permission_sets.a]\nmax_duration = \"1h\"",
             "[environments.dev]\nowner = \"user:alice\"\naddress = []",
             "[other]\n",
             "[dns]\nupstreams = []",
             "[http]\nport = 3128",
+            "[requests]\ntimeout = \"1h\"",
         ] {
             assert!(matches!(policy(text), Err(ConfigError::Toml(_))), "{text}");
         }

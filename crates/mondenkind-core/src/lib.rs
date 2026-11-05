@@ -11,14 +11,16 @@ mod permission;
 mod permission_set;
 mod policy;
 mod principal;
+mod request;
 
 pub use domain::{
     DomainError, DomainMatcher, DomainName, DomainRegex, MAX_DOMAIN_LEN, MAX_LABEL_LEN,
 };
 pub use environment::IsolatedEnvironment;
 pub use grant::{Grant, Provenance};
-pub use id::{EnvironmentId, GroupId, IdError, MAX_ID_LEN, PermissionSetId, UserId};
+pub use id::{EnvironmentId, GroupId, IdError, MAX_ID_LEN, PermissionSetId, RequestId, UserId};
 pub use permission::Permission;
 pub use permission_set::PermissionSet;
-pub use policy::{Decision, DenyReason, Policy, PolicyError};
+pub use policy::{Attachment, Decision, DenyReason, Policy, PolicyError, RequestLimits};
 pub use principal::Principal;
+pub use request::{PermissionRequest, RequestError, RequestState, RequestedItem};

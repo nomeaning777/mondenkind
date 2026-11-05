@@ -2,7 +2,7 @@
 
 use jiff::Timestamp;
 
-use crate::{Permission, PermissionSetId, Principal, UserId};
+use crate::{Permission, PermissionSetId, Principal, RequestId, UserId};
 
 /// How a permission was granted to an environment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,10 +16,13 @@ pub enum Provenance {
     },
     /// Granted by a user who approved a request made from the environment.
     Approved {
+        request: RequestId,
         approver: UserId,
         approved_at: Timestamp,
         /// The grant stops applying at this instant. `None` means it does not expire.
         expires_at: Option<Timestamp>,
+        /// The permission set the request named, if the permission came from one.
+        permission_set: Option<PermissionSetId>,
     },
 }
 
@@ -65,9 +68,11 @@ mod tests {
         Grant {
             permission: permission(),
             provenance: Provenance::Approved {
+                request: RequestId::new("r1").unwrap(),
                 approver: UserId::new("alice").unwrap(),
                 approved_at: at("2026-11-05T10:00:00Z"),
                 expires_at,
+                permission_set: None,
             },
         }
     }

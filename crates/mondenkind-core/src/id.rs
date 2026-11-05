@@ -118,6 +118,11 @@ id_type! {
     PermissionSetId
 }
 
+id_type! {
+    /// Identifies a permission request. Assigned by mondenkind, not chosen by the requester.
+    RequestId
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

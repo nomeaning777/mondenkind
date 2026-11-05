@@ -15,7 +15,7 @@ use mondenkind_proxybox::config::{Config, ConfigError, DnsConfig, HttpConfig};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
 use mondenkind_proxybox::http::PolicyConnectHandler;
 use tokio::net::{TcpListener, UdpSocket};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -57,7 +57,7 @@ enum Error {
     Config {
         path: PathBuf,
         #[source]
-        source: ConfigError,
+        source: Box<ConfigError>,
     },
     #[error("dns.upstream must list at least one resolver")]
     NoUpstream,
@@ -109,7 +109,7 @@ fn load(path: &Path) -> Result<(Servers, Policy), Error> {
     })?;
     let config = Config::parse(&text).map_err(|source| Error::Config {
         path: path.to_owned(),
-        source,
+        source: Box::new(source),
     })?;
     let servers = Servers {
         dns: config.dns.clone(),
@@ -117,7 +117,7 @@ fn load(path: &Path) -> Result<(Servers, Policy), Error> {
     };
     let policy = config.into_policy().map_err(|source| Error::Config {
         path: path.to_owned(),
-        source,
+        source: Box::new(source),
     })?;
     Ok((servers, policy))
 }
@@ -163,7 +163,7 @@ async fn run(path: &Path) -> Result<(), Error> {
     }
     info!(upstream = ?servers.dns.upstream, "forwarding allowed queries");
 
-    let http = HttpProxy::new(PolicyConnectHandler::new(policy, resolver));
+    let http = HttpProxy::new(PolicyConnectHandler::new(policy.clone(), resolver));
     let mut http_listeners = Vec::new();
     for address in &servers.http.listen {
         http_listeners.push(
@@ -188,7 +188,10 @@ async fn run(path: &Path) -> Result<(), Error> {
         tasks.join_next().await.expect("at least one listener")
     };
 
+    let sweep = expire_overdue_requests(policy.clone());
+
     tokio::select! {
+        _ = sweep => unreachable!("the sweep never ends"),
         result = dns.block_until_done() => result.map_err(Error::Server)?,
         result = serve_http => result.expect("serve task panicked").map_err(Error::Proxy)?,
         _ = tokio::signal::ctrl_c() => {
@@ -197,6 +200,24 @@ async fn run(path: &Path) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// How often pending requests are checked against the pending timeout.
+const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Expires overdue permission requests, forever.
+async fn expire_overdue_requests(policy: SharedPolicy) {
+    let mut ticks = tokio::time::interval(SWEEP_INTERVAL);
+    loop {
+        ticks.tick().await;
+        let expired = policy
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .expire_overdue_requests(jiff::Timestamp::now());
+        for request in expired {
+            warn!(%request, "permission request expired without a decision");
+        }
+    }
 }
 
 /// Upstream reachable over UDP with TCP fallback at `address`.
