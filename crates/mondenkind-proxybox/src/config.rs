@@ -10,6 +10,9 @@
 //! listen = ["0.0.0.0:53"]
 //! upstream = ["1.1.1.1:53", "1.0.0.1:53"]
 //!
+//! [http]
+//! listen = ["0.0.0.0:3128"]
+//!
 //! [permission_sets.nodejs]
 //! domains = ["*.npmjs.org", "nodejs.org", "regex:cdn[0-9]+\\.example\\.com"]
 //!
@@ -85,6 +88,8 @@ pub struct Config {
     #[serde(default)]
     pub dns: DnsConfig,
     #[serde(default)]
+    pub http: HttpConfig,
+    #[serde(default)]
     pub permission_sets: BTreeMap<String, PermissionSetConfig>,
     #[serde(default)]
     pub users: BTreeMap<String, PrincipalConfig>,
@@ -115,6 +120,27 @@ impl Default for DnsConfig {
         Self {
             listen: default_listen(),
             upstream: Vec::new(),
+        }
+    }
+}
+
+/// The HTTP(S) proxy.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpConfig {
+    /// Addresses to accept proxy connections on. Empty disables the proxy.
+    #[serde(default = "default_http_listen")]
+    pub listen: Vec<SocketAddr>,
+}
+
+fn default_http_listen() -> Vec<SocketAddr> {
+    vec![SocketAddr::from(([0, 0, 0, 0], 3128))]
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            listen: default_http_listen(),
         }
     }
 }
@@ -262,6 +288,9 @@ mod tests {
 listen = ["127.0.0.1:5353", "[::1]:5353"]
 upstream = ["1.1.1.1:53"]
 
+[http]
+listen = ["127.0.0.1:3128"]
+
 [permission_sets.nodejs]
 domains = ["*.npmjs.org", "nodejs.org", "regex:cdn[0-9]+\\.example\\.com"]
 
@@ -353,10 +382,19 @@ addresses = ["10.1.0.0/16"]
     }
 
     #[test]
+    fn http_section_is_parsed_and_can_be_disabled() {
+        let config = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(config.http.listen, vec!["127.0.0.1:3128".parse().unwrap()]);
+        let config = Config::parse("[http]\nlisten = []\n").unwrap();
+        assert!(config.http.listen.is_empty());
+    }
+
+    #[test]
     fn empty_file_is_an_empty_policy_with_default_dns() {
         let config = Config::parse("").unwrap();
         assert_eq!(config.dns.listen, vec!["0.0.0.0:53".parse().unwrap()]);
         assert!(config.dns.upstream.is_empty());
+        assert_eq!(config.http.listen, vec!["0.0.0.0:3128".parse().unwrap()]);
         let policy = config.into_policy().unwrap();
         assert!(policy.identify(ip("10.0.0.5")).is_none());
     }
@@ -369,6 +407,7 @@ addresses = ["10.1.0.0/16"]
             "[environments.dev]\nowner = \"user:alice\"\naddress = []",
             "[other]\n",
             "[dns]\nupstreams = []",
+            "[http]\nport = 3128",
         ] {
             assert!(matches!(policy(text), Err(ConfigError::Toml(_))), "{text}");
         }

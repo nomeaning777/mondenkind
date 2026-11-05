@@ -9,8 +9,11 @@ use clap::{Parser, Subcommand};
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
 use mondenkind_core::Policy;
 use mondenkind_dns::{HickoryResolver, HickoryServer, ServerOptions};
-use mondenkind_proxybox::config::{Config, ConfigError, DnsConfig};
+use mondenkind_http::HttpProxy;
+use mondenkind_proxybox::SharedPolicy;
+use mondenkind_proxybox::config::{Config, ConfigError, DnsConfig, HttpConfig};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
+use mondenkind_proxybox::http::PolicyConnectHandler;
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
@@ -68,6 +71,14 @@ enum Error {
     },
     #[error("DNS server failed: {0}")]
     Server(#[source] hickory_server::net::NetError),
+    #[error("HTTP proxy failed: {0}")]
+    Proxy(#[source] std::io::Error),
+}
+
+/// What `load` reads from the file besides the policy.
+struct Servers {
+    dns: DnsConfig,
+    http: HttpConfig,
 }
 
 fn main() -> ExitCode {
@@ -91,7 +102,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn load(path: &Path) -> Result<(DnsConfig, Policy), Error> {
+fn load(path: &Path) -> Result<(Servers, Policy), Error> {
     let text = std::fs::read_to_string(path).map_err(|source| Error::Read {
         path: path.to_owned(),
         source,
@@ -100,17 +111,20 @@ fn load(path: &Path) -> Result<(DnsConfig, Policy), Error> {
         path: path.to_owned(),
         source,
     })?;
-    let dns = config.dns.clone();
+    let servers = Servers {
+        dns: config.dns.clone(),
+        http: config.http.clone(),
+    };
     let policy = config.into_policy().map_err(|source| Error::Config {
         path: path.to_owned(),
         source,
     })?;
-    Ok((dns, policy))
+    Ok((servers, policy))
 }
 
 fn check(path: &Path) -> Result<(), Error> {
-    let (dns, _) = load(path)?;
-    if dns.upstream.is_empty() {
+    let (servers, _) = load(path)?;
+    if servers.dns.upstream.is_empty() {
         return Err(Error::NoUpstream);
     }
     info!(path = %path.display(), "configuration is valid");
@@ -118,33 +132,68 @@ fn check(path: &Path) -> Result<(), Error> {
 }
 
 async fn run(path: &Path) -> Result<(), Error> {
-    let (dns, policy) = load(path)?;
-    if dns.upstream.is_empty() {
+    let (servers, policy) = load(path)?;
+    if servers.dns.upstream.is_empty() {
         return Err(Error::NoUpstream);
     }
+    let policy: SharedPolicy = Arc::new(RwLock::new(policy));
+    let resolver = HickoryResolver::from_name_servers(
+        servers
+            .dns
+            .upstream
+            .iter()
+            .copied()
+            .map(name_server)
+            .collect(),
+    )
+    .map_err(Error::Resolver)?;
 
-    let resolver =
-        HickoryResolver::from_name_servers(dns.upstream.iter().copied().map(name_server).collect())
-            .map_err(Error::Resolver)?;
-    let handler = PolicyQueryHandler::new(Arc::new(RwLock::new(policy)), resolver);
-    let mut server = HickoryServer::new(handler, ServerOptions::default());
-
-    for address in &dns.listen {
+    let mut dns = HickoryServer::new(
+        PolicyQueryHandler::new(policy.clone(), resolver.clone()),
+        ServerOptions::default(),
+    );
+    for address in &servers.dns.listen {
         let bind = |source| Error::Bind {
             address: *address,
             source,
         };
-        server.register_udp_socket(UdpSocket::bind(address).await.map_err(bind)?);
-        server.register_tcp_listener(TcpListener::bind(address).await.map_err(bind)?);
+        dns.register_udp_socket(UdpSocket::bind(address).await.map_err(bind)?);
+        dns.register_tcp_listener(TcpListener::bind(address).await.map_err(bind)?);
         info!(%address, "listening for DNS over UDP and TCP");
     }
-    info!(upstream = ?dns.upstream, "forwarding allowed queries");
+    info!(upstream = ?servers.dns.upstream, "forwarding allowed queries");
+
+    let http = HttpProxy::new(PolicyConnectHandler::new(policy, resolver));
+    let mut http_listeners = Vec::new();
+    for address in &servers.http.listen {
+        http_listeners.push(
+            TcpListener::bind(address)
+                .await
+                .map_err(|source| Error::Bind {
+                    address: *address,
+                    source,
+                })?,
+        );
+        info!(%address, "listening for HTTP proxy connections");
+    }
+    let serve_http = async {
+        if http_listeners.is_empty() {
+            std::future::pending::<()>().await;
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for listener in http_listeners {
+            let http = http.clone();
+            tasks.spawn(async move { http.serve(listener).await });
+        }
+        tasks.join_next().await.expect("at least one listener")
+    };
 
     tokio::select! {
-        result = server.block_until_done() => result.map_err(Error::Server)?,
+        result = dns.block_until_done() => result.map_err(Error::Server)?,
+        result = serve_http => result.expect("serve task panicked").map_err(Error::Proxy)?,
         _ = tokio::signal::ctrl_c() => {
             info!("shutting down");
-            server.shutdown_gracefully().await.map_err(Error::Server)?;
+            dns.shutdown_gracefully().await.map_err(Error::Server)?;
         }
     }
     Ok(())

@@ -12,10 +12,11 @@ ipnet = { workspace = true }
 jiff = { workspace = true }
 mondenkind-core = { path = "../mondenkind-core" }
 mondenkind-dns = { path = "../mondenkind-dns" }
+mondenkind-http = { path = "../mondenkind-http" }
 regex = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal"] }
 toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

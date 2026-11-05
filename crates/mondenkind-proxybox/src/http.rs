@@ -1,0 +1,354 @@
+//! HTTP(S) proxy access control: connects only to the names the policy allows an environment to
+//! reach, at addresses resolved through the same safeguards as the DNS server.
+
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+
+use mondenkind_dns::Resolver;
+use mondenkind_http::{ConnectHandler, Rejection, StatusCode, Target, TargetKind};
+use tokio::net::TcpStream;
+use tracing::{debug, info, warn};
+
+use crate::access::{Access, AccessDenied, SharedPolicy, authorize};
+use crate::resolve::resolve_public;
+
+/// The only port a `CONNECT` may target: the proxy carries HTTPS, not arbitrary TCP.
+pub const HTTPS_PORT: u16 = 443;
+/// The only port a plain HTTP request may target.
+pub const HTTP_PORT: u16 = 80;
+
+/// Opens TCP connections. Replaceable so that tests can redirect connections.
+pub trait Dial: Send + Sync + 'static {
+    fn dial(&self, address: SocketAddr) -> impl Future<Output = std::io::Result<TcpStream>> + Send;
+}
+
+/// Connects with [`TcpStream::connect`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TcpDial;
+
+impl Dial for TcpDial {
+    async fn dial(&self, address: SocketAddr) -> std::io::Result<TcpStream> {
+        TcpStream::connect(address).await
+    }
+}
+
+/// A [`ConnectHandler`] that consults the policy and resolves names before connecting.
+pub struct PolicyConnectHandler<R, D = TcpDial> {
+    policy: SharedPolicy,
+    resolver: R,
+    dial: D,
+}
+
+impl<R: Resolver> PolicyConnectHandler<R> {
+    pub fn new(policy: SharedPolicy, resolver: R) -> Self {
+        Self::with_dial(policy, resolver, TcpDial)
+    }
+}
+
+impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
+    pub fn with_dial(policy: SharedPolicy, resolver: R, dial: D) -> Self {
+        Self {
+            policy,
+            resolver,
+            dial,
+        }
+    }
+
+    fn authorize(&self, target: &Target) -> Result<Access, Rejection> {
+        let peer = target.peer;
+        let host = &target.host;
+        let allowed_port = match target.kind {
+            TargetKind::Tunnel => HTTPS_PORT,
+            TargetKind::Http => HTTP_PORT,
+        };
+        if target.port != allowed_port {
+            info!(%peer, %host, port = target.port, kind = ?target.kind, "rejected: port is not {allowed_port}");
+            return Err(forbidden(format!("only port {allowed_port} is allowed")));
+        }
+        if host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+            info!(%peer, %host, "rejected: IP literal");
+            return Err(forbidden("connect by name, not by address"));
+        }
+        match authorize(&self.policy, peer.ip(), host) {
+            Ok(access) => {
+                debug!(
+                    environment = %access.environment,
+                    %peer,
+                    name = %access.name,
+                    provenance = ?access.grant.provenance,
+                    "allowed"
+                );
+                Ok(access)
+            }
+            Err(denied @ AccessDenied::UnknownEnvironment) => {
+                warn!(%peer, %host, "rejected: {denied}");
+                Err(forbidden(denied.to_string()))
+            }
+            Err(denied) => {
+                info!(%peer, %host, "rejected: {denied}");
+                Err(forbidden(denied.to_string()))
+            }
+        }
+    }
+}
+
+impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
+    async fn connect(&self, target: Target) -> Result<TcpStream, Rejection> {
+        let access = self.authorize(&target)?;
+        let environment = &access.environment;
+        let name = &access.name;
+
+        let addresses = resolve_public(&self.resolver, name)
+            .await
+            .map_err(|error| {
+                warn!(%environment, %name, %error, "rejected: name resolution failed");
+                bad_gateway("name resolution failed")
+            })?;
+
+        let mut last_error = None;
+        for address in addresses {
+            match self.dial.dial(SocketAddr::new(address, target.port)).await {
+                Ok(stream) => {
+                    debug!(%environment, %name, %address, "connected");
+                    return Ok(stream);
+                }
+                Err(error) => {
+                    debug!(%environment, %name, %address, %error, "connection attempt failed");
+                    last_error = Some(error);
+                }
+            }
+        }
+        warn!(%environment, %name, error = ?last_error, "rejected: could not connect");
+        Err(bad_gateway("could not connect"))
+    }
+}
+
+fn forbidden(reason: impl Into<String>) -> Rejection {
+    Rejection::new(StatusCode::FORBIDDEN, reason)
+}
+
+fn bad_gateway(reason: impl Into<String>) -> Rejection {
+    Rejection::new(StatusCode::BAD_GATEWAY, reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+    use std::sync::{Arc, Mutex};
+
+    use hickory_proto::rr::RecordType;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::access::tests::{DEV_IP, STRANGER_IP, policy};
+    use crate::resolve::tests::{Failed, FakeResolver, a, answer};
+
+    const PUBLIC: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
+    const PUBLIC_2: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 35);
+
+    /// Dial that connects every address to one loopback listener, recording what was asked.
+    struct Redirect {
+        to: SocketAddr,
+        fail: Vec<IpAddr>,
+        seen: Arc<Mutex<Vec<SocketAddr>>>,
+    }
+
+    impl Dial for Redirect {
+        async fn dial(&self, address: SocketAddr) -> std::io::Result<TcpStream> {
+            self.seen.lock().unwrap().push(address);
+            if self.fail.contains(&address.ip()) {
+                return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+            }
+            TcpStream::connect(self.to).await
+        }
+    }
+
+    struct Fixture {
+        handler: PolicyConnectHandler<FakeResolver, Redirect>,
+        listener: TcpListener,
+        dialed: Arc<Mutex<Vec<SocketAddr>>>,
+    }
+
+    async fn fixture(
+        a_answer: Result<mondenkind_dns::QueryResponse, Failed>,
+        fail: Vec<IpAddr>,
+    ) -> Fixture {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dialed = Arc::new(Mutex::new(Vec::new()));
+        let dial = Redirect {
+            to: listener.local_addr().unwrap(),
+            fail,
+            seen: dialed.clone(),
+        };
+        let resolver = FakeResolver::new([(RecordType::A, a_answer)]);
+        Fixture {
+            handler: PolicyConnectHandler::with_dial(policy(), resolver, dial),
+            listener,
+            dialed,
+        }
+    }
+
+    fn target(peer: Ipv4Addr, host: &str, port: u16) -> Target {
+        Target {
+            peer: SocketAddr::from((peer, 40000)),
+            host: host.to_owned(),
+            port,
+            kind: if port == 80 {
+                TargetKind::Http
+            } else {
+                TargetKind::Tunnel
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn allowed_names_are_resolved_and_connected() {
+        let f = fixture(Ok(answer(vec![a("www.example.com.", PUBLIC)])), vec![]).await;
+
+        let mut stream = f
+            .handler
+            .connect(target(DEV_IP, "WWW.example.com", 443))
+            .await
+            .unwrap();
+        let (mut accepted, _) = f.listener.accept().await.unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0; 4];
+        accepted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+
+        assert_eq!(
+            *f.dialed.lock().unwrap(),
+            vec![SocketAddr::from((PUBLIC, 443))]
+        );
+        let seen = f.handler.resolver.seen.lock().unwrap();
+        assert!(seen.iter().all(|q| q.name.to_ascii() == "www.example.com."));
+    }
+
+    #[tokio::test]
+    async fn addresses_are_tried_in_order_until_one_connects() {
+        let f = fixture(
+            Ok(answer(vec![
+                a("www.example.com.", PUBLIC),
+                a("www.example.com.", PUBLIC_2),
+            ])),
+            vec![PUBLIC.into()],
+        )
+        .await;
+
+        f.handler
+            .connect(target(DEV_IP, "www.example.com", 443))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *f.dialed.lock().unwrap(),
+            vec![
+                SocketAddr::from((PUBLIC, 443)),
+                SocketAddr::from((PUBLIC_2, 443))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_address_failing_is_a_bad_gateway() {
+        let f = fixture(
+            Ok(answer(vec![a("www.example.com.", PUBLIC)])),
+            vec![PUBLIC.into()],
+        )
+        .await;
+
+        let rejection = f
+            .handler
+            .connect(target(DEV_IP, "www.example.com", 443))
+            .await
+            .unwrap_err();
+
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn resolution_failures_are_a_bad_gateway() {
+        for a_answer in [
+            Err(Failed),
+            Ok(answer(vec![])),
+            Ok(answer(vec![a(
+                "www.example.com.",
+                Ipv4Addr::new(10, 0, 0, 1),
+            )])),
+        ] {
+            let f = fixture(a_answer, vec![]).await;
+            let rejection = f
+                .handler
+                .connect(target(DEV_IP, "www.example.com", 443))
+                .await
+                .unwrap_err();
+            assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+            assert!(f.dialed.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_denials_are_forbidden_before_resolving() {
+        for (peer, host) in [
+            (DEV_IP, "example.org"),
+            (STRANGER_IP, "www.example.com"),
+            (DEV_IP, "bad host"),
+        ] {
+            let f = fixture(Ok(answer(vec![a("www.example.com.", PUBLIC)])), vec![]).await;
+            let rejection = f
+                .handler
+                .connect(target(peer, host, 443))
+                .await
+                .unwrap_err();
+            assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{host}");
+            assert!(f.handler.resolver.seen.lock().unwrap().is_empty(), "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_http_connects_to_port_80() {
+        let f = fixture(Ok(answer(vec![a("www.example.com.", PUBLIC)])), vec![]).await;
+
+        f.handler
+            .connect(target(DEV_IP, "www.example.com", 80))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *f.dialed.lock().unwrap(),
+            vec![SocketAddr::from((PUBLIC, 80))]
+        );
+    }
+
+    #[tokio::test]
+    async fn other_ports_and_ip_literals_are_forbidden() {
+        let mut cases = vec![
+            target(DEV_IP, "www.example.com", 22),
+            target(DEV_IP, "93.184.216.34", 443),
+            target(DEV_IP, "[2606:2800:220:1:248:1893:25c8:1946]", 443),
+        ];
+        // The port must match the kind: no tunnels to 80, no plain HTTP to 443 or 8080.
+        cases.push(Target {
+            kind: TargetKind::Tunnel,
+            ..target(DEV_IP, "www.example.com", 80)
+        });
+        cases.push(Target {
+            kind: TargetKind::Http,
+            ..target(DEV_IP, "www.example.com", 443)
+        });
+        cases.push(Target {
+            kind: TargetKind::Http,
+            ..target(DEV_IP, "www.example.com", 8080)
+        });
+        for case in cases {
+            let f = fixture(Ok(answer(vec![a("www.example.com.", PUBLIC)])), vec![]).await;
+            let rejection = f.handler.connect(case.clone()).await.unwrap_err();
+            assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{case:?}");
+            assert!(
+                f.handler.resolver.seen.lock().unwrap().is_empty(),
+                "{case:?}"
+            );
+        }
+    }
+}
