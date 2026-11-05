@@ -1,7 +1,9 @@
 //! The policy: every environment, permission set and grant, and the questions asked of them.
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
+use ipnet::IpNet;
 use jiff::Timestamp;
 
 use crate::{
@@ -23,6 +25,15 @@ pub enum PolicyError {
     },
     #[error("unknown environment {0}")]
     UnknownEnvironment(EnvironmentId),
+    #[error(
+        "address range {range} of environment {environment} overlaps {other_range} of environment {other}"
+    )]
+    OverlappingAddresses {
+        environment: EnvironmentId,
+        range: IpNet,
+        other: EnvironmentId,
+        other_range: IpNet,
+    },
 }
 
 /// Why a request was denied.
@@ -92,6 +103,9 @@ impl Policy {
             if policy.environments.contains_key(&environment.id) {
                 return Err(PolicyError::DuplicateEnvironment(environment.id));
             }
+            if let Some(error) = policy.find_overlap(&environment) {
+                return Err(error);
+            }
             policy
                 .environments
                 .insert(environment.id.clone(), environment);
@@ -99,8 +113,37 @@ impl Policy {
         Ok(policy)
     }
 
+    /// Finds an address range of an already registered environment that overlaps one of
+    /// `candidate`.
+    fn find_overlap(&self, candidate: &IsolatedEnvironment) -> Option<PolicyError> {
+        self.environments.values().find_map(|other| {
+            candidate.addresses.iter().find_map(|range| {
+                other
+                    .addresses
+                    .iter()
+                    .find(|other_range| range.contains(*other_range) || other_range.contains(range))
+                    .map(|other_range| PolicyError::OverlappingAddresses {
+                        environment: candidate.id.clone(),
+                        range: *range,
+                        other: other.id.clone(),
+                        other_range: *other_range,
+                    })
+            })
+        })
+    }
+
     pub fn environment(&self, id: &EnvironmentId) -> Option<&IsolatedEnvironment> {
         self.environments.get(id)
+    }
+
+    /// The environment whose address ranges include `address`, if any.
+    pub fn identify(&self, address: IpAddr) -> Option<&IsolatedEnvironment> {
+        self.environments.values().find(|environment| {
+            environment
+                .addresses
+                .iter()
+                .any(|range| range.contains(&address))
+        })
     }
 
     /// Records a grant approved for `environment`.
@@ -208,6 +251,16 @@ mod tests {
         let mut env = IsolatedEnvironment::new(env_id(id), owner);
         env.additional_groups = groups.iter().map(|g| GroupId::new(*g).unwrap()).collect();
         env
+    }
+
+    fn addressed(id: &str, ranges: &[&str]) -> IsolatedEnvironment {
+        let mut env = environment(id, user("alice"), &[]);
+        env.addresses = ranges.iter().map(|r| r.parse().unwrap()).collect();
+        env
+    }
+
+    fn ip(value: &str) -> IpAddr {
+        value.parse().unwrap()
     }
 
     /// alice uses `nodejs`; group `infra` uses `cloud`; `dev` is alice's, `shared` is infra's,
@@ -394,6 +447,86 @@ mod tests {
                 permission_set: set_id("rust"),
             }
         );
+    }
+
+    #[test]
+    fn identify_finds_the_environment_by_address() {
+        let policy = Policy::new(
+            Vec::new(),
+            BTreeMap::new(),
+            vec![
+                addressed("vm", &["10.0.0.5/32", "fd00::5/128"]),
+                addressed("net", &["10.1.0.0/16"]),
+                addressed("unaddressed", &[]),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            policy.identify(ip("10.0.0.5")).map(|e| &e.id),
+            Some(&env_id("vm"))
+        );
+        assert_eq!(
+            policy.identify(ip("fd00::5")).map(|e| &e.id),
+            Some(&env_id("vm"))
+        );
+        assert_eq!(
+            policy.identify(ip("10.1.200.1")).map(|e| &e.id),
+            Some(&env_id("net"))
+        );
+        assert_eq!(policy.identify(ip("10.0.0.6")), None);
+        assert_eq!(policy.identify(ip("10.2.0.1")), None);
+        assert_eq!(policy.identify(ip("fd00::6")), None);
+    }
+
+    #[test]
+    fn overlapping_ranges_of_different_environments_are_rejected() {
+        for (a, b) in [
+            ("10.0.0.0/24", "10.0.0.0/24"),
+            ("10.0.0.0/24", "10.0.0.7/32"),
+            ("10.0.0.7/32", "10.0.0.0/24"),
+            ("10.0.0.0/8", "10.255.0.0/16"),
+        ] {
+            let error = Policy::new(
+                Vec::new(),
+                BTreeMap::new(),
+                vec![addressed("first", &[a]), addressed("second", &[b])],
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                PolicyError::OverlappingAddresses {
+                    environment: env_id("second"),
+                    range: b.parse().unwrap(),
+                    other: env_id("first"),
+                    other_range: a.parse().unwrap(),
+                },
+                "{a} vs {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_overlapping_and_same_environment_ranges_are_accepted() {
+        Policy::new(
+            Vec::new(),
+            BTreeMap::new(),
+            vec![
+                addressed("first", &["10.0.0.0/24", "10.0.0.7/32", "fd00::/64"]),
+                addressed("second", &["10.0.1.0/24", "fd01::/64"]),
+                addressed("third", &["10.0.0.0/32"]),
+            ],
+        )
+        .unwrap_err();
+        Policy::new(
+            Vec::new(),
+            BTreeMap::new(),
+            vec![
+                addressed("first", &["10.0.0.0/24", "10.0.0.7/32", "fd00::/64"]),
+                addressed("second", &["10.0.1.0/24", "fd01::/64"]),
+            ],
+        )
+        .unwrap();
     }
 
     #[test]

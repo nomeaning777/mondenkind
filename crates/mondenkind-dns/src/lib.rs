@@ -37,7 +37,7 @@ pub struct QueryRequest {
 ///
 /// Negative answers such as `NXDOMAIN` are represented by `rcode`, not by an error.
 /// Message-level fields (ID, question, flags, EDNS) are the responsibility of the server.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueryResponse {
     pub rcode: ResponseCode,
     /// Answer section, including any CNAME chain.

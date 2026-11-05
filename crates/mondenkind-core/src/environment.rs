@@ -2,15 +2,19 @@
 
 use std::collections::BTreeSet;
 
+use ipnet::IpNet;
+
 use crate::{EnvironmentId, GroupId, Principal};
 
 /// An environment whose only way out is mondenkind.
-///
-/// How an environment is identified on the network, for example by its IP address, is not part
-/// of this type: components map a peer to an [`EnvironmentId`] before consulting the model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IsolatedEnvironment {
     pub id: EnvironmentId,
+    /// Address ranges the environment uses on the isolated network.
+    ///
+    /// Requests from these addresses are attributed to the environment, and inbound access
+    /// reaches it there. Ranges of different environments must not overlap.
+    pub addresses: BTreeSet<IpNet>,
     /// The principal whose resources the environment uses and who approves its permission
     /// requests.
     pub owner: Principal,
@@ -24,6 +28,7 @@ impl IsolatedEnvironment {
     pub fn new(id: EnvironmentId, owner: Principal) -> Self {
         Self {
             id,
+            addresses: BTreeSet::new(),
             owner,
             additional_groups: BTreeSet::new(),
         }
