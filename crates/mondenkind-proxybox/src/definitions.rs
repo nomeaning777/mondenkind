@@ -39,6 +39,7 @@
 //!
 //! [groups.infra]
 //! permission_sets = ["cloud"]
+//! members = ["alice", "bob"]       # any member approves requests from the group's environments
 //!
 //! [environments.dev]
 //! owner = "user:alice"
@@ -84,6 +85,13 @@ pub enum DefinitionsError {
     UserId(String, #[source] mondenkind_core::IdError),
     #[error("group name {0:?}: {1}")]
     GroupId(String, #[source] mondenkind_core::IdError),
+    #[error("group {group}: member {name:?}: {source}")]
+    Member {
+        group: String,
+        name: String,
+        #[source]
+        source: mondenkind_core::IdError,
+    },
     #[error("environment name {0:?}: {1}")]
     EnvironmentId(String, #[source] mondenkind_core::IdError),
     #[error("permission set {set}: domain {entry:?}: {source}")]
@@ -256,6 +264,9 @@ pub struct UserConfig {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GroupConfig {
+    /// Declared users; any of them approves requests from the group's environments.
+    #[serde(default)]
+    pub members: Vec<String>,
     /// Granted without asking.
     #[serde(default)]
     pub permission_sets: Vec<String>,
@@ -336,8 +347,23 @@ impl DefinitionsFile {
                 attachment(user.permission_sets, user.requestable_permission_sets)?,
             );
         }
+        let mut members = BTreeMap::new();
         for (name, group) in self.groups {
-            let id = GroupId::new(&name).map_err(|e| DefinitionsError::GroupId(name, e))?;
+            let id = GroupId::new(&name).map_err(|e| DefinitionsError::GroupId(name.clone(), e))?;
+            let users = group
+                .members
+                .iter()
+                .map(|member| {
+                    UserId::new(member).map_err(|source| DefinitionsError::Member {
+                        group: name.clone(),
+                        name: member.clone(),
+                        source,
+                    })
+                })
+                .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+            if !users.is_empty() {
+                members.insert(id.clone(), users);
+            }
             let owner = Principal::Group(id);
             if !group.secrets.is_empty() {
                 secrets.insert(owner.clone(), secret_specs(&owner, group.secrets)?);
@@ -360,6 +386,7 @@ impl DefinitionsFile {
             environments,
             contacts,
             secrets,
+            members,
         };
         definitions.policy()?;
         Ok(definitions)
@@ -612,6 +639,7 @@ env = "APP_KEY"
 
 [groups.infra]
 permission_sets = ["cloud"]
+members = ["alice", "bob"]
 
 [groups.infra.secrets.aws-key]
 file = "/run/secrets/infra-aws"
@@ -770,6 +798,30 @@ addresses = ["10.1.0.0/16"]
         let policy = defs.policy().unwrap();
         let dev = policy.identify(ip("10.0.0.5")).unwrap();
         assert!(policy.secret_grants(dev, Timestamp::now()).next().is_none());
+    }
+
+    #[test]
+    fn group_members_are_declared_users() {
+        let defs = definitions(EXAMPLE).unwrap();
+        let infra = GroupId::new("infra").unwrap();
+        let members: Vec<&str> = defs.members[&infra].iter().map(|u| u.as_str()).collect();
+        assert_eq!(members, ["alice", "bob"]);
+        let policy = defs.policy().unwrap();
+        assert_eq!(policy.members(&infra).count(), 2);
+
+        let error = definitions("[groups.infra]\nmembers = [\"Bad Name\"]\n").unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::Member { ref group, ref name, .. } if group == "infra" && name == "Bad Name"),
+            "{error}"
+        );
+        let error = definitions("[groups.infra]\nmembers = [\"dave\"]\n").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DefinitionsError::Policy(mondenkind_core::PolicyError::UnknownMember { .. })
+            ),
+            "{error}"
+        );
     }
 
     #[test]

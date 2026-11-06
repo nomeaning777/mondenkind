@@ -18,7 +18,7 @@ mod schema;
 mod secrets;
 
 pub use definitions::{Contacts, Definitions, Secrets};
-pub use requests::{ChannelMessage, RecordedEvent};
+pub use requests::{ChannelPost, RecordedEvent};
 pub use secrets::{SecretKind, SecretSource, SecretSpec, UnknownSecretKind};
 
 #[derive(Debug, thiserror::Error)]
@@ -125,21 +125,22 @@ impl Store {
         self.with(|connection| requests::events(connection, request))
     }
 
-    /// Every message posted about a request, by request.
-    pub fn channel_messages(
+    /// Every post made about a request, by request, in recipient order.
+    pub fn channel_posts(
         &self,
-    ) -> Result<std::collections::BTreeMap<mondenkind_core::RequestId, ChannelMessage>, StoreError>
+    ) -> Result<std::collections::BTreeMap<mondenkind_core::RequestId, Vec<ChannelPost>>, StoreError>
     {
-        self.with(requests::read_messages)
+        self.with(requests::read_posts)
     }
 
-    /// Remembers that `message` was posted about `request` on `channel`.
-    pub fn set_channel_message(
+    /// Remembers that `post` was made about `request`; a post to the same recipient replaces
+    /// the earlier one.
+    pub fn add_channel_post(
         &self,
         request: &mondenkind_core::RequestId,
-        message: &ChannelMessage,
+        post: &ChannelPost,
     ) -> Result<(), StoreError> {
-        self.with(|connection| requests::set_message(connection, request, message))
+        self.with(|connection| requests::add_post(connection, request, post))
     }
 
     /// Records that `environment` read `secret` at `now`.

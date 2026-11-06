@@ -25,8 +25,10 @@ pub struct RecordedEvent {
 
 /// Where a request was posted: the channel's name and its own reference to the message.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChannelMessage {
+pub struct ChannelPost {
     pub channel: String,
+    /// Who the post went to, as the channel names them.
+    pub recipient: String,
     pub message: String,
 }
 
@@ -230,15 +232,15 @@ pub(crate) fn record(
     Ok(())
 }
 
-pub(crate) fn set_message(
+pub(crate) fn add_post(
     connection: &mut Connection,
     request: &RequestId,
-    message: &ChannelMessage,
+    post: &ChannelPost,
 ) -> Result<(), StoreError> {
     connection.execute(
-        "INSERT INTO channel_messages (request_id, channel, message) VALUES (?1, ?2, ?3)
-         ON CONFLICT (request_id) DO UPDATE SET channel = excluded.channel, message = excluded.message",
-        params![request.as_str(), message.channel, message.message],
+        "INSERT INTO channel_posts (request_id, channel, recipient, message) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (request_id, recipient) DO UPDATE SET channel = excluded.channel, message = excluded.message",
+        params![request.as_str(), post.channel, post.recipient, post.message],
     )?;
     Ok(())
 }
@@ -350,26 +352,34 @@ pub(crate) fn events(
     .collect()
 }
 
-pub(crate) fn read_messages(
+pub(crate) fn read_posts(
     connection: &mut Connection,
-) -> Result<BTreeMap<RequestId, ChannelMessage>, StoreError> {
-    let mut statement =
-        connection.prepare("SELECT request_id, channel, message FROM channel_messages")?;
+) -> Result<BTreeMap<RequestId, Vec<ChannelPost>>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT request_id, channel, recipient, message FROM channel_posts
+         ORDER BY request_id, recipient",
+    )?;
     let rows = statement.query_map([], |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
         ))
     })?;
-    rows.map(|row| {
-        let (request_id, channel, message) = row?;
+    let mut posts: BTreeMap<RequestId, Vec<ChannelPost>> = BTreeMap::new();
+    for row in rows {
+        let (request_id, channel, recipient, message) = row?;
         let id: RequestId = request_id
             .parse()
-            .map_err(|e| corrupt("channel_messages", format!("id {request_id:?}: {e}")))?;
-        Ok((id, ChannelMessage { channel, message }))
-    })
-    .collect()
+            .map_err(|e| corrupt("channel_posts", format!("id {request_id:?}: {e}")))?;
+        posts.entry(id).or_default().push(ChannelPost {
+            channel,
+            recipient,
+            message,
+        });
+    }
+    Ok(posts)
 }
 
 #[cfg(test)]
@@ -520,22 +530,30 @@ mod tests {
     }
 
     #[test]
-    fn channel_messages_are_remembered_per_request() {
+    fn channel_posts_are_remembered_per_request_and_recipient() {
         let store = Store::open_in_memory().unwrap();
         let r = request("r1");
-        let message = ChannelMessage {
+        let alice = ChannelPost {
             channel: "slack".into(),
+            recipient: "D0ALICE".into(),
             message: "D0ALICE:1.100".into(),
         };
-        store.set_channel_message(&r.id, &message).unwrap();
-        let again = ChannelMessage {
-            message: "D0ALICE:1.200".into(),
-            ..message.clone()
+        let bob = ChannelPost {
+            recipient: "D0BOB".into(),
+            message: "D0BOB:1.100".into(),
+            ..alice.clone()
         };
-        store.set_channel_message(&r.id, &again).unwrap();
+        store.add_channel_post(&r.id, &alice).unwrap();
+        store.add_channel_post(&r.id, &bob).unwrap();
+        // Posting to the same recipient again replaces the earlier post.
+        let again = ChannelPost {
+            message: "D0ALICE:1.200".into(),
+            ..alice.clone()
+        };
+        store.add_channel_post(&r.id, &again).unwrap();
         assert_eq!(
-            store.channel_messages().unwrap(),
-            BTreeMap::from([(r.id.clone(), again)])
+            store.channel_posts().unwrap(),
+            BTreeMap::from([(r.id.clone(), vec![again, bob])])
         );
     }
 

@@ -120,6 +120,10 @@ pub struct Environment {
     pub id: String,
     /// `user:<name>` or `group:<name>`.
     pub owner: String,
+    /// The users who decide this environment's requests: the owner, or the owning group's
+    /// members.
+    #[serde(default)]
+    pub approvers: Vec<String>,
     /// Permission sets the environment holds without asking.
     pub granted_sets: Vec<PermissionSet>,
     /// Permission sets the environment may ask for.

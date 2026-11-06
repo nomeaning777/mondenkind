@@ -53,8 +53,10 @@ that both token files are readable.
 
 ## 4. What approvers see
 
-When an environment submits a request, its owner receives a direct message from the app
-with the environment, what is asked for, the reason, and buttons:
+When an environment submits a request, each of its approvers receives a direct message
+from the app: the owner, or every member of the owning group who has a `slack` id. The
+message carries the environment, what is asked for, the reason, and buttons; the first
+decision settles the request and every copy is updated to say so.
 
 - **Approve for …** grants exactly what was requested. The button is omitted when the
   policy could not accept it, for example when the requested duration exceeds the
@@ -77,7 +79,8 @@ approver sees. Nothing changes in that case.
 - `conversations.open failed: ...` when a request is submitted: the bot token is wrong,
   lacks `im:write`, or the Slack ID in `users.<name>.slack` is not a member of the
   workspace.
-- `approver has no recipient on the channel`: the environment's owner has no `slack` in
-  the configuration. The request still exists and can be decided over the admin API.
+- `none of the approvers has a contact on the channel`: neither the environment's owner
+  nor any member of its owning group has a `slack` id in the definitions. The request still
+  exists and can be decided over the admin API.
 - Buttons do nothing: check that Socket Mode and Interactivity are enabled for the app
   (both are in the manifest), and that the log shows `Socket Mode connected`.

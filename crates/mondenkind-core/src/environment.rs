@@ -16,7 +16,7 @@ pub struct IsolatedEnvironment {
     /// reaches it there. Ranges of different environments must not overlap.
     pub addresses: BTreeSet<IpNet>,
     /// The principal whose resources the environment uses and who approves its permission
-    /// requests.
+    /// requests: the user, or any member of the group.
     pub owner: Principal,
     /// Groups whose resources the environment may use in addition to the owner's.
     ///

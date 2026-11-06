@@ -1,6 +1,6 @@
 //! The definitions: what the policy is built from, and their rows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use ipnet::IpNet;
@@ -33,12 +33,14 @@ pub struct Definitions {
     pub environments: Vec<IsolatedEnvironment>,
     pub contacts: BTreeMap<UserId, Contacts>,
     pub secrets: BTreeMap<Principal, Secrets>,
+    /// The users in each group; any of them approves requests from the group's environments.
+    pub members: BTreeMap<GroupId, BTreeSet<UserId>>,
 }
 
 impl Definitions {
     /// The policy these definitions describe, or why they are inconsistent.
     pub fn policy(&self) -> Result<Policy, PolicyError> {
-        Policy::with_secrets(
+        Policy::build(
             self.permission_sets.clone(),
             self.attachments.clone(),
             self.environments.clone(),
@@ -46,6 +48,7 @@ impl Definitions {
                 .iter()
                 .map(|(owner, secrets)| (owner.clone(), secrets.keys().cloned().collect()))
                 .collect(),
+            self.members.clone(),
         )
     }
 
@@ -134,7 +137,8 @@ pub(crate) fn replace(
     definitions: &Definitions,
 ) -> Result<(), StoreError> {
     transaction.execute_batch(
-        "DELETE FROM environment_groups;
+        "DELETE FROM group_members;
+         DELETE FROM environment_groups;
          DELETE FROM environment_addresses;
          DELETE FROM environments;
          DELETE FROM attachments;
@@ -200,6 +204,15 @@ pub(crate) fn replace(
                     params![kind, id, mode, position as i64, set.as_str()],
                 )?;
             }
+        }
+    }
+
+    for (group, users) in &definitions.members {
+        for user in users {
+            transaction.execute(
+                "INSERT INTO group_members (group_id, user_id) VALUES (?1, ?2)",
+                params![group.as_str(), user.as_str()],
+            )?;
         }
     }
 
@@ -351,6 +364,19 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
             definitions
                 .attachments
                 .insert(Principal::Group(group), Attachment::default());
+        }
+        let mut statement = transaction
+            .prepare("SELECT group_id, user_id FROM group_members ORDER BY group_id, user_id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (group, user) = row?;
+            definitions
+                .members
+                .entry(id::<GroupId>("group_members", &group)?)
+                .or_default()
+                .insert(id::<UserId>("group_members", &user)?);
         }
         let mut statement = transaction.prepare(
             "SELECT principal_kind, principal_id, mode, set_id FROM attachments
@@ -603,6 +629,10 @@ mod tests {
                 user("alice"),
                 Contacts::from([("slack".to_owned(), "U0ALICE".to_owned())]),
             )]),
+            members: BTreeMap::from([(
+                GroupId::new("infra").unwrap(),
+                BTreeSet::from([user("alice"), user("bob")]),
+            )]),
             secrets: BTreeMap::from([(
                 Principal::Group(GroupId::new("infra").unwrap()),
                 Secrets::from([
@@ -643,6 +673,14 @@ mod tests {
         assert_eq!(read.environments, written.environments);
         assert_eq!(read.contacts, written.contacts);
         assert_eq!(read.secrets, written.secrets);
+        assert_eq!(read.members, written.members);
+        assert_eq!(
+            read.policy()
+                .unwrap()
+                .members(&GroupId::new("infra").unwrap())
+                .count(),
+            2
+        );
         let policy = read.policy().unwrap();
         assert_eq!(
             policy

@@ -124,6 +124,23 @@ const MIGRATIONS: &[&str] = &[
      CREATE INDEX secret_events_by_secret ON secret_events (secret, seq);",
     // 6: where a set puts each of its secrets into requests
     "ALTER TABLE permission_set_secrets ADD COLUMN inject TEXT NOT NULL DEFAULT '[]';",
+    // 7: the users in each group
+    "CREATE TABLE group_members (
+         group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+         PRIMARY KEY (group_id, user_id)
+     );",
+    // 8: one post per approver, where a request used to have one message
+    "CREATE TABLE channel_posts (
+         request_id TEXT NOT NULL,
+         channel TEXT NOT NULL,
+         recipient TEXT NOT NULL,
+         message TEXT NOT NULL,
+         PRIMARY KEY (request_id, recipient)
+     );
+     INSERT INTO channel_posts (request_id, channel, recipient, message)
+         SELECT request_id, channel, '', message FROM channel_messages;
+     DROP TABLE channel_messages;",
 ];
 
 /// The schema version this build writes.

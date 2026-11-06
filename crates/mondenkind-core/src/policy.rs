@@ -7,7 +7,7 @@ use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::{
-    DomainName, EnvironmentId, Grant, Injection, IsolatedEnvironment, Permission,
+    DomainName, EnvironmentId, Grant, GroupId, Injection, IsolatedEnvironment, Permission,
     PermissionRequest, PermissionSet, PermissionSetId, Principal, Provenance, RequestError,
     RequestId, RequestState, RequestedItem, Scope, SecretName, SecretRef, UserId,
 };
@@ -58,6 +58,10 @@ pub enum PolicyError {
         environment: EnvironmentId,
         principal: Principal,
     },
+    #[error("group {0} has members but is not declared")]
+    UnknownGroup(GroupId),
+    #[error("group {group}: member {user} is not a declared user")]
+    UnknownMember { group: GroupId, user: UserId },
     /// A principal uses a permission set that asks for a secret the principal does not have.
     #[error(
         "{principal} uses permission set {permission_set}, which needs secret {secret}, but declares no such secret"
@@ -88,9 +92,11 @@ pub enum PolicyError {
         environment: EnvironmentId,
         permission_set: PermissionSetId,
     },
-    #[error("environment {0} has no approver yet (group owners are not supported)")]
+    #[error(
+        "environment {0}: nobody can approve its requests; its owner is a group without members"
+    )]
     NoApprover(EnvironmentId),
-    #[error("request {request}: {user} is not its approver")]
+    #[error("request {request}: {user} is not one of its approvers")]
     NotAnApprover { request: RequestId, user: UserId },
     #[error(
         "request {request}: the approval must expire, and no later than {max:#} after approval"
@@ -153,6 +159,8 @@ pub struct Policy {
     environments: BTreeMap<EnvironmentId, IsolatedEnvironment>,
     /// The secrets each principal declares, by name. What they are is not the policy's business.
     secrets: BTreeMap<Principal, BTreeSet<SecretName>>,
+    /// The users in each group: any of them approves requests from the group's environments.
+    members: BTreeMap<GroupId, BTreeSet<UserId>>,
     requests: BTreeMap<RequestId, PermissionRequest>,
     limits: RequestLimits,
 }
@@ -181,14 +189,32 @@ impl Policy {
         Self::with_secrets(permission_sets, attachments, environments, BTreeMap::new())
     }
 
-    /// Builds a policy, rejecting duplicate identifiers, attachments to unknown permission
-    /// sets, environments of undeclared principals, and permission sets that ask a principal
-    /// for a secret it does not declare.
+    /// Builds a policy with no group members; see [`build`](Self::build).
     pub fn with_secrets(
         permission_sets: Vec<PermissionSet>,
         attachments: BTreeMap<Principal, Attachment>,
         environments: Vec<IsolatedEnvironment>,
         secrets: BTreeMap<Principal, BTreeSet<SecretName>>,
+    ) -> Result<Self, PolicyError> {
+        Self::build(
+            permission_sets,
+            attachments,
+            environments,
+            secrets,
+            BTreeMap::new(),
+        )
+    }
+
+    /// Builds a policy, rejecting duplicate identifiers, attachments to unknown permission
+    /// sets, environments of undeclared principals, permission sets that ask a principal for
+    /// a secret it does not declare, and members that are not declared users of declared
+    /// groups.
+    pub fn build(
+        permission_sets: Vec<PermissionSet>,
+        attachments: BTreeMap<Principal, Attachment>,
+        environments: Vec<IsolatedEnvironment>,
+        secrets: BTreeMap<Principal, BTreeSet<SecretName>>,
+        members: BTreeMap<GroupId, BTreeSet<UserId>>,
     ) -> Result<Self, PolicyError> {
         let mut policy = Self::default();
         for set in permission_sets {
@@ -227,8 +253,23 @@ impl Policy {
                 }
             }
         }
+        for (group, users) in &members {
+            if !attachments.contains_key(&Principal::Group(group.clone())) {
+                return Err(PolicyError::UnknownGroup(group.clone()));
+            }
+            if let Some(user) = users
+                .iter()
+                .find(|user| !attachments.contains_key(&Principal::User((*user).clone())))
+            {
+                return Err(PolicyError::UnknownMember {
+                    group: group.clone(),
+                    user: user.clone(),
+                });
+            }
+        }
         policy.attachments = attachments;
         policy.secrets = secrets;
+        policy.members = members;
         for environment in environments {
             if policy.environments.contains_key(&environment.id) {
                 return Err(PolicyError::DuplicateEnvironment(environment.id));
@@ -333,10 +374,18 @@ impl Policy {
     /// The user who decides requests from `environment`: its owner.
     ///
     /// Group-owned environments have no approver until groups have members.
-    pub fn approver<'a>(&self, environment: &'a IsolatedEnvironment) -> Option<&'a UserId> {
+    /// The users in `group`, in name order; none for an unknown group.
+    pub fn members(&self, group: &GroupId) -> impl Iterator<Item = &UserId> {
+        self.members.get(group).into_iter().flatten()
+    }
+
+    /// Who may decide requests from `environment`: its owner, or every member of the group
+    /// that owns it. The additional groups do not approve; the owner vouches for the
+    /// environment. Empty when the owning group has no members.
+    pub fn approvers<'a>(&'a self, environment: &'a IsolatedEnvironment) -> Vec<&'a UserId> {
         match &environment.owner {
-            Principal::User(user) => Some(user),
-            Principal::Group(_) => None,
+            Principal::User(user) => vec![user],
+            Principal::Group(group) => self.members(group).collect(),
         }
     }
 
@@ -365,6 +414,9 @@ impl Policy {
             .environments
             .get(&request.environment)
             .ok_or_else(|| PolicyError::UnknownEnvironment(request.environment.clone()))?;
+        if self.approvers(environment).is_empty() {
+            return Err(PolicyError::NoApprover(request.environment));
+        }
         for item in &request.items {
             match item {
                 RequestedItem::Set(id) => {
@@ -595,10 +647,11 @@ impl Policy {
             .environments
             .get(&request.environment)
             .ok_or_else(|| PolicyError::UnknownEnvironment(request.environment.clone()))?;
-        let approver = self
-            .approver(environment)
-            .ok_or_else(|| PolicyError::NoApprover(environment.id.clone()))?;
-        if approver != by {
+        let approvers = self.approvers(environment);
+        if approvers.is_empty() {
+            return Err(PolicyError::NoApprover(environment.id.clone()));
+        }
+        if !approvers.contains(&by) {
             return Err(PolicyError::NotAnApprover {
                 request: request.id.clone(),
                 user: by.clone(),
@@ -1230,18 +1283,41 @@ mod tests {
         assert_eq!(policy.requests_of(&env_id("dev")).count(), 1);
     }
 
+    /// The fixture plus users bob and carol, with `infra` having `members`.
+    fn policy_with_members(members: &[&str]) -> Policy {
+        Policy::build(
+            vec![
+                suffix_set("nodejs", &["npmjs.org", "nodejs.org"]),
+                suffix_set("cloud", &["amazonaws.com"]),
+            ],
+            BTreeMap::from([
+                (user("alice"), granted(&["nodejs"])),
+                (user("bob"), granted(&[])),
+                (user("carol"), granted(&[])),
+                (group("infra"), granted(&["cloud"])),
+            ]),
+            vec![
+                environment("dev", user("alice"), &[]),
+                environment("shared", group("infra"), &[]),
+                environment("dev-plus", user("alice"), &["infra"]),
+            ],
+            BTreeMap::new(),
+            BTreeMap::from([(
+                GroupId::new("infra").unwrap(),
+                members.iter().map(|m| UserId::new(*m).unwrap()).collect(),
+            )]),
+        )
+        .unwrap()
+    }
+
     #[test]
-    fn only_the_owner_decides_and_group_owners_cannot_yet() {
+    fn only_the_owner_decides_requests_from_a_user_s_environment() {
         let mut policy = policy();
         let ad_hoc = || vec![RequestedItem::Permission(exact("example.com"))];
         policy
             .submit_request(request("r1", "dev", ad_hoc()))
             .unwrap();
-        policy
-            .submit_request(request("r2", "shared", ad_hoc()))
-            .unwrap();
         let bob = UserId::new("bob").unwrap();
-
         assert_eq!(
             policy.approve_request(&request_id("r1"), &bob, now(), None),
             Err(PolicyError::NotAnApprover {
@@ -1257,14 +1333,105 @@ mod tests {
             })
         );
         assert_eq!(
-            policy.approve_request(&request_id("r2"), &alice(), now(), None),
+            policy.approvers(policy.environment(&env_id("dev")).unwrap()),
+            vec![&alice()]
+        );
+    }
+
+    #[test]
+    fn any_member_of_the_owning_group_decides() {
+        let ad_hoc = || vec![RequestedItem::Permission(exact("example.com"))];
+        // A group without members owns `shared`: nobody could approve, so nothing is taken.
+        let mut policy = policy();
+        assert_eq!(
+            policy.submit_request(request("r2", "shared", ad_hoc())),
             Err(PolicyError::NoApprover(env_id("shared")))
         );
+
+        let mut policy = policy_with_members(&["carol", "bob"]);
+        let bob = UserId::new("bob").unwrap();
+        let carol = UserId::new("carol").unwrap();
         assert_eq!(
-            policy.approve_request(&request_id("nope"), &alice(), now(), None),
-            Err(PolicyError::UnknownRequest(request_id("nope")))
+            policy.approvers(policy.environment(&env_id("shared")).unwrap()),
+            vec![&bob, &carol]
         );
-        assert!(policy.request(&request_id("r1")).unwrap().is_pending());
+        policy
+            .submit_request(request("r2", "shared", ad_hoc()))
+            .unwrap();
+        assert_eq!(
+            policy.approve_request(&request_id("r2"), &alice(), now(), None),
+            Err(PolicyError::NotAnApprover {
+                request: request_id("r2"),
+                user: alice(),
+            })
+        );
+        policy
+            .approve_request(&request_id("r2"), &bob, now(), None)
+            .unwrap();
+        assert!(
+            policy
+                .check_domain(&env_id("shared"), &name("example.com"), now())
+                .is_allowed()
+        );
+        policy
+            .submit_request(request("r3", "shared", ad_hoc()))
+            .unwrap();
+        policy
+            .deny_request(&request_id("r3"), &carol, now(), Some("no".into()))
+            .unwrap();
+
+        // Additional groups lend resources, not approvers: `dev-plus` is still alice's.
+        policy
+            .submit_request(request("r4", "dev-plus", ad_hoc()))
+            .unwrap();
+        assert!(matches!(
+            policy.approve_request(&request_id("r4"), &bob, now(), None),
+            Err(PolicyError::NotAnApprover { .. })
+        ));
+        policy
+            .approve_request(&request_id("r4"), &alice(), now(), None)
+            .unwrap();
+    }
+
+    #[test]
+    fn members_must_be_declared_users_of_declared_groups() {
+        let build = |members: BTreeMap<GroupId, BTreeSet<UserId>>| {
+            Policy::build(
+                vec![suffix_set("cloud", &["amazonaws.com"])],
+                BTreeMap::from([
+                    (user("alice"), granted(&[])),
+                    (group("infra"), granted(&["cloud"])),
+                ]),
+                Vec::new(),
+                BTreeMap::new(),
+                members,
+            )
+        };
+        let infra = GroupId::new("infra").unwrap();
+        let ghosts = GroupId::new("ghosts").unwrap();
+        assert_eq!(
+            build(BTreeMap::from([(
+                ghosts.clone(),
+                BTreeSet::from([alice()])
+            )]))
+            .unwrap_err(),
+            PolicyError::UnknownGroup(ghosts)
+        );
+        let dave = UserId::new("dave").unwrap();
+        assert_eq!(
+            build(BTreeMap::from([(
+                infra.clone(),
+                BTreeSet::from([alice(), dave.clone()])
+            )]))
+            .unwrap_err(),
+            PolicyError::UnknownMember {
+                group: infra.clone(),
+                user: dave,
+            }
+        );
+        let policy = build(BTreeMap::from([(infra.clone(), BTreeSet::from([alice()]))])).unwrap();
+        assert_eq!(policy.members(&infra).collect::<Vec<_>>(), vec![&alice()]);
+        assert_eq!(policy.members(&GroupId::new("none").unwrap()).count(), 0);
     }
 
     #[test]

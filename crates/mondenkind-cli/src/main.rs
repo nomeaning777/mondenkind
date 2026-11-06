@@ -613,6 +613,12 @@ fn render_status(environment: &api::Environment) -> String {
         "environment: {} (owner {})\n",
         environment.id, environment.owner
     );
+    if !environment.approvers.is_empty() {
+        out.push_str(&format!(
+            "approvers: {}\n",
+            environment.approvers.join(", ")
+        ));
+    }
     out.push_str("granted:\n");
     out.push_str(&render_sets(&environment.granted_sets));
     out.push_str("requestable:\n");
@@ -645,6 +651,7 @@ mod tests {
         let environment = api::Environment {
             id: "sandbox".into(),
             owner: "user:alice".into(),
+            approvers: vec!["alice".into()],
             granted_sets: vec![api::PermissionSet {
                 id: "web".into(),
                 description: "example.com".into(),
@@ -666,6 +673,7 @@ mod tests {
         assert_eq!(
             render_status(&environment),
             "environment: sandbox (owner user:alice)\n\
+             approvers: alice\n\
              granted:\n\
              \x20 web  example.com\n\
              requestable:\n\

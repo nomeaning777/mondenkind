@@ -323,11 +323,18 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
     if let Some(file) = apply {
         apply_offline(&store, file)?;
     }
-    let posted: BTreeMap<_, _> = store
-        .channel_messages()?
+    let posted: BTreeMap<_, Vec<_>> = store
+        .channel_posts()?
         .into_iter()
-        .filter(|(_, message)| message.channel == CHANNEL_NAME)
-        .map(|(id, message)| (id, MessageRef::new(message.message)))
+        .map(|(id, posts)| {
+            let messages = posts
+                .into_iter()
+                .filter(|post| post.channel == CHANNEL_NAME)
+                .map(|post| MessageRef::new(post.message))
+                .collect::<Vec<_>>();
+            (id, messages)
+        })
+        .filter(|(_, messages)| !messages.is_empty())
         .collect();
     let policy: SharedPolicy = state::share(PersistentPolicy::load(store, servers.limits)?);
     let authority = Arc::new(mondenkind_tls::Authority::load_or_create(&servers.ca_dir)?);
@@ -484,7 +491,7 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
 /// Socket Mode client that brings decisions back.
 fn start_slack(
     slack: Slack,
-    posted: BTreeMap<mondenkind_core::RequestId, MessageRef>,
+    posted: BTreeMap<mondenkind_core::RequestId, Vec<MessageRef>>,
     policy: SharedPolicy,
 ) -> Result<
     (
@@ -502,12 +509,13 @@ fn start_slack(
         .values()
         .filter(|contacts| contacts.contains_key(CHANNEL_NAME))
         .count();
+    let (notifications, events) = mondenkind_proxybox::notify::channel();
     let channel = SlackChannel::new(
         bot,
-        PolicyDecisionHandler::new(policy.clone(), CHANNEL_NAME),
+        PolicyDecisionHandler::new(policy.clone(), CHANNEL_NAME)
+            .with_notifications(notifications.clone()),
     );
-    let (notifications, notifier) = Notifier::new(policy, Box::new(channel.clone()));
-    let notifier = notifier.with_posted(posted);
+    let notifier = Notifier::new(policy, Box::new(channel.clone()), events).with_posted(posted);
     let socket = SocketMode::new(app).with_debug_reconnects(slack.debug_reconnects);
     info!(users, "approvals over Slack");
     Ok((notifications, notifier.run(), socket.run(Arc::new(channel))))

@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use mondenkind_approval::{ApprovalChannel, MessageRef, Recipient};
 use mondenkind_core::RequestId;
-use mondenkind_store::ChannelMessage;
+use mondenkind_store::ChannelPost;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -53,30 +53,39 @@ impl Notifications {
     }
 }
 
-/// Receiver side: owns the channel and remembers what it posted. Approvers are reached at
-/// the contact the definitions give them for the channel, as they stand at posting time.
+/// A pair of sender and receiver; the receiver goes to [`Notifier::new`].
+pub fn channel() -> (Notifications, mpsc::UnboundedReceiver<RequestEvent>) {
+    let (sender, events) = mpsc::unbounded_channel();
+    (Notifications(Some(sender)), events)
+}
+
+/// Receiver side: owns the channel and remembers what it posted. Every approver of the
+/// environment is reached at the contact the definitions give them for the channel, as
+/// they stand at posting time; one decision updates every post.
 pub struct Notifier {
     policy: SharedPolicy,
     channel: Box<dyn ApprovalChannel>,
-    posted: BTreeMap<RequestId, MessageRef>,
+    posted: BTreeMap<RequestId, Vec<MessageRef>>,
     events: mpsc::UnboundedReceiver<RequestEvent>,
 }
 
 impl Notifier {
-    pub fn new(policy: SharedPolicy, channel: Box<dyn ApprovalChannel>) -> (Notifications, Self) {
-        let (sender, events) = mpsc::unbounded_channel();
-        let notifier = Self {
+    pub fn new(
+        policy: SharedPolicy,
+        channel: Box<dyn ApprovalChannel>,
+        events: mpsc::UnboundedReceiver<RequestEvent>,
+    ) -> Self {
+        Self {
             policy,
             channel,
             posted: BTreeMap::new(),
             events,
-        };
-        (Notifications(Some(sender)), notifier)
+        }
     }
 
-    /// Remembers messages posted before, typically restored from the store, so that their
+    /// Remembers posts made before, typically restored from the store, so that their
     /// requests can still be updated.
-    pub fn with_posted(mut self, posted: BTreeMap<RequestId, MessageRef>) -> Self {
+    pub fn with_posted(mut self, posted: BTreeMap<RequestId, Vec<MessageRef>>) -> Self {
         self.posted = posted;
         self
     }
@@ -96,7 +105,7 @@ impl Notifier {
     }
 
     async fn post(&mut self, id: RequestId) {
-        // The view and the recipient are taken under the lock; the channel is called outside it.
+        // The view and the recipients are taken under the lock; the channel is called outside it.
         let prepared = {
             let policy = read(&self.policy);
             let Some(request) = policy.request(&id) else {
@@ -107,39 +116,50 @@ impl Notifier {
                 warn!(request = %id, environment = %request.environment, "request belongs to an unknown environment");
                 return;
             };
-            let Some(approver) = policy.approver(environment) else {
+            let approvers = policy.approvers(environment);
+            if approvers.is_empty() {
                 warn!(request = %id, environment = %request.environment, "nobody can approve this request; not posting it");
                 return;
-            };
-            let Some(recipient) = policy.contact(approver, self.channel.name()) else {
-                warn!(request = %id, %approver, channel = self.channel.name(), "approver has no contact on the channel; not posting");
-                return;
-            };
-            (
-                Recipient::new(recipient),
-                approver.clone(),
-                request_view(&policy, request),
-            )
-        };
-        let (recipient, approver, view) = prepared;
-        match self.channel.post(&recipient, &view).await {
-            Ok(message) => {
-                info!(request = %id, %approver, %recipient, %message, "request posted to the approver");
-                let record = ChannelMessage {
-                    channel: self.channel.name().to_owned(),
-                    message: message.to_string(),
-                };
-                if let Err(error) = read(&self.policy).store().set_channel_message(&id, &record) {
-                    warn!(request = %id, %error, "could not save where the request was posted; it cannot be updated after a restart");
-                }
-                self.posted.insert(id, message);
             }
-            Err(error) => warn!(request = %id, %recipient, %error, "could not post the request"),
+            let mut recipients = Vec::new();
+            for approver in approvers {
+                match policy.contact(approver, self.channel.name()) {
+                    Some(contact) => recipients.push((Recipient::new(contact), approver.clone())),
+                    None => {
+                        debug!(request = %id, %approver, channel = self.channel.name(), "approver has no contact on the channel")
+                    }
+                }
+            }
+            if recipients.is_empty() {
+                warn!(request = %id, environment = %request.environment, channel = self.channel.name(), "none of the approvers has a contact on the channel; not posting");
+                return;
+            }
+            (recipients, request_view(&policy, request))
+        };
+        let (recipients, view) = prepared;
+        for (recipient, approver) in recipients {
+            match self.channel.post(&recipient, &view).await {
+                Ok(message) => {
+                    info!(request = %id, %approver, %recipient, %message, "request posted to an approver");
+                    let record = ChannelPost {
+                        channel: self.channel.name().to_owned(),
+                        recipient: recipient.to_string(),
+                        message: message.to_string(),
+                    };
+                    if let Err(error) = read(&self.policy).store().add_channel_post(&id, &record) {
+                        warn!(request = %id, %error, "could not save where the request was posted; it cannot be updated after a restart");
+                    }
+                    self.posted.entry(id.clone()).or_default().push(message);
+                }
+                Err(error) => {
+                    warn!(request = %id, %recipient, %error, "could not post the request")
+                }
+            }
         }
     }
 
     async fn update(&mut self, id: RequestId) {
-        let Some(message) = self.posted.get(&id) else {
+        let Some(messages) = self.posted.get(&id) else {
             debug!(request = %id, "request was never posted; nothing to update");
             return;
         };
@@ -151,9 +171,11 @@ impl Notifier {
             };
             request_view(&policy, request)
         };
-        match self.channel.update(message, &view).await {
-            Ok(()) => debug!(request = %id, %message, "post updated"),
-            Err(error) => warn!(request = %id, %message, %error, "could not update the post"),
+        for message in messages {
+            match self.channel.update(message, &view).await {
+                Ok(()) => debug!(request = %id, %message, "post updated"),
+                Err(error) => warn!(request = %id, %message, %error, "could not update the post"),
+            }
         }
     }
 }
@@ -279,8 +301,99 @@ pub(crate) mod tests {
             BTreeMap::from([("fake".to_owned(), "D0ALICE".to_owned())]),
         );
         let policy = crate::state::shared_in_memory_with(policy, definitions);
-        let (notifications, notifier) = Notifier::new(policy.clone(), Box::new(channel));
+        let (notifications, events) = super::channel();
+        let notifier = Notifier::new(policy.clone(), Box::new(channel), events);
         (notifications, notifier, policy)
+    }
+
+    /// Group `infra` (members alice, bob and carol) owns `shared`; alice and bob have contacts.
+    fn group_notifier(channel: FakeChannel) -> (Notifications, Notifier, SharedPolicy) {
+        use mondenkind_core::GroupId;
+        let prod = PermissionSet::new(
+            PermissionSetId::new("prod").unwrap(),
+            vec![Permission::domain(DomainMatcher::Suffix(
+                DomainName::parse("prod.example.net").unwrap(),
+            ))],
+        );
+        let none = Attachment::default();
+        let policy = Policy::build(
+            vec![prod],
+            BTreeMap::from([
+                (Principal::User(user("alice")), none.clone()),
+                (Principal::User(user("bob")), none.clone()),
+                (Principal::User(user("carol")), none),
+                (
+                    Principal::Group(GroupId::new("infra").unwrap()),
+                    Attachment {
+                        granted: Vec::new(),
+                        requestable: vec![PermissionSetId::new("prod").unwrap()],
+                    },
+                ),
+            ]),
+            vec![IsolatedEnvironment::new(
+                EnvironmentId::new("shared").unwrap(),
+                Principal::Group(GroupId::new("infra").unwrap()),
+            )],
+            BTreeMap::new(),
+            BTreeMap::from([(
+                GroupId::new("infra").unwrap(),
+                [user("alice"), user("bob"), user("carol")]
+                    .into_iter()
+                    .collect(),
+            )]),
+        )
+        .unwrap();
+        let mut definitions = mondenkind_store::Definitions::default();
+        for (name, contact) in [("alice", "D0ALICE"), ("bob", "D0BOB")] {
+            definitions.contacts.insert(
+                user(name),
+                BTreeMap::from([("fake".to_owned(), contact.to_owned())]),
+            );
+        }
+        let policy = crate::state::shared_in_memory_with(policy, definitions);
+        let (notifications, events) = super::channel();
+        let notifier = Notifier::new(policy.clone(), Box::new(channel), events);
+        (notifications, notifier, policy)
+    }
+
+    #[tokio::test]
+    async fn every_member_with_a_contact_is_posted_to_and_updated() {
+        let channel = FakeChannel::default();
+        let (notifications, mut notifier, policy) = group_notifier(channel.clone());
+        let id = submit(&policy, "r2", "shared");
+
+        notifications.submitted(&id);
+        let event = notifier.events.recv().await.unwrap();
+        notifier.handle(event).await;
+        crate::state::write(&policy)
+            .approve_request(&id, &user("bob"), Timestamp::now(), None)
+            .unwrap();
+        notifications.changed(&id);
+        drop(notifications);
+        notifier.run().await;
+
+        let post = |to: &str| Call::Post {
+            to: to.into(),
+            request: "r2".into(),
+            state: "pending".into(),
+        };
+        let update = |message: &str| Call::Update {
+            message: message.into(),
+            request: "r2".into(),
+            state: "approved".into(),
+        };
+        assert_eq!(
+            *channel.calls.lock().unwrap(),
+            vec![
+                post("D0ALICE"),
+                post("D0BOB"),
+                update("D0ALICE:r2"),
+                update("D0BOB:r2"),
+            ]
+        );
+        let posts = read(&policy).store().channel_posts().unwrap();
+        let recipients: Vec<&str> = posts[&id].iter().map(|p| p.recipient.as_str()).collect();
+        assert_eq!(recipients, ["D0ALICE", "D0BOB"]);
     }
 
     fn submit(policy: &SharedPolicy, id: &str, environment: &str) -> RequestId {
@@ -318,13 +431,14 @@ pub(crate) mod tests {
         notifier.run().await;
 
         assert_eq!(
-            read(&policy).store().channel_messages().unwrap(),
+            read(&policy).store().channel_posts().unwrap(),
             BTreeMap::from([(
                 id,
-                ChannelMessage {
+                vec![ChannelPost {
                     channel: "fake".into(),
+                    recipient: "D0ALICE".into(),
                     message: "D0ALICE:r1".into()
-                }
+                }]
             )])
         );
         assert_eq!(

@@ -13,6 +13,7 @@ use tracing::info;
 
 use crate::api::{ApiError, request_id, request_view};
 use crate::duration::span_to_duration;
+use crate::notify::Notifications;
 use crate::state::{SharedPolicy, read, write};
 
 /// Applies the decisions of one channel to a shared policy.
@@ -20,11 +21,22 @@ pub struct PolicyDecisionHandler {
     policy: SharedPolicy,
     /// The channel's name, under which the users' contacts are kept.
     channel: &'static str,
+    /// Told about decisions, so that the posts of the other approvers get updated.
+    notifications: Notifications,
 }
 
 impl PolicyDecisionHandler {
     pub fn new(policy: SharedPolicy, channel: &'static str) -> Self {
-        Self { policy, channel }
+        Self {
+            policy,
+            channel,
+            notifications: Notifications::none(),
+        }
+    }
+
+    pub fn with_notifications(mut self, notifications: Notifications) -> Self {
+        self.notifications = notifications;
+        self
     }
 
     /// The user behind `actor`, by the contacts of the moment.
@@ -68,6 +80,7 @@ impl DecisionHandler for PolicyDecisionHandler {
                 info!(request = %id, %by, actor = %decision.actor, "permission request denied");
             }
         }
+        self.notifications.changed(&id);
         Ok(request_view(
             &policy,
             &policy.request(&id).expect("just decided").clone(),

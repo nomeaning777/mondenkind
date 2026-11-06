@@ -588,6 +588,7 @@ mod tests {
             ]),
             environments: vec![dev],
             contacts: BTreeMap::new(),
+            members: BTreeMap::new(),
             secrets: BTreeMap::from([
                 (
                     alice,

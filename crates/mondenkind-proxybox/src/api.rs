@@ -150,6 +150,8 @@ impl From<PolicyError> for ApiError {
             | PolicyError::DuplicateEnvironment(_)
             | PolicyError::UnknownPermissionSet { .. }
             | PolicyError::UnknownPrincipal { .. }
+            | PolicyError::UnknownGroup(_)
+            | PolicyError::UnknownMember { .. }
             | PolicyError::UndeclaredSecret { .. }
             | PolicyError::OverlappingAddresses { .. } => {
                 warn!(%error, "unexpected policy error in the API");
@@ -209,6 +211,11 @@ async fn environment(
     Ok(Json(api::Environment {
         id: environment.id.to_string(),
         owner: environment.owner.to_string(),
+        approvers: policy
+            .approvers(environment)
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         granted_sets,
         requestable_sets: policy
             .requestable_sets(environment)
@@ -783,6 +790,7 @@ mod tests {
             ]),
             environments: vec![dev],
             contacts: BTreeMap::new(),
+            members: BTreeMap::new(),
             secrets: BTreeMap::from([
                 (
                     alice,
@@ -914,6 +922,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["id"], "dev");
         assert_eq!(json["owner"], "user:alice");
+        assert_eq!(json["approvers"], json!(["alice"]));
         assert_eq!(json["granted_sets"][0]["id"], "web");
         assert_eq!(json["requestable_sets"][0]["id"], "prod");
         assert_eq!(json["requestable_sets"][0]["description"], "Production");
