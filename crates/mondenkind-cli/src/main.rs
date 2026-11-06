@@ -99,7 +99,9 @@ enum SecretCommand {
     /// names one explicitly.
     Get { name: String },
     /// Print `export` lines for every secret with an environment variable, for
-    /// `eval "$(mondenkind secret env)"`.
+    /// `eval "$(mondenkind secret env)"`. A secret ProxyBox injects into requests is exported
+    /// as the placeholder `mondenkind-injected`; append `:<account>` to it to name the GitHub
+    /// account for requests that name none, as in `GH_TOKEN=mondenkind-injected:acme`.
     Env {
         /// Only these secrets.
         names: Vec<String>,
@@ -334,8 +336,13 @@ async fn secret(client: &Client, command: SecretCommand, json: bool) -> Result<E
                     );
                     continue;
                 }
-                let value = client.secret(&grant.name).await?;
-                variables.push((env.clone(), value.value));
+                // A secret ProxyBox injects stays there: tools get a placeholder instead.
+                let value = if grant.inject.is_empty() {
+                    client.secret(&grant.name).await?.value
+                } else {
+                    api::INJECTED_PLACEHOLDER.to_owned()
+                };
+                variables.push((env.clone(), value));
             }
             if json {
                 let object: serde_json::Map<String, serde_json::Value> = variables

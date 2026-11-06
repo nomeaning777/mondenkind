@@ -32,10 +32,20 @@
 //! slack = "U0ALICE"                  # requests for alice's environments are sent here
 //!
 //! [users.alice.secrets.github-token]
-//! kind = "github-token"              # opaque (the default) or github-token
+//! kind = "github-token"              # opaque (the default), github-token or github-app
 //! file = "/etc/mondenkind/secrets/alice/github-token"   # read when used; never stored
 //! env = "GITHUB_TOKEN"               # optional; the kind's convention otherwise
 //! description = "personal access token, repo scope"
+//!
+//! [users.alice.secrets.github-app]   # installation tokens minted from the App's key
+//! kind = "github-app"
+//! file = "/etc/mondenkind/secrets/alice/github-app.pem"
+//! app_id = 123456
+//! installations = [
+//!   { id = 987654321, repositories = ["nomeaning777/*"], permissions = { contents = "write", pull_requests = "write" } },
+//!   { id = 123123123, repositories = ["acme/tot"], permissions = { contents = "read" } },
+//! ]
+//! default = "nomeaning777"           # for requests that name no account (GraphQL); optional
 //!
 //! [groups.infra]
 //! permission_sets = ["cloud"]
@@ -66,7 +76,7 @@ use mondenkind_core::{
     UserId,
 };
 use mondenkind_store::{
-    Contacts, Definitions, SecretKind, SecretSource, SecretSpec, Secrets, UnknownSecretKind,
+    Contacts, Definitions, KindError, ScopeProblem, SecretKind, SecretSource, SecretSpec, Secrets,
 };
 use serde::Deserialize;
 
@@ -137,8 +147,16 @@ pub enum DefinitionsError {
         owner: String,
         name: String,
         #[source]
-        source: UnknownSecretKind,
+        source: KindError,
     },
+    #[error("{owner}: secret {name}: {detail}")]
+    SecretFields {
+        owner: String,
+        name: String,
+        detail: String,
+    },
+    #[error(transparent)]
+    Scope(#[from] Box<ScopeProblem>),
     #[error("{owner}: secret {name}: env {env:?} is not an environment variable name")]
     SecretEnv {
         owner: String,
@@ -282,16 +300,38 @@ pub struct GroupConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SecretConfig {
-    /// `opaque` (the default) or `github-token`.
+    /// `opaque` (the default), `github-token` or `github-app`.
     #[serde(default)]
     pub kind: Option<String>,
-    /// File holding the value; read when the secret is used.
+    /// File holding the value; read when the secret is used. The private key (PEM) for a
+    /// GitHub App.
     pub file: PathBuf,
     /// Environment variable to hand the value over in; the kind's convention otherwise.
     #[serde(default)]
     pub env: Option<String>,
     #[serde(default)]
     pub description: String,
+    /// `github-app` only.
+    #[serde(default)]
+    pub app_id: Option<u64>,
+    /// `github-app` only: where the App is installed, and what it may do there.
+    #[serde(default)]
+    pub installations: Vec<InstallationConfig>,
+    /// `github-app` only: the account serving requests that name none.
+    #[serde(default)]
+    pub default: Option<String>,
+}
+
+/// One installation of a GitHub App.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InstallationConfig {
+    pub id: u64,
+    /// `owner/name` or `owner/*`, all in one account.
+    pub repositories: Vec<String>,
+    /// Permission name to `read`, `write` or `admin`: the widest the App is used with.
+    #[serde(default)]
+    pub permissions: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -389,6 +429,7 @@ impl DefinitionsFile {
             members,
         };
         definitions.policy()?;
+        definitions.check_scopes()?;
         Ok(definitions)
     }
 }
@@ -406,15 +447,55 @@ fn secret_specs(
                 name: name.clone(),
                 source,
             })?;
-        let kind = match &config.kind {
-            None => SecretKind::Opaque,
-            Some(kind) => kind
-                .parse()
-                .map_err(|source| DefinitionsError::SecretKind {
+        let kind_name = config.kind.as_deref().unwrap_or("opaque");
+        let has_app_fields =
+            config.app_id.is_some() || !config.installations.is_empty() || config.default.is_some();
+        let kind = if kind_name == "github-app" {
+            let Some(app_id) = config.app_id else {
+                return Err(DefinitionsError::SecretFields {
+                    owner: owner.to_string(),
+                    name,
+                    detail: "a github-app needs app_id".to_owned(),
+                });
+            };
+            let app = mondenkind_store::github::GithubAppConfig {
+                app_id,
+                installations: config
+                    .installations
+                    .iter()
+                    .map(|i| mondenkind_store::github::InstallationConfig {
+                        id: i.id,
+                        repositories: i.repositories.clone(),
+                        permissions: i.permissions.clone(),
+                    })
+                    .collect(),
+                default: config.default.clone(),
+            };
+            let json = serde_json::to_string(&app).expect("plain data");
+            SecretKind::from_parts(kind_name, &json).map_err(|source| {
+                DefinitionsError::SecretKind {
                     owner: owner.to_string(),
                     name: name.clone(),
                     source,
-                })?,
+                }
+            })?
+        } else {
+            if has_app_fields {
+                return Err(DefinitionsError::SecretFields {
+                    owner: owner.to_string(),
+                    name,
+                    detail: format!(
+                        "app_id, installations and default are for github-app, not {kind_name}"
+                    ),
+                });
+            }
+            SecretKind::from_parts(kind_name, "{}").map_err(|source| {
+                DefinitionsError::SecretKind {
+                    owner: owner.to_string(),
+                    name: name.clone(),
+                    source,
+                }
+            })?
         };
         let env = config.env.or_else(|| kind.default_env().map(str::to_owned));
         if let Some(env) = &env
@@ -632,8 +713,15 @@ file = "/run/secrets/alice-github"
 description = "PAT"
 
 [users.alice.secrets.github-app]
-file = "/run/secrets/alice-app"
+kind = "github-app"
+file = "/run/secrets/alice-app.pem"
 env = "APP_KEY"
+app_id = 42
+installations = [
+  { id = 1, repositories = ["nomeaning777/*"], permissions = { contents = "write", pull_requests = "write" } },
+  { id = 2, repositories = ["acme/tot"], permissions = { contents = "read" } },
+]
+default = "nomeaning777"
 
 [users.bob]
 
@@ -753,7 +841,13 @@ addresses = ["10.1.0.0/16"]
         let app = defs
             .secret(&alice, &SecretName::new("github-app").unwrap())
             .unwrap();
-        assert_eq!(app.kind, SecretKind::Opaque);
+        let SecretKind::GithubApp(app_kind) = &app.kind else {
+            panic!("github-app expected, got {:?}", app.kind);
+        };
+        assert_eq!(app_kind.app_id, 42);
+        assert_eq!(app_kind.installations.len(), 2);
+        assert_eq!(app_kind.installations[1].owner(), "acme");
+        assert_eq!(app_kind.default.as_deref(), Some("nomeaning777"));
         assert_eq!(app.env.as_deref(), Some("APP_KEY"));
         let infra = Principal::Group(GroupId::new("infra").unwrap());
         assert_eq!(
@@ -880,6 +974,61 @@ addresses = ["10.1.0.0/16"]
         )
         .unwrap_err();
         assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
+    }
+
+    #[test]
+    fn github_app_definitions_and_scopes_are_checked() {
+        let app = |extra: &str| {
+            definitions(&format!(
+                "[users.alice.secrets.app]\nkind = \"github-app\"\nfile = \"/k.pem\"\n{extra}"
+            ))
+        };
+        let error = app("").unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::SecretFields { ref detail, .. } if detail.contains("app_id")),
+            "{error}"
+        );
+        let error = app("app_id = 1\n").unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::SecretKind { ref source, .. } if source.to_string().contains("at least one installation")),
+            "{error}"
+        );
+        let error =
+            app("app_id = 1\ninstallations = [{ id = 2, repositories = [\"a/x\", \"b/y\"] }]\n")
+                .unwrap_err();
+        assert!(error.to_string().contains("share one account"), "{error}");
+        let error =
+            definitions("[users.alice.secrets.k]\nfile = \"/x\"\napp_id = 1\n").unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::SecretFields { ref detail, .. } if detail.contains("github-app")),
+            "{error}"
+        );
+
+        // A set narrowing the secret beyond its definition is refused for the principal.
+        let text = "[users.alice.secrets.app]\nkind = \"github-app\"\nfile = \"/k.pem\"\napp_id = 1\n\
+                    installations = [{ id = 2, repositories = [\"a/*\"], permissions = { contents = \"read\" } }]\n\
+                    [permission_sets.s]\nsecrets = [{ name = \"app\", scope = { repositories = \"b/x\" } }]\n\
+                    [users.alice]\npermission_sets = [\"s\"]\n";
+        let error = definitions(text).unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::Scope(ref problem) if problem.secret.as_str() == "app"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("outside the installations"),
+            "{error}"
+        );
+        let ok = definitions(&text.replace("b/x", "a/x")).unwrap();
+        assert_eq!(
+            ok.permission_sets[0].secrets[0].scope["repositories"],
+            "a/x"
+        );
+        // Plain kinds take no scope at all.
+        let error = definitions(
+            "[users.alice.secrets.t]\nfile = \"/t\"\n[permission_sets.s]\nsecrets = [{ name = \"t\", scope = { x = \"y\" } }]\n[users.alice]\npermission_sets = [\"s\"]\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("takes no scope"), "{error}");
     }
 
     #[test]

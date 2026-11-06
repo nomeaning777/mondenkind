@@ -22,6 +22,16 @@ pub type Contacts = BTreeMap<String, String>;
 /// The secrets one principal declares, by name.
 pub type Secrets = BTreeMap<SecretName, SecretSpec>;
 
+/// A permission set narrows a secret in a way its kind, for this principal, does not allow.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{principal}: permission set {permission_set}: secret {secret}: {error}")]
+pub struct ScopeProblem {
+    pub principal: Principal,
+    pub permission_set: mondenkind_core::PermissionSetId,
+    pub secret: SecretName,
+    pub error: crate::github::ScopeError,
+}
+
 /// Everything an administrator defines. The policy is built from it; the contacts are for
 /// the approval channels, the secrets' sources for whoever hands values out.
 #[derive(Clone, Debug, Default)]
@@ -55,6 +65,33 @@ impl Definitions {
     /// The definition of `owner`'s secret `name`, if declared.
     pub fn secret(&self, owner: &Principal, name: &SecretName) -> Option<&SecretSpec> {
         self.secrets.get(owner)?.get(name)
+    }
+
+    /// Checks that every scope a permission set puts on a secret fits the secret of each
+    /// principal that uses the set. The policy's own checks (declared secrets, known sets)
+    /// are assumed to have passed.
+    pub fn check_scopes(&self) -> Result<(), Box<ScopeProblem>> {
+        for (principal, attachment) in &self.attachments {
+            for set_id in attachment.granted.iter().chain(&attachment.requestable) {
+                let Some(set) = self.permission_sets.iter().find(|s| s.id == *set_id) else {
+                    continue;
+                };
+                for parameter in &set.secrets {
+                    let Some(spec) = self.secret(principal, &parameter.name) else {
+                        continue;
+                    };
+                    spec.kind.check_scope(&parameter.scope).map_err(|error| {
+                        Box::new(ScopeProblem {
+                            principal: principal.clone(),
+                            permission_set: set_id.clone(),
+                            secret: parameter.name.clone(),
+                            error,
+                        })
+                    })?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Lists `user` as a principal, so that it exists even with nothing attached.
@@ -236,14 +273,16 @@ pub(crate) fn replace(
             let (source_kind, source) = match &spec.source {
                 SecretSource::File(path) => (SOURCE_FILE, path.to_string_lossy().into_owned()),
             };
+            let (kind, config) = spec.kind.to_parts();
             transaction.execute(
-                "INSERT INTO secrets (owner_kind, owner_id, name, kind, source_kind, source, env, description)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO secrets (owner_kind, owner_id, name, kind, config, source_kind, source, env, description)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     owner_kind,
                     owner_id,
                     name.as_str(),
-                    spec.kind.as_str(),
+                    kind,
+                    config,
                     source_kind,
                     source,
                     spec.env,
@@ -424,7 +463,7 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 .insert(channel, external_id);
         }
         let mut statement = transaction.prepare(
-            "SELECT owner_kind, owner_id, name, kind, source_kind, source, env, description
+            "SELECT owner_kind, owner_id, name, kind, config, source_kind, source, env, description
              FROM secrets ORDER BY owner_kind, owner_id, name",
         )?;
         let rows = statement.query_map([], |row| {
@@ -435,15 +474,16 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, String>(7)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, String>(8)?,
             ))
         })?;
         for row in rows {
-            let (owner_kind, owner_id, name, kind, source_kind, source, env, description) = row?;
+            let (owner_kind, owner_id, name, kind, config, source_kind, source, env, description) =
+                row?;
             let owner = principal_from_row("secrets", &owner_kind, &owner_id)?;
-            let kind: SecretKind = kind
-                .parse()
+            let kind = SecretKind::from_parts(&kind, &config)
                 .map_err(|e| corrupt("secrets", format!("{e}")))?;
             let source = match source_kind.as_str() {
                 SOURCE_FILE => SecretSource::File(PathBuf::from(source)),
@@ -648,8 +688,12 @@ mod tests {
                     (
                         SecretName::new("github-app").unwrap(),
                         SecretSpec {
-                            kind: SecretKind::Opaque,
-                            source: SecretSource::File("/run/secrets/infra-app".into()),
+                            kind: SecretKind::from_parts(
+                                "github-app",
+                                r#"{"app_id":7,"installations":[{"id":8,"repositories":["nomeaning777/*"],"permissions":{"contents":"write"}}],"default":"nomeaning777"}"#,
+                            )
+                            .unwrap(),
+                            source: SecretSource::File("/run/secrets/infra-app.pem".into()),
                             env: Some("APP_KEY".into()),
                             description: String::new(),
                         },

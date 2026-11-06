@@ -25,7 +25,7 @@ use crate::definitions::DefinitionsFile;
 use crate::duration::{duration_to_span, span_to_duration};
 use crate::notify::Notifications;
 use crate::secrets::{self, SecretError};
-use crate::state::{SharedPolicy, WriteError};
+use crate::state::{PersistentPolicy, SharedPolicy, WriteError};
 pub(crate) use crate::state::{read, write};
 
 /// What every handler works with.
@@ -36,6 +36,8 @@ pub struct ApiState {
     pub notifications: Notifications,
     /// The CA environments must trust for intercepted connections, when there is one.
     pub authority: Option<std::sync::Arc<mondenkind_tls::Authority>>,
+    /// Mints GitHub App installation tokens.
+    pub github: std::sync::Arc<crate::github::Minter>,
 }
 
 /// Routes for environments. Serve with `into_make_service_with_connect_info::<SocketAddr>()`.
@@ -120,6 +122,9 @@ impl From<SecretError> for ApiError {
                 warn!(%message, "a granted secret could not be handed out");
                 (StatusCode::INTERNAL_SERVER_ERROR, Code::SecretUnavailable)
             }
+            SecretError::NeedsScope { .. } => {
+                (StatusCode::UNPROCESSABLE_ENTITY, Code::InvalidRequest)
+            }
         };
         Self::new(status, code, message)
     }
@@ -166,6 +171,11 @@ impl From<WriteError> for ApiError {
     fn from(error: WriteError) -> Self {
         match error {
             WriteError::Policy(error) => error.into(),
+            WriteError::Scope(error) => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                api::ErrorCode::InvalidRequest,
+                error.to_string(),
+            ),
             WriteError::Store(_) => {
                 Self::new(S_INTERNAL, api::ErrorCode::Internal, error.to_string())
             }
@@ -260,7 +270,7 @@ async fn list_secrets(
             };
             Some(api::SecretGrant {
                 name: secret.to_string(),
-                kind: spec.kind.as_str().to_owned(),
+                kind: spec.kind.name().to_owned(),
                 env: spec.env.clone(),
                 description: spec.description.clone(),
                 scope: scope.clone(),
@@ -283,22 +293,36 @@ async fn list_secrets(
 
 /// The value of one secret, by qualified reference or bare name.
 async fn get_secret(
-    State(ApiState { policy, .. }): State<ApiState>,
+    State(ApiState { policy, github, .. }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(name): Path<String>,
 ) -> ApiResult<api::SecretValue> {
-    let policy = read(&policy);
-    let environment = identify(&policy, peer.ip())?;
     let now = Timestamp::now();
-    let (secret, grant) = secrets::find_grant(&policy, environment, &name, now)?;
-    let spec = secrets::spec(&policy, &secret)?;
-    let value = secrets::hand_out(&policy, environment, &secret, now)?;
+    // Looked up under the lock; the value may take a round trip to GitHub, taken without it.
+    let (secret, grant, spec, environment) = {
+        let policy = read(&policy);
+        let environment = identify(&policy, peer.ip())?;
+        let (secret, grant) = secrets::find_grant(&policy, environment, &name, now)?;
+        let spec = secrets::spec(&policy, &secret)?.clone();
+        (secret, grant, spec, environment.clone())
+    };
+    let scope = grant
+        .permission
+        .secret()
+        .map(|(_, scope)| scope.clone())
+        .unwrap_or_default();
+    let value = secrets::resolve(&secret, &spec, &scope, &github).await?;
+    secrets::record_hand_out(&read(&policy), &environment, &secret, now);
+    let expires_at = match (secrets::expiry_of(&grant), value.expires_at) {
+        (Some(grant), Some(token)) => Some(grant.min(token)),
+        (grant, token) => grant.or(token),
+    };
     Ok(Json(api::SecretValue {
         name: secret.to_string(),
-        kind: spec.kind.as_str().to_owned(),
+        kind: spec.kind.name().to_owned(),
         env: spec.env.clone(),
-        value: value.expose().to_owned(),
-        expires_at: secrets::expiry_of(&grant),
+        value: value.secret.expose().to_owned(),
+        expires_at,
     }))
 }
 
@@ -532,7 +556,7 @@ fn find_request<'a>(policy: &'a Policy, id: &str) -> Result<&'a PermissionReques
 /// environment's principals declare, the owner's first.
 fn requested_item(
     item: &api::RequestedItem,
-    policy: &Policy,
+    policy: &PersistentPolicy,
     environment: &IsolatedEnvironment,
 ) -> Result<RequestedItem, ApiError> {
     Ok(match item {
@@ -570,6 +594,14 @@ fn requested_item(
                     .resolve_declared_secret(environment, &bare)
                     .map_err(|e| ApiError::from(SecretError::Lookup(e)))?
             };
+            if !scope.is_empty()
+                && let Some(spec) = policy.definitions().secret(&secret.owner, &secret.name)
+                && let Err(error) = spec.kind.check_scope(scope)
+            {
+                return Err(ApiError::invalid(format!(
+                    "secret {secret}: scope: {error}"
+                )));
+            }
             RequestedItem::Permission(Permission::Secret {
                 secret,
                 scope: scope.clone(),
@@ -751,9 +783,9 @@ mod tests {
             GroupId::new("data").unwrap(),
         ]);
         let spec = |file: &str, kind: SecretKind| SecretSpec {
+            env: kind.default_env().map(str::to_owned),
             kind,
             source: SecretSource::File(dir.join(file)),
-            env: kind.default_env().map(str::to_owned),
             description: format!("{file} secret"),
         };
         let definitions = Definitions {
@@ -833,6 +865,7 @@ mod tests {
             policy: policy.clone(),
             notifications: Notifications::none(),
             authority: None,
+            github: std::sync::Arc::new(crate::github::Minter::new().unwrap()),
         }
     }
 

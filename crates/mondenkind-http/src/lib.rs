@@ -61,8 +61,9 @@ impl Rejection {
 ///
 /// The handler sees the request head only. It may reject the request, which the client gets
 /// as the response, or edit its headers, which is how credentials are added.
+#[async_trait::async_trait]
 pub trait RequestHandler: Send + Sync + 'static {
-    fn inspect(
+    async fn inspect(
         &self,
         peer: SocketAddr,
         host: &str,
@@ -89,20 +90,18 @@ impl std::fmt::Debug for Interception {
 pub enum Connection {
     /// Move bytes between the client and `upstream` without looking at them.
     Tunnel(TcpStream),
-    /// Terminate the client's TLS, check each request, and send it on over a connection like
-    /// `upstream` (used for the first request; later ones connect again).
-    Intercept {
-        upstream: TcpStream,
-        interception: Interception,
-    },
+    /// Terminate the client's TLS, check each request, and send the allowed ones on over the
+    /// proxy's own pooled connections to the host, opened through
+    /// [`ConnectHandler::dial`].
+    Intercept { interception: Interception },
 }
 
 impl Connection {
-    /// The upstream stream, whichever way the connection is served.
-    pub fn into_upstream(self) -> TcpStream {
+    /// The stream of a tunnel; nothing for an interception.
+    pub fn tunnel(self) -> Option<TcpStream> {
         match self {
-            Connection::Tunnel(stream) => stream,
-            Connection::Intercept { upstream, .. } => upstream,
+            Connection::Tunnel(stream) => Some(stream),
+            Connection::Intercept { .. } => None,
         }
     }
 }
@@ -115,4 +114,13 @@ impl Connection {
 pub trait ConnectHandler: Send + Sync + 'static {
     fn connect(&self, target: Target)
     -> impl Future<Output = Result<Connection, Rejection>> + Send;
+
+    /// Opens a connection to `host`:`port` for the proxy's own use on intercepted hosts,
+    /// resolving the name the handler's way. No policy is applied here: it was when the
+    /// client's connection was allowed, and it is to every request.
+    fn dial(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> impl Future<Output = Result<TcpStream, Rejection>> + Send;
 }

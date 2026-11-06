@@ -8,21 +8,160 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
-use http::{Request, Response, header};
+use http::{Request, Response, Uri, header};
+use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::{Connected, Connection as ClientConnection};
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, info, warn};
 
-use crate::server::{Body, bad_request, connect, forward_over, reply};
-use crate::{ConnectHandler, Interception, Rejection, Target, TargetKind};
+use crate::server::{Body, bad_request, reply, strip_hop_by_hop};
+use crate::{ConnectHandler, Interception, Rejection, Target};
+
+/// How long an idle pooled connection to an origin is kept.
+const POOL_IDLE: Duration = Duration::from_secs(90);
+/// How many idle connections to one origin are kept.
+const POOL_MAX_IDLE_PER_HOST: usize = 8;
+
+/// The proxy's pooled HTTP/1.1 client for intercepted hosts: connections are opened through
+/// the handler and kept for later requests, from any client.
+pub(crate) type UpstreamClient<H> = Client<Connector<H>, Incoming>;
+
+pub(crate) fn upstream_client<H: ConnectHandler>(
+    handler: Arc<H>,
+    tls: Arc<rustls::ClientConfig>,
+) -> UpstreamClient<H> {
+    Client::builder(TokioExecutor::new())
+        .http1_preserve_header_case(true)
+        .http1_title_case_headers(true)
+        .pool_idle_timeout(POOL_IDLE)
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+        .build(Connector { handler, tls })
+}
+
+/// Opens TLS connections to origins for the pooled client: the handler dials, the proxy's
+/// TLS configuration verifies the origin.
+pub(crate) struct Connector<H> {
+    handler: Arc<H>,
+    tls: Arc<rustls::ClientConfig>,
+}
+
+impl<H> Clone for Connector<H> {
+    fn clone(&self) -> Self {
+        Self {
+            handler: self.handler.clone(),
+            tls: self.tls.clone(),
+        }
+    }
+}
+
+/// A rejection raised while connecting, carried through the client's error chain.
+#[derive(Debug)]
+struct ConnectError(Rejection);
+
+impl std::fmt::Display for ConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} ({})", self.0.reason, self.0.status)
+    }
+}
+
+impl std::error::Error for ConnectError {}
+
+impl<H: ConnectHandler> tower_service::Service<Uri> for Connector<H> {
+    type Response = Upstream;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Future = Pin<Box<dyn Future<Output = Result<Upstream, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let handler = self.handler.clone();
+        let tls = self.tls.clone();
+        Box::pin(async move {
+            let host = uri
+                .host()
+                .ok_or("the upstream URI names no host")?
+                .to_owned();
+            let port = uri.port_u16().unwrap_or(443);
+            let stream = handler.dial(&host, port).await.map_err(ConnectError)?;
+            let server_name = ServerName::try_from(host.clone())
+                .map_err(|_| format!("{host} is not a valid server name"))?;
+            let stream = TlsConnector::from(tls)
+                .connect(server_name, stream)
+                .await
+                .map_err(|error| {
+                    warn!(%host, %error, "TLS to the origin failed");
+                    format!("TLS to {host} failed: {error}")
+                })?;
+            debug!(%host, port, "connected to the origin");
+            Ok(Upstream(TokioIo::new(stream)))
+        })
+    }
+}
+
+/// A pooled connection to an origin.
+pub(crate) struct Upstream(TokioIo<tokio_rustls::client::TlsStream<TcpStream>>);
+
+impl hyper::rt::Read for Upstream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl hyper::rt::Write for Upstream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
+impl ClientConnection for Upstream {
+    fn connected(&self) -> Connected {
+        Connected::new()
+    }
+}
+
+/// The rejection behind a client error: the connect handler's own when there is one, else a
+/// bad gateway naming the failure.
+fn client_rejection(error: hyper_util::client::legacy::Error, host: &str) -> Rejection {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(current) = source {
+        if let Some(rejection) = current.downcast_ref::<ConnectError>() {
+            return rejection.0.clone();
+        }
+        source = current.source();
+    }
+    Rejection::new(
+        http::StatusCode::BAD_GATEWAY,
+        format!("request to {host} failed: {error}"),
+    )
+}
 
 /// A client configuration for the proxy's own connections to origins: the system's root
 /// certificates, HTTP/1.1.
@@ -59,10 +198,8 @@ pub fn upstream_tls_config() -> Result<Arc<rustls::ClientConfig>, rustls::Error>
 pub(crate) async fn intercept_tls<S, H>(
     client: S,
     target: Target,
-    handler: Arc<H>,
     interception: Interception,
-    upstream_tls: Arc<rustls::ClientConfig>,
-    first_upstream: TcpStream,
+    upstream: UpstreamClient<H>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: ConnectHandler,
@@ -93,10 +230,8 @@ pub(crate) async fn intercept_tls<S, H>(
         peer,
         host,
         port,
-        handler,
         interception,
-        upstream_tls,
-        first_upstream: Mutex::new(Some(first_upstream)),
+        upstream,
     });
     let service = service_fn(move |request| {
         let session = session.clone();
@@ -117,10 +252,8 @@ struct Session<H> {
     peer: SocketAddr,
     host: String,
     port: u16,
-    handler: Arc<H>,
     interception: Interception,
-    upstream_tls: Arc<rustls::ClientConfig>,
-    first_upstream: Mutex<Option<TcpStream>>,
+    upstream: UpstreamClient<H>,
 }
 
 impl<H: ConnectHandler> Session<H> {
@@ -147,40 +280,35 @@ impl<H: ConnectHandler> Session<H> {
         }
         self.interception
             .requests
-            .inspect(self.peer, &self.host, &mut parts)?;
-        let request = Request::from_parts(parts, body);
+            .inspect(self.peer, &self.host, &mut parts)
+            .await?;
 
-        let upstream = match self.first_upstream.lock().await.take() {
-            Some(stream) => stream,
-            None => {
-                let target = Target {
-                    peer: self.peer,
-                    host: self.host.clone(),
-                    port: self.port,
-                    kind: TargetKind::Tunnel,
-                };
-                connect(&*self.handler, &target).await?.into_upstream()
-            }
+        // The pooled client wants an absolute URI to pick a connection by; the origin still
+        // gets the origin form, with the Host header as the client sent it.
+        let path = parts
+            .uri
+            .path_and_query()
+            .map(|p| p.as_str())
+            .unwrap_or("/");
+        let authority = if self.port == 443 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
         };
-        let server_name = ServerName::try_from(self.host.clone())
-            .map_err(|_| bad_request("the host is not a valid server name"))?;
-        let tls = TlsConnector::from(self.upstream_tls.clone())
-            .connect(server_name, upstream)
+        parts.uri = format!("https://{authority}{path}")
+            .parse()
+            .map_err(|_| bad_request("the request path cannot be sent on"))?;
+        strip_hop_by_hop(&mut parts.headers);
+        let request = Request::from_parts(parts, body);
+        let response = self
+            .upstream
+            .request(request)
             .await
-            .map_err(|error| {
-                warn!(peer = %self.peer, host = %self.host, %error, "TLS to the origin failed");
-                Rejection::new(
-                    http::StatusCode::BAD_GATEWAY,
-                    format!("TLS to {} failed: {error}", self.host),
-                )
-            })?;
-        let target = Target {
-            peer: self.peer,
-            host: self.host.clone(),
-            port: self.port,
-            kind: TargetKind::Http,
-        };
-        forward_over(request, target, self.peer, tls).await
+            .map_err(|error| client_rejection(error, &self.host))?;
+        debug!(peer = %self.peer, host = %self.host, status = %response.status(), "forwarded");
+        let (mut parts, body) = response.into_parts();
+        strip_hop_by_hop(&mut parts.headers);
+        Ok(Response::from_parts(parts, body.boxed()))
     }
 }
 

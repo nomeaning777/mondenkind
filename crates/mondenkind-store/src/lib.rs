@@ -13,13 +13,14 @@ use std::sync::Mutex;
 use rusqlite::{Connection, OpenFlags};
 
 mod definitions;
+pub mod github;
 mod requests;
 mod schema;
 mod secrets;
 
-pub use definitions::{Contacts, Definitions, Secrets};
+pub use definitions::{Contacts, Definitions, ScopeProblem, Secrets};
 pub use requests::{ChannelPost, RecordedEvent};
-pub use secrets::{SecretKind, SecretSource, SecretSpec, UnknownSecretKind};
+pub use secrets::{KIND_NAMES, KindError, SecretKind, SecretSource, SecretSpec, UnknownSecretKind};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {

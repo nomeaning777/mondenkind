@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, warn};
 
-use crate::intercept::intercept_tls;
+use crate::intercept::{UpstreamClient, intercept_tls, upstream_client};
 use crate::{ConnectHandler, Connection, Rejection, Target, TargetKind};
 
 pub(crate) type Body = BoxBody<Bytes, hyper::Error>;
@@ -47,8 +47,8 @@ pub const DEFAULT_HALF_CLOSE_GRACE: Duration = Duration::from_secs(30);
 pub struct HttpProxy<H> {
     handler: Arc<H>,
     half_close_grace: Duration,
-    /// How the proxy itself speaks TLS to origins, for intercepted connections.
-    upstream_tls: Arc<rustls::ClientConfig>,
+    /// The proxy's own pooled connections to intercepted hosts.
+    upstream: UpstreamClient<H>,
 }
 
 impl<H> Clone for HttpProxy<H> {
@@ -56,7 +56,7 @@ impl<H> Clone for HttpProxy<H> {
         Self {
             handler: self.handler.clone(),
             half_close_grace: self.half_close_grace,
-            upstream_tls: self.upstream_tls.clone(),
+            upstream: self.upstream.clone(),
         }
     }
 }
@@ -65,10 +65,11 @@ impl<H: ConnectHandler> HttpProxy<H> {
     /// A proxy deciding through `handler`, speaking TLS to origins as `upstream_tls` says
     /// (see [`upstream_tls_config`](crate::upstream_tls_config)).
     pub fn new(handler: H, upstream_tls: Arc<rustls::ClientConfig>) -> Self {
+        let handler = Arc::new(handler);
         Self {
-            handler: Arc::new(handler),
+            upstream: upstream_client(handler.clone(), upstream_tls),
+            handler,
             half_close_grace: DEFAULT_HALF_CLOSE_GRACE,
-            upstream_tls,
         }
     }
 
@@ -89,11 +90,9 @@ impl<H: ConnectHandler> HttpProxy<H> {
             let (stream, peer) = listener.accept().await?;
             let handler = self.handler.clone();
             let grace = self.half_close_grace;
-            let upstream_tls = self.upstream_tls.clone();
+            let upstream = self.upstream.clone();
             tokio::spawn(async move {
-                if let Err(error) =
-                    serve_connection(stream, peer, handler, grace, upstream_tls).await
-                {
+                if let Err(error) = serve_connection(stream, peer, handler, grace, upstream).await {
                     debug!(%peer, %error, "connection ended with an error");
                 }
             });
@@ -106,12 +105,12 @@ async fn serve_connection<H: ConnectHandler>(
     peer: SocketAddr,
     handler: Arc<H>,
     grace: Duration,
-    upstream_tls: Arc<rustls::ClientConfig>,
+    upstream: UpstreamClient<H>,
 ) -> hyper::Result<()> {
     let service = service_fn(move |request| {
         let handler = handler.clone();
-        let upstream_tls = upstream_tls.clone();
-        async move { Ok::<_, Infallible>(handle(request, peer, handler, grace, upstream_tls).await) }
+        let upstream = upstream.clone();
+        async move { Ok::<_, Infallible>(handle(request, peer, handler, grace, upstream).await) }
     });
     server::Builder::new()
         .preserve_header_case(true)
@@ -126,10 +125,10 @@ async fn handle<H: ConnectHandler>(
     peer: SocketAddr,
     handler: Arc<H>,
     grace: Duration,
-    upstream_tls: Arc<rustls::ClientConfig>,
+    upstream: UpstreamClient<H>,
 ) -> Response<Body> {
     let result = if request.method() == Method::CONNECT {
-        tunnel(request, peer, handler, grace, upstream_tls).await
+        tunnel(request, peer, handler, grace, upstream).await
     } else {
         forward(request, peer, handler).await
     };
@@ -141,7 +140,7 @@ async fn tunnel<H: ConnectHandler>(
     peer: SocketAddr,
     handler: Arc<H>,
     grace: Duration,
-    upstream_tls: Arc<rustls::ClientConfig>,
+    upstream: UpstreamClient<H>,
 ) -> Result<Response<Body>, Rejection> {
     let target = connect_target(&request, peer)?;
     let connection = connect(&*handler, &target).await?;
@@ -169,19 +168,8 @@ async fn tunnel<H: ConnectHandler>(
                     outcome.end
                 );
             }
-            Connection::Intercept {
-                upstream,
-                interception,
-            } => {
-                intercept_tls(
-                    upgraded,
-                    target,
-                    handler,
-                    interception,
-                    upstream_tls,
-                    upstream,
-                )
-                .await;
+            Connection::Intercept { interception } => {
+                intercept_tls(upgraded, target, interception, upstream).await;
             }
         }
     });
@@ -311,14 +299,13 @@ pub(crate) async fn forward_to<H: ConnectHandler>(
 ) -> Result<Response<Body>, Rejection> {
     match connect(&*handler, &target).await? {
         Connection::Tunnel(upstream) => forward_over(request, target, peer, upstream).await,
-        Connection::Intercept {
-            upstream,
-            interception,
-        } => {
+        Connection::Intercept { interception } => {
             let (mut parts, body) = request.into_parts();
             interception
                 .requests
-                .inspect(peer, &target.host, &mut parts)?;
+                .inspect(peer, &target.host, &mut parts)
+                .await?;
+            let upstream = handler.dial(&target.host, target.port).await?;
             forward_over(Request::from_parts(parts, body), target, peer, upstream).await
         }
     }
@@ -467,7 +454,7 @@ fn forward_target(request: &Request<Incoming>, peer: SocketAddr) -> Result<Targe
     })
 }
 
-fn strip_hop_by_hop(headers: &mut HeaderMap) {
+pub(crate) fn strip_hop_by_hop(headers: &mut HeaderMap) {
     // Headers named by `Connection` are hop-by-hop too.
     let named: Vec<HeaderName> = headers
         .get_all(header::CONNECTION)

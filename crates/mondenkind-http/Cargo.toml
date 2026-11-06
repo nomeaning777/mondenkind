@@ -4,17 +4,19 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+async-trait = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
-hyper-util = { workspace = true }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
 rustls = { workspace = true, features = ["ring"] }
 rustls-native-certs = { workspace = true }
 rustls-pki-types = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
 tokio-rustls = { workspace = true }
+tower-service = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

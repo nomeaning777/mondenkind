@@ -24,7 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, warn};
 
-use crate::intercept::{PrefixedStream, intercept_tls};
+use crate::intercept::{PrefixedStream, UpstreamClient, intercept_tls, upstream_client};
 use crate::server::{
     Body, DEFAULT_HALF_CLOSE_GRACE, bad_request, connect, forward_to, relay, reply,
     transparent_target,
@@ -52,7 +52,7 @@ enum Alert {
 pub struct TransparentProxy<H> {
     handler: Arc<H>,
     half_close_grace: Duration,
-    upstream_tls: Arc<rustls::ClientConfig>,
+    upstream: UpstreamClient<H>,
 }
 
 impl<H> Clone for TransparentProxy<H> {
@@ -60,7 +60,7 @@ impl<H> Clone for TransparentProxy<H> {
         Self {
             handler: self.handler.clone(),
             half_close_grace: self.half_close_grace,
-            upstream_tls: self.upstream_tls.clone(),
+            upstream: self.upstream.clone(),
         }
     }
 }
@@ -68,10 +68,11 @@ impl<H> Clone for TransparentProxy<H> {
 impl<H: ConnectHandler> TransparentProxy<H> {
     /// See [`HttpProxy::new`](crate::HttpProxy::new).
     pub fn new(handler: H, upstream_tls: Arc<rustls::ClientConfig>) -> Self {
+        let handler = Arc::new(handler);
         Self {
-            handler: Arc::new(handler),
+            upstream: upstream_client(handler.clone(), upstream_tls),
+            handler,
             half_close_grace: DEFAULT_HALF_CLOSE_GRACE,
-            upstream_tls,
         }
     }
 
@@ -88,8 +89,8 @@ impl<H: ConnectHandler> TransparentProxy<H> {
             let (stream, peer) = listener.accept().await?;
             let handler = self.handler.clone();
             let grace = self.half_close_grace;
-            let upstream_tls = self.upstream_tls.clone();
-            tokio::spawn(splice_tls(stream, peer, handler, grace, upstream_tls));
+            let upstream = self.upstream.clone();
+            tokio::spawn(splice_tls(stream, peer, handler, grace, upstream));
         }
     }
 
@@ -146,7 +147,7 @@ async fn splice_tls<H: ConnectHandler>(
     peer: SocketAddr,
     handler: Arc<H>,
     grace: Duration,
-    upstream_tls: Arc<rustls::ClientConfig>,
+    upstream: UpstreamClient<H>,
 ) {
     let hello = match tokio::time::timeout(HELLO_TIMEOUT, read_client_hello(&mut client)).await {
         Ok(Ok(hello)) => hello,
@@ -172,17 +173,12 @@ async fn splice_tls<H: ConnectHandler>(
     };
     let mut upstream = match connect(&*handler, &target).await {
         Ok(Connection::Tunnel(upstream)) => upstream,
-        Ok(Connection::Intercept {
-            upstream,
-            interception,
-        }) => {
+        Ok(Connection::Intercept { interception }) => {
             // The ClientHello already read is replayed into the TLS acceptor.
             intercept_tls(
                 PrefixedStream::new(hello.bytes, client),
                 target,
-                handler,
                 interception,
-                upstream_tls,
                 upstream,
             )
             .await;

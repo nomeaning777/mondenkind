@@ -21,8 +21,8 @@ env = "AWS_SECRET_ACCESS_KEY"
 ```
 
 - `kind` says what the secret is, which decides how it is used: the environment variable
-  it is usually handed over in and, later, how it is injected into requests. `opaque` has
-  no convention; `github-token` defaults to `GITHUB_TOKEN`.
+  it is usually handed over in and what a scope means for it. `opaque` has no convention;
+  `github-token` and `github-app` default to `GITHUB_TOKEN`.
 - `file` is read when the secret is used; surrounding whitespace is ignored. Put the file
   where only ProxyBox can read it (a Docker secret, a mount from a secret manager, a file
   owned by ProxyBox's user). Rotating a secret is replacing the file.
@@ -59,8 +59,71 @@ on demand (a GitHub App minting a token for some repositories, for example):
 secrets = [{ name = "github-app", scope = { repositories = "nomeaning777/*" } }]
 ```
 
-Scopes are carried and shown as written; what they mean is up to the kind. Kinds that derive
-values are not implemented yet; `opaque` and `github-token` are plain values.
+Scopes are carried and shown as written; what they mean is up to the kind. `opaque` and
+`github-token` are plain values and take no scope; `github-app` derives tokens and does.
+
+## GitHub Apps
+
+A `github-app` secret is a GitHub App's private key plus where the App is installed. From
+it ProxyBox mints installation tokens on demand: short-lived (an hour, GitHub's term),
+narrowed to repositories and permissions, cached until shortly before they expire, and
+never written anywhere.
+
+```toml
+[users.alice.secrets.github-app]
+kind = "github-app"
+file = "/etc/mondenkind/secrets/alice/github-app.pem" # the App's private key
+app_id = 123456
+installations = [
+  { id = 987654321, repositories = [
+    "nomeaning777/*",
+  ], permissions = { contents = "write", pull_requests = "write" } },
+  { id = 123123123, repositories = [
+    "acme/tot",
+  ], permissions = { contents = "read" } },
+]
+default = "nomeaning777" # optional: the account for requests that name none
+```
+
+- An installation is the App in one account (a user or an organization); its
+  `repositories` are `owner/name` or `owner/*`, all in that account, and its `permissions`
+  are the widest the App may be used with there. Tokens are deny-by-default: they carry
+  these permissions, or less.
+- A scope narrows: `repositories` (comma separated, same forms) picks repositories, and
+  so the installation; `permissions.<name>` lowers a level (`read` < `write` < `admin`).
+  A scope that reaches outside the definition is refused when the definitions are applied
+  or the request is made.
+
+```toml
+[permission_sets.github]
+http = [
+  { domain = "api.github.com", methods = ["GET", "POST"], paths = [
+    "/repos/nomeaning777/*/**",
+  ] },
+]
+secrets = [{ name = "github-app", scope = { "permissions.contents" = "read" } }]
+inject = [
+  { secret = "github-app", domain = "api.github.com", header = "Authorization", format = "Bearer {value}" },
+]
+```
+
+Which installation a token is for:
+
+- When injected, the account the request names decides: `/repos/{owner}/…`,
+  `/orgs/{org}/…` and `/users/{user}/…` on `api.github.com` and `uploads.github.com`,
+  `/{owner}/{repo}…` on `github.com`, `raw.githubusercontent.com` and
+  `codeload.github.com`. A request that names no account (GraphQL, `/rate_limit`) uses the
+  account a placeholder names (below), else `default`, else gets no token at all. An
+  account the App is not installed in gets none either.
+- When handed out with `secret get`, the grant's scope must name repositories of one
+  account, or the App must have a `default`; otherwise the request is refused with a
+  message asking for `--scope repositories=…`.
+
+The environment never needs the key, and with injection it never sees a token. Tools that
+insist on having one, `gh` among them, get a placeholder: `mondenkind secret env` exports
+`GITHUB_TOKEN='mondenkind-injected'` for an injected secret, and ProxyBox replaces it in the
+request. To steer requests that name no account, append the account:
+`GH_TOKEN=mondenkind-injected:acme`.
 
 ## Injecting them into requests
 
@@ -106,9 +169,9 @@ secrets into the same header of the same host, the environment owner's secret wi
 the first by name, and ProxyBox warns.
 
 `mondenkind secret list` shows where each secret is injected, as `-> api.github.com
-Authorization`. A secret that is injected is still readable with `secret get`; a set that
-should only inject can be paired with a user who keeps the value where only ProxyBox reads
-it, which is the case anyway.
+Authorization`. For an injected secret, `secret env` exports the placeholder
+`mondenkind-injected` rather than the value, so that tools which insist on a token have one
+while the value stays in ProxyBox; `secret get` still returns the value itself.
 
 If the value cannot be read when a request comes in, the request fails with `502` and the
 reason, rather than reaching the origin without credentials.

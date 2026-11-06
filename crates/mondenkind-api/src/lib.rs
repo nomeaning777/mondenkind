@@ -153,6 +153,12 @@ pub struct SecretGrant {
     pub inject: Vec<InjectionTarget>,
 }
 
+/// What `mondenkind secret env` exports for a secret ProxyBox injects, instead of the value:
+/// tools that insist on a token get this, and ProxyBox puts the real one into the request.
+/// `mondenkind-injected:<account>` also names the GitHub account to use when the request
+/// itself does not (GraphQL, for one).
+pub const INJECTED_PLACEHOLDER: &str = "mondenkind-injected";
+
 /// A header ProxyBox fills in on requests to the hosts `domain` matches.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InjectionTarget {

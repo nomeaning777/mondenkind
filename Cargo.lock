@@ -1239,6 +1239,7 @@ dependencies = [
 name = "mondenkind-http"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "http",
  "http-body-util",
@@ -1251,6 +1252,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tower-service",
  "tracing",
 ]
 
@@ -1260,6 +1262,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64",
  "bytes",
  "clap",
  "hickory-proto",
@@ -1268,6 +1271,7 @@ dependencies = [
  "http",
  "http-body-util",
  "hyper",
+ "hyper-rustls",
  "hyper-util",
  "ipnet",
  "jiff",
@@ -1280,6 +1284,7 @@ dependencies = [
  "mondenkind-store",
  "mondenkind-tls",
  "regex",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

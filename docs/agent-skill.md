@@ -60,6 +60,11 @@ eval "$(mondenkind secret env)"           # export GITHUB_TOKEN='...' and the li
 mondenkind secret get github-token        # one value, for tools that take it on the command line
 ```
 
+A secret that ProxyBox puts into your requests itself is exported as the placeholder
+`mondenkind-injected`; keep it, tools work with it. If a GitHub request that names no
+repository (GraphQL) must go to a particular account, set
+`GH_TOKEN=mondenkind-injected:<account>` for that command.
+
 A set you request may carry secrets (the listing names them); you can also ask for one
 directly with `--secret NAME`, where a bare name means the environment owner's. When two
 groups provide a secret of the same name, use the full name shown by `secret list`, such as

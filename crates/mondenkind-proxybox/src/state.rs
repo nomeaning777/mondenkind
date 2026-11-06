@@ -66,6 +66,9 @@ pub enum WriteError {
     /// The policy refused the change; nothing happened.
     #[error(transparent)]
     Policy(#[from] PolicyError),
+    /// A permission set narrows a secret beyond its definition; nothing happened.
+    #[error(transparent)]
+    Scope(#[from] Box<mondenkind_store::ScopeProblem>),
     /// The change took effect but was not recorded.
     #[error("the change took effect but could not be saved and will be lost on restart: {0}")]
     Store(#[from] StoreError),
@@ -140,6 +143,7 @@ impl PersistentPolicy {
     /// is rebuilt around it with the requests carried over. A store failure changes nothing.
     pub fn replace_definitions(&mut self, definitions: Definitions) -> Result<(), WriteError> {
         definitions.policy()?;
+        definitions.check_scopes()?;
         self.store.replace_definitions(&definitions)?;
         let requests = self.policy.requests().cloned().collect();
         self.policy = build(&definitions, self.policy.request_limits(), requests);

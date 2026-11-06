@@ -2,6 +2,7 @@
 //! request, and reaches the origin over TLS.
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -29,8 +30,9 @@ struct Checker {
     seen: Mutex<Vec<(String, String, String)>>,
 }
 
+#[async_trait::async_trait]
 impl RequestHandler for Checker {
-    fn inspect(
+    async fn inspect(
         &self,
         _peer: SocketAddr,
         host: &str,
@@ -51,21 +53,25 @@ impl RequestHandler for Checker {
     }
 }
 
-/// Connects everything to the origin, intercepted with `interception`.
+/// Intercepts everything with `interception`; dials go to the origin and are counted.
 struct Intercepting {
     origin: SocketAddr,
     interception: Interception,
+    dials: Arc<AtomicUsize>,
 }
 
 impl ConnectHandler for Intercepting {
     async fn connect(&self, _target: Target) -> Result<Connection, Rejection> {
-        let upstream = TcpStream::connect(self.origin)
-            .await
-            .map_err(|e| Rejection::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
         Ok(Connection::Intercept {
-            upstream,
             interception: self.interception.clone(),
         })
+    }
+
+    async fn dial(&self, _host: &str, _port: u16) -> Result<TcpStream, Rejection> {
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        TcpStream::connect(self.origin)
+            .await
+            .map_err(|e| Rejection::new(StatusCode::BAD_GATEWAY, e.to_string()))
     }
 }
 
@@ -139,6 +145,17 @@ struct Setup {
     checker: Arc<Checker>,
     interception: Interception,
     upstream_tls: Arc<rustls::ClientConfig>,
+    dials: Arc<AtomicUsize>,
+}
+
+impl Setup {
+    fn handler(&self) -> Intercepting {
+        Intercepting {
+            origin: self.origin,
+            interception: self.interception.clone(),
+            dials: self.dials.clone(),
+        }
+    }
 }
 
 async fn setup() -> Setup {
@@ -158,6 +175,7 @@ async fn setup() -> Setup {
         checker,
         interception,
         upstream_tls: client_config(&origin_ca),
+        dials: Arc::new(AtomicUsize::new(0)),
     }
 }
 
@@ -202,13 +220,7 @@ async fn connect_tunnels_are_intercepted_checked_and_forwarded_over_tls() {
     let setup = setup().await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let proxy_address = listener.local_addr().unwrap();
-    let proxy = HttpProxy::new(
-        Intercepting {
-            origin: setup.origin,
-            interception: setup.interception.clone(),
-        },
-        setup.upstream_tls.clone(),
-    );
+    let proxy = HttpProxy::new(setup.handler(), setup.upstream_tls.clone());
     tokio::spawn(async move { proxy.serve(listener).await.unwrap() });
 
     let mut stream = TcpStream::connect(proxy_address).await.unwrap();
@@ -300,13 +312,7 @@ async fn redirected_tls_connections_are_intercepted_the_same_way() {
     let setup = setup().await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let proxy_address = listener.local_addr().unwrap();
-    let proxy = TransparentProxy::new(
-        Intercepting {
-            origin: setup.origin,
-            interception: setup.interception.clone(),
-        },
-        setup.upstream_tls.clone(),
-    );
+    let proxy = TransparentProxy::new(setup.handler(), setup.upstream_tls.clone());
     tokio::spawn(async move { proxy.serve_tls(listener).await.unwrap() });
 
     let stream = TcpStream::connect(proxy_address).await.unwrap();
@@ -334,13 +340,7 @@ async fn sni_must_name_the_host_the_tunnel_was_opened_to() {
     let setup = setup().await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let proxy_address = listener.local_addr().unwrap();
-    let proxy = HttpProxy::new(
-        Intercepting {
-            origin: setup.origin,
-            interception: setup.interception.clone(),
-        },
-        setup.upstream_tls.clone(),
-    );
+    let proxy = HttpProxy::new(setup.handler(), setup.upstream_tls.clone());
     tokio::spawn(async move { proxy.serve(listener).await.unwrap() });
 
     let mut stream = TcpStream::connect(proxy_address).await.unwrap();
@@ -375,13 +375,7 @@ async fn a_client_that_does_not_trust_the_proxy_ca_fails_to_handshake() {
     let setup = setup().await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let proxy_address = listener.local_addr().unwrap();
-    let proxy = TransparentProxy::new(
-        Intercepting {
-            origin: setup.origin,
-            interception: setup.interception.clone(),
-        },
-        setup.upstream_tls.clone(),
-    );
+    let proxy = TransparentProxy::new(setup.handler(), setup.upstream_tls.clone());
     tokio::spawn(async move { proxy.serve_tls(listener).await.unwrap() });
 
     let stranger = Authority::ephemeral().unwrap();
@@ -393,4 +387,47 @@ async fn a_client_that_does_not_trust_the_proxy_ca_fails_to_handshake() {
         .unwrap_err();
     assert!(error.to_string().contains("certificate"), "{error}");
     assert!(setup.checker.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_connection_to_the_origin_is_reused_across_requests_and_clients() {
+    let setup = setup().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy_address = listener.local_addr().unwrap();
+    let proxy = TransparentProxy::new(setup.handler(), setup.upstream_tls.clone());
+    tokio::spawn(async move { proxy.serve_tls(listener).await.unwrap() });
+
+    // Two requests on one client connection, then two more client connections.
+    let stream = TcpStream::connect(proxy_address).await.unwrap();
+    let responses = https_over(
+        stream,
+        &setup.proxy_ca,
+        &[
+            "GET /one HTTP/1.1\r\nHost: origin.test\r\n\r\n",
+            "GET /two HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+        ],
+    )
+    .await;
+    assert!(
+        responses[1].starts_with("HTTP/1.1 200 OK"),
+        "{}",
+        responses[1]
+    );
+    for i in 0..2 {
+        let stream = TcpStream::connect(proxy_address).await.unwrap();
+        let responses = https_over(
+            stream,
+            &setup.proxy_ca,
+            &["GET /n HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n"],
+        )
+        .await;
+        assert!(
+            responses[0].starts_with("HTTP/1.1 200 OK"),
+            "{i}: {}",
+            responses[0]
+        );
+    }
+    assert_eq!(setup.checker.seen.lock().unwrap().len(), 4);
+    // All four went over one pooled connection to the origin.
+    assert_eq!(setup.dials.load(Ordering::SeqCst), 1);
 }

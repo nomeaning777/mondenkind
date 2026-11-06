@@ -2,69 +2,109 @@
 //!
 //! The store keeps no secret values. A definition names the file the value is read from, and
 //! ProxyBox reads it when the secret is used, so that values never pass through the store or
-//! the definitions file.
+//! the definitions file. A kind that derives values, such as a GitHub App, keeps its own
+//! definition here and the file holds the material the values are derived from.
 
 use std::path::PathBuf;
-use std::str::FromStr;
 
-/// What a secret is, which tells how it is used: how it is injected into requests, and the
-/// environment variable it is usually handed over in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+use mondenkind_core::Scope;
+
+use crate::github::{GithubApp, GithubAppConfig, GithubAppError, ScopeError};
+
+/// What a secret is, which tells how it is used: how it is injected into requests, the
+/// environment variable it is usually handed over in, and what a scope means for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretKind {
     /// A value with no known shape; handed over as it is.
     Opaque,
     /// A GitHub token: a personal access token, or a token issued by a GitHub App.
     GithubToken,
+    /// A GitHub App whose private key is the value's source; installation tokens are
+    /// derived from it, narrowed by scope.
+    GithubApp(GithubApp),
 }
 
-impl SecretKind {
-    /// Every kind, as written in definitions.
-    pub const ALL: [SecretKind; 2] = [SecretKind::Opaque, SecretKind::GithubToken];
+/// The kinds, as written in definitions.
+pub const KIND_NAMES: [&str; 3] = ["opaque", "github-token", "github-app"];
 
+impl SecretKind {
     /// The kind's name in definitions and rows.
-    pub fn as_str(self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             SecretKind::Opaque => "opaque",
             SecretKind::GithubToken => "github-token",
+            SecretKind::GithubApp(_) => "github-app",
         }
     }
 
     /// The environment variable tools of this kind expect, if there is a convention.
-    pub fn default_env(self) -> Option<&'static str> {
+    pub fn default_env(&self) -> Option<&'static str> {
         match self {
             SecretKind::Opaque => None,
-            SecretKind::GithubToken => Some("GITHUB_TOKEN"),
+            SecretKind::GithubToken | SecretKind::GithubApp(_) => Some("GITHUB_TOKEN"),
+        }
+    }
+
+    /// A kind from its name and its stored configuration (JSON; `{}` for kinds without one).
+    pub fn from_parts(name: &str, config: &str) -> Result<Self, KindError> {
+        match name {
+            "opaque" => Ok(SecretKind::Opaque),
+            "github-token" => Ok(SecretKind::GithubToken),
+            "github-app" => {
+                let config: GithubAppConfig =
+                    serde_json::from_str(config).map_err(|e| KindError::Config(e.to_string()))?;
+                Ok(SecretKind::GithubApp(GithubApp::from_config(config)?))
+            }
+            other => Err(KindError::Unknown(UnknownSecretKind(other.to_owned()))),
+        }
+    }
+
+    /// The name and the configuration (JSON) a row holds.
+    pub fn to_parts(&self) -> (&'static str, String) {
+        let config = match self {
+            SecretKind::Opaque | SecretKind::GithubToken => "{}".to_owned(),
+            SecretKind::GithubApp(app) => {
+                serde_json::to_string(&app.to_config()).expect("plain data")
+            }
+        };
+        (self.name(), config)
+    }
+
+    /// Whether `scope` fits this kind and its definition.
+    pub fn check_scope(&self, scope: &Scope) -> Result<(), ScopeError> {
+        match self {
+            SecretKind::Opaque | SecretKind::GithubToken => {
+                if scope.is_empty() {
+                    Ok(())
+                } else {
+                    Err(ScopeError::NotScopable)
+                }
+            }
+            SecretKind::GithubApp(app) => app.narrow(scope).map(|_| ()),
         }
     }
 }
 
-impl FromStr for SecretKind {
-    type Err = UnknownSecretKind;
-
-    fn from_str(value: &str) -> Result<Self, UnknownSecretKind> {
-        Self::ALL
-            .into_iter()
-            .find(|kind| kind.as_str() == value)
-            .ok_or_else(|| UnknownSecretKind(value.to_owned()))
-    }
+/// Why a name and configuration do not make a kind.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum KindError {
+    #[error("{0}")]
+    Unknown(#[from] UnknownSecretKind),
+    #[error("github-app configuration: {0}")]
+    Config(String),
+    #[error("github-app: {0}")]
+    GithubApp(#[from] GithubAppError),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("unknown secret kind {0:?}; known kinds: {known}", known = known_kinds())]
+#[error("unknown secret kind {0:?}; known kinds: {known}", known = KIND_NAMES.join(", "))]
 pub struct UnknownSecretKind(pub String);
-
-fn known_kinds() -> String {
-    SecretKind::ALL
-        .iter()
-        .map(|k| k.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
-}
 
 /// Where a secret's value comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretSource {
     /// A file on ProxyBox, read when the secret is used; surrounding whitespace is ignored.
+    /// For a GitHub App, the private key in PEM.
     File(PathBuf),
 }
 
@@ -85,16 +125,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kinds_round_trip_through_their_names() {
-        for kind in SecretKind::ALL {
-            assert_eq!(kind.as_str().parse::<SecretKind>(), Ok(kind));
+    fn kinds_round_trip_through_their_parts() {
+        for name in KIND_NAMES {
+            let config = if name == "github-app" {
+                r#"{"app_id":1,"installations":[{"id":2,"repositories":["a/*"],"permissions":{"contents":"read"}}]}"#
+            } else {
+                "{}"
+            };
+            let kind = SecretKind::from_parts(name, config).unwrap();
+            assert_eq!(kind.name(), name);
+            let (again, config_again) = kind.to_parts();
+            assert_eq!(again, name);
+            assert_eq!(SecretKind::from_parts(again, &config_again).unwrap(), kind);
         }
-        let error = "aws".parse::<SecretKind>().unwrap_err();
+        let error = SecretKind::from_parts("aws", "{}").unwrap_err();
         assert_eq!(
             error.to_string(),
-            "unknown secret kind \"aws\"; known kinds: opaque, github-token"
+            "unknown secret kind \"aws\"; known kinds: opaque, github-token, github-app"
         );
+        assert!(matches!(
+            SecretKind::from_parts("github-app", r#"{"app_id":1}"#).unwrap_err(),
+            KindError::GithubApp(GithubAppError::NoInstallations)
+        ));
+        assert!(matches!(
+            SecretKind::from_parts("github-app", "nope").unwrap_err(),
+            KindError::Config(_)
+        ));
         assert_eq!(SecretKind::GithubToken.default_env(), Some("GITHUB_TOKEN"));
         assert_eq!(SecretKind::Opaque.default_env(), None);
+    }
+
+    #[test]
+    fn plain_kinds_take_no_scope() {
+        let scope = Scope::from([("repositories".to_owned(), "a/b".to_owned())]);
+        assert_eq!(SecretKind::Opaque.check_scope(&Scope::new()), Ok(()));
+        assert_eq!(
+            SecretKind::GithubToken.check_scope(&scope),
+            Err(ScopeError::NotScopable)
+        );
     }
 }

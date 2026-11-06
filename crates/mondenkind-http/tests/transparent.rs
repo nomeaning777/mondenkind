@@ -30,6 +30,13 @@ impl ConnectHandler for Recording {
             .map(Connection::Tunnel)
             .map_err(|e| Rejection::new(StatusCode::BAD_GATEWAY, e.to_string()))
     }
+
+    async fn dial(&self, _host: &str, _port: u16) -> Result<TcpStream, Rejection> {
+        let upstream = self.upstream.clone()?;
+        TcpStream::connect(upstream)
+            .await
+            .map_err(|e| Rejection::new(StatusCode::BAD_GATEWAY, e.to_string()))
+    }
 }
 
 /// A TLS client configuration trusting nothing; these tests never intercept.

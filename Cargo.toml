@@ -39,6 +39,7 @@ jiff = { version = "0.2.39", default-features = false, features = ["std", "serde
 libc = "0.2.191"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "x509-parser"] }
 regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-case"] }
+ring = "0.17.14"
 rusqlite = { version = "0.38", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 rustls-native-certs = "0.8.5"
@@ -56,6 +57,7 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 ] }
 toml = { version = "1.2.0", default-features = false, features = ["parse", "serde"] }
 tower = "0.5.3"
+tower-service = "0.3.3"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 uuid = { version = "1.29.0", features = ["v4"] }

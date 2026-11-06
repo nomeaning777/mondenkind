@@ -6,11 +6,12 @@ use std::fmt;
 
 use jiff::Timestamp;
 use mondenkind_core::{
-    Grant, IsolatedEnvironment, Provenance, SecretLookupError, SecretName, SecretRef,
+    Grant, IsolatedEnvironment, Provenance, Scope, SecretLookupError, SecretName, SecretRef,
 };
-use mondenkind_store::{SecretSource, SecretSpec};
+use mondenkind_store::{SecretKind, SecretSource, SecretSpec};
 use tracing::{info, warn};
 
+use crate::github::{MintError, Minter};
 use crate::state::PersistentPolicy;
 
 /// A secret's value. Never printed.
@@ -18,6 +19,10 @@ use crate::state::PersistentPolicy;
 pub struct Secret(String);
 
 impl Secret {
+    pub(crate) fn new(value: String) -> Self {
+        Self(value)
+    }
+
     pub fn expose(&self) -> &str {
         &self.0
     }
@@ -38,6 +43,9 @@ pub enum SecretError {
     /// Granted, but the definitions no longer declare it, or its value cannot be read.
     #[error("secret {secret} is unavailable: {reason}")]
     Unavailable { secret: SecretRef, reason: String },
+    /// The grant's scope does not say which account the token is for.
+    #[error("secret {secret}: {reason}")]
+    NeedsScope { secret: SecretRef, reason: String },
 }
 
 /// Why a qualified name was refused.
@@ -109,15 +117,58 @@ pub fn read_value(secret: &SecretRef, spec: &SecretSpec) -> Result<Secret, Secre
     }
 }
 
-/// Reads `secret`'s value for `environment` and records the read. A failed record does not
-/// withhold the value; it is logged.
-pub fn hand_out(
+/// A value ready to hand out, and when it stops being good on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Value {
+    pub secret: Secret,
+    /// For tokens minted on demand, when GitHub stops taking them.
+    pub expires_at: Option<Timestamp>,
+}
+
+/// The value of `secret` as `spec` and the grant's `scope` say: read from its file, or
+/// minted through `minter` for a GitHub App. Takes no lock, so it may wait on GitHub.
+pub async fn resolve(
+    secret: &SecretRef,
+    spec: &SecretSpec,
+    scope: &Scope,
+    minter: &Minter,
+) -> Result<Value, SecretError> {
+    match &spec.kind {
+        SecretKind::Opaque | SecretKind::GithubToken => Ok(Value {
+            secret: read_value(secret, spec)?,
+            expires_at: None,
+        }),
+        SecretKind::GithubApp(app) => {
+            let SecretSource::File(key_path) = &spec.source;
+            let issued = minter
+                .token_for(secret, app, key_path, scope)
+                .await
+                .map_err(|error| match error {
+                    MintError::SeveralAccounts { .. } => SecretError::NeedsScope {
+                        secret: secret.clone(),
+                        reason: error.to_string(),
+                    },
+                    other => SecretError::Unavailable {
+                        secret: secret.clone(),
+                        reason: other.to_string(),
+                    },
+                })?;
+            Ok(Value {
+                secret: issued.token,
+                expires_at: Some(issued.expires_at),
+            })
+        }
+    }
+}
+
+/// Records that `environment` took `secret`'s value. A failed record does not withhold the
+/// value; it is logged.
+pub fn record_hand_out(
     policy: &PersistentPolicy,
     environment: &IsolatedEnvironment,
     secret: &SecretRef,
     now: Timestamp,
-) -> Result<Secret, SecretError> {
-    let value = read_value(secret, spec(policy, secret)?)?;
+) {
     info!(environment = %environment.id, %secret, "secret read");
     if let Err(error) = policy
         .store()
@@ -125,7 +176,6 @@ pub fn hand_out(
     {
         warn!(environment = %environment.id, %secret, %error, "secret read not recorded");
     }
-    Ok(value)
 }
 
 /// `set:<id>` or `request:<id>`: where a grant came from, for the environment.

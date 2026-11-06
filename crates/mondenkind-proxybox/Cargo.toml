@@ -4,7 +4,9 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+async-trait = { workspace = true }
 axum = { workspace = true }
+base64 = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
 hickory-proto = { workspace = true }
@@ -13,6 +15,7 @@ hickory-server = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
+hyper-rustls = { workspace = true, features = ["ring"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
 ipnet = { workspace = true }
 jiff = { workspace = true }
@@ -36,5 +39,5 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid = { workspace = true }
 
 [dev-dependencies]
-async-trait = { workspace = true }
+ring = { workspace = true }
 tower = { workspace = true, features = ["util"] }

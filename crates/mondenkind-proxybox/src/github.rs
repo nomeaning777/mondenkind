@@ -1,0 +1,659 @@
+//! Installation tokens of GitHub Apps: a JWT signed with the App's private key buys a token
+//! for one installation, narrowed to repositories and permissions, which is cached until
+//! shortly before GitHub lets it expire. The key never leaves ProxyBox; neither does the
+//! JWT.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+
+use base64::Engine;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use jiff::{SignedDuration, Timestamp};
+use mondenkind_core::{Scope, SecretRef};
+use mondenkind_store::github::{GithubApp, Installation};
+use rustls::SignatureScheme;
+use rustls::crypto::ring::sign::any_supported_type;
+use rustls::pki_types::PrivateKeyDer;
+use rustls::pki_types::pem::PemObject;
+use serde::Deserialize;
+use tracing::{debug, info, warn};
+
+use crate::secrets::Secret;
+
+/// Where GitHub's API is.
+pub const DEFAULT_API_BASE: &str = "https://api.github.com";
+/// How long the App JWT is good for; GitHub allows ten minutes at most.
+const JWT_LIFETIME: SignedDuration = SignedDuration::from_mins(9);
+/// How far back the JWT's issue time is set, for clocks that run ahead.
+const JWT_SKEW: SignedDuration = SignedDuration::from_secs(60);
+/// A cached token is replaced when less than this remains.
+const RENEW_MARGIN: SignedDuration = SignedDuration::from_mins(5);
+
+#[derive(Debug, thiserror::Error)]
+pub enum GithubError {
+    #[error("system root certificates: {0}")]
+    RootCertificates(std::io::Error),
+    #[error("the private key is not a PEM private key: {0}")]
+    KeyPem(rustls::pki_types::pem::Error),
+    #[error("the private key cannot be used for RS256: {0}")]
+    Key(String),
+    #[error("GitHub did not answer: {0}")]
+    Transport(String),
+    #[error("GitHub answered {status}: {detail}")]
+    Refused { status: u16, detail: String },
+    #[error("GitHub's answer could not be read: {0}")]
+    Answer(String),
+}
+
+/// The account named by a placeholder header value (`Bearer mondenkind-injected:acme`, or
+/// the bare placeholder), if any.
+pub fn placeholder_account(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let value = value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))
+        .unwrap_or(value)
+        .trim();
+    let rest = value.strip_prefix(mondenkind_api::INJECTED_PLACEHOLDER)?;
+    rest.strip_prefix(':').filter(|account| !account.is_empty())
+}
+
+/// A token GitHub issued, and what it is good for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IssuedToken {
+    pub token: Secret,
+    pub expires_at: Timestamp,
+    /// The permissions GitHub confirmed.
+    pub permissions: BTreeMap<String, String>,
+}
+
+/// What a token is asked for.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Wanted {
+    secret: SecretRef,
+    installation: u64,
+    /// Repository names within the installation's account; empty asks for all of them.
+    repositories: Vec<String>,
+    permissions: BTreeMap<String, String>,
+}
+
+/// Talks to GitHub's API, and keeps the tokens it got.
+pub struct Minter {
+    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    api_base: String,
+    cache: Mutex<HashMap<Wanted, IssuedToken>>,
+}
+
+impl std::fmt::Debug for Minter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Minter")
+            .field("api_base", &self.api_base)
+            .finish()
+    }
+}
+
+/// Why a token could not be minted for a grant.
+#[derive(Debug, thiserror::Error)]
+pub enum MintError {
+    #[error("scope: {0}")]
+    Scope(#[from] mondenkind_store::github::ScopeError),
+    /// The scope could use several installations and the App names no default.
+    #[error("the App is installed in several accounts ({}); name repositories in the scope to choose one", accounts.join(", "))]
+    SeveralAccounts { accounts: Vec<String> },
+    /// The request needs an account the grant's scope does not allow.
+    #[error("account {0} is outside the grant's scope")]
+    AccountOutsideScope(String),
+    #[error("cannot read {path}: {source}")]
+    Key {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    GitHub(#[from] GithubError),
+}
+
+impl Minter {
+    pub fn new() -> Result<Self, GithubError> {
+        let https = HttpsConnectorBuilder::new()
+            .with_native_roots()
+            .map_err(GithubError::RootCertificates)?
+            .https_or_http()
+            .enable_http1()
+            .build();
+        Ok(Self {
+            client: Client::builder(TokioExecutor::new()).build(https),
+            api_base: DEFAULT_API_BASE.to_owned(),
+            cache: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Talks to `api_base` instead of GitHub; for tests. No trailing slash.
+    pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
+        self.api_base = api_base.into();
+        self
+    }
+
+    /// A token for `secret`, an App whose private key is at `key_path`, narrowed by
+    /// `scope`: from the cache when one is still good, else freshly minted.
+    pub async fn token_for(
+        &self,
+        secret: &SecretRef,
+        app: &GithubApp,
+        key_path: &std::path::Path,
+        scope: &Scope,
+    ) -> Result<IssuedToken, MintError> {
+        let narrowed = app.narrow(scope)?;
+        let installation = match narrowed.installations.as_slice() {
+            [one] => *one,
+            several => app
+                .default
+                .as_deref()
+                .and_then(|owner| several.iter().find(|i| i.owner() == owner))
+                .copied()
+                .ok_or_else(|| MintError::SeveralAccounts {
+                    accounts: several.iter().map(|i| i.owner().to_owned()).collect(),
+                })?,
+        };
+        self.issue(secret, app, key_path, installation, &narrowed)
+            .await
+    }
+
+    /// A token for one installation the request has chosen, within the grant's `scope`.
+    pub async fn token_for_installation(
+        &self,
+        secret: &SecretRef,
+        app: &GithubApp,
+        key_path: &std::path::Path,
+        installation: &Installation,
+        scope: &Scope,
+    ) -> Result<IssuedToken, MintError> {
+        let narrowed = app.narrow(scope)?;
+        if !narrowed
+            .installations
+            .iter()
+            .any(|i| i.id == installation.id)
+        {
+            return Err(MintError::AccountOutsideScope(
+                installation.owner().to_owned(),
+            ));
+        }
+        self.issue(secret, app, key_path, installation, &narrowed)
+            .await
+    }
+
+    async fn issue(
+        &self,
+        secret: &SecretRef,
+        app: &GithubApp,
+        key_path: &std::path::Path,
+        installation: &Installation,
+        narrowed: &mondenkind_store::github::Narrowed<'_>,
+    ) -> Result<IssuedToken, MintError> {
+        let wanted = Wanted {
+            secret: secret.clone(),
+            installation: installation.id,
+            repositories: repository_names(installation, &narrowed.repositories),
+            permissions: {
+                let mut permissions = installation.permissions.clone();
+                permissions.extend(narrowed.permissions.clone());
+                permissions
+            },
+        };
+        let now = Timestamp::now();
+        if let Some(cached) = self.cached(&wanted, now) {
+            debug!(%secret, installation = installation.id, "installation token from the cache");
+            return Ok(cached);
+        }
+        let key = std::fs::read_to_string(key_path).map_err(|source| MintError::Key {
+            path: key_path.display().to_string(),
+            source,
+        })?;
+        let jwt = app_jwt(&key, app.app_id, now)?;
+        let issued = self.request_token(&jwt, &wanted).await?;
+        info!(
+            %secret,
+            installation = installation.id,
+            repositories = wanted.repositories.join(","),
+            permissions = ?issued.permissions,
+            expires_at = %issued.expires_at,
+            "installation token minted"
+        );
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(wanted, issued.clone());
+        Ok(issued)
+    }
+
+    fn cached(&self, wanted: &Wanted, now: Timestamp) -> Option<IssuedToken> {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(wanted)
+            .filter(|token| token.expires_at.duration_since(now) > RENEW_MARGIN)
+            .cloned()
+    }
+
+    async fn request_token(&self, jwt: &str, wanted: &Wanted) -> Result<IssuedToken, GithubError> {
+        #[derive(serde::Serialize)]
+        struct Body<'a> {
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            repositories: &'a Vec<String>,
+            permissions: &'a BTreeMap<String, String>,
+        }
+        #[derive(Deserialize)]
+        struct Answer {
+            token: String,
+            expires_at: Timestamp,
+            #[serde(default)]
+            permissions: BTreeMap<String, String>,
+        }
+        let body = serde_json::to_vec(&Body {
+            repositories: &wanted.repositories,
+            permissions: &wanted.permissions,
+        })
+        .expect("plain data");
+        let request = http::Request::post(format!(
+            "{}/app/installations/{}/access_tokens",
+            self.api_base, wanted.installation
+        ))
+        .header(http::header::AUTHORIZATION, format!("Bearer {jwt}"))
+        .header(http::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header(http::header::USER_AGENT, "mondenkind")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(body)))
+        .expect("static request parts");
+        let response = self
+            .client
+            .request(request)
+            .await
+            .map_err(|e| GithubError::Transport(e.to_string()))?;
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| GithubError::Transport(e.to_string()))?
+            .to_bytes();
+        if !status.is_success() {
+            let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("message")?.as_str().map(str::to_owned))
+                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).chars().take(200).collect());
+            warn!(status = status.as_u16(), %detail, "GitHub refused to issue an installation token");
+            return Err(GithubError::Refused {
+                status: status.as_u16(),
+                detail,
+            });
+        }
+        let answer: Answer =
+            serde_json::from_slice(&bytes).map_err(|e| GithubError::Answer(e.to_string()))?;
+        Ok(IssuedToken {
+            token: Secret::new(answer.token),
+            expires_at: answer.expires_at,
+            permissions: answer.permissions,
+        })
+    }
+}
+
+/// The repository names to ask for: the scope's when it names some (none when it names a
+/// whole account), else the definition's when they are all named explicitly.
+fn repository_names(
+    installation: &Installation,
+    scoped: &[mondenkind_store::github::RepositoryPattern],
+) -> Vec<String> {
+    let patterns = if scoped.is_empty() {
+        &installation.repositories
+    } else {
+        scoped
+    };
+    if patterns.iter().any(|p| p.name.is_none()) {
+        return Vec::new();
+    }
+    patterns.iter().filter_map(|p| p.name.clone()).collect()
+}
+
+/// The JWT GitHub takes as the App: RS256 over `{"iat","exp","iss"}`.
+fn app_jwt(key_pem: &str, app_id: u64, now: Timestamp) -> Result<String, GithubError> {
+    let der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).map_err(GithubError::KeyPem)?;
+    let key = any_supported_type(&der).map_err(|e| GithubError::Key(e.to_string()))?;
+    let signer = key
+        .choose_scheme(&[SignatureScheme::RSA_PKCS1_SHA256])
+        .ok_or_else(|| GithubError::Key("not an RSA key".to_owned()))?;
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let header = encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+    let claims = encode(
+        serde_json::json!({
+            "iat": (now - JWT_SKEW).as_second(),
+            "exp": (now + JWT_LIFETIME).as_second(),
+            "iss": app_id,
+        })
+        .to_string()
+        .as_bytes(),
+    );
+    let signing_input = format!("{header}.{claims}");
+    let signature = signer
+        .sign(signing_input.as_bytes())
+        .map_err(|e| GithubError::Key(e.to_string()))?;
+    Ok(format!("{signing_input}.{}", encode(&signature)))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::Arc;
+
+    use axum::extract::{Path, State};
+    use axum::routing::post;
+    use axum::{Json, Router};
+    use mondenkind_store::github::{GithubAppConfig, InstallationConfig};
+
+    use super::*;
+
+    pub(crate) const KEY: &str = include_str!("../tests/fixtures/github-app-test.pem");
+    const PUBLIC_KEY: &[u8] = include_bytes!("../tests/fixtures/github-app-test.pub.der");
+
+    /// What the fake GitHub saw: one entry per token request.
+    #[derive(Default)]
+    pub(crate) struct Seen {
+        pub(crate) calls: Mutex<Vec<(u64, serde_json::Value, u64)>>,
+        pub(crate) refuse: Mutex<Option<u16>>,
+    }
+
+    async fn access_tokens(
+        State(seen): State<Arc<Seen>>,
+        Path(installation): Path<u64>,
+        headers: http::HeaderMap,
+        Json(body): Json<serde_json::Value>,
+    ) -> (http::StatusCode, Json<serde_json::Value>) {
+        // The JWT must be RS256 over the App id, signed with the App's key.
+        let bearer = headers[http::header::AUTHORIZATION].to_str().unwrap();
+        let jwt = bearer.strip_prefix("Bearer ").unwrap();
+        let [header, claims, signature] = jwt.split('.').collect::<Vec<_>>()[..] else {
+            panic!("not a JWT: {jwt}");
+        };
+        let decode = |s: &str| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(s)
+                .unwrap()
+        };
+        let header: serde_json::Value = serde_json::from_slice(&decode(header)).unwrap();
+        assert_eq!(header["alg"], "RS256");
+        let claims: serde_json::Value = serde_json::from_slice(&decode(claims)).unwrap();
+        assert!(claims["exp"].as_i64().unwrap() > claims["iat"].as_i64().unwrap());
+        let signing_input = jwt.rsplit_once('.').unwrap().0;
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+            PUBLIC_KEY,
+        )
+        .verify(signing_input.as_bytes(), &decode(signature))
+        .expect("the JWT is signed with the App's key");
+        let app_id = claims["iss"].as_u64().unwrap();
+        seen.calls
+            .lock()
+            .unwrap()
+            .push((installation, body.clone(), app_id));
+        if let Some(status) = *seen.refuse.lock().unwrap() {
+            return (
+                http::StatusCode::from_u16(status).unwrap(),
+                Json(serde_json::json!({"message": "Bad credentials"})),
+            );
+        }
+        let n = seen.calls.lock().unwrap().len();
+        (
+            http::StatusCode::CREATED,
+            Json(serde_json::json!({
+                "token": format!("ghs_test_{n}"),
+                "expires_at": (Timestamp::now() + SignedDuration::from_mins(60)).to_string(),
+                "permissions": body["permissions"],
+                "repositories": [],
+            })),
+        )
+    }
+
+    pub(crate) async fn fake_github() -> (Arc<Seen>, String) {
+        let seen = Arc::new(Seen::default());
+        let router = Router::new()
+            .route("/app/installations/{id}/access_tokens", post(access_tokens))
+            .with_state(seen.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (seen, format!("http://{address}"))
+    }
+
+    fn app() -> GithubApp {
+        GithubApp::from_config(GithubAppConfig {
+            app_id: 42,
+            installations: vec![
+                InstallationConfig {
+                    id: 1,
+                    repositories: vec!["nomeaning777/*".into()],
+                    permissions: BTreeMap::from([
+                        ("contents".into(), "write".into()),
+                        ("issues".into(), "write".into()),
+                    ]),
+                },
+                InstallationConfig {
+                    id: 2,
+                    repositories: vec!["acme/tot".into(), "acme/web".into()],
+                    permissions: BTreeMap::from([("contents".into(), "read".into())]),
+                },
+            ],
+            default: None,
+        })
+        .unwrap()
+    }
+
+    /// The test key in a file of its own, since the tests run side by side.
+    fn key_file(tag: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("mondenkind-gh-{}-{tag}.pem", std::process::id()));
+        std::fs::write(&path, KEY).unwrap();
+        path
+    }
+
+    fn scope(pairs: &[(&str, &str)]) -> Scope {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn tokens_are_minted_for_the_scope_and_cached() {
+        let (seen, base) = fake_github().await;
+        let minter = Minter::new().unwrap().with_api_base(base);
+        let secret: SecretRef = "user:alice/app".parse().unwrap();
+        let key = key_file("minted");
+
+        // acme/tot narrows to installation 2; contents stays at the profile's read.
+        let issued = minter
+            .token_for(
+                &secret,
+                &app(),
+                &key,
+                &scope(&[("repositories", "acme/tot")]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(issued.token.expose(), "ghs_test_1");
+        assert_eq!(issued.permissions["contents"], "read");
+        {
+            let calls = seen.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            let (installation, body, app_id) = &calls[0];
+            assert_eq!(*installation, 2);
+            assert_eq!(*app_id, 42);
+            assert_eq!(body["repositories"], serde_json::json!(["tot"]));
+            assert_eq!(body["permissions"], serde_json::json!({"contents": "read"}));
+        }
+        // The same want is served from the cache.
+        let again = minter
+            .token_for(
+                &secret,
+                &app(),
+                &key,
+                &scope(&[("repositories", "acme/tot")]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(again, issued);
+        assert_eq!(seen.calls.lock().unwrap().len(), 1);
+
+        // nomeaning777/* is a whole account: no repositories are named; a lowered permission
+        // overlays the profile.
+        let lowered = minter
+            .token_for(
+                &secret,
+                &app(),
+                &key,
+                &scope(&[
+                    ("repositories", "nomeaning777/*"),
+                    ("permissions.contents", "read"),
+                ]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lowered.token.expose(), "ghs_test_2");
+        let calls = seen.calls.lock().unwrap();
+        let (installation, body, _) = &calls[1];
+        assert_eq!(*installation, 1);
+        assert!(body.get("repositories").is_none(), "{body}");
+        assert_eq!(
+            body["permissions"],
+            serde_json::json!({"contents": "read", "issues": "write"})
+        );
+        std::fs::remove_file(key).unwrap();
+    }
+
+    #[test]
+    fn placeholders_name_an_account() {
+        assert_eq!(
+            placeholder_account("Bearer mondenkind-injected:acme"),
+            Some("acme")
+        );
+        assert_eq!(
+            placeholder_account("mondenkind-injected:acme"),
+            Some("acme")
+        );
+        assert_eq!(placeholder_account("Bearer mondenkind-injected"), None);
+        assert_eq!(placeholder_account("Bearer mondenkind-injected:"), None);
+        assert_eq!(placeholder_account("Bearer ghp_real"), None);
+    }
+
+    #[tokio::test]
+    async fn a_request_s_installation_must_be_within_the_scope() {
+        let (seen, base) = fake_github().await;
+        let minter = Minter::new().unwrap().with_api_base(base);
+        let secret: SecretRef = "user:alice/app".parse().unwrap();
+        let key = key_file("installation");
+        let app = app();
+        let acme = app.installation_for_owner("acme").unwrap();
+        let error = minter
+            .token_for_installation(
+                &secret,
+                &app,
+                &key,
+                acme,
+                &scope(&[("repositories", "nomeaning777/*")]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, MintError::AccountOutsideScope(ref a) if a == "acme"),
+            "{error}"
+        );
+        let issued = minter
+            .token_for_installation(&secret, &app, &key, acme, &Scope::new())
+            .await
+            .unwrap();
+        assert_eq!(issued.token.expose(), "ghs_test_1");
+        assert_eq!(seen.calls.lock().unwrap()[0].0, 2);
+        std::fs::remove_file(key).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unscoped_token_needs_one_account_or_a_default() {
+        let (seen, base) = fake_github().await;
+        let minter = Minter::new().unwrap().with_api_base(base);
+        let secret: SecretRef = "user:alice/app".parse().unwrap();
+        let key = key_file("unscoped");
+        let error = minter
+            .token_for(&secret, &app(), &key, &Scope::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, MintError::SeveralAccounts { ref accounts } if accounts == &["nomeaning777", "acme"]),
+            "{error}"
+        );
+        let mut with_default = app();
+        with_default.default = Some("acme".into());
+        let issued = minter
+            .token_for(&secret, &with_default, &key, &Scope::new())
+            .await
+            .unwrap();
+        assert_eq!(issued.token.expose(), "ghs_test_1");
+        let calls = seen.calls.lock().unwrap();
+        assert_eq!(calls[0].0, 2);
+        // The definition names acme's repositories explicitly, so they are asked for.
+        assert_eq!(
+            calls[0].1["repositories"],
+            serde_json::json!(["tot", "web"])
+        );
+        std::fs::remove_file(key).unwrap();
+    }
+
+    #[tokio::test]
+    async fn refusals_and_bad_keys_are_reported() {
+        let (seen, base) = fake_github().await;
+        let minter = Minter::new().unwrap().with_api_base(base);
+        let secret: SecretRef = "user:alice/app".parse().unwrap();
+        let key = key_file("refusals");
+        *seen.refuse.lock().unwrap() = Some(401);
+        let error = minter
+            .token_for(
+                &secret,
+                &app(),
+                &key,
+                &scope(&[("repositories", "acme/tot")]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, MintError::GitHub(GithubError::Refused { status: 401, ref detail }) if detail == "Bad credentials"),
+            "{error}"
+        );
+        let missing = std::env::temp_dir().join("mondenkind-gh-missing.pem");
+        let error = minter
+            .token_for(
+                &secret,
+                &app(),
+                &missing,
+                &scope(&[("repositories", "acme/tot")]),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MintError::Key { .. }), "{error}");
+        std::fs::write(&key, "not a key").unwrap();
+        let error = minter
+            .token_for(
+                &secret,
+                &app(),
+                &key,
+                &scope(&[("repositories", "acme/tot")]),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, MintError::GitHub(GithubError::KeyPem(_))),
+            "{error}"
+        );
+        std::fs::remove_file(key).unwrap();
+    }
+}

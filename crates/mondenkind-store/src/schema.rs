@@ -141,6 +141,8 @@ const MIGRATIONS: &[&str] = &[
      INSERT INTO channel_posts (request_id, channel, recipient, message)
          SELECT request_id, channel, '', message FROM channel_messages;
      DROP TABLE channel_messages;",
+    // 9: what a kind needs beyond its name (a GitHub App's installations), as JSON
+    "ALTER TABLE secrets ADD COLUMN config TEXT NOT NULL DEFAULT '{}';",
 ];
 
 /// The schema version this build writes.

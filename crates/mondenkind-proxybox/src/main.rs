@@ -130,6 +130,8 @@ enum Error {
     Tls(#[from] mondenkind_tls::TlsError),
     #[error("TLS to origins: {0}")]
     UpstreamTls(#[from] rustls::Error),
+    #[error("GitHub client: {0}")]
+    Github(#[from] mondenkind_proxybox::github::GithubError),
 }
 
 /// What `load` reads from the configuration file.
@@ -366,12 +368,14 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
 
     let upstream_tls = mondenkind_http::upstream_tls_config()?;
     let tls = authority.server_config()?;
+    let github = Arc::new(mondenkind_proxybox::github::Minter::new()?);
     let http = HttpProxy::new(
-        PolicyConnectHandler::new(policy.clone(), resolver.clone()).with_tls(tls.clone()),
+        PolicyConnectHandler::new(policy.clone(), resolver.clone())
+            .with_tls(tls.clone(), github.clone()),
         upstream_tls.clone(),
     );
     let transparent = TransparentProxy::new(
-        PolicyConnectHandler::new(policy.clone(), resolver).with_tls(tls),
+        PolicyConnectHandler::new(policy.clone(), resolver).with_tls(tls, github.clone()),
         upstream_tls,
     );
     let bind = |address: &SocketAddr, what: &'static str| {
@@ -433,6 +437,7 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
         policy: policy.clone(),
         notifications: notifications.clone(),
         authority: Some(authority.clone()),
+        github,
     };
     let mut api_servers = tokio::task::JoinSet::new();
     for (addresses, router, what) in [

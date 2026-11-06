@@ -9,6 +9,7 @@ pub mod config;
 pub mod definitions;
 pub mod dns;
 pub mod duration;
+pub mod github;
 pub mod http;
 mod net;
 pub mod notify;

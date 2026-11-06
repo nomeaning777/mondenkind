@@ -14,12 +14,15 @@ use mondenkind_http::{
     ConnectHandler, Connection, Interception, Rejection, RequestHandler, StatusCode, Target,
     TargetKind,
 };
+use mondenkind_store::github::{GithubApp, Installation};
+use mondenkind_store::{SecretKind, SecretSource, SecretSpec};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use crate::access::{
     Access, AccessDenied, ConnectionMode, SharedPolicy, authorize_connection, authorize_request,
 };
+use crate::github::Minter;
 use crate::resolve::resolve_public;
 use crate::secrets;
 
@@ -103,12 +106,14 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     }
 
     /// Intercepts connections to hosts with limited access, presenting certificates from `tls`
-    /// and checking each request against the policy.
-    pub fn with_tls(mut self, tls: Arc<rustls::ServerConfig>) -> Self {
+    /// and checking each request against the policy; `github` mints the tokens of GitHub
+    /// Apps that are injected.
+    pub fn with_tls(mut self, tls: Arc<rustls::ServerConfig>, github: Arc<Minter>) -> Self {
         self.interception = Some(Interception {
             tls,
             requests: Arc::new(PolicyRequestHandler {
                 policy: self.policy.clone(),
+                github,
             }),
         });
         self
@@ -171,43 +176,57 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     }
 }
 
+impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
+    /// Resolves `name` through the safeguarded resolver and connects to the first address
+    /// that answers.
+    async fn dial_name(&self, name: &DomainName, port: u16) -> Result<TcpStream, Rejection> {
+        let addresses = resolve_public(&self.resolver, name)
+            .await
+            .map_err(|error| {
+                warn!(%name, %error, "rejected: name resolution failed");
+                bad_gateway("name resolution failed")
+            })?;
+        let mut last_error = None;
+        for address in addresses {
+            match self.dial.dial(SocketAddr::new(address, port)).await {
+                Ok(stream) => {
+                    debug!(%name, %address, port, "connected");
+                    return Ok(stream);
+                }
+                Err(error) => {
+                    debug!(%name, %address, %error, "connection attempt failed");
+                    last_error = Some(error);
+                }
+            }
+        }
+        warn!(%name, error = ?last_error, "rejected: could not connect");
+        Err(bad_gateway("could not connect"))
+    }
+}
+
 impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
     async fn connect(&self, target: Target) -> Result<Connection, Rejection> {
         let Authorized {
             access,
             interception,
         } = self.authorize(&target)?;
-        let environment = &access.environment;
-        let name = &access.name;
-
-        let addresses = resolve_public(&self.resolver, name)
-            .await
-            .map_err(|error| {
-                warn!(%environment, %name, %error, "rejected: name resolution failed");
-                bad_gateway("name resolution failed")
-            })?;
-
-        let mut last_error = None;
-        for address in addresses {
-            match self.dial.dial(SocketAddr::new(address, target.port)).await {
-                Ok(stream) => {
-                    debug!(%environment, %name, %address, "connected");
-                    return Ok(match interception {
-                        None => Connection::Tunnel(stream),
-                        Some(interception) => Connection::Intercept {
-                            upstream: stream,
-                            interception,
-                        },
-                    });
-                }
-                Err(error) => {
-                    debug!(%environment, %name, %address, %error, "connection attempt failed");
-                    last_error = Some(error);
-                }
+        match interception {
+            // The proxy connects to intercepted hosts itself, as requests come, from its pool.
+            Some(interception) => Ok(Connection::Intercept { interception }),
+            None => {
+                let stream = self.dial_name(&access.name, target.port).await?;
+                debug!(environment = %access.environment, name = %access.name, "tunnel connected");
+                Ok(Connection::Tunnel(stream))
             }
         }
-        warn!(%environment, %name, error = ?last_error, "rejected: could not connect");
-        Err(bad_gateway("could not connect"))
+    }
+
+    async fn dial(&self, host: &str, port: u16) -> Result<TcpStream, Rejection> {
+        let name = DomainName::parse(host).map_err(|error| {
+            warn!(%host, %error, "rejected: malformed name");
+            bad_gateway("malformed name")
+        })?;
+        self.dial_name(&name, port).await
     }
 }
 
@@ -218,93 +237,191 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
 /// covered by one too, in method and path. This is the access log of intercepted hosts.
 pub struct PolicyRequestHandler {
     policy: SharedPolicy,
+    github: Arc<Minter>,
+}
+
+/// How one injected secret's value is to be obtained for a request: decided under the
+/// policy lock, carried out after it.
+#[derive(Clone, Debug)]
+enum Plan {
+    /// Read the file.
+    File(SecretSpec),
+    /// Mint an installation token for the account the request is about.
+    App {
+        spec: SecretSpec,
+        installation: Installation,
+    },
 }
 
 impl PolicyRequestHandler {
     /// Puts every secret the grants inject into requests to `name` onto `request`, replacing
     /// headers the client set. Names the secrets used.
-    fn inject(
+    async fn inject(
         &self,
         peer: SocketAddr,
         environment: &EnvironmentId,
         name: &DomainName,
         request: &mut http::request::Parts,
     ) -> Result<Vec<SecretRef>, Rejection> {
-        let policy = self
-            .policy
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let found = policy.injections(environment, name, Timestamp::now());
-        if found.is_empty() {
-            return Ok(Vec::new());
-        }
-        let owner = policy.environment(environment).map(|env| env.owner.clone());
+        // Decided under the lock, without IO; the lock is not held while GitHub is asked.
+        let chosen: Vec<(Injected, Plan, Vec<String>)> = {
+            let policy = self
+                .policy
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let found = policy.injections(environment, name, Timestamp::now());
+            if found.is_empty() {
+                return Ok(Vec::new());
+            }
+            let owner = policy.environment(environment).map(|env| env.owner.clone());
+            let path = request.uri.path();
+            let mut applicable = Vec::new();
+            for injected in found {
+                let Some(spec) = policy
+                    .definitions()
+                    .secret(&injected.secret.owner, &injected.secret.name)
+                else {
+                    warn!(%environment, %name, secret = %injected.secret, "rejected: an injected secret is no longer declared");
+                    return Err(bad_gateway(format!(
+                        "secret {} is unavailable: it is no longer declared",
+                        injected.secret
+                    )));
+                };
+                let plan = match &spec.kind {
+                    SecretKind::Opaque | SecretKind::GithubToken => Plan::File(spec.clone()),
+                    SecretKind::GithubApp(app) => {
+                        let hint = request
+                            .headers
+                            .get(injected.injection.header())
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(crate::github::placeholder_account);
+                        let Some(installation) = installation_for(app, name.as_str(), path, hint)
+                        else {
+                            debug!(%environment, %name, path, secret = %injected.secret, "no installation for this request; nothing injected");
+                            continue;
+                        };
+                        Plan::App {
+                            spec: spec.clone(),
+                            installation: installation.clone(),
+                        }
+                    }
+                };
+                applicable.push((injected, plan));
+            }
+            choose_injections(&applicable, owner.as_ref())
+                .into_iter()
+                .map(|((injected, plan), others)| {
+                    (
+                        injected.clone(),
+                        plan.clone(),
+                        others.iter().map(|i| i.secret.to_string()).collect(),
+                    )
+                })
+                .collect()
+        };
         let mut used = Vec::new();
-        for (chosen, others) in choose_injections(&found, owner.as_ref()) {
+        for (injected, plan, others) in chosen {
             if !others.is_empty() {
-                let others: Vec<String> = others.iter().map(|i| i.secret.to_string()).collect();
                 warn!(
                     %environment,
                     %name,
-                    header = chosen.injection.header(),
-                    secret = %chosen.secret,
+                    header = injected.injection.header(),
+                    secret = %injected.secret,
                     instead_of = others.join(","),
                     "several secrets want the same header; using the owner's, else the first by name"
                 );
             }
-            let unavailable = |error: secrets::SecretError| {
-                warn!(%environment, %peer, %name, %error, "rejected: an injected secret is unavailable");
-                bad_gateway(error.to_string())
+            let unavailable = |error: String| {
+                warn!(%environment, %peer, %name, secret = %injected.secret, %error, "rejected: an injected secret is unavailable");
+                bad_gateway(format!(
+                    "secret {} is unavailable: {error}",
+                    injected.secret
+                ))
             };
-            let spec = secrets::spec(&policy, &chosen.secret).map_err(unavailable)?;
-            let value = secrets::read_value(&chosen.secret, spec).map_err(unavailable)?;
-            let header = HeaderName::from_bytes(chosen.injection.header().as_bytes())
-                .map_err(|_| bad_gateway(format!("{}: invalid header name", chosen.injection)))?;
-            let mut value = HeaderValue::from_str(&chosen.injection.render(value.expose()))
+            let value = match plan {
+                Plan::File(spec) => secrets::read_value(&injected.secret, &spec)
+                    .map_err(|e| unavailable(e.to_string()))?,
+                Plan::App { spec, installation } => {
+                    let SecretKind::GithubApp(app) = &spec.kind else {
+                        unreachable!("planned as an App");
+                    };
+                    let SecretSource::File(key_path) = &spec.source;
+                    self.github
+                        .token_for_installation(
+                            &injected.secret,
+                            app,
+                            key_path,
+                            &installation,
+                            &injected.scope,
+                        )
+                        .await
+                        .map_err(|e| unavailable(e.to_string()))?
+                        .token
+                }
+            };
+            let header = HeaderName::from_bytes(injected.injection.header().as_bytes())
+                .map_err(|_| bad_gateway(format!("{}: invalid header name", injected.injection)))?;
+            let mut value = HeaderValue::from_str(&injected.injection.render(value.expose()))
                 .map_err(|_| {
-                    warn!(%environment, %name, secret = %chosen.secret, "rejected: the secret's value cannot be sent as a header");
+                    warn!(%environment, %name, secret = %injected.secret, "rejected: the secret's value cannot be sent as a header");
                     bad_gateway(format!(
                         "secret {} cannot be sent as a header value",
-                        chosen.secret
+                        injected.secret
                     ))
                 })?;
             value.set_sensitive(true);
             if request.headers.insert(header, value).is_some() {
-                debug!(%environment, %name, header = chosen.injection.header(), "replaced the client's header");
+                debug!(%environment, %name, header = injected.injection.header(), "replaced the client's header");
             }
-            used.push(chosen.secret.clone());
+            used.push(injected.secret.clone());
         }
         Ok(used)
     }
 }
 
+/// The installation a request to `host` for `path` uses: the account the path names, else
+/// the one a placeholder `hint` names, else the App's default. An account the App is not
+/// installed in gets nothing, whichever way it was named.
+fn installation_for<'a>(
+    app: &'a GithubApp,
+    host: &str,
+    path: &str,
+    hint: Option<&str>,
+) -> Option<&'a Installation> {
+    let owner = mondenkind_store::github::owner_in_path(host, path)
+        .or(hint)
+        .or(app.default.as_deref())?;
+    app.installation_for_owner(owner)
+}
+
 /// One injection per header: the environment owner's secret when one is offered, else the
 /// first by name, with the ones passed over. The same secret offered twice counts once.
-fn choose_injections<'a>(
-    found: &'a [Injected],
+fn choose_injections<'a, T>(
+    found: &'a [(Injected, T)],
     owner: Option<&Principal>,
-) -> Vec<(&'a Injected, Vec<&'a Injected>)> {
-    let mut by_header: std::collections::BTreeMap<String, Vec<&'a Injected>> =
+) -> Vec<(&'a (Injected, T), Vec<&'a Injected>)> {
+    let mut by_header: std::collections::BTreeMap<String, Vec<&'a (Injected, T)>> =
         std::collections::BTreeMap::new();
-    for injected in found {
+    for entry in found {
         by_header
-            .entry(injected.injection.header().to_ascii_lowercase())
+            .entry(entry.0.injection.header().to_ascii_lowercase())
             .or_default()
-            .push(injected);
+            .push(entry);
     }
     by_header
         .into_values()
         .map(|mut candidates| {
-            candidates.sort_by_key(|i| (Some(&i.secret.owner) != owner, &i.secret));
-            candidates.dedup_by(|a, b| a.secret == b.secret);
+            candidates.sort_by_key(|(i, _)| (Some(&i.secret.owner) != owner, &i.secret));
+            candidates.dedup_by(|a, b| a.0.secret == b.0.secret);
             let chosen = candidates[0];
-            (chosen, candidates[1..].to_vec())
+            (chosen, candidates[1..].iter().map(|(i, _)| i).collect())
         })
         .collect()
 }
 
+#[async_trait::async_trait]
 impl RequestHandler for PolicyRequestHandler {
-    fn inspect(
+    async fn inspect(
         &self,
         peer: SocketAddr,
         host: &str,
@@ -314,7 +431,9 @@ impl RequestHandler for PolicyRequestHandler {
         let path = request.uri.path().to_owned();
         match authorize_request(&self.policy, peer.ip(), host, &method, &path) {
             Ok(access) => {
-                let injected = self.inject(peer, &access.environment, &access.name, request)?;
+                let injected = self
+                    .inject(peer, &access.environment, &access.name, request)
+                    .await?;
                 let injected: Vec<String> = injected.iter().map(ToString::to_string).collect();
                 info!(
                     environment = %access.environment,
@@ -454,7 +573,7 @@ mod tests {
         let tls = Arc::new(mondenkind_tls::Authority::ephemeral().unwrap())
             .server_config()
             .unwrap();
-        let handler = f.handler.with_tls(tls);
+        let handler = f.handler.with_tls(tls, minter());
         let connection = handler
             .connect(target(DEV_IP, "api.example.org", 443))
             .await
@@ -463,7 +582,14 @@ mod tests {
             matches!(connection, Connection::Intercept { .. }),
             "{connection:?}"
         );
-        let (_accepted, _) = f.listener.accept().await.unwrap();
+        // Nothing is dialled until a request needs a connection; the proxy dials then.
+        assert!(f.dialed.lock().unwrap().is_empty());
+        let mut stream = handler.dial("api.example.org", 443).await.unwrap();
+        let (mut accepted, _) = f.listener.accept().await.unwrap();
+        stream.write_all(b"hi").await.unwrap();
+        let mut buf = [0; 2];
+        accepted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(f.dialed.lock().unwrap().len(), 1);
         // Hosts allowed as a whole are still tunnelled.
         let connection = handler
             .connect(target(DEV_IP, "www.example.com", 443))
@@ -610,11 +736,16 @@ mod tests {
         )
     }
 
-    #[test]
-    fn intercepted_requests_get_their_secrets_injected() {
+    fn minter() -> Arc<Minter> {
+        Arc::new(Minter::new().unwrap())
+    }
+
+    #[tokio::test]
+    async fn intercepted_requests_get_their_secrets_injected() {
         let (policy, dir) = injecting_policy();
         let handler = PolicyRequestHandler {
             policy: policy.clone(),
+            github: minter(),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -626,6 +757,7 @@ mod tests {
             .insert("authorization", "Bearer mine".parse().unwrap());
         handler
             .inspect(peer, "api.example.org", &mut request)
+            .await
             .unwrap();
         assert_eq!(
             request.headers.get("authorization").unwrap(),
@@ -639,6 +771,7 @@ mod tests {
         assert!(
             handler
                 .inspect(peer, "api.example.org", &mut request)
+                .await
                 .is_err()
         );
         assert!(request.headers.is_empty());
@@ -647,6 +780,7 @@ mod tests {
         let mut request = parts("GET", "/");
         let rejection = handler
             .inspect(peer, "broken.example.org", &mut request)
+            .await
             .unwrap_err();
         assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
         assert!(
@@ -664,9 +798,143 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn intercepted_requests_are_checked_one_by_one() {
-        let handler = PolicyRequestHandler { policy: policy() };
+    /// alice's App (installed for nomeaning777/* and acme/tot, no default) injected into
+    /// api.github.com, which `gh` allows whole.
+    fn app_policy(key: &std::path::Path) -> SharedPolicy {
+        use mondenkind_core::{
+            Attachment, Injection, IsolatedEnvironment, Permission, PermissionSet, PermissionSetId,
+            SecretName, SecretParameter, UserId,
+        };
+        use mondenkind_store::{Definitions, SecretKind, SecretSource, SecretSpec, Secrets};
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        let mut set = PermissionSet::new(
+            PermissionSetId::new("gh").unwrap(),
+            vec![Permission::domain("api.github.com".parse().unwrap())],
+        );
+        set.secrets.push(SecretParameter {
+            name: SecretName::new("app").unwrap(),
+            scope: Default::default(),
+            inject: vec![
+                Injection::from_parts("api.github.com", "Authorization", Some("Bearer {value}"))
+                    .unwrap(),
+            ],
+        });
+        let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
+        dev.addresses
+            .insert(format!("{DEV_IP}/32").parse().unwrap());
+        let kind = SecretKind::from_parts(
+            "github-app",
+            r#"{"app_id":42,"installations":[{"id":1,"repositories":["nomeaning777/*"],"permissions":{"contents":"write"}},{"id":2,"repositories":["acme/tot"],"permissions":{"contents":"read"}}]}"#,
+        )
+        .unwrap();
+        let definitions = Definitions {
+            permission_sets: vec![set],
+            attachments: BTreeMap::from([(
+                alice.clone(),
+                Attachment {
+                    granted: vec![PermissionSetId::new("gh").unwrap()],
+                    requestable: Vec::new(),
+                },
+            )]),
+            environments: vec![dev],
+            contacts: BTreeMap::new(),
+            members: BTreeMap::new(),
+            secrets: BTreeMap::from([(
+                alice,
+                Secrets::from([(
+                    SecretName::new("app").unwrap(),
+                    SecretSpec {
+                        kind,
+                        source: SecretSource::File(key.to_owned()),
+                        env: None,
+                        description: String::new(),
+                    },
+                )]),
+            )]),
+        };
+        let policy = definitions.policy().unwrap();
+        crate::state::shared_in_memory_with(policy, definitions)
+    }
+
+    #[tokio::test]
+    async fn github_app_tokens_are_injected_for_the_account_a_request_names() {
+        let (seen, base) = crate::github::tests::fake_github().await;
+        let key =
+            std::env::temp_dir().join(format!("mondenkind-http-gh-{}.pem", std::process::id()));
+        std::fs::write(&key, crate::github::tests::KEY).unwrap();
+        let handler = PolicyRequestHandler {
+            policy: app_policy(&key),
+            github: Arc::new(Minter::new().unwrap().with_api_base(base)),
+        };
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let authorization = |request: &http::request::Parts| {
+            request
+                .headers
+                .get("authorization")
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+
+        // The path names acme: installation 2's token.
+        let mut request = parts("GET", "/repos/acme/tot/pulls");
+        handler
+            .inspect(peer, "api.github.com", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            authorization(&request).as_deref(),
+            Some("Bearer ghs_test_1")
+        );
+        // nomeaning777: installation 1.
+        let mut request = parts("GET", "/repos/nomeaning777/x/issues");
+        handler
+            .inspect(peer, "api.github.com", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            authorization(&request).as_deref(),
+            Some("Bearer ghs_test_2")
+        );
+        // GraphQL names no account; the placeholder does, and the cached token serves it.
+        let mut request = parts("POST", "/graphql");
+        request.headers.insert(
+            "authorization",
+            "Bearer mondenkind-injected:acme".parse().unwrap(),
+        );
+        handler
+            .inspect(peer, "api.github.com", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            authorization(&request).as_deref(),
+            Some("Bearer ghs_test_1")
+        );
+        // Without a hint or a default, nothing is injected; the request still goes.
+        let mut request = parts("POST", "/graphql");
+        handler
+            .inspect(peer, "api.github.com", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(authorization(&request), None);
+        // An account the App is not installed in gets nothing either.
+        let mut request = parts("GET", "/repos/stranger/x");
+        handler
+            .inspect(peer, "api.github.com", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(authorization(&request), None);
+
+        let calls = seen.calls.lock().unwrap();
+        let installations: Vec<u64> = calls.iter().map(|c| c.0).collect();
+        assert_eq!(installations, [2, 1]);
+        std::fs::remove_file(key).unwrap();
+    }
+
+    #[tokio::test]
+    async fn intercepted_requests_are_checked_one_by_one() {
+        let handler = PolicyRequestHandler {
+            policy: policy(),
+            github: minter(),
+        };
         let peer = SocketAddr::from((DEV_IP, 40000));
         handler
             .inspect(
@@ -674,13 +942,16 @@ mod tests {
                 "api.example.org",
                 &mut parts("GET", "/v1/items?page=2"),
             )
+            .await
             .unwrap();
         handler
             .inspect(peer, "www.example.com", &mut parts("DELETE", "/anything"))
+            .await
             .unwrap();
         for (method, uri) in [("POST", "/v1/items"), ("GET", "/v2/items"), ("GET", "/")] {
             let rejection = handler
                 .inspect(peer, "api.example.org", &mut parts(method, uri))
+                .await
                 .unwrap_err();
             assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{method} {uri}");
             assert_eq!(
@@ -691,6 +962,7 @@ mod tests {
         let stranger = SocketAddr::from((STRANGER_IP, 40000));
         let rejection = handler
             .inspect(stranger, "api.example.org", &mut parts("GET", "/v1/items"))
+            .await
             .unwrap_err();
         assert_eq!(rejection.reason, "unknown environment");
     }
@@ -704,7 +976,8 @@ mod tests {
             .connect(target(DEV_IP, "WWW.example.com", 443))
             .await
             .unwrap()
-            .into_upstream();
+            .tunnel()
+            .unwrap();
         let (mut accepted, _) = f.listener.accept().await.unwrap();
         stream.write_all(b"ping").await.unwrap();
         let mut buf = [0; 4];
@@ -734,7 +1007,8 @@ mod tests {
             .connect(target(DEV_IP, "www.example.com", 443))
             .await
             .unwrap()
-            .into_upstream();
+            .tunnel()
+            .unwrap();
 
         assert_eq!(
             *f.dialed.lock().unwrap(),
@@ -809,7 +1083,8 @@ mod tests {
             .connect(target(DEV_IP, "www.example.com", 80))
             .await
             .unwrap()
-            .into_upstream();
+            .tunnel()
+            .unwrap();
 
         assert_eq!(
             *f.dialed.lock().unwrap(),
