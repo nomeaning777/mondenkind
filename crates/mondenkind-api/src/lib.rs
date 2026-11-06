@@ -8,6 +8,8 @@
 //! (`"1h 30m"`, `"2d"`) and ISO 8601 (`"PT1H30M"`) forms; a day is 24 hours. Instants are
 //! [`jiff::Timestamp`]s in RFC 3339.
 
+use std::collections::BTreeMap;
+
 use jiff::{Span, Timestamp};
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +22,15 @@ pub const VERSION_PREFIX: &str = "/v1";
 pub enum Permission {
     /// A domain to resolve and reach: exact, `*.` for a suffix, or `regex:` for a pattern.
     Domain(String),
+    /// A secret, within a scope.
+    Secret {
+        /// `user:alice/github-token`; when submitting, a bare name means the environment
+        /// owner's secret of that name.
+        name: String,
+        /// Kind-specific limits, such as `repositories`; empty for the whole secret.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        scope: BTreeMap<String, String>,
+    },
 }
 
 /// One thing a request asks for.
@@ -106,6 +117,38 @@ pub struct Environment {
     pub requestable_sets: Vec<PermissionSet>,
 }
 
+/// One secret an environment may use, from `GET /v1/secrets`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SecretGrant {
+    /// `user:alice/github-token`; what `GET /v1/secrets/{name}` takes.
+    pub name: String,
+    /// `opaque`, `github-token`, …
+    pub kind: String,
+    /// The environment variable the value is usually handed over in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    pub description: String,
+    /// Kind-specific limits the grant carries; empty for the whole secret.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scope: BTreeMap<String, String>,
+    /// `set:<id>` for a statically granted set, `request:<id>` for an approved request.
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+}
+
+/// A secret's value, from `GET /v1/secrets/{name}`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SecretValue {
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+}
+
 /// Answer of `PUT /v1/definitions`: what the store now holds.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DefinitionsSummary {
@@ -159,6 +202,12 @@ pub enum ErrorCode {
     NoApprover,
     /// The approval would last longer than the policy allows.
     ApprovalTooLong,
+    /// No active grant covers the named secret.
+    UnknownSecret,
+    /// A bare secret name matches secrets of several principals; the message lists them.
+    AmbiguousSecret,
+    /// The secret is granted but its value could not be produced.
+    SecretUnavailable,
     Internal,
     #[serde(other)]
     Unknown,
@@ -209,6 +258,29 @@ mod tests {
             serde_json::from_value(json!({"items": [], "reason": "", "requested_for": "2d"}))
                 .unwrap();
         assert_eq!(friendly.requested_for.unwrap().get_days(), 2);
+    }
+
+    #[test]
+    fn secret_permissions_carry_a_scope_only_when_set() {
+        let whole = RequestedItem::Permission(Permission::Secret {
+            name: "github-token".into(),
+            scope: BTreeMap::new(),
+        });
+        assert_eq!(
+            roundtrip(&whole),
+            json!({"permission": {"secret": {"name": "github-token"}}})
+        );
+        let scoped = RequestedItem::Permission(Permission::Secret {
+            name: "user:alice/github-app".into(),
+            scope: BTreeMap::from([("repositories".to_owned(), "nomeaning777/tot".to_owned())]),
+        });
+        assert_eq!(
+            roundtrip(&scoped),
+            json!({"permission": {"secret": {
+                "name": "user:alice/github-app",
+                "scope": {"repositories": "nomeaning777/tot"}
+            }}})
+        );
     }
 
     #[test]

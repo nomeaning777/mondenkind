@@ -14,10 +14,22 @@
 //! max_request_duration = "1h"
 //! domains = ["api.prod.example.com"]
 //!
+//! [permission_sets.github]
+//! domains = ["github.com", "api.github.com"]
+//! secrets = ["github-token"]         # the bound principal's secret of that name
+//! # or, with a scope its kind understands:
+//! # secrets = [{ name = "github-app", scope = { repositories = "nomeaning777/*" } }]
+//!
 //! [users.alice]
 //! permission_sets = ["nodejs"]
-//! requestable_permission_sets = ["prod"]
+//! requestable_permission_sets = ["prod", "github"]
 //! slack = "U0ALICE"                  # requests for alice's environments are sent here
+//!
+//! [users.alice.secrets.github-token]
+//! kind = "github-token"              # opaque (the default) or github-token
+//! file = "/etc/mondenkind/secrets/alice/github-token"   # read when used; never stored
+//! env = "GITHUB_TOKEN"               # optional; the kind's convention otherwise
+//! description = "personal access token, repo scope"
 //!
 //! [groups.infra]
 //! permission_sets = ["cloud"]
@@ -39,11 +51,16 @@ use std::collections::BTreeMap;
 
 use ipnet::IpNet;
 use jiff::{SignedDuration, Span};
+use std::path::PathBuf;
+
 use mondenkind_core::{
     Attachment, DomainMatcher, DomainMatcherError, EnvironmentId, GroupId, IsolatedEnvironment,
-    Permission, PermissionSet, PermissionSetId, Principal, UserId,
+    Permission, PermissionSet, PermissionSetId, Principal, Scope, SecretName, SecretParameter,
+    UserId,
 };
-use mondenkind_store::{Contacts, Definitions};
+use mondenkind_store::{
+    Contacts, Definitions, SecretKind, SecretSource, SecretSpec, Secrets, UnknownSecretKind,
+};
 use serde::Deserialize;
 
 use crate::duration::{DurationError, span_to_duration};
@@ -87,6 +104,33 @@ pub enum DefinitionsError {
         first: String,
         second: String,
     },
+    #[error("{owner}: secret name {name:?}: {source}")]
+    SecretName {
+        owner: String,
+        name: String,
+        #[source]
+        source: mondenkind_core::IdError,
+    },
+    #[error("{owner}: secret {name}: {source}")]
+    SecretKind {
+        owner: String,
+        name: String,
+        #[source]
+        source: UnknownSecretKind,
+    },
+    #[error("{owner}: secret {name}: env {env:?} is not an environment variable name")]
+    SecretEnv {
+        owner: String,
+        name: String,
+        env: String,
+    },
+    #[error("permission set {set}: secret name {name:?}: {source}")]
+    SecretParameter {
+        set: String,
+        name: String,
+        #[source]
+        source: mondenkind_core::IdError,
+    },
     /// The definitions do not fit together: a reference to an unknown set, overlapping
     /// environment addresses, and so on.
     #[error(transparent)]
@@ -118,6 +162,21 @@ pub struct PermissionSetConfig {
     pub max_request_duration: Option<Span>,
     #[serde(default)]
     pub domains: Vec<String>,
+    /// Secrets of the principal the set is bound to, by name, with an optional scope.
+    #[serde(default)]
+    pub secrets: Vec<SecretEntry>,
+}
+
+/// A secret a permission set asks for: `"name"`, or `{ name = "...", scope = { ... } }`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum SecretEntry {
+    Name(String),
+    Scoped {
+        name: String,
+        #[serde(default)]
+        scope: Scope,
+    },
 }
 
 /// A user: what they attach to their environments, and where to reach them.
@@ -133,6 +192,9 @@ pub struct UserConfig {
     /// The user's Slack id (`U…`): who they are when they click, and where their requests go.
     #[serde(default)]
     pub slack: Option<String>,
+    /// The user's secrets, by name.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, SecretConfig>,
 }
 
 /// What a group attaches to its environments.
@@ -145,6 +207,25 @@ pub struct GroupConfig {
     /// Obtainable through an approved request.
     #[serde(default)]
     pub requestable_permission_sets: Vec<String>,
+    /// The group's secrets, by name.
+    #[serde(default)]
+    pub secrets: BTreeMap<String, SecretConfig>,
+}
+
+/// A secret: what it is and where its value is read from.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SecretConfig {
+    /// `opaque` (the default) or `github-token`.
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// File holding the value; read when the secret is used.
+    pub file: PathBuf,
+    /// Environment variable to hand the value over in; the kind's convention otherwise.
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
+    pub description: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -174,9 +255,14 @@ impl DefinitionsFile {
 
         let mut attachments = BTreeMap::new();
         let mut contacts: BTreeMap<UserId, Contacts> = BTreeMap::new();
+        let mut secrets: BTreeMap<Principal, Secrets> = BTreeMap::new();
         let mut slack_owners: BTreeMap<String, String> = BTreeMap::new();
         for (name, user) in self.users {
             let id = UserId::new(&name).map_err(|e| DefinitionsError::UserId(name.clone(), e))?;
+            if !user.secrets.is_empty() {
+                let owner = Principal::User(id.clone());
+                secrets.insert(owner.clone(), secret_specs(&owner, user.secrets)?);
+            }
             if let Some(slack) = user.slack {
                 if let Some(first) = slack_owners.insert(slack.clone(), name.clone()) {
                     return Err(DefinitionsError::DuplicateSlackId {
@@ -197,8 +283,12 @@ impl DefinitionsFile {
         }
         for (name, group) in self.groups {
             let id = GroupId::new(&name).map_err(|e| DefinitionsError::GroupId(name, e))?;
+            let owner = Principal::Group(id);
+            if !group.secrets.is_empty() {
+                secrets.insert(owner.clone(), secret_specs(&owner, group.secrets)?);
+            }
             attachments.insert(
-                Principal::Group(id),
+                owner,
                 attachment(group.permission_sets, group.requestable_permission_sets)?,
             );
         }
@@ -214,10 +304,66 @@ impl DefinitionsFile {
             attachments,
             environments,
             contacts,
+            secrets,
         };
         definitions.policy()?;
         Ok(definitions)
     }
+}
+
+/// Validates a principal's secrets.
+fn secret_specs(
+    owner: &Principal,
+    configs: BTreeMap<String, SecretConfig>,
+) -> Result<Secrets, DefinitionsError> {
+    let mut secrets = Secrets::new();
+    for (name, config) in configs {
+        let secret_name =
+            SecretName::new(&name).map_err(|source| DefinitionsError::SecretName {
+                owner: owner.to_string(),
+                name: name.clone(),
+                source,
+            })?;
+        let kind = match &config.kind {
+            None => SecretKind::Opaque,
+            Some(kind) => kind
+                .parse()
+                .map_err(|source| DefinitionsError::SecretKind {
+                    owner: owner.to_string(),
+                    name: name.clone(),
+                    source,
+                })?,
+        };
+        let env = config.env.or_else(|| kind.default_env().map(str::to_owned));
+        if let Some(env) = &env
+            && !is_env_name(env)
+        {
+            return Err(DefinitionsError::SecretEnv {
+                owner: owner.to_string(),
+                name,
+                env: env.clone(),
+            });
+        }
+        secrets.insert(
+            secret_name,
+            SecretSpec {
+                kind,
+                source: SecretSource::File(config.file),
+                env,
+                description: config.description,
+            },
+        );
+    }
+    Ok(secrets)
+}
+
+/// `[A-Za-z_][A-Za-z0-9_]*`: what every shell accepts as a variable name.
+fn is_env_name(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars
+        .next()
+        .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
 fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet, DefinitionsError> {
@@ -230,6 +376,26 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
         .collect::<Result<Vec<_>, _>>()?;
     let mut permission_set = PermissionSet::new(id, permissions);
     permission_set.description = set.description;
+    permission_set.secrets = set
+        .secrets
+        .into_iter()
+        .map(|entry| {
+            let (entry_name, scope) = match entry {
+                SecretEntry::Name(entry_name) => (entry_name, Scope::new()),
+                SecretEntry::Scoped { name, scope } => (name, scope),
+            };
+            SecretName::new(&entry_name)
+                .map(|secret| SecretParameter {
+                    name: secret,
+                    scope,
+                })
+                .map_err(|source| DefinitionsError::SecretParameter {
+                    set: name.to_owned(),
+                    name: entry_name,
+                    source,
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     permission_set.max_request_duration = set
         .max_request_duration
         .map(|span| {
@@ -328,15 +494,31 @@ domains = ["*.amazonaws.com"]
 max_request_duration = "1h 30m"
 domains = ["api.prod.example.com"]
 
+[permission_sets.github]
+domains = ["api.github.com"]
+secrets = ["github-token", { name = "github-app", scope = { repositories = "nomeaning777/*" } }]
+
 [users.alice]
 permission_sets = ["nodejs"]
-requestable_permission_sets = ["prod"]
+requestable_permission_sets = ["prod", "github"]
 slack = "U0ALICE"
+
+[users.alice.secrets.github-token]
+kind = "github-token"
+file = "/run/secrets/alice-github"
+description = "PAT"
+
+[users.alice.secrets.github-app]
+file = "/run/secrets/alice-app"
+env = "APP_KEY"
 
 [users.bob]
 
 [groups.infra]
 permission_sets = ["cloud"]
+
+[groups.infra.secrets.aws-key]
+file = "/run/secrets/infra-aws"
 
 [environments.dev]
 owner = "user:alice"
@@ -431,6 +613,97 @@ addresses = ["10.1.0.0/16"]
     }
 
     #[test]
+    fn secrets_are_declared_per_principal_and_asked_for_by_sets() {
+        let defs = definitions(EXAMPLE).unwrap();
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        let token = defs
+            .secret(&alice, &SecretName::new("github-token").unwrap())
+            .unwrap();
+        assert_eq!(token.kind, SecretKind::GithubToken);
+        assert_eq!(
+            token.source,
+            SecretSource::File("/run/secrets/alice-github".into())
+        );
+        assert_eq!(token.env.as_deref(), Some("GITHUB_TOKEN"));
+        assert_eq!(token.description, "PAT");
+        let app = defs
+            .secret(&alice, &SecretName::new("github-app").unwrap())
+            .unwrap();
+        assert_eq!(app.kind, SecretKind::Opaque);
+        assert_eq!(app.env.as_deref(), Some("APP_KEY"));
+        let infra = Principal::Group(GroupId::new("infra").unwrap());
+        assert_eq!(
+            defs.secret(&infra, &SecretName::new("aws-key").unwrap())
+                .unwrap()
+                .env,
+            None
+        );
+
+        let github = defs
+            .permission_sets
+            .iter()
+            .find(|s| s.id.as_str() == "github")
+            .unwrap();
+        assert_eq!(github.secrets.len(), 2);
+        assert_eq!(github.secrets[0].name.as_str(), "github-token");
+        assert!(github.secrets[0].scope.is_empty());
+        assert_eq!(github.secrets[1].name.as_str(), "github-app");
+        assert_eq!(
+            github.secrets[1]
+                .scope
+                .get("repositories")
+                .map(String::as_str),
+            Some("nomeaning777/*")
+        );
+
+        // Bound to alice through the requestable set, once approved.
+        let policy = defs.policy().unwrap();
+        let dev = policy.identify(ip("10.0.0.5")).unwrap();
+        assert!(policy.secret_grants(dev, Timestamp::now()).next().is_none());
+    }
+
+    #[test]
+    fn secret_definitions_are_validated() {
+        let error = definitions("[users.alice.secrets.\"Bad Name\"]\nfile = \"/x\"\n").unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::SecretName { ref owner, ref name, .. } if owner == "user:alice" && name == "Bad Name"),
+            "{error}"
+        );
+        let error =
+            definitions("[users.alice.secrets.k]\nkind = \"aws\"\nfile = \"/x\"\n").unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::SecretKind { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("known kinds"), "{error}");
+        let error =
+            definitions("[users.alice.secrets.k]\nfile = \"/x\"\nenv = \"1BAD\"\n").unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::SecretEnv { ref env, .. } if env == "1BAD"),
+            "{error}"
+        );
+        let error = definitions("[users.alice.secrets.k]\n").unwrap_err();
+        assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
+        let error = definitions("[permission_sets.a]\nsecrets = [\"Bad\"]\n").unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::SecretParameter { ref set, ref name, .. } if set == "a" && name == "Bad"),
+            "{error}"
+        );
+        // A set asking a principal for a secret it does not declare.
+        let error = definitions(
+            "[permission_sets.a]\nsecrets = [\"k\"]\n[users.alice]\npermission_sets = [\"a\"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DefinitionsError::Policy(mondenkind_core::PolicyError::UndeclaredSecret { .. })
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn set_metadata_and_requestable_sets_are_kept() {
         let policy = policy(EXAMPLE).unwrap();
         let nodejs = policy
@@ -453,7 +726,7 @@ addresses = ["10.1.0.0/16"]
             .requestable_sets(dev)
             .map(|s| s.id.as_str())
             .collect();
-        assert_eq!(requestable, vec!["prod"]);
+        assert_eq!(requestable, vec!["prod", "github"]);
     }
 
     #[test]

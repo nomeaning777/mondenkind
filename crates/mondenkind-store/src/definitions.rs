@@ -1,22 +1,28 @@
 //! The definitions: what the policy is built from, and their rows.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use ipnet::IpNet;
 use jiff::SignedDuration;
 use mondenkind_core::{
     Attachment, DomainMatcher, EnvironmentId, GroupId, IsolatedEnvironment, Permission,
-    PermissionSet, PermissionSetId, Policy, PolicyError, Principal, UserId,
+    PermissionSet, PermissionSetId, Policy, PolicyError, Principal, SecretName, UserId,
 };
 use rusqlite::{Connection, Transaction, params};
 
-use crate::{StoreError, corrupt};
+use crate::{
+    SecretKind, SecretSource, SecretSpec, StoreError, corrupt, secret_from_value, secret_value,
+};
 
 /// Where a user can be reached, per channel: `slack` → `U0…`.
 pub type Contacts = BTreeMap<String, String>;
 
+/// The secrets one principal declares, by name.
+pub type Secrets = BTreeMap<SecretName, SecretSpec>;
+
 /// Everything an administrator defines. The policy is built from it; the contacts are for
-/// the approval channels.
+/// the approval channels, the secrets' sources for whoever hands values out.
 #[derive(Clone, Debug, Default)]
 pub struct Definitions {
     pub permission_sets: Vec<PermissionSet>,
@@ -25,16 +31,26 @@ pub struct Definitions {
     pub attachments: BTreeMap<Principal, Attachment>,
     pub environments: Vec<IsolatedEnvironment>,
     pub contacts: BTreeMap<UserId, Contacts>,
+    pub secrets: BTreeMap<Principal, Secrets>,
 }
 
 impl Definitions {
     /// The policy these definitions describe, or why they are inconsistent.
     pub fn policy(&self) -> Result<Policy, PolicyError> {
-        Policy::new(
+        Policy::with_secrets(
             self.permission_sets.clone(),
             self.attachments.clone(),
             self.environments.clone(),
+            self.secrets
+                .iter()
+                .map(|(owner, secrets)| (owner.clone(), secrets.keys().cloned().collect()))
+                .collect(),
         )
+    }
+
+    /// The definition of `owner`'s secret `name`, if declared.
+    pub fn secret(&self, owner: &Principal, name: &SecretName) -> Option<&SecretSpec> {
+        self.secrets.get(owner)?.get(name)
     }
 
     /// Lists `user` as a principal, so that it exists even with nothing attached.
@@ -46,6 +62,8 @@ impl Definitions {
 // ---- rows ----
 
 const KIND_DOMAIN: &str = "domain";
+const KIND_SECRET: &str = "secret";
+const SOURCE_FILE: &str = "file";
 const MODE_GRANTED: &str = "granted";
 const MODE_REQUESTABLE: &str = "requestable";
 const PRINCIPAL_USER: &str = "user";
@@ -73,6 +91,7 @@ fn principal_from_row(table: &'static str, kind: &str, id: &str) -> Result<Princ
 fn permission_row(permission: &Permission) -> (&'static str, String) {
     match permission {
         Permission::Domain(matcher) => (KIND_DOMAIN, matcher.to_string()),
+        Permission::Secret { secret, scope } => (KIND_SECRET, secret_value(secret, scope)),
     }
 }
 
@@ -82,6 +101,7 @@ fn permission_from_row(kind: &str, value: &str) -> Result<Permission, StoreError
             .parse::<DomainMatcher>()
             .map(Permission::Domain)
             .map_err(|e| corrupt("permissions", format!("domain {value:?}: {e}"))),
+        KIND_SECRET => secret_from_value("permissions", value),
         other => Err(corrupt(
             "permissions",
             format!("unknown permission kind {other:?}"),
@@ -112,10 +132,12 @@ pub(crate) fn replace(
          DELETE FROM environment_addresses;
          DELETE FROM environments;
          DELETE FROM attachments;
+         DELETE FROM secrets;
          DELETE FROM user_contacts;
          DELETE FROM users;
          DELETE FROM groups;
          DELETE FROM permissions;
+         DELETE FROM permission_set_secrets;
          DELETE FROM permission_sets;",
     )?;
 
@@ -134,6 +156,18 @@ pub(crate) fn replace(
             transaction.execute(
                 "INSERT INTO permissions (set_id, position, kind, value) VALUES (?1, ?2, ?3, ?4)",
                 params![set.id.as_str(), position as i64, kind, value],
+            )?;
+        }
+        for (position, parameter) in set.secrets.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO permission_set_secrets (set_id, position, name, scope)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    set.id.as_str(),
+                    position as i64,
+                    parameter.name.as_str(),
+                    serde_json::to_string(&parameter.scope).expect("plain data"),
+                ],
             )?;
         }
     }
@@ -172,6 +206,29 @@ pub(crate) fn replace(
             transaction.execute(
                 "INSERT INTO user_contacts (user_id, channel, external_id) VALUES (?1, ?2, ?3)",
                 params![user.as_str(), channel, external_id],
+            )?;
+        }
+    }
+
+    for (owner, secrets) in &definitions.secrets {
+        let (owner_kind, owner_id) = principal_row(owner);
+        for (name, spec) in secrets {
+            let (source_kind, source) = match &spec.source {
+                SecretSource::File(path) => (SOURCE_FILE, path.to_string_lossy().into_owned()),
+            };
+            transaction.execute(
+                "INSERT INTO secrets (owner_kind, owner_id, name, kind, source_kind, source, env, description)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    owner_kind,
+                    owner_id,
+                    name.as_str(),
+                    spec.kind.as_str(),
+                    source_kind,
+                    source,
+                    spec.env,
+                    spec.description,
+                ],
             )?;
         }
     }
@@ -242,6 +299,31 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 .ok_or_else(|| corrupt("permissions", format!("orphan row for set {set_id:?}")))?;
             set.permissions.push(permission_from_row(&kind, &value)?);
         }
+        let mut statement = transaction.prepare(
+            "SELECT set_id, name, scope FROM permission_set_secrets ORDER BY set_id, position",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (set_id, name, scope) = row?;
+            let set = sets.get_mut(&set_id).ok_or_else(|| {
+                corrupt(
+                    "permission_set_secrets",
+                    format!("orphan row for set {set_id:?}"),
+                )
+            })?;
+            set.secrets.push(mondenkind_core::SecretParameter {
+                name: id::<mondenkind_core::SecretName>("permission_set_secrets", &name)?,
+                scope: serde_json::from_str(&scope).map_err(|e| {
+                    corrupt("permission_set_secrets", format!("scope {scope:?}: {e}"))
+                })?,
+            });
+        }
     }
     definitions.permission_sets = sets.into_values().collect();
 
@@ -304,6 +386,44 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 .entry(user)
                 .or_default()
                 .insert(channel, external_id);
+        }
+        let mut statement = transaction.prepare(
+            "SELECT owner_kind, owner_id, name, kind, source_kind, source, env, description
+             FROM secrets ORDER BY owner_kind, owner_id, name",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?,
+            ))
+        })?;
+        for row in rows {
+            let (owner_kind, owner_id, name, kind, source_kind, source, env, description) = row?;
+            let owner = principal_from_row("secrets", &owner_kind, &owner_id)?;
+            let kind: SecretKind = kind
+                .parse()
+                .map_err(|e| corrupt("secrets", format!("{e}")))?;
+            let source = match source_kind.as_str() {
+                SOURCE_FILE => SecretSource::File(PathBuf::from(source)),
+                other => {
+                    return Err(corrupt("secrets", format!("unknown source kind {other:?}")));
+                }
+            };
+            definitions.secrets.entry(owner).or_default().insert(
+                id::<SecretName>("secrets", &name)?,
+                SecretSpec {
+                    kind,
+                    source,
+                    env,
+                    description,
+                },
+            );
         }
     }
 
@@ -399,6 +519,24 @@ mod tests {
         web.description = "the web".into();
         let mut prod = PermissionSet::new(set_id("prod"), Vec::new());
         prod.max_request_duration = Some(SignedDuration::from_hours(8));
+        // A set with secret parameters, usable by the group that declares them.
+        let mut vault = PermissionSet::new(
+            set_id("vault"),
+            vec![Permission::Secret {
+                secret: "group:infra/deploy-key".parse().unwrap(),
+                scope: mondenkind_core::Scope::new(),
+            }],
+        );
+        vault.secrets.push(mondenkind_core::SecretParameter::new(
+            mondenkind_core::SecretName::new("github-token").unwrap(),
+        ));
+        vault.secrets.push(mondenkind_core::SecretParameter {
+            name: mondenkind_core::SecretName::new("github-app").unwrap(),
+            scope: mondenkind_core::Scope::from([(
+                "repositories".to_owned(),
+                "nomeaning777/*".to_owned(),
+            )]),
+        });
 
         let mut attachments = BTreeMap::new();
         attachments.insert(
@@ -410,7 +548,10 @@ mod tests {
         );
         attachments.insert(
             Principal::Group(GroupId::new("infra").unwrap()),
-            Attachment::default(),
+            Attachment {
+                granted: vec![set_id("vault")],
+                requestable: Vec::new(),
+            },
         );
 
         let mut dev = IsolatedEnvironment::new(
@@ -422,12 +563,35 @@ mod tests {
         dev.additional_groups.insert(GroupId::new("infra").unwrap());
 
         let mut definitions = Definitions {
-            permission_sets: vec![prod, web],
+            permission_sets: vec![prod, vault, web],
             attachments,
             environments: vec![dev],
             contacts: BTreeMap::from([(
                 user("alice"),
                 Contacts::from([("slack".to_owned(), "U0ALICE".to_owned())]),
+            )]),
+            secrets: BTreeMap::from([(
+                Principal::Group(GroupId::new("infra").unwrap()),
+                Secrets::from([
+                    (
+                        SecretName::new("github-token").unwrap(),
+                        SecretSpec {
+                            kind: SecretKind::GithubToken,
+                            source: SecretSource::File("/run/secrets/infra-github".into()),
+                            env: None,
+                            description: "deploy bot".into(),
+                        },
+                    ),
+                    (
+                        SecretName::new("github-app").unwrap(),
+                        SecretSpec {
+                            kind: SecretKind::Opaque,
+                            source: SecretSource::File("/run/secrets/infra-app".into()),
+                            env: Some("APP_KEY".into()),
+                            description: String::new(),
+                        },
+                    ),
+                ]),
             )]),
         };
         definitions.ensure_user(user("bob"));
@@ -445,7 +609,43 @@ mod tests {
         assert_eq!(read.attachments, written.attachments);
         assert_eq!(read.environments, written.environments);
         assert_eq!(read.contacts, written.contacts);
-        read.policy().unwrap();
+        assert_eq!(read.secrets, written.secrets);
+        let policy = read.policy().unwrap();
+        assert_eq!(
+            policy
+                .declared_secrets(&Principal::Group(GroupId::new("infra").unwrap()))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn sets_needing_undeclared_secrets_do_not_make_a_policy() {
+        let mut definitions = sample();
+        definitions.secrets.clear();
+        assert!(matches!(
+            definitions.policy().unwrap_err(),
+            PolicyError::UndeclaredSecret { .. }
+        ));
+    }
+
+    #[test]
+    fn unknown_secret_kinds_and_sources_are_reported() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .execute(
+                "INSERT INTO users (id) VALUES ('alice');
+                 INSERT INTO secrets (owner_kind, owner_id, name, kind, source_kind, source, description)
+                 VALUES ('user', 'alice', 'k', 'aws', 'file', '/x', '');",
+            )
+            .unwrap();
+        let error = store.definitions().unwrap_err();
+        assert!(error.to_string().contains("unknown secret kind"), "{error}");
+        store
+            .execute("UPDATE secrets SET kind = 'opaque', source_kind = 'vault'")
+            .unwrap();
+        let error = store.definitions().unwrap_err();
+        assert_eq!(error.to_string(), "secrets: unknown source kind \"vault\"");
     }
 
     #[test]
@@ -470,6 +670,7 @@ mod tests {
         assert!(read.permission_sets.is_empty());
         assert!(read.environments.is_empty());
         assert!(read.contacts.is_empty());
+        assert!(read.secrets.is_empty());
         assert_eq!(
             read.attachments.keys().collect::<Vec<_>>(),
             vec![&Principal::User(user("carol"))]
@@ -517,13 +718,13 @@ mod tests {
         store
             .execute(
                 "INSERT INTO permission_sets (id, description) VALUES ('s', '');
-                 INSERT INTO permissions (set_id, position, kind, value) VALUES ('s', 0, 'secret', 'x');",
+                 INSERT INTO permissions (set_id, position, kind, value) VALUES ('s', 0, 'mcp', 'x');",
             )
             .unwrap();
         let error = store.definitions().unwrap_err();
         assert_eq!(
             error.to_string(),
-            "permissions: unknown permission kind \"secret\""
+            "permissions: unknown permission kind \"mcp\""
         );
     }
 }

@@ -16,7 +16,7 @@ use mondenkind_api as api;
 use mondenkind_core::{
     DomainMatcher, IsolatedEnvironment, Permission, PermissionRequest, PermissionSet,
     PermissionSetId, Policy, PolicyError, RequestError, RequestId, RequestState, RequestedItem,
-    UserId,
+    SecretLookupError, UserId,
 };
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -24,6 +24,7 @@ use tracing::{info, warn};
 use crate::definitions::DefinitionsFile;
 use crate::duration::{duration_to_span, span_to_duration};
 use crate::notify::Notifications;
+use crate::secrets::{self, SecretError};
 use crate::state::{SharedPolicy, WriteError};
 pub(crate) use crate::state::{read, write};
 
@@ -41,6 +42,8 @@ pub fn environment_router(state: ApiState) -> Router {
         .route("/v1/environment", get(environment))
         .route("/v1/requests", get(list_own_requests).post(submit_request))
         .route("/v1/requests/{id}", get(get_own_request))
+        .route("/v1/secrets", get(list_secrets))
+        .route("/v1/secrets/{name}", get(get_secret))
         .with_state(state)
 }
 
@@ -99,6 +102,26 @@ impl ApiError {
     }
 }
 
+impl From<SecretError> for ApiError {
+    fn from(error: SecretError) -> Self {
+        use api::ErrorCode as Code;
+        let message = error.to_string();
+        let (status, code) = match error {
+            SecretError::NotFound(_) | SecretError::Lookup(SecretLookupError::NotGranted(_)) => {
+                (StatusCode::NOT_FOUND, Code::UnknownSecret)
+            }
+            SecretError::Lookup(SecretLookupError::Ambiguous { .. }) => {
+                (StatusCode::CONFLICT, Code::AmbiguousSecret)
+            }
+            SecretError::Unavailable { .. } => {
+                warn!(%message, "a granted secret could not be handed out");
+                (StatusCode::INTERNAL_SERVER_ERROR, Code::SecretUnavailable)
+            }
+        };
+        Self::new(status, code, message)
+    }
+}
+
 impl From<PolicyError> for ApiError {
     fn from(error: PolicyError) -> Self {
         use StatusCode as S;
@@ -107,7 +130,9 @@ impl From<PolicyError> for ApiError {
         let (status, code) = match error {
             PolicyError::UnknownEnvironment(_) => (S::FORBIDDEN, Code::UnknownEnvironment),
             PolicyError::UnknownRequest(_) => (S::NOT_FOUND, Code::UnknownRequest),
-            PolicyError::NotRequestable { .. } => (S::FORBIDDEN, Code::NotRequestable),
+            PolicyError::NotRequestable { .. } | PolicyError::SecretNotAvailable { .. } => {
+                (S::FORBIDDEN, Code::NotRequestable)
+            }
             PolicyError::NoApprover(_) => (S::CONFLICT, Code::NoApprover),
             PolicyError::NotAnApprover { .. } => (S::FORBIDDEN, Code::NotAnApprover),
             PolicyError::ApprovalTooLong { .. } => (S::UNPROCESSABLE_ENTITY, Code::ApprovalTooLong),
@@ -122,6 +147,7 @@ impl From<PolicyError> for ApiError {
             | PolicyError::DuplicateEnvironment(_)
             | PolicyError::UnknownPermissionSet { .. }
             | PolicyError::UnknownPrincipal { .. }
+            | PolicyError::UndeclaredSecret { .. }
             | PolicyError::OverlappingAddresses { .. } => {
                 warn!(%error, "unexpected policy error in the API");
                 (S::INTERNAL_SERVER_ERROR, Code::Internal)
@@ -188,6 +214,57 @@ async fn environment(
     }))
 }
 
+/// Every secret the environment may use right now.
+async fn list_secrets(
+    State(ApiState { policy, .. }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> ApiResult<Vec<api::SecretGrant>> {
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let now = Timestamp::now();
+    let grants = policy
+        .secret_grants(environment, now)
+        .filter_map(|grant| {
+            let (secret, scope) = grant.permission.secret()?;
+            let Some(spec) = policy.definitions().secret(&secret.owner, &secret.name) else {
+                warn!(environment = %environment.id, %secret, "granted secret is no longer declared");
+                return None;
+            };
+            Some(api::SecretGrant {
+                name: secret.to_string(),
+                kind: spec.kind.as_str().to_owned(),
+                env: spec.env.clone(),
+                description: spec.description.clone(),
+                scope: scope.clone(),
+                source: secrets::source_of(&grant),
+                expires_at: secrets::expiry_of(&grant),
+            })
+        })
+        .collect();
+    Ok(Json(grants))
+}
+
+/// The value of one secret, by qualified reference or bare name.
+async fn get_secret(
+    State(ApiState { policy, .. }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(name): Path<String>,
+) -> ApiResult<api::SecretValue> {
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let now = Timestamp::now();
+    let (secret, grant) = secrets::find_grant(&policy, environment, &name, now)?;
+    let spec = secrets::spec(&policy, &secret)?;
+    let value = secrets::hand_out(&policy, environment, &secret, now)?;
+    Ok(Json(api::SecretValue {
+        name: secret.to_string(),
+        kind: spec.kind.as_str().to_owned(),
+        env: spec.env.clone(),
+        value: value.expose().to_owned(),
+        expires_at: secrets::expiry_of(&grant),
+    }))
+}
+
 async fn submit_request(
     State(ApiState {
         policy,
@@ -196,11 +273,6 @@ async fn submit_request(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(body): Json<api::SubmitRequest>,
 ) -> Result<(StatusCode, Json<api::PermissionRequest>), ApiError> {
-    let items = body
-        .items
-        .iter()
-        .map(requested_item)
-        .collect::<Result<Vec<_>, _>>()?;
     let requested_for = body
         .requested_for
         .map(|span| span_to_duration(span).map_err(|e| ApiError::invalid(e.to_string())))
@@ -208,7 +280,15 @@ async fn submit_request(
     let id = RequestId::new(uuid::Uuid::new_v4().to_string()).expect("uuids are valid ids");
 
     let mut policy = write(&policy);
-    let environment = identify(&policy, peer.ip())?.id.clone();
+    let (environment, items) = {
+        let environment = identify(&policy, peer.ip())?;
+        let items = body
+            .items
+            .iter()
+            .map(|item| requested_item(item, &policy, environment))
+            .collect::<Result<Vec<_>, _>>()?;
+        (environment.id.clone(), items)
+    };
     let request = PermissionRequest::new(
         id.clone(),
         environment.clone(),
@@ -407,7 +487,13 @@ fn find_request<'a>(policy: &'a Policy, id: &str) -> Result<&'a PermissionReques
         .ok_or_else(|| ApiError::unknown_request(id))
 }
 
-fn requested_item(item: &api::RequestedItem) -> Result<RequestedItem, ApiError> {
+/// Converts a requested item; a bare secret name is resolved over the secrets the
+/// environment's principals declare, the owner's first.
+fn requested_item(
+    item: &api::RequestedItem,
+    policy: &Policy,
+    environment: &IsolatedEnvironment,
+) -> Result<RequestedItem, ApiError> {
     Ok(match item {
         api::RequestedItem::Set(id) => RequestedItem::Set(
             PermissionSetId::new(id)
@@ -419,6 +505,22 @@ fn requested_item(item: &api::RequestedItem) -> Result<RequestedItem, ApiError> 
                 .map_err(|e| ApiError::invalid(format!("domain {written:?}: {e}")))?;
             RequestedItem::Permission(Permission::Domain(matcher))
         }
+        api::RequestedItem::Permission(api::Permission::Secret { name, scope }) => {
+            let secret = if name.contains('/') {
+                name.parse::<mondenkind_core::SecretRef>()
+                    .map_err(|e| ApiError::invalid(format!("secret {name:?}: {e}")))?
+            } else {
+                let bare = mondenkind_core::SecretName::new(name)
+                    .map_err(|e| ApiError::invalid(format!("secret {name:?}: {e}")))?;
+                policy
+                    .resolve_declared_secret(environment, &bare)
+                    .map_err(|e| ApiError::from(SecretError::Lookup(e)))?
+            };
+            RequestedItem::Permission(Permission::Secret {
+                secret,
+                scope: scope.clone(),
+            })
+        }
     })
 }
 
@@ -427,6 +529,12 @@ fn item_view(item: &RequestedItem) -> api::RequestedItem {
         RequestedItem::Set(id) => api::RequestedItem::Set(id.to_string()),
         RequestedItem::Permission(Permission::Domain(matcher)) => {
             api::RequestedItem::Permission(api::Permission::Domain(matcher.to_string()))
+        }
+        RequestedItem::Permission(Permission::Secret { secret, scope }) => {
+            api::RequestedItem::Permission(api::Permission::Secret {
+                name: secret.to_string(),
+                scope: scope.clone(),
+            })
         }
     }
 }
@@ -541,6 +649,118 @@ mod tests {
             default_max_duration: Some(SignedDuration::from_mins(30)),
         });
         crate::state::shared_in_memory(policy)
+    }
+
+    /// alice (secret `token` in a temp file) owns `dev`, which also uses groups `infra` and
+    /// `data`; both declare `shared` and grant it through `cloud`. alice's `vault` set grants
+    /// `token`; `missing` is granted but its file does not exist.
+    fn policy_with_secrets() -> (SharedPolicy, std::path::PathBuf) {
+        use mondenkind_core::{GroupId, SecretName, SecretParameter};
+        use mondenkind_store::{Definitions, SecretKind, SecretSource, SecretSpec, Secrets};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mondenkind-api-secrets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("token"), "ghp_secret\n").unwrap();
+        std::fs::write(dir.join("shared"), "s3cret").unwrap();
+
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        let infra = Principal::Group(GroupId::new("infra").unwrap());
+        let data = Principal::Group(GroupId::new("data").unwrap());
+        let secret_set = |id: &str, name: &str| {
+            let mut set = PermissionSet::new(PermissionSetId::new(id).unwrap(), Vec::new());
+            set.secrets
+                .push(SecretParameter::new(SecretName::new(name).unwrap()));
+            set
+        };
+        let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
+        dev.addresses
+            .insert(format!("{DEV_IP}/32").parse().unwrap());
+        dev.additional_groups.extend([
+            GroupId::new("infra").unwrap(),
+            GroupId::new("data").unwrap(),
+        ]);
+        let spec = |file: &str, kind: SecretKind| SecretSpec {
+            kind,
+            source: SecretSource::File(dir.join(file)),
+            env: kind.default_env().map(str::to_owned),
+            description: format!("{file} secret"),
+        };
+        let definitions = Definitions {
+            permission_sets: vec![
+                secret_set("vault", "token"),
+                secret_set("cloud", "shared"),
+                secret_set("broken", "missing"),
+            ],
+            attachments: BTreeMap::from([
+                (
+                    alice.clone(),
+                    Attachment {
+                        granted: vec![
+                            PermissionSetId::new("vault").unwrap(),
+                            PermissionSetId::new("broken").unwrap(),
+                        ],
+                        requestable: Vec::new(),
+                    },
+                ),
+                (
+                    infra.clone(),
+                    Attachment {
+                        granted: vec![PermissionSetId::new("cloud").unwrap()],
+                        requestable: Vec::new(),
+                    },
+                ),
+                (
+                    data.clone(),
+                    Attachment {
+                        granted: vec![PermissionSetId::new("cloud").unwrap()],
+                        requestable: Vec::new(),
+                    },
+                ),
+            ]),
+            environments: vec![dev],
+            contacts: BTreeMap::new(),
+            secrets: BTreeMap::from([
+                (
+                    alice,
+                    Secrets::from([
+                        (
+                            SecretName::new("token").unwrap(),
+                            spec("token", SecretKind::GithubToken),
+                        ),
+                        (
+                            SecretName::new("missing").unwrap(),
+                            spec("missing", SecretKind::Opaque),
+                        ),
+                    ]),
+                ),
+                (
+                    infra,
+                    Secrets::from([(
+                        SecretName::new("shared").unwrap(),
+                        spec("shared", SecretKind::Opaque),
+                    )]),
+                ),
+                (
+                    data,
+                    Secrets::from([(
+                        SecretName::new("shared").unwrap(),
+                        spec("shared", SecretKind::Opaque),
+                    )]),
+                ),
+            ]),
+        };
+        let policy = definitions.policy().unwrap();
+        (
+            crate::state::shared_in_memory_with(policy, definitions),
+            dir,
+        )
     }
 
     fn state(policy: &SharedPolicy) -> ApiState {
@@ -730,6 +950,82 @@ mod tests {
         }
         let (_, json) = env(&policy, DEV_IP, "GET", "/v1/requests", None).await;
         assert_eq!(json, json!([]));
+    }
+
+    #[tokio::test]
+    async fn secrets_are_listed_and_handed_out_with_their_reads_recorded() {
+        let (policy, dir) = policy_with_secrets();
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/secrets", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let names: Vec<_> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["name"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "user:alice/token",
+                "user:alice/missing",
+                "group:data/shared",
+                "group:infra/shared"
+            ]
+        );
+        assert_eq!(json[0]["kind"], "github-token");
+        assert_eq!(json[0]["env"], "GITHUB_TOKEN");
+        assert_eq!(json[0]["source"], "set:vault");
+        assert!(json[0].get("expires_at").is_none());
+
+        // A bare name resolves to the owner's secret; the value comes from the file.
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/secrets/token", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["name"], "user:alice/token");
+        assert_eq!(json["value"], "ghp_secret");
+        assert_eq!(json["env"], "GITHUB_TOKEN");
+        // A qualified name picks one of the groups' secrets.
+        let (status, json) = env(
+            &policy,
+            DEV_IP,
+            "GET",
+            "/v1/secrets/group:infra%2Fshared",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["value"], "s3cret");
+        // The bare name is ambiguous between the groups.
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/secrets/shared", None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["code"], "ambiguous_secret");
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap()
+                .contains("group:data/shared, group:infra/shared"),
+            "{json}"
+        );
+        // Not granted, or granted but unreadable.
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/secrets/nope", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        assert_eq!(json["code"], "unknown_secret");
+        let (status, json) =
+            env(&policy, DEV_IP, "GET", "/v1/secrets/user:bob%2Ftoken", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/secrets/missing", None).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{json}");
+        assert_eq!(json["code"], "secret_unavailable");
+        // Strangers see nothing.
+        let (status, _) = env(&policy, STRANGER_IP, "GET", "/v1/secrets/token", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let reads = read(&policy)
+            .store()
+            .secret_reads(&"user:alice/token".parse().unwrap())
+            .unwrap();
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].0.as_str(), "dev");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

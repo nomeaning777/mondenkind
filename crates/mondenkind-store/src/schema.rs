@@ -94,6 +94,34 @@ const MIGRATIONS: &[&str] = &[
          channel TEXT NOT NULL,
          message TEXT NOT NULL
      );",
+    // 3: the secrets a permission set asks its principal for
+    "CREATE TABLE permission_set_secrets (
+         set_id TEXT NOT NULL REFERENCES permission_sets(id) ON DELETE CASCADE,
+         position INTEGER NOT NULL,
+         name TEXT NOT NULL,
+         scope TEXT NOT NULL,
+         PRIMARY KEY (set_id, position)
+     );",
+    // 4: the secrets principals declare (never their values)
+    "CREATE TABLE secrets (
+         owner_kind TEXT NOT NULL CHECK (owner_kind IN ('user', 'group')),
+         owner_id TEXT NOT NULL,
+         name TEXT NOT NULL,
+         kind TEXT NOT NULL,
+         source_kind TEXT NOT NULL,
+         source TEXT NOT NULL,
+         env TEXT,
+         description TEXT NOT NULL,
+         PRIMARY KEY (owner_kind, owner_id, name)
+     );",
+    // 5: who read which secret when
+    "CREATE TABLE secret_events (
+         seq INTEGER PRIMARY KEY AUTOINCREMENT,
+         environment_id TEXT NOT NULL,
+         secret TEXT NOT NULL,
+         recorded_at TEXT NOT NULL
+     );
+     CREATE INDEX secret_events_by_secret ON secret_events (secret, seq);",
 ];
 
 /// The schema version this build writes.

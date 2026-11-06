@@ -51,6 +51,21 @@ access with the `mondenkind` command:
 
    `mondenkind requests` lists your requests; `mondenkind requests <id>` shows one.
 
+Credentials work the same way. Never ask the user to paste a token; check what the
+environment already holds and ask for the rest:
+
+```sh
+mondenkind secret list                    # what you may use, with its variable name
+eval "$(mondenkind secret env)"           # export GITHUB_TOKEN='...' and the like
+mondenkind secret get github-token        # one value, for tools that take it on the command line
+```
+
+A set you request may carry secrets (the listing names them); you can also ask for one
+directly with `--secret NAME`, where a bare name means the environment owner's. When two
+groups provide a secret of the same name, use the full name shown by `secret list`, such as
+`group:infra/aws-key`. Treat values as secrets: do not print them, write them to files,
+or put them in commands that end up in logs.
+
 Keep requests specific: one task's worth of access, not everything you might ever need.
 Approvals expire; if a host stops working after a while, check `mondenkind requests` and ask
 again if needed.

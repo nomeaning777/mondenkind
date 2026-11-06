@@ -14,10 +14,20 @@ description = "GitHub over HTTPS"
 max_request_duration = "8h"
 domains = ["github.com", "*.github.com", "*.githubusercontent.com"]
 
+[permission_sets.demo-secret]
+description = "A sample secret, to try `mondenkind secret`"
+secrets = ["demo-token"]
+
 [users.alice]
-permission_sets = ["web"]
+permission_sets = ["web", "demo-secret"]
 requestable_permission_sets = ["nodejs", "github"]
 # slack = "U0123ABCDE" # your Slack member ID, when using compose.slack.yaml
+
+# A sample value, mounted from demo-secrets/; real ones belong in files only ProxyBox reads.
+[users.alice.secrets.demo-token]
+file = "/etc/mondenkind/secrets/demo-token"
+env = "DEMO_TOKEN"
+description = "sample token"
 
 [environments.sandbox]
 owner = "user:alice"

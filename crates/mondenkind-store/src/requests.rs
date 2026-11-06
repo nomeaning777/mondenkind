@@ -9,7 +9,7 @@ use mondenkind_core::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::{StoreError, corrupt};
+use crate::{StoreError, corrupt, secret_from_value, secret_value};
 
 /// One entry of a request's history: the state it entered, and when that was recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +32,7 @@ pub struct ChannelMessage {
 
 const ITEM_SET: &str = "set";
 const ITEM_DOMAIN: &str = "domain";
+const ITEM_SECRET: &str = "secret";
 
 /// The row of a state: name, decider, time, expiry, denial reason.
 fn state_row(
@@ -132,6 +133,9 @@ fn item_row(item: &RequestedItem) -> (&'static str, String) {
         RequestedItem::Permission(Permission::Domain(matcher)) => {
             (ITEM_DOMAIN, matcher.to_string())
         }
+        RequestedItem::Permission(Permission::Secret { secret, scope }) => {
+            (ITEM_SECRET, secret_value(secret, scope))
+        }
     }
 }
 
@@ -145,6 +149,7 @@ fn item_from_row(kind: &str, value: &str) -> Result<RequestedItem, StoreError> {
             .parse::<DomainMatcher>()
             .map(|m| RequestedItem::Permission(Permission::Domain(m)))
             .map_err(|e| corrupt("request_items", format!("domain {value:?}: {e}"))),
+        ITEM_SECRET => secret_from_value("request_items", value).map(RequestedItem::Permission),
         other => Err(corrupt(
             "request_items",
             format!("unknown item kind {other:?}"),
@@ -388,6 +393,13 @@ mod tests {
                 RequestedItem::Permission(Permission::Domain(DomainMatcher::Suffix(
                     DomainName::parse("example.net").unwrap(),
                 ))),
+                RequestedItem::Permission(Permission::Secret {
+                    secret: "user:alice/github-app".parse().unwrap(),
+                    scope: mondenkind_core::Scope::from([(
+                        "repositories".to_owned(),
+                        "nomeaning777/tot".to_owned(),
+                    )]),
+                }),
             ],
             "deploy",
             Some(SignedDuration::from_mins(90)),
@@ -512,6 +524,30 @@ mod tests {
         assert_eq!(
             store.channel_messages().unwrap(),
             BTreeMap::from([(r.id.clone(), again)])
+        );
+    }
+
+    #[test]
+    fn secret_reads_are_recorded_per_secret() {
+        let store = Store::open_in_memory().unwrap();
+        let dev = EnvironmentId::new("dev").unwrap();
+        let token: mondenkind_core::SecretRef = "user:alice/github-token".parse().unwrap();
+        let other: mondenkind_core::SecretRef = "user:alice/other".parse().unwrap();
+        store
+            .record_secret_read(&dev, &token, at("2026-11-06T10:00:00Z"))
+            .unwrap();
+        store
+            .record_secret_read(&dev, &other, at("2026-11-06T10:00:01Z"))
+            .unwrap();
+        store
+            .record_secret_read(&dev, &token, at("2026-11-06T10:00:02Z"))
+            .unwrap();
+        assert_eq!(
+            store.secret_reads(&token).unwrap(),
+            vec![
+                (dev.clone(), at("2026-11-06T10:00:00Z")),
+                (dev, at("2026-11-06T10:00:02Z")),
+            ]
         );
     }
 

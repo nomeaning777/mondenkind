@@ -15,9 +15,11 @@ use rusqlite::{Connection, OpenFlags};
 mod definitions;
 mod requests;
 mod schema;
+mod secrets;
 
-pub use definitions::{Contacts, Definitions};
+pub use definitions::{Contacts, Definitions, Secrets};
 pub use requests::{ChannelMessage, RecordedEvent};
+pub use secrets::{SecretKind, SecretSource, SecretSpec, UnknownSecretKind};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -140,6 +142,48 @@ impl Store {
         self.with(|connection| requests::set_message(connection, request, message))
     }
 
+    /// Records that `environment` read `secret` at `now`.
+    pub fn record_secret_read(
+        &self,
+        environment: &mondenkind_core::EnvironmentId,
+        secret: &mondenkind_core::SecretRef,
+        now: jiff::Timestamp,
+    ) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute(
+                "INSERT INTO secret_events (environment_id, secret, recorded_at) VALUES (?1, ?2, ?3)",
+                rusqlite::params![environment.as_str(), secret.to_string(), now.to_string()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Every read of `secret`, oldest first: the environment and the time.
+    pub fn secret_reads(
+        &self,
+        secret: &mondenkind_core::SecretRef,
+    ) -> Result<Vec<(mondenkind_core::EnvironmentId, jiff::Timestamp)>, StoreError> {
+        self.with(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT environment_id, recorded_at FROM secret_events WHERE secret = ?1 ORDER BY seq",
+            )?;
+            let rows = statement.query_map(rusqlite::params![secret.to_string()], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.map(|row| {
+                let (environment, at) = row?;
+                Ok((
+                    environment
+                        .parse()
+                        .map_err(|e| corrupt("secret_events", format!("environment {environment:?}: {e}")))?,
+                    at.parse()
+                        .map_err(|e| corrupt("secret_events", format!("timestamp {at:?}: {e}")))?,
+                ))
+            })
+            .collect()
+        })
+    }
+
     /// Runs raw SQL; for tests that want to plant rows the API would not write.
     #[cfg(test)]
     pub(crate) fn execute(&self, sql: &str) -> Result<(), StoreError> {
@@ -148,6 +192,41 @@ impl Store {
             Ok(())
         })
     }
+}
+
+/// How a secret permission is written in a `value` column.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct SecretValue {
+    pub(crate) secret: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) scope: mondenkind_core::Scope,
+}
+
+pub(crate) fn secret_value(
+    secret: &mondenkind_core::SecretRef,
+    scope: &mondenkind_core::Scope,
+) -> String {
+    serde_json::to_string(&SecretValue {
+        secret: secret.to_string(),
+        scope: scope.clone(),
+    })
+    .expect("plain data")
+}
+
+pub(crate) fn secret_from_value(
+    table: &'static str,
+    value: &str,
+) -> Result<mondenkind_core::Permission, StoreError> {
+    let parsed: SecretValue = serde_json::from_str(value)
+        .map_err(|e| corrupt(table, format!("secret {value:?}: {e}")))?;
+    let secret = parsed
+        .secret
+        .parse()
+        .map_err(|e| corrupt(table, format!("secret {:?}: {e}", parsed.secret)))?;
+    Ok(mondenkind_core::Permission::Secret {
+        secret,
+        scope: parsed.scope,
+    })
 }
 
 /// A corrupt-row error for `table`.

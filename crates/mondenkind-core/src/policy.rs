@@ -1,15 +1,15 @@
 //! The policy: every environment, permission set and grant, and the questions asked of them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::{
-    DomainName, EnvironmentId, Grant, IsolatedEnvironment, PermissionRequest, PermissionSet,
-    PermissionSetId, Principal, Provenance, RequestError, RequestId, RequestState, RequestedItem,
-    UserId,
+    DomainName, EnvironmentId, Grant, IsolatedEnvironment, Permission, PermissionRequest,
+    PermissionSet, PermissionSetId, Principal, Provenance, RequestError, RequestId, RequestState,
+    RequestedItem, SecretName, SecretRef, UserId,
 };
 
 /// The permission sets a principal uses.
@@ -57,6 +57,22 @@ pub enum PolicyError {
     UnknownPrincipal {
         environment: EnvironmentId,
         principal: Principal,
+    },
+    /// A principal uses a permission set that asks for a secret the principal does not have.
+    #[error(
+        "{principal} uses permission set {permission_set}, which needs secret {secret}, but declares no such secret"
+    )]
+    UndeclaredSecret {
+        principal: Principal,
+        permission_set: PermissionSetId,
+        secret: SecretName,
+    },
+    /// A request asks for a secret that none of the environment's principals declares.
+    #[error("request {request}: environment {environment} has no access to secret {secret}")]
+    SecretNotAvailable {
+        request: RequestId,
+        environment: EnvironmentId,
+        secret: SecretRef,
     },
     #[error("unknown environment {0}")]
     UnknownEnvironment(EnvironmentId),
@@ -132,17 +148,44 @@ pub struct Policy {
     /// Permission sets each principal uses. Environments inherit them from their principals.
     attachments: BTreeMap<Principal, Attachment>,
     environments: BTreeMap<EnvironmentId, IsolatedEnvironment>,
+    /// The secrets each principal declares, by name. What they are is not the policy's business.
+    secrets: BTreeMap<Principal, BTreeSet<SecretName>>,
     requests: BTreeMap<RequestId, PermissionRequest>,
     limits: RequestLimits,
 }
 
+/// Why a secret could not be picked by its bare name.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SecretLookupError {
+    #[error("no grant for a secret named {0}")]
+    NotGranted(SecretName),
+    /// Several principals of the environment grant a secret of that name and none is the
+    /// owner's; the caller must choose one of these.
+    #[error("secret {name} is ambiguous; choose one of {}", candidates.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))]
+    Ambiguous {
+        name: SecretName,
+        candidates: Vec<SecretRef>,
+    },
+}
+
 impl Policy {
-    /// Builds a policy, rejecting duplicate identifiers and attachments to unknown permission
-    /// sets.
+    /// Builds a policy with no secrets declared; see [`with_secrets`](Self::with_secrets).
     pub fn new(
         permission_sets: Vec<PermissionSet>,
         attachments: BTreeMap<Principal, Attachment>,
         environments: Vec<IsolatedEnvironment>,
+    ) -> Result<Self, PolicyError> {
+        Self::with_secrets(permission_sets, attachments, environments, BTreeMap::new())
+    }
+
+    /// Builds a policy, rejecting duplicate identifiers, attachments to unknown permission
+    /// sets, environments of undeclared principals, and permission sets that ask a principal
+    /// for a secret it does not declare.
+    pub fn with_secrets(
+        permission_sets: Vec<PermissionSet>,
+        attachments: BTreeMap<Principal, Attachment>,
+        environments: Vec<IsolatedEnvironment>,
+        secrets: BTreeMap<Principal, BTreeSet<SecretName>>,
     ) -> Result<Self, PolicyError> {
         let mut policy = Self::default();
         for set in permission_sets {
@@ -164,7 +207,25 @@ impl Policy {
                 });
             }
         }
+        for (principal, attachment) in &attachments {
+            let declared = secrets.get(principal);
+            for set_id in attachment.granted.iter().chain(&attachment.requestable) {
+                let set = &policy.permission_sets[set_id];
+                if let Some(missing) = set
+                    .secrets
+                    .iter()
+                    .find(|parameter| !declared.is_some_and(|d| d.contains(&parameter.name)))
+                {
+                    return Err(PolicyError::UndeclaredSecret {
+                        principal: principal.clone(),
+                        permission_set: set_id.clone(),
+                        secret: missing.name.clone(),
+                    });
+                }
+            }
+        }
         policy.attachments = attachments;
+        policy.secrets = secrets;
         for environment in environments {
             if policy.environments.contains_key(&environment.id) {
                 return Err(PolicyError::DuplicateEnvironment(environment.id));
@@ -302,18 +363,121 @@ impl Policy {
             .get(&request.environment)
             .ok_or_else(|| PolicyError::UnknownEnvironment(request.environment.clone()))?;
         for item in &request.items {
-            if let RequestedItem::Set(id) = item
-                && !self.requestable_sets(environment).any(|set| set.id == *id)
-            {
-                return Err(PolicyError::NotRequestable {
-                    request: request.id,
-                    environment: request.environment,
-                    permission_set: id.clone(),
-                });
+            match item {
+                RequestedItem::Set(id) => {
+                    if !self.requestable_sets(environment).any(|set| set.id == *id) {
+                        return Err(PolicyError::NotRequestable {
+                            request: request.id,
+                            environment: request.environment,
+                            permission_set: id.clone(),
+                        });
+                    }
+                }
+                RequestedItem::Permission(Permission::Secret { secret, .. }) => {
+                    if !self.secret_available_to(environment, secret) {
+                        return Err(PolicyError::SecretNotAvailable {
+                            request: request.id,
+                            environment: request.environment,
+                            secret: secret.clone(),
+                        });
+                    }
+                }
+                RequestedItem::Permission(Permission::Domain(_)) => {}
             }
         }
         self.requests.insert(request.id.clone(), request);
         Ok(())
+    }
+
+    /// Whether `secret` belongs to one of `environment`'s principals and is declared.
+    fn secret_available_to(&self, environment: &IsolatedEnvironment, secret: &SecretRef) -> bool {
+        environment
+            .principals()
+            .any(|principal| principal == secret.owner)
+            && self
+                .secrets
+                .get(&secret.owner)
+                .is_some_and(|declared| declared.contains(&secret.name))
+    }
+
+    /// The secrets `principal` declares.
+    pub fn declared_secrets(&self, principal: &Principal) -> impl Iterator<Item = &SecretName> {
+        self.secrets.get(principal).into_iter().flatten()
+    }
+
+    /// Every active grant of a secret to `environment`, owner's first.
+    pub fn secret_grants<'a>(
+        &'a self,
+        environment: &'a IsolatedEnvironment,
+        now: Timestamp,
+    ) -> impl Iterator<Item = Grant> + 'a {
+        self.effective_grants(environment, now)
+            .filter(|grant| grant.permission.secret().is_some())
+    }
+
+    /// The declared secret `environment` means by the bare `name` when asking for it: the
+    /// owner's if the owner declares one, else the only principal's that does, else ambiguous.
+    pub fn resolve_declared_secret(
+        &self,
+        environment: &IsolatedEnvironment,
+        name: &SecretName,
+    ) -> Result<SecretRef, SecretLookupError> {
+        let mut candidates: Vec<SecretRef> = environment
+            .principals()
+            .filter(|principal| {
+                self.secrets
+                    .get(principal)
+                    .is_some_and(|declared| declared.contains(name))
+            })
+            .map(|principal| SecretRef::new(principal, name.clone()))
+            .collect();
+        if let Some(owned) = candidates
+            .iter()
+            .find(|secret| secret.owner == environment.owner)
+        {
+            return Ok(owned.clone());
+        }
+        candidates.sort();
+        match candidates.len() {
+            0 => Err(SecretLookupError::NotGranted(name.clone())),
+            1 => Ok(candidates.remove(0)),
+            _ => Err(SecretLookupError::Ambiguous {
+                name: name.clone(),
+                candidates,
+            }),
+        }
+    }
+
+    /// The secret `environment` means by the bare `name`: the owner's if the owner grants one,
+    /// else the only one, else ambiguous. A qualified reference needs no resolving.
+    pub fn resolve_secret(
+        &self,
+        environment: &IsolatedEnvironment,
+        name: &SecretName,
+        now: Timestamp,
+    ) -> Result<SecretRef, SecretLookupError> {
+        let mut candidates: Vec<SecretRef> = Vec::new();
+        for grant in self.secret_grants(environment, now) {
+            let (secret, _) = grant.permission.secret().expect("filtered to secrets");
+            if secret.name == *name && !candidates.contains(secret) {
+                candidates.push(secret.clone());
+            }
+        }
+        if let Some(owned) = candidates
+            .iter()
+            .find(|secret| secret.owner == environment.owner)
+        {
+            return Ok(owned.clone());
+        }
+        candidates.sort();
+        match candidates.len() {
+            0 => Err(SecretLookupError::NotGranted(name.clone())),
+            1 => Ok(candidates.remove(0)),
+            _ => Err(SecretLookupError::Ambiguous {
+                name: name.clone(),
+                candidates,
+            }),
+        }
     }
 
     /// Longest time an approval of `request` may last: the shortest limit among its items.
@@ -441,7 +605,30 @@ impl Policy {
     }
 
     /// Grants from an approved request.
-    fn grants_of<'a>(&'a self, request: &'a PermissionRequest) -> impl Iterator<Item = Grant> + 'a {
+    /// The principal whose attachment makes `set` requestable for `environment`: the owner
+    /// first, then the additional groups. Falls back to the owner when none does any more.
+    fn offering_principal(
+        &self,
+        environment: &IsolatedEnvironment,
+        set: &PermissionSetId,
+    ) -> Principal {
+        environment
+            .principals()
+            .find(|principal| {
+                self.attachments
+                    .get(principal)
+                    .is_some_and(|attachment| attachment.requestable.contains(set))
+            })
+            .unwrap_or_else(|| environment.owner.clone())
+    }
+
+    /// The grants an approved request gives `environment`. A set's permissions are granted as
+    /// they are; its secret parameters are bound to the principal that offered the set.
+    fn grants_of<'a>(
+        &'a self,
+        environment: &'a IsolatedEnvironment,
+        request: &'a PermissionRequest,
+    ) -> impl Iterator<Item = Grant> + 'a {
         let decision = match &request.state {
             RequestState::Approved { by, at, expires_at } => Some((by.clone(), *at, *expires_at)),
             _ => None,
@@ -461,16 +648,24 @@ impl Policy {
                     let provenance = provenance.clone();
                     match item {
                         RequestedItem::Set(id) => {
-                            let permissions = self
-                                .permission_sets
-                                .get(id)
-                                .map(|set| set.permissions.as_slice())
-                                .unwrap_or_default();
-                            let id = id.clone();
-                            permissions
+                            let Some(set) = self.permission_sets.get(id) else {
+                                return Vec::new();
+                            };
+                            let principal = self.offering_principal(environment, id);
+                            let secrets =
+                                set.secrets.iter().map(move |parameter| Permission::Secret {
+                                    secret: SecretRef::new(
+                                        principal.clone(),
+                                        parameter.name.clone(),
+                                    ),
+                                    scope: parameter.scope.clone(),
+                                });
+                            set.permissions
                                 .iter()
+                                .cloned()
+                                .chain(secrets)
                                 .map(move |permission| Grant {
-                                    permission: permission.clone(),
+                                    permission,
                                     provenance: provenance(Some(id.clone())),
                                 })
                                 .collect::<Vec<_>>()
@@ -502,7 +697,7 @@ impl Policy {
         });
         let approved = self
             .requests_of(&environment.id)
-            .flat_map(move |request| self.grants_of(request));
+            .flat_map(move |request| self.grants_of(environment, request));
         from_sets
             .chain(approved)
             .filter(move |grant| grant.is_active_at(now))
@@ -1258,6 +1453,287 @@ mod tests {
         assert_eq!(
             policy.restore_request(kept).unwrap_err(),
             PolicyError::DuplicateRequest(request_id("kept"))
+        );
+    }
+
+    /// A set asking for the secret `name`, with no network permissions.
+    fn secret_set(id: &str, name: &str) -> PermissionSet {
+        let mut set = PermissionSet::new(set_id(id), Vec::new());
+        set.secrets
+            .push(crate::SecretParameter::new(SecretName::new(name).unwrap()));
+        set
+    }
+
+    fn declare(entries: &[(&str, &[&str])]) -> BTreeMap<Principal, BTreeSet<SecretName>> {
+        entries
+            .iter()
+            .map(|(principal, names)| {
+                (
+                    principal.parse().unwrap(),
+                    names.iter().map(|n| SecretName::new(*n).unwrap()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn secret(text: &str) -> SecretRef {
+        text.parse().unwrap()
+    }
+
+    /// alice (secret `aws-key`) owns `dev`, which also uses groups `infra` and `data`; both
+    /// groups declare `aws-key` and `db-password` and grant them through `cloud`/`db`.
+    fn secret_policy(alice_sets: &[&str]) -> Policy {
+        Policy::with_secrets(
+            vec![
+                secret_set("mine", "aws-key"),
+                secret_set("cloud", "aws-key"),
+                secret_set("db", "db-password"),
+            ],
+            BTreeMap::from([
+                (user("alice"), granted(alice_sets)),
+                (group("infra"), granted(&["cloud", "db"])),
+                (group("data"), granted(&["cloud", "db"])),
+            ]),
+            vec![environment("dev", user("alice"), &["infra", "data"])],
+            declare(&[
+                ("user:alice", &["aws-key"]),
+                ("group:infra", &["aws-key", "db-password"]),
+                ("group:data", &["aws-key", "db-password"]),
+            ]),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sets_may_only_ask_principals_for_secrets_they_declare() {
+        let error = Policy::with_secrets(
+            vec![secret_set("github", "github-token")],
+            BTreeMap::from([(user("alice"), granted(&["github"]))]),
+            Vec::new(),
+            BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            PolicyError::UndeclaredSecret {
+                principal: user("alice"),
+                permission_set: set_id("github"),
+                secret: SecretName::new("github-token").unwrap(),
+            }
+        );
+
+        // Requestable sets are checked too.
+        let error = Policy::with_secrets(
+            vec![secret_set("github", "github-token")],
+            BTreeMap::from([(
+                user("alice"),
+                Attachment {
+                    granted: Vec::new(),
+                    requestable: vec![set_id("github")],
+                },
+            )]),
+            Vec::new(),
+            declare(&[("user:alice", &["other"])]),
+        )
+        .unwrap_err();
+        assert!(matches!(error, PolicyError::UndeclaredSecret { .. }));
+
+        let policy = Policy::with_secrets(
+            vec![secret_set("github", "github-token")],
+            BTreeMap::from([(user("alice"), granted(&["github"]))]),
+            vec![environment("dev", user("alice"), &[])],
+            declare(&[("user:alice", &["github-token"])]),
+        )
+        .unwrap();
+        let grants: Vec<_> = policy
+            .secret_grants(policy.environment(&env_id("dev")).unwrap(), now())
+            .collect();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(
+            grants[0].permission.to_string(),
+            "secret user:alice/github-token"
+        );
+        assert_eq!(
+            policy.declared_secrets(&user("alice")).collect::<Vec<_>>(),
+            vec![&SecretName::new("github-token").unwrap()]
+        );
+    }
+
+    #[test]
+    fn bare_names_resolve_to_the_owner_then_the_only_candidate() {
+        let aws = SecretName::new("aws-key").unwrap();
+        let db = SecretName::new("db-password").unwrap();
+        let unknown = SecretName::new("unknown").unwrap();
+
+        // alice grants her own aws-key: hers wins over the groups'.
+        let policy = secret_policy(&["mine"]);
+        let dev = policy.environment(&env_id("dev")).unwrap();
+        assert_eq!(
+            policy.secret_grants(dev, now()).count(),
+            5,
+            "alice's plus two per group"
+        );
+        assert_eq!(
+            policy.resolve_secret(dev, &aws, now()),
+            Ok(secret("user:alice/aws-key"))
+        );
+        // Two groups grant db-password and alice does not: ambiguous.
+        assert_eq!(
+            policy.resolve_secret(dev, &db, now()),
+            Err(SecretLookupError::Ambiguous {
+                name: db.clone(),
+                candidates: vec![
+                    secret("group:data/db-password"),
+                    secret("group:infra/db-password"),
+                ],
+            })
+        );
+        assert_eq!(
+            policy.resolve_secret(dev, &unknown, now()),
+            Err(SecretLookupError::NotGranted(unknown))
+        );
+
+        // Without alice's set, aws-key is ambiguous between the groups as well.
+        let policy = secret_policy(&[]);
+        let dev = policy.environment(&env_id("dev")).unwrap();
+        assert!(matches!(
+            policy.resolve_secret(dev, &aws, now()),
+            Err(SecretLookupError::Ambiguous { .. })
+        ));
+
+        // A single candidate needs no owner.
+        let policy = Policy::with_secrets(
+            vec![secret_set("cloud", "aws-key")],
+            BTreeMap::from([
+                (user("alice"), Attachment::default()),
+                (group("infra"), granted(&["cloud"])),
+            ]),
+            vec![environment("dev", user("alice"), &["infra"])],
+            declare(&[("group:infra", &["aws-key"])]),
+        )
+        .unwrap();
+        let dev = policy.environment(&env_id("dev")).unwrap();
+        assert_eq!(
+            policy.resolve_secret(dev, &aws, now()),
+            Ok(secret("group:infra/aws-key"))
+        );
+    }
+
+    #[test]
+    fn approved_sets_bind_their_secrets_to_the_principal_that_offered_them() {
+        // alice may request `mine`; infra offers `cloud` (which alice may not request).
+        let mut policy = Policy::with_secrets(
+            vec![
+                secret_set("mine", "aws-key"),
+                secret_set("cloud", "aws-key"),
+            ],
+            BTreeMap::from([
+                (
+                    user("alice"),
+                    Attachment {
+                        granted: Vec::new(),
+                        requestable: vec![set_id("mine")],
+                    },
+                ),
+                (
+                    group("infra"),
+                    Attachment {
+                        granted: Vec::new(),
+                        requestable: vec![set_id("cloud")],
+                    },
+                ),
+            ]),
+            vec![environment("dev", user("alice"), &["infra"])],
+            declare(&[("user:alice", &["aws-key"]), ("group:infra", &["aws-key"])]),
+        )
+        .unwrap();
+        for (id, set) in [("r-mine", "mine"), ("r-cloud", "cloud")] {
+            policy
+                .submit_request(request(id, "dev", vec![RequestedItem::Set(set_id(set))]))
+                .unwrap();
+            policy
+                .approve_request(&request_id(id), &alice(), now(), None)
+                .unwrap();
+        }
+        let dev = policy.environment(&env_id("dev")).unwrap();
+        let mut granted: Vec<String> = policy
+            .secret_grants(dev, now())
+            .map(|g| g.permission.to_string())
+            .collect();
+        granted.sort();
+        assert_eq!(
+            granted,
+            vec!["secret group:infra/aws-key", "secret user:alice/aws-key"]
+        );
+        assert_eq!(
+            policy.resolve_secret(dev, &SecretName::new("aws-key").unwrap(), now()),
+            Ok(secret("user:alice/aws-key"))
+        );
+    }
+
+    #[test]
+    fn bare_names_in_requests_resolve_over_declared_secrets() {
+        let policy = secret_policy(&[]);
+        let dev = policy.environment(&env_id("dev")).unwrap();
+        assert_eq!(
+            policy.resolve_declared_secret(dev, &SecretName::new("aws-key").unwrap()),
+            Ok(secret("user:alice/aws-key"))
+        );
+        assert!(matches!(
+            policy.resolve_declared_secret(dev, &SecretName::new("db-password").unwrap()),
+            Err(SecretLookupError::Ambiguous { .. })
+        ));
+        assert!(matches!(
+            policy.resolve_declared_secret(dev, &SecretName::new("nothing").unwrap()),
+            Err(SecretLookupError::NotGranted(_))
+        ));
+    }
+
+    #[test]
+    fn ad_hoc_secret_requests_need_a_declared_secret_of_the_environments_principals() {
+        let mut policy = secret_policy(&[]);
+        let ask = |secret: &str| {
+            request(
+                "r",
+                "dev",
+                vec![RequestedItem::Permission(Permission::Secret {
+                    secret: secret.parse().unwrap(),
+                    scope: crate::Scope::new(),
+                })],
+            )
+        };
+        for (secret, available) in [
+            ("group:infra/aws-key", true),
+            ("user:alice/aws-key", true),
+            ("user:bob/aws-key", false),
+            ("user:alice/not-declared", false),
+            ("group:ghosts/aws-key", false),
+        ] {
+            let mut policy = policy.clone();
+            let result = policy.submit_request(ask(secret));
+            assert_eq!(result.is_ok(), available, "{secret}: {result:?}");
+            if !available {
+                assert!(matches!(
+                    result.unwrap_err(),
+                    PolicyError::SecretNotAvailable { .. }
+                ));
+            }
+        }
+        // Once approved, the ad hoc secret is granted as asked.
+        policy
+            .submit_request(ask("group:data/db-password"))
+            .unwrap();
+        policy
+            .approve_request(&request_id("r"), &alice(), now(), None)
+            .unwrap();
+        let dev = policy.environment(&env_id("dev")).unwrap();
+        assert!(
+            policy
+                .secret_grants(dev, now())
+                .any(
+                    |g| g.permission.to_string() == "secret group:data/db-password"
+                        && matches!(g.provenance, Provenance::Approved { .. })
+                )
         );
     }
 

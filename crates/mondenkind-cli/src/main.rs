@@ -43,12 +43,15 @@ enum Command {
     },
     /// Print the environment variables that point tools at ProxyBox, for `eval "$(mondenkind env)"`.
     Env(EnvArgs),
+    /// Secrets this environment may use.
+    #[command(subcommand)]
+    Secret(SecretCommand),
     /// Ask the environment's owner for more access.
     ///
     /// Exit status: 0 once approved (or submitted, without --wait), 3 when denied or revoked,
     /// 4 when the request expired undecided, 5 when --wait ran out of time, 1 on any other
     /// error (2 is left to usage errors).
-    Request(RequestArgs),
+    Request(Box<RequestArgs>),
 }
 
 #[derive(Debug, Args)]
@@ -60,6 +63,13 @@ struct RequestArgs {
     /// A domain to ask for: exact, `*.suffix`, or `regex:...`; repeatable.
     #[arg(long = "domain", value_name = "DOMAIN", group = "items")]
     domains: Vec<String>,
+    /// A secret to ask for: a bare name means the owner's; repeatable.
+    #[arg(long = "secret", value_name = "NAME", group = "items")]
+    secrets: Vec<String>,
+    /// Limit every requested secret to this, as `key=value`; repeatable. The keys depend on
+    /// the secret's kind, such as `repositories` for a GitHub App.
+    #[arg(long = "scope", value_name = "KEY=VALUE", requires = "secrets")]
+    scope: Vec<String>,
     /// Why the access is needed. Shown to the approver.
     #[arg(long)]
     reason: String,
@@ -72,6 +82,21 @@ struct RequestArgs {
     /// Give up waiting after this long. The request stays pending.
     #[arg(long, value_name = "DURATION", default_value = "1h", requires = "wait")]
     timeout: Span,
+}
+
+#[derive(Debug, Subcommand)]
+enum SecretCommand {
+    /// List the secrets this environment may read.
+    List,
+    /// Print a secret's value. A bare name means the owner's secret; `group:infra/aws-key`
+    /// names one explicitly.
+    Get { name: String },
+    /// Print `export` lines for every secret with an environment variable, for
+    /// `eval "$(mondenkind secret env)"`.
+    Env {
+        /// Only these secrets.
+        names: Vec<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -107,6 +132,8 @@ enum Error {
     Timeout(Span),
     #[error("the API endpoint {0} names no host; pass --host")]
     NoHost(http::Uri),
+    #[error("--scope {0:?} is not key=value")]
+    Scope(String),
 }
 
 #[tokio::main]
@@ -146,7 +173,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
     let client = Client::new(endpoint);
     match cli.command {
         Command::Env(_) => unreachable!("handled above"),
-        Command::Request(args) => return request(&client, args, cli.json).await,
+        Command::Request(args) => return request(&client, *args, cli.json).await,
+        Command::Secret(command) => return secret(&client, command, cli.json).await,
         Command::Status => {
             let environment = client.environment().await?;
             if cli.json {
@@ -179,9 +207,111 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
     Ok(ExitCode::SUCCESS)
 }
 
+async fn secret(client: &Client, command: SecretCommand, json: bool) -> Result<ExitCode, Error> {
+    match command {
+        SecretCommand::List => {
+            let grants = client.secrets().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&grants)?);
+            } else if grants.is_empty() {
+                println!("no secrets");
+            } else {
+                print!("{}", render_secret_grants(&grants));
+            }
+        }
+        SecretCommand::Get { name } => {
+            let value = client.secret(&name).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("{}", value.value);
+            }
+        }
+        SecretCommand::Env { names } => {
+            let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+            let mut variables: Vec<(String, String)> = Vec::new();
+            for grant in client.secrets().await? {
+                if !wanted.is_empty() && !wanted.iter().any(|n| secret_matches(&grant, n)) {
+                    continue;
+                }
+                let Some(env) = &grant.env else {
+                    if !wanted.is_empty() {
+                        eprintln!("mondenkind: {} has no environment variable", grant.name);
+                    }
+                    continue;
+                };
+                if variables.iter().any(|(name, _)| name == env) {
+                    eprintln!(
+                        "mondenkind: {env} is set by another secret; skipping {}",
+                        grant.name
+                    );
+                    continue;
+                }
+                let value = client.secret(&grant.name).await?;
+                variables.push((env.clone(), value.value));
+            }
+            if json {
+                let object: serde_json::Map<String, serde_json::Value> = variables
+                    .into_iter()
+                    .map(|(name, value)| (name, value.into()))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&object)?);
+            } else {
+                let variables: Vec<(&str, String)> = variables
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.clone()))
+                    .collect();
+                print!("{}", render_exports(&variables));
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Whether `name`, bare or qualified, means `grant`.
+fn secret_matches(grant: &api::SecretGrant, name: &str) -> bool {
+    grant.name == name
+        || grant
+            .name
+            .rsplit_once('/')
+            .is_some_and(|(_, bare)| bare == name)
+}
+
+fn render_secret_grants(grants: &[api::SecretGrant]) -> String {
+    let width = grants.iter().map(|g| g.name.len()).max().unwrap_or(0);
+    grants
+        .iter()
+        .map(|grant| {
+            let mut line = format!(
+                "{:width$}  {}  {}  from {}",
+                grant.name,
+                grant.kind,
+                grant.env.as_deref().unwrap_or("-"),
+                grant.source
+            );
+            if let Some(expires_at) = grant.expires_at {
+                line.push_str(&format!(" until {}", time(expires_at)));
+            }
+            if !grant.scope.is_empty() {
+                let pairs: Vec<String> = grant
+                    .scope
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                line.push_str(&format!("  {{{}}}", pairs.join(", ")));
+            }
+            if !grant.description.is_empty() {
+                line.push_str(&format!("  {}", grant.description));
+            }
+            line.push('\n');
+            line
+        })
+        .collect()
+}
+
 async fn request(client: &Client, args: RequestArgs, json: bool) -> Result<ExitCode, Error> {
     let timeout = wait_duration(args.timeout)?;
-    let mut request = client.submit(&submission(&args)).await?;
+    let mut request = client.submit(&submission(&args)?).await?;
     if args.wait {
         eprintln!(
             "mondenkind: request {} submitted; waiting for a decision (the request stays pending if you stop waiting)",
@@ -204,7 +334,17 @@ async fn request(client: &Client, args: RequestArgs, json: bool) -> Result<ExitC
     Ok(exit_code(&request.state, args.wait))
 }
 
-fn submission(args: &RequestArgs) -> api::SubmitRequest {
+fn submission(args: &RequestArgs) -> Result<api::SubmitRequest, Error> {
+    let scope = args
+        .scope
+        .iter()
+        .map(|pair| {
+            pair.split_once('=')
+                .filter(|(key, _)| !key.is_empty())
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .ok_or_else(|| Error::Scope(pair.clone()))
+        })
+        .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
     let items =
         args.sets
             .iter()
@@ -212,12 +352,18 @@ fn submission(args: &RequestArgs) -> api::SubmitRequest {
             .chain(args.domains.iter().map(|domain| {
                 api::RequestedItem::Permission(api::Permission::Domain(domain.clone()))
             }))
+            .chain(args.secrets.iter().map(|secret| {
+                api::RequestedItem::Permission(api::Permission::Secret {
+                    name: secret.clone(),
+                    scope: scope.clone(),
+                })
+            }))
             .collect();
-    api::SubmitRequest {
+    Ok(api::SubmitRequest {
         items,
         reason: args.reason.clone(),
         requested_for: args.requested_for,
-    }
+    })
 }
 
 /// The exit status for a request in `state`, after `waited` or not.
@@ -316,6 +462,15 @@ fn render_items(items: &[api::RequestedItem]) -> Vec<String> {
             api::RequestedItem::Set(id) => format!("set {id}"),
             api::RequestedItem::Permission(api::Permission::Domain(matcher)) => {
                 format!("domain {matcher}")
+            }
+            api::RequestedItem::Permission(api::Permission::Secret { name, scope })
+                if scope.is_empty() =>
+            {
+                format!("secret {name}")
+            }
+            api::RequestedItem::Permission(api::Permission::Secret { name, scope }) => {
+                let pairs: Vec<String> = scope.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                format!("secret {name} {{{}}}", pairs.join(", "))
             }
         })
         .collect()
@@ -437,19 +592,21 @@ mod tests {
     }
 
     #[test]
-    fn a_submission_lists_sets_then_domains() {
+    fn a_submission_lists_sets_then_domains_then_secrets() {
         let args = RequestArgs {
             sets: vec!["nodejs".into()],
             domains: vec![
                 "*.example.net".into(),
                 "regex:cdn[0-9]+\\.example\\.com".into(),
             ],
+            secrets: vec!["github-app".into(), "group:infra/aws-key".into()],
+            scope: vec!["repositories=nomeaning777/tot".into()],
             reason: "deploy".into(),
             requested_for: Some("2h".parse().unwrap()),
             wait: false,
             timeout: "1h".parse().unwrap(),
         };
-        let body = submission(&args);
+        let body = submission(&args).unwrap();
         assert_eq!(
             serde_json::to_value(&body).unwrap(),
             serde_json::json!({
@@ -457,11 +614,53 @@ mod tests {
                     {"set": "nodejs"},
                     {"permission": {"domain": "*.example.net"}},
                     {"permission": {"domain": "regex:cdn[0-9]+\\.example\\.com"}},
+                    {"permission": {"secret": {"name": "github-app", "scope": {"repositories": "nomeaning777/tot"}}}},
+                    {"permission": {"secret": {"name": "group:infra/aws-key", "scope": {"repositories": "nomeaning777/tot"}}}},
                 ],
                 "reason": "deploy",
                 "requested_for": "PT2H",
             })
         );
+        let bad = RequestArgs {
+            scope: vec!["novalue".into()],
+            ..args
+        };
+        assert!(matches!(submission(&bad), Err(Error::Scope(s)) if s == "novalue"));
+    }
+
+    #[test]
+    fn secret_grants_are_rendered_as_lines() {
+        let grants = vec![
+            api::SecretGrant {
+                name: "user:alice/github-token".into(),
+                kind: "github-token".into(),
+                env: Some("GITHUB_TOKEN".into()),
+                description: "PAT".into(),
+                scope: std::collections::BTreeMap::new(),
+                source: "set:github".into(),
+                expires_at: None,
+            },
+            api::SecretGrant {
+                name: "group:infra/app".into(),
+                kind: "opaque".into(),
+                env: None,
+                description: String::new(),
+                scope: std::collections::BTreeMap::from([(
+                    "repositories".to_owned(),
+                    "x/*".to_owned(),
+                )]),
+                source: "request:r1".into(),
+                expires_at: Some("2026-11-06T05:00:00Z".parse().unwrap()),
+            },
+        ];
+        assert_eq!(
+            render_secret_grants(&grants),
+            "user:alice/github-token  github-token  GITHUB_TOKEN  from set:github  PAT\n\
+             group:infra/app          opaque  -  from request:r1 until 2026-11-06T05:00:00Z  {repositories=x/*}\n"
+        );
+        assert!(secret_matches(&grants[0], "github-token"));
+        assert!(secret_matches(&grants[0], "user:alice/github-token"));
+        assert!(!secret_matches(&grants[0], "token"));
     }
 
     #[test]

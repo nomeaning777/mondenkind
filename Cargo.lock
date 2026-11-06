@@ -1241,6 +1241,8 @@ dependencies = [
  "jiff",
  "mondenkind-core",
  "rusqlite",
+ "serde",
+ "serde_json",
  "thiserror",
  "tracing",
 ]

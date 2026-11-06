@@ -1,6 +1,8 @@
 //! Permissions: what an environment is allowed to do.
 
-use crate::{DomainMatcher, DomainName};
+use std::fmt;
+
+use crate::{DomainMatcher, DomainName, Scope, SecretRef, display_scope};
 
 /// One rule allowing something. mondenkind denies everything that no permission allows.
 ///
@@ -10,6 +12,8 @@ use crate::{DomainMatcher, DomainName};
 pub enum Permission {
     /// Resolve the matching names and reach them over HTTP(S).
     Domain(DomainMatcher),
+    /// Use one secret, within `scope`.
+    Secret { secret: SecretRef, scope: Scope },
 }
 
 impl Permission {
@@ -20,6 +24,27 @@ impl Permission {
     pub fn covers_domain(&self, name: &DomainName) -> bool {
         match self {
             Self::Domain(matcher) => matcher.matches(name),
+            Self::Secret { .. } => false,
+        }
+    }
+
+    /// The secret this permission grants, if it is one.
+    pub fn secret(&self) -> Option<(&SecretRef, &Scope)> {
+        match self {
+            Self::Domain(_) => None,
+            Self::Secret { secret, scope } => Some((secret, scope)),
+        }
+    }
+}
+
+impl fmt::Display for Permission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Domain(matcher) => write!(f, "domain {matcher}"),
+            Self::Secret { secret, scope } if scope.is_empty() => write!(f, "secret {secret}"),
+            Self::Secret { secret, scope } => {
+                write!(f, "secret {secret} {}", display_scope(scope))
+            }
         }
     }
 }
@@ -38,5 +63,27 @@ mod tests {
         assert!(permission.covers_domain(&name("example.com")));
         assert!(permission.covers_domain(&name("api.example.com")));
         assert!(!permission.covers_domain(&name("example.org")));
+        assert!(permission.secret().is_none());
+        assert_eq!(permission.to_string(), "domain *.example.com");
+    }
+
+    #[test]
+    fn secret_permission_covers_no_name_and_displays_its_scope() {
+        let secret: SecretRef = "user:alice/github-app".parse().unwrap();
+        let whole = Permission::Secret {
+            secret: secret.clone(),
+            scope: Scope::new(),
+        };
+        assert!(!whole.covers_domain(&name("example.com")));
+        assert_eq!(whole.secret().unwrap().0, &secret);
+        assert_eq!(whole.to_string(), "secret user:alice/github-app");
+        let scoped = Permission::Secret {
+            secret,
+            scope: Scope::from([("repositories".to_owned(), "nomeaning777/tot".to_owned())]),
+        };
+        assert_eq!(
+            scoped.to_string(),
+            "secret user:alice/github-app {repositories=nomeaning777/tot}"
+        );
     }
 }

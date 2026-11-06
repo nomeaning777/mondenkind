@@ -13,6 +13,7 @@ pub mod http;
 mod net;
 pub mod notify;
 pub mod resolve;
+pub mod secrets;
 pub mod state;
 
 pub use net::is_public_address;

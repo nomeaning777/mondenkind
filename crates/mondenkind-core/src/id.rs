@@ -109,6 +109,11 @@ id_type! {
 }
 
 id_type! {
+    /// Names a secret within the principal that owns it.
+    SecretName
+}
+
+id_type! {
     /// Identifies a group of users.
     GroupId
 }

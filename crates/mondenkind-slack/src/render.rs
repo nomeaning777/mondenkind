@@ -189,6 +189,13 @@ fn item(item: &RequestedItem) -> String {
         RequestedItem::Permission(Permission::Domain(matcher)) => {
             format!("• domain `{matcher}`")
         }
+        RequestedItem::Permission(Permission::Secret { name, scope }) if scope.is_empty() => {
+            format!("• secret `{name}`")
+        }
+        RequestedItem::Permission(Permission::Secret { name, scope }) => {
+            let pairs: Vec<String> = scope.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            format!("• secret `{name}` {{{}}}", pairs.join(", "))
+        }
     }
 }
 

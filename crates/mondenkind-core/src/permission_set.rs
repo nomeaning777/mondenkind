@@ -2,13 +2,16 @@
 
 use jiff::SignedDuration;
 
-use crate::{Grant, Permission, PermissionSetId, Principal, Provenance};
+use crate::{
+    Grant, Permission, PermissionSetId, Principal, Provenance, SecretParameter, SecretRef,
+};
 
 /// A named list of permissions declared in the configuration.
 ///
 /// A permission set is a template: it belongs to no principal until it is [bound](Self::bind) to
-/// one. Binding turns the template into [`Grant`]s, and is where permissions that refer to the
-/// principal's own resources will be resolved once such kinds exist.
+/// one. Binding turns the template into [`Grant`]s. The `permissions` are granted as they are;
+/// the `secrets` are parameters, named without an owner, and binding resolves each to the
+/// principal's own secret of that name.
 ///
 /// Sets are granted to principals statically, or requested by their environments and approved
 /// for a limited time.
@@ -20,6 +23,8 @@ pub struct PermissionSet {
     /// Longest time an approval of this set may last. `None` allows approvals that never expire.
     pub max_request_duration: Option<SignedDuration>,
     pub permissions: Vec<Permission>,
+    /// Secrets of the principal the set is bound to, by name.
+    pub secrets: Vec<SecretParameter>,
 }
 
 impl PermissionSet {
@@ -29,19 +34,30 @@ impl PermissionSet {
             description: String::new(),
             max_request_duration: None,
             permissions,
+            secrets: Vec::new(),
         }
     }
 
     /// Instantiates the template for `principal`.
     ///
-    /// Each permission becomes a static grant recording this set and the principal.
+    /// Each permission becomes a static grant recording this set and the principal; each secret
+    /// parameter becomes a grant of the principal's secret of that name.
     pub fn bind(&self, principal: Principal) -> impl Iterator<Item = Grant> + '_ {
-        self.permissions.iter().map(move |permission| Grant {
-            permission: permission.clone(),
-            provenance: Provenance::Static {
-                permission_set: self.id.clone(),
-                principal: principal.clone(),
-            },
+        let provenance = Provenance::Static {
+            permission_set: self.id.clone(),
+            principal: principal.clone(),
+        };
+        let permissions = self.permissions.iter().cloned();
+        let secrets = self
+            .secrets
+            .iter()
+            .map(move |parameter| Permission::Secret {
+                secret: SecretRef::new(principal.clone(), parameter.name.clone()),
+                scope: parameter.scope.clone(),
+            });
+        permissions.chain(secrets).map(move |permission| Grant {
+            permission,
+            provenance: provenance.clone(),
         })
     }
 }
@@ -91,6 +107,38 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn binding_resolves_secret_parameters_to_the_principal() {
+        let mut set = PermissionSet::new(PermissionSetId::new("github").unwrap(), Vec::new());
+        set.secrets.push(SecretParameter::new(
+            crate::SecretName::new("github-token").unwrap(),
+        ));
+        set.secrets.push(SecretParameter {
+            name: crate::SecretName::new("github-app").unwrap(),
+            scope: crate::Scope::from([("repositories".to_owned(), "nomeaning777/*".to_owned())]),
+        });
+        let infra = Principal::Group(crate::GroupId::new("infra").unwrap());
+
+        let grants: Vec<_> = set.bind(infra.clone()).collect();
+
+        assert_eq!(grants.len(), 2);
+        assert_eq!(
+            grants[0].permission,
+            Permission::Secret {
+                secret: "group:infra/github-token".parse().unwrap(),
+                scope: crate::Scope::new(),
+            }
+        );
+        assert_eq!(
+            grants[1].permission.to_string(),
+            "secret group:infra/github-app {repositories=nomeaning777/*}"
+        );
+        assert!(matches!(
+            &grants[0].provenance,
+            Provenance::Static { principal, .. } if *principal == infra
+        ));
     }
 
     #[test]

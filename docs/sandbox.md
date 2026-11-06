@@ -80,6 +80,19 @@ mondenkind request --set nodejs --set github --reason "npm install and git clone
 `--wait` returns once the request is decided: exit status 0 when approved, 3 when denied.
 [agent-skill.md](agent-skill.md) tells an agent the same in its own terms.
 
+## Secrets
+
+alice also holds `demo-secret`, a set that lends the sandbox her `demo-token` (a sample
+value from `demo-secrets/`). The sandbox can list and read what it holds:
+
+```sh
+mondenkind secret list
+mondenkind secret get demo-token
+eval "$(mondenkind secret env)"   # export DEMO_TOKEN='...'
+```
+
+[secrets.md](secrets.md) explains how secrets are defined and handed out.
+
 ## Decide
 
 Without Slack, decide from the host through the `admin` sidecar, which shares ProxyBox's

@@ -397,6 +397,7 @@ mod tests {
                 Principal::User(alice()),
             )],
             contacts: BTreeMap::new(),
+            secrets: BTreeMap::new(),
         };
         definitions.contacts.insert(
             alice(),

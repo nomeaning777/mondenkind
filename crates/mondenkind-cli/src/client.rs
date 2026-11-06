@@ -80,6 +80,17 @@ impl Client {
             .await
     }
 
+    pub async fn secrets(&self) -> Result<Vec<api::SecretGrant>, ClientError> {
+        self.call(Method::GET, "/secrets", None::<&()>).await
+    }
+
+    pub async fn secret(&self, name: &str) -> Result<api::SecretValue, ClientError> {
+        // The reference holds a slash; keep it one path segment.
+        let encoded = name.replace('/', "%2F");
+        self.call(Method::GET, &format!("/secrets/{encoded}"), None::<&()>)
+            .await
+    }
+
     pub async fn submit(
         &self,
         body: &api::SubmitRequest,
