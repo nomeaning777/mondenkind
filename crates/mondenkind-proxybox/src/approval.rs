@@ -1,0 +1,300 @@
+//! Decisions arriving from approval channels, applied to the policy.
+//!
+//! A channel hands over a [`Decision`] made by an [`Actor`] it knows by the service's id. This
+//! module maps the actor to a user, performs the decision exactly as the admin API would, and
+//! answers with the same view and the same error codes, so an approver sees one behaviour
+//! whichever way they decide.
+
+use std::collections::BTreeMap;
+
+use jiff::Timestamp;
+use mondenkind_api as api;
+use mondenkind_approval::{Action, Actor, Decision, DecisionError, DecisionHandler};
+use mondenkind_core::UserId;
+use tracing::info;
+
+use crate::access::SharedPolicy;
+use crate::api::{ApiError, request_id, request_view, write};
+use crate::duration::span_to_duration;
+
+/// Which user each actor of one channel is. Actors not listed cannot decide anything.
+pub type ActorMap = BTreeMap<Actor, UserId>;
+
+/// Applies channel decisions to a shared policy.
+pub struct PolicyDecisionHandler {
+    policy: SharedPolicy,
+    actors: ActorMap,
+}
+
+impl PolicyDecisionHandler {
+    pub fn new(policy: SharedPolicy, actors: ActorMap) -> Self {
+        Self { policy, actors }
+    }
+
+    fn user(&self, actor: &Actor) -> Result<&UserId, DecisionError> {
+        self.actors
+            .get(actor)
+            .ok_or_else(|| DecisionError::UnknownActor(actor.clone()))
+    }
+}
+
+impl From<ApiError> for DecisionError {
+    fn from(error: ApiError) -> Self {
+        DecisionError::Refused(error.body)
+    }
+}
+
+impl DecisionHandler for PolicyDecisionHandler {
+    async fn decide(&self, decision: Decision) -> Result<api::PermissionRequest, DecisionError> {
+        let by = self.user(&decision.actor)?;
+        let id = request_id(&decision.request)?;
+        let now = Timestamp::now();
+        let mut policy = write(&self.policy);
+        match decision.action {
+            Action::Approve { expires_in } => {
+                let expires_at = expires_in
+                    .map(|span| {
+                        span_to_duration(span).map_err(|e| ApiError::invalid(e.to_string()))
+                    })
+                    .transpose()?
+                    .map(|duration| now + duration);
+                policy
+                    .approve_request(&id, by, now, expires_at)
+                    .map_err(ApiError::from)?;
+                info!(request = %id, %by, actor = %decision.actor, ?expires_at, "permission request approved");
+            }
+            Action::Deny { reason } => {
+                policy
+                    .deny_request(&id, by, now, reason)
+                    .map_err(ApiError::from)?;
+                info!(request = %id, %by, actor = %decision.actor, "permission request denied");
+            }
+        }
+        Ok(request_view(
+            &policy,
+            &policy.request(&id).expect("just decided").clone(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, RwLock};
+
+    use jiff::SignedDuration;
+    use mondenkind_core::{
+        Attachment, DomainMatcher, DomainName, EnvironmentId, IsolatedEnvironment, Permission,
+        PermissionRequest, PermissionSet, PermissionSetId, Policy, Principal, RequestId,
+        RequestLimits, RequestedItem,
+    };
+
+    use super::*;
+
+    const ALICE_IN_SLACK: &str = "U0ALICE";
+
+    /// alice owns `dev` and may request `prod` (max 1h); one pending request `r1` for it.
+    fn handler() -> PolicyDecisionHandler {
+        let alice = UserId::new("alice").unwrap();
+        let mut prod = PermissionSet::new(
+            PermissionSetId::new("prod").unwrap(),
+            vec![Permission::Domain(DomainMatcher::Suffix(
+                DomainName::parse("prod.example.net").unwrap(),
+            ))],
+        );
+        prod.max_request_duration = Some(SignedDuration::from_hours(1));
+        let dev = IsolatedEnvironment::new(
+            EnvironmentId::new("dev").unwrap(),
+            Principal::User(alice.clone()),
+        );
+        let mut policy = Policy::new(
+            vec![prod],
+            BTreeMap::from([(
+                Principal::User(alice.clone()),
+                Attachment {
+                    granted: Vec::new(),
+                    requestable: vec![PermissionSetId::new("prod").unwrap()],
+                },
+            )]),
+            vec![dev],
+        )
+        .unwrap();
+        policy.set_request_limits(RequestLimits {
+            pending_timeout: SignedDuration::from_hours(1),
+            default_max_duration: Some(SignedDuration::from_mins(30)),
+        });
+        policy
+            .submit_request(
+                PermissionRequest::new(
+                    RequestId::new("r1").unwrap(),
+                    EnvironmentId::new("dev").unwrap(),
+                    vec![RequestedItem::Set(PermissionSetId::new("prod").unwrap())],
+                    "deploy",
+                    None,
+                    Timestamp::now(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        PolicyDecisionHandler::new(
+            Arc::new(RwLock::new(policy)),
+            ActorMap::from([(Actor::new(ALICE_IN_SLACK), alice)]),
+        )
+    }
+
+    fn decision(actor: &str, request: &str, action: Action) -> Decision {
+        Decision {
+            request: request.into(),
+            actor: Actor::new(actor),
+            action,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mapped_actor_approves_as_the_user() {
+        let handler = handler();
+        let request = handler
+            .decide(decision(
+                ALICE_IN_SLACK,
+                "r1",
+                Action::Approve {
+                    expires_in: Some("30m".parse().unwrap()),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&request.state, api::RequestState::Approved { by, expires_at: Some(_), .. } if by == "alice"),
+            "{:?}",
+            request.state
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mapped_actor_denies_with_a_reason() {
+        let handler = handler();
+        let request = handler
+            .decide(decision(
+                ALICE_IN_SLACK,
+                "r1",
+                Action::Deny {
+                    reason: Some("not now".into()),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&request.state, api::RequestState::Denied { reason: Some(reason), .. } if reason == "not now"),
+            "{:?}",
+            request.state
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_actors_change_nothing() {
+        let handler = handler();
+        let error = handler
+            .decide(decision("U0MALLORY", "r1", Action::Deny { reason: None }))
+            .await
+            .unwrap_err();
+        assert_eq!(error, DecisionError::UnknownActor(Actor::new("U0MALLORY")));
+        let policy = handler.policy.read().unwrap();
+        assert!(
+            policy
+                .request(&RequestId::new("r1").unwrap())
+                .unwrap()
+                .is_pending()
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_refusals_carry_the_api_error_code() {
+        let handler = handler();
+        let error = handler
+            .decide(decision(
+                ALICE_IN_SLACK,
+                "r1",
+                Action::Approve {
+                    expires_in: Some("2h".parse().unwrap()),
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                DecisionError::Refused(api::Error {
+                    code: api::ErrorCode::ApprovalTooLong,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+
+        let error = handler
+            .decide(decision("U0ALICE", "nope", Action::Deny { reason: None }))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                DecisionError::Refused(api::Error {
+                    code: api::ErrorCode::UnknownRequest,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+
+        let error = handler
+            .decide(decision(
+                ALICE_IN_SLACK,
+                "r1",
+                Action::Approve {
+                    expires_in: Some("1 month".parse().unwrap()),
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                DecisionError::Refused(api::Error {
+                    code: api::ErrorCode::InvalidRequest,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_decided_request_cannot_be_decided_again() {
+        let handler = handler();
+        handler
+            .decide(decision(
+                ALICE_IN_SLACK,
+                "r1",
+                Action::Deny { reason: None },
+            ))
+            .await
+            .unwrap();
+        let error = handler
+            .decide(decision(
+                ALICE_IN_SLACK,
+                "r1",
+                Action::Approve { expires_in: None },
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                DecisionError::Refused(api::Error {
+                    code: api::ErrorCode::NotPending,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+    }
+}

@@ -15,6 +15,7 @@ use mondenkind_proxybox::api;
 use mondenkind_proxybox::config::{ApiConfig, Config, ConfigError, DnsConfig, HttpConfig};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
 use mondenkind_proxybox::http::PolicyConnectHandler;
+use mondenkind_proxybox::notify::Notifications;
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -193,16 +194,22 @@ async fn run(path: &Path) -> Result<(), Error> {
         tasks.join_next().await.expect("at least one listener")
     };
 
+    // No approval channel is wired yet, so notifications go nowhere.
+    let notifications = Notifications::none();
+    let api_state = api::ApiState {
+        policy: policy.clone(),
+        notifications: notifications.clone(),
+    };
     let mut api_servers = tokio::task::JoinSet::new();
     for (addresses, router, what) in [
         (
             &servers.api.listen,
-            api::environment_router(policy.clone()),
+            api::environment_router(api_state.clone()),
             "environment API",
         ),
         (
             &servers.api.admin_listen,
-            api::admin_router(policy.clone()),
+            api::admin_router(api_state),
             "admin API",
         ),
     ] {
@@ -230,7 +237,7 @@ async fn run(path: &Path) -> Result<(), Error> {
             .expect("at least one listener")
     };
 
-    let sweep = expire_overdue_requests(policy.clone());
+    let sweep = expire_overdue_requests(policy.clone(), notifications);
 
     tokio::select! {
         _ = sweep => unreachable!("the sweep never ends"),
@@ -249,7 +256,7 @@ async fn run(path: &Path) -> Result<(), Error> {
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Expires overdue permission requests, forever.
-async fn expire_overdue_requests(policy: SharedPolicy) {
+async fn expire_overdue_requests(policy: SharedPolicy, notifications: Notifications) {
     let mut ticks = tokio::time::interval(SWEEP_INTERVAL);
     loop {
         ticks.tick().await;
@@ -259,6 +266,7 @@ async fn expire_overdue_requests(policy: SharedPolicy) {
             .expire_overdue_requests(jiff::Timestamp::now());
         for request in expired {
             warn!(%request, "permission request expired without a decision");
+            notifications.changed(&request);
         }
     }
 }

@@ -1,0 +1,11 @@
+[package]
+name = "mondenkind-approval"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-trait = { workspace = true }
+derive_more = { workspace = true }
+jiff = { workspace = true }
+mondenkind-api = { path = "../mondenkind-api" }
+thiserror = { workspace = true }

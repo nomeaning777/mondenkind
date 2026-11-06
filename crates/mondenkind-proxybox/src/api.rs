@@ -23,25 +23,34 @@ use tracing::{info, warn};
 
 use crate::access::SharedPolicy;
 use crate::duration::{duration_to_span, span_to_duration};
+use crate::notify::Notifications;
+
+/// What every handler works with.
+#[derive(Clone)]
+pub struct ApiState {
+    pub policy: SharedPolicy,
+    /// Told about submitted and changed requests.
+    pub notifications: Notifications,
+}
 
 /// Routes for environments. Serve with `into_make_service_with_connect_info::<SocketAddr>()`.
-pub fn environment_router(policy: SharedPolicy) -> Router {
+pub fn environment_router(state: ApiState) -> Router {
     Router::new()
         .route("/v1/environment", get(environment))
         .route("/v1/requests", get(list_own_requests).post(submit_request))
         .route("/v1/requests/{id}", get(get_own_request))
-        .with_state(policy)
+        .with_state(state)
 }
 
 /// Routes for approvers.
-pub fn admin_router(policy: SharedPolicy) -> Router {
+pub fn admin_router(state: ApiState) -> Router {
     Router::new()
         .route("/v1/requests", get(list_all_requests))
         .route("/v1/requests/{id}", get(get_any_request))
         .route("/v1/requests/{id}/approve", post(approve))
         .route("/v1/requests/{id}/deny", post(deny))
         .route("/v1/requests/{id}/revoke", post(revoke))
-        .with_state(policy)
+        .with_state(state)
 }
 
 /// An error response: status plus the JSON body every client can read.
@@ -62,7 +71,7 @@ impl ApiError {
         }
     }
 
-    fn invalid(message: impl Into<String>) -> Self {
+    pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             api::ErrorCode::InvalidRequest,
@@ -78,7 +87,7 @@ impl ApiError {
         )
     }
 
-    fn unknown_request(id: &str) -> Self {
+    pub(crate) fn unknown_request(id: &str) -> Self {
         Self::new(
             StatusCode::NOT_FOUND,
             api::ErrorCode::UnknownRequest,
@@ -126,13 +135,13 @@ impl IntoResponse for ApiError {
 
 type ApiResult<T> = Result<Json<T>, ApiError>;
 
-fn read(policy: &SharedPolicy) -> std::sync::RwLockReadGuard<'_, Policy> {
+pub(crate) fn read(policy: &SharedPolicy) -> std::sync::RwLockReadGuard<'_, Policy> {
     policy
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn write(policy: &SharedPolicy) -> std::sync::RwLockWriteGuard<'_, Policy> {
+pub(crate) fn write(policy: &SharedPolicy) -> std::sync::RwLockWriteGuard<'_, Policy> {
     policy
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -148,7 +157,7 @@ fn identify(policy: &Policy, peer: IpAddr) -> Result<&IsolatedEnvironment, ApiEr
 // ---- environment routes ----
 
 async fn environment(
-    State(policy): State<SharedPolicy>,
+    State(ApiState { policy, .. }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> ApiResult<api::Environment> {
     let policy = read(&policy);
@@ -175,7 +184,10 @@ async fn environment(
 }
 
 async fn submit_request(
-    State(policy): State<SharedPolicy>,
+    State(ApiState {
+        policy,
+        notifications,
+    }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(body): Json<api::SubmitRequest>,
 ) -> Result<(StatusCode, Json<api::PermissionRequest>), ApiError> {
@@ -203,6 +215,7 @@ async fn submit_request(
     .map_err(|e| ApiError::invalid(e.to_string()))?;
     policy.submit_request(request)?;
     info!(%environment, request = %id, %peer, "permission request submitted");
+    notifications.submitted(&id);
     let view = request_view(
         &policy,
         &policy.request(&id).expect("just inserted").clone(),
@@ -211,7 +224,7 @@ async fn submit_request(
 }
 
 async fn list_own_requests(
-    State(policy): State<SharedPolicy>,
+    State(ApiState { policy, .. }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> ApiResult<Vec<api::PermissionRequest>> {
     let policy = read(&policy);
@@ -225,7 +238,7 @@ async fn list_own_requests(
 }
 
 async fn get_own_request(
-    State(policy): State<SharedPolicy>,
+    State(ApiState { policy, .. }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<String>,
 ) -> ApiResult<api::PermissionRequest> {
@@ -248,7 +261,7 @@ struct ListQuery {
 }
 
 async fn list_all_requests(
-    State(policy): State<SharedPolicy>,
+    State(ApiState { policy, .. }): State<ApiState>,
     Query(query): Query<ListQuery>,
 ) -> ApiResult<Vec<api::PermissionRequest>> {
     let policy = read(&policy);
@@ -263,7 +276,7 @@ async fn list_all_requests(
 }
 
 async fn get_any_request(
-    State(policy): State<SharedPolicy>,
+    State(ApiState { policy, .. }): State<ApiState>,
     Path(id): Path<String>,
 ) -> ApiResult<api::PermissionRequest> {
     let policy = read(&policy);
@@ -272,7 +285,10 @@ async fn get_any_request(
 }
 
 async fn approve(
-    State(policy): State<SharedPolicy>,
+    State(ApiState {
+        policy,
+        notifications,
+    }): State<ApiState>,
     Path(id): Path<String>,
     Json(body): Json<api::ApproveRequest>,
 ) -> ApiResult<api::PermissionRequest> {
@@ -287,6 +303,7 @@ async fn approve(
     let mut policy = write(&policy);
     policy.approve_request(&id, &by, now, expires_at)?;
     info!(request = %id, %by, ?expires_at, "permission request approved");
+    notifications.changed(&id);
     Ok(Json(request_view(
         &policy,
         &policy.request(&id).expect("exists").clone(),
@@ -294,7 +311,10 @@ async fn approve(
 }
 
 async fn deny(
-    State(policy): State<SharedPolicy>,
+    State(ApiState {
+        policy,
+        notifications,
+    }): State<ApiState>,
     Path(id): Path<String>,
     Json(body): Json<api::DenyRequest>,
 ) -> ApiResult<api::PermissionRequest> {
@@ -303,6 +323,7 @@ async fn deny(
     let mut policy = write(&policy);
     policy.deny_request(&id, &by, Timestamp::now(), body.reason)?;
     info!(request = %id, %by, "permission request denied");
+    notifications.changed(&id);
     Ok(Json(request_view(
         &policy,
         &policy.request(&id).expect("exists").clone(),
@@ -310,7 +331,10 @@ async fn deny(
 }
 
 async fn revoke(
-    State(policy): State<SharedPolicy>,
+    State(ApiState {
+        policy,
+        notifications,
+    }): State<ApiState>,
     Path(id): Path<String>,
     Json(body): Json<api::RevokeRequest>,
 ) -> ApiResult<api::PermissionRequest> {
@@ -319,6 +343,7 @@ async fn revoke(
     let mut policy = write(&policy);
     policy.revoke_request(&id, &by, Timestamp::now())?;
     info!(request = %id, %by, "permission request revoked");
+    notifications.changed(&id);
     Ok(Json(request_view(
         &policy,
         &policy.request(&id).expect("exists").clone(),
@@ -327,7 +352,7 @@ async fn revoke(
 
 // ---- conversions ----
 
-fn request_id(value: &str) -> Result<RequestId, ApiError> {
+pub(crate) fn request_id(value: &str) -> Result<RequestId, ApiError> {
     RequestId::new(value).map_err(|_| ApiError::unknown_request(value))
 }
 
@@ -396,7 +421,7 @@ fn state_name(state: &RequestState) -> &'static str {
     }
 }
 
-fn request_view(policy: &Policy, request: &PermissionRequest) -> api::PermissionRequest {
+pub(crate) fn request_view(policy: &Policy, request: &PermissionRequest) -> api::PermissionRequest {
     api::PermissionRequest {
         id: request.id.to_string(),
         environment: request.environment.to_string(),
@@ -479,6 +504,13 @@ mod tests {
         Arc::new(RwLock::new(policy))
     }
 
+    fn state(policy: &SharedPolicy) -> ApiState {
+        ApiState {
+            policy: policy.clone(),
+            notifications: Notifications::none(),
+        }
+    }
+
     async fn call(
         router: Router,
         peer: Ipv4Addr,
@@ -517,7 +549,7 @@ mod tests {
         path: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        call(environment_router(policy.clone()), peer, method, path, body).await
+        call(environment_router(state(policy)), peer, method, path, body).await
     }
 
     async fn admin(
@@ -527,7 +559,7 @@ mod tests {
         body: Option<Value>,
     ) -> (StatusCode, Value) {
         call(
-            admin_router(policy.clone()),
+            admin_router(state(policy)),
             Ipv4Addr::LOCALHOST,
             method,
             path,

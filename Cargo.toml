@@ -1,10 +1,12 @@
 [workspace]
 members = [
   "crates/mondenkind-api",
+  "crates/mondenkind-approval",
   "crates/mondenkind-core",
   "crates/mondenkind-dns",
   "crates/mondenkind-http",
   "crates/mondenkind-proxybox",
+  "crates/mondenkind-slack",
 ]
 resolver = "3"
 
@@ -20,6 +22,12 @@ hickory-server = "0.26.3"
 http = "1.5.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.12.0", features = ["client", "http1", "server"] }
+hyper-rustls = { version = "0.27.10", default-features = false, features = [
+  "http1",
+  "native-tokio",
+  "ring",
+  "rustls-native-certs",
+] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 ipnet = { version = "2.12.2", features = ["serde"] }
 jiff = { version = "0.2.39", default-features = false, features = ["std", "serde"] }
