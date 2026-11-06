@@ -8,6 +8,7 @@ mod environment;
 mod grant;
 mod http;
 mod id;
+mod mcp;
 mod permission;
 mod permission_set;
 mod policy;
@@ -23,8 +24,10 @@ pub use environment::IsolatedEnvironment;
 pub use grant::{Grant, Provenance};
 pub use http::{HttpAccess, HttpAccessError, HttpError, HttpMethod, Methods, PathPattern, Paths};
 pub use id::{
-    EnvironmentId, GroupId, IdError, MAX_ID_LEN, PermissionSetId, RequestId, SecretName, UserId,
+    EnvironmentId, GroupId, IdError, MAX_ID_LEN, McpServerId, PermissionSetId, RequestId,
+    SecretName, UserId,
 };
+pub use mcp::{MAX_TOOL_LEN, McpAccess, McpError, ToolName, Tools};
 pub use permission::Permission;
 pub use permission_set::PermissionSet;
 pub use policy::{

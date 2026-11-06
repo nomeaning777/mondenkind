@@ -128,6 +128,11 @@ id_type! {
     RequestId
 }
 
+id_type! {
+    /// Identifies an MCP server declared in the definitions.
+    McpServerId
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

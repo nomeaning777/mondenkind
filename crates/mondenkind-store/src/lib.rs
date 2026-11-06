@@ -18,7 +18,9 @@ mod requests;
 mod schema;
 mod secrets;
 
-pub use definitions::{Contacts, Definitions, ScopeProblem, Secrets};
+pub use definitions::{
+    Contacts, Definitions, McpServerSpec, ScopeProblem, Secrets, UnknownMcpServer,
+};
 pub use requests::{ChannelPost, RecordedEvent};
 pub use secrets::{KIND_NAMES, KindError, SecretKind, SecretSource, SecretSpec, UnknownSecretKind};
 
@@ -305,6 +307,31 @@ pub(crate) fn http_from_value(
     )
     .map(mondenkind_core::Permission::Http)
     .map_err(|e| corrupt(table, format!("http {value:?}: {e}")))
+}
+
+/// An MCP access as stored: `{"server": "context7", "tools": ["get-library-docs"]}`, `tools`
+/// absent for every tool.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct McpValue {
+    pub(crate) server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tools: Option<Vec<String>>,
+}
+
+pub(crate) fn mcp_value(access: &mondenkind_core::McpAccess) -> String {
+    let (server, tools) = access.parts();
+    serde_json::to_string(&McpValue { server, tools }).expect("plain data")
+}
+
+pub(crate) fn mcp_from_value(
+    table: &'static str,
+    value: &str,
+) -> Result<mondenkind_core::Permission, StoreError> {
+    let parsed: McpValue =
+        serde_json::from_str(value).map_err(|e| corrupt(table, format!("mcp {value:?}: {e}")))?;
+    mondenkind_core::McpAccess::from_parts(&parsed.server, parsed.tools.as_deref())
+        .map(mondenkind_core::Permission::Mcp)
+        .map_err(|e| corrupt(table, format!("mcp {value:?}: {e}")))
 }
 
 /// A corrupt-row error for `table`.

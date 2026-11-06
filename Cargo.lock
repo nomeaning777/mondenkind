@@ -1265,6 +1265,7 @@ dependencies = [
  "base64",
  "bytes",
  "clap",
+ "futures-util",
  "hickory-proto",
  "hickory-resolver",
  "hickory-server",

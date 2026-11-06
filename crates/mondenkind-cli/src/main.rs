@@ -47,6 +47,9 @@ enum Command {
     /// Secrets this environment may use.
     #[command(subcommand)]
     Secret(SecretCommand),
+    /// MCP servers ProxyBox relays to this environment.
+    #[command(subcommand)]
+    Mcp(McpCommand),
     /// ProxyBox's CA certificate, which tools must trust for intercepted hosts. Prints it
     /// (PEM) without a subcommand.
     Ca {
@@ -73,6 +76,9 @@ struct RequestArgs {
     /// A secret to ask for: a bare name means the owner's; repeatable.
     #[arg(long = "secret", value_name = "NAME", group = "items")]
     secrets: Vec<String>,
+    /// A relayed MCP server to ask for, every tool or `server:tool,tool`; repeatable.
+    #[arg(long = "mcp", value_name = "SERVER[:TOOLS]", group = "items")]
+    mcp: Vec<String>,
     /// Limit every requested secret to this, as `key=value`; repeatable. The keys depend on
     /// the secret's kind, such as `repositories` for a GitHub App.
     #[arg(long = "scope", value_name = "KEY=VALUE", requires = "secrets")]
@@ -106,6 +112,15 @@ enum SecretCommand {
         /// Only these secrets.
         names: Vec<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum McpCommand {
+    /// List the relayed MCP servers, the tools allowed on each, and the URL to register.
+    List,
+    /// Print the URL to register for one server, as in
+    /// `claude mcp add --transport http context7 "$(mondenkind mcp url context7)"`.
+    Url { name: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -163,6 +178,8 @@ enum Error {
     Ca(#[from] ca::CaError),
     #[error("the CA is not installed; run `mondenkind ca install` first")]
     CaNotInstalled,
+    #[error("no MCP server named {0:?} is relayed to this environment; see `mondenkind mcp list`")]
+    NoMcpServer(String),
     #[error("the API endpoint {0} names no host; pass --host")]
     NoHost(http::Uri),
     #[error("--scope {0:?} is not key=value")]
@@ -211,6 +228,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Env(_) => unreachable!("handled above"),
         Command::Request(args) => return request(&client, *args, cli.json).await,
         Command::Secret(command) => return secret(&client, command, cli.json).await,
+        Command::Mcp(command) => return mcp(&client, command, cli.json).await,
         Command::Ca { command: None } => {
             print!("{}", client.ca().await?);
             return Ok(ExitCode::SUCCESS);
@@ -294,6 +312,48 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+async fn mcp(client: &Client, command: McpCommand, json: bool) -> Result<ExitCode, Error> {
+    let servers = client.mcp_servers().await?;
+    let endpoint = client.endpoint();
+    match command {
+        McpCommand::List => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&servers)?);
+            } else if servers.is_empty() {
+                println!("no MCP servers");
+            } else {
+                print!("{}", render_mcp_servers(&servers, &endpoint));
+            }
+        }
+        McpCommand::Url { name } => {
+            let Some(server) = servers.iter().find(|s| s.name == name) else {
+                return Err(Error::NoMcpServer(name));
+            };
+            println!("{endpoint}{}", server.path);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn render_mcp_servers(servers: &[api::McpServer], endpoint: &str) -> String {
+    let width = servers.iter().map(|s| s.name.len()).max().unwrap_or(0);
+    servers
+        .iter()
+        .map(|server| {
+            let tools = match &server.tools {
+                Some(tools) => tools.join(","),
+                None => "(every tool)".to_owned(),
+            };
+            let mut line = format!("{:width$}  {endpoint}{}  {tools}", server.name, server.path);
+            if !server.description.is_empty() {
+                line.push_str(&format!("  {}", server.description));
+            }
+            line.push('\n');
+            line
+        })
+        .collect()
 }
 
 async fn secret(client: &Client, command: SecretCommand, json: bool) -> Result<ExitCode, Error> {
@@ -460,6 +520,16 @@ fn submission(args: &RequestArgs) -> Result<api::SubmitRequest, Error> {
                     scope: scope.clone(),
                 })
             }))
+            .chain(args.mcp.iter().map(|entry| {
+                let (server, tools) = match entry.split_once(':') {
+                    Some((server, tools)) => (
+                        server.to_owned(),
+                        Some(tools.split(',').map(str::to_owned).collect()),
+                    ),
+                    None => (entry.clone(), None),
+                };
+                api::RequestedItem::Permission(api::Permission::Mcp { server, tools })
+            }))
             .collect();
     Ok(api::SubmitRequest {
         items,
@@ -588,6 +658,10 @@ fn render_items(items: &[api::RequestedItem]) -> Vec<String> {
                 let pairs: Vec<String> = scope.iter().map(|(k, v)| format!("{k}={v}")).collect();
                 format!("secret {name} {{{}}}", pairs.join(", "))
             }
+            api::RequestedItem::Permission(api::Permission::Mcp { server, tools }) => match tools {
+                Some(tools) => format!("mcp {server} {}", tools.join(",")),
+                None => format!("mcp {server}"),
+            },
         })
         .collect()
 }
@@ -724,6 +798,7 @@ mod tests {
                 "regex:cdn[0-9]+\\.example\\.com".into(),
             ],
             secrets: vec!["github-app".into(), "group:infra/aws-key".into()],
+            mcp: vec![],
             scope: vec!["repositories=nomeaning777/tot".into()],
             reason: "deploy".into(),
             requested_for: Some("2h".parse().unwrap()),
@@ -790,6 +865,56 @@ mod tests {
         assert!(secret_matches(&grants[0], "github-token"));
         assert!(secret_matches(&grants[0], "user:alice/github-token"));
         assert!(!secret_matches(&grants[0], "token"));
+    }
+
+    #[test]
+    fn mcp_servers_are_rendered_with_their_urls() {
+        let servers = vec![
+            api::McpServer {
+                name: "context7".into(),
+                path: "/v1/mcp/context7".into(),
+                description: "library docs".into(),
+                tools: Some(vec!["resolve-library-id".into(), "get-library-docs".into()]),
+            },
+            api::McpServer {
+                name: "gh".into(),
+                path: "/v1/mcp/gh".into(),
+                description: String::new(),
+                tools: None,
+            },
+        ];
+        assert_eq!(
+            render_mcp_servers(&servers, "http://proxybox:8080"),
+            "context7  http://proxybox:8080/v1/mcp/context7  resolve-library-id,get-library-docs  library docs\n\
+             gh        http://proxybox:8080/v1/mcp/gh  (every tool)\n"
+        );
+    }
+
+    #[test]
+    fn mcp_arguments_name_a_server_and_optionally_tools() {
+        let args = RequestArgs {
+            sets: vec![],
+            domains: vec![],
+            secrets: vec![],
+            mcp: vec!["context7".into(), "github:list_issues,get_issue".into()],
+            scope: vec![],
+            reason: "docs".into(),
+            requested_for: None,
+            wait: false,
+            timeout: "1h".parse().unwrap(),
+        };
+        let body = submission(&args).unwrap();
+        assert_eq!(
+            serde_json::to_value(&body.items).unwrap(),
+            serde_json::json!([
+                {"permission": {"mcp": {"server": "context7"}}},
+                {"permission": {"mcp": {"server": "github", "tools": ["list_issues", "get_issue"]}}},
+            ])
+        );
+        assert_eq!(
+            render_items(&body.items),
+            ["mcp context7", "mcp github list_issues,get_issue"]
+        );
     }
 
     #[test]

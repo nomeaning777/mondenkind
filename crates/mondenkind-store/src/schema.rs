@@ -143,6 +143,12 @@ const MIGRATIONS: &[&str] = &[
      DROP TABLE channel_messages;",
     // 9: what a kind needs beyond its name (a GitHub App's installations), as JSON
     "ALTER TABLE secrets ADD COLUMN config TEXT NOT NULL DEFAULT '{}';",
+    // 10: the MCP servers ProxyBox relays
+    "CREATE TABLE mcp_servers (
+         id TEXT PRIMARY KEY,
+         url TEXT NOT NULL,
+         description TEXT NOT NULL
+     );",
 ];
 
 /// The schema version this build writes.

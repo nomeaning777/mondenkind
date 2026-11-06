@@ -69,6 +69,9 @@ pub enum WriteError {
     /// A permission set narrows a secret beyond its definition; nothing happened.
     #[error(transparent)]
     Scope(#[from] Box<mondenkind_store::ScopeProblem>),
+    /// A permission set names an MCP server that is not declared; nothing happened.
+    #[error(transparent)]
+    McpServer(#[from] mondenkind_store::UnknownMcpServer),
     /// The change took effect but was not recorded.
     #[error("the change took effect but could not be saved and will be lost on restart: {0}")]
     Store(#[from] StoreError),
@@ -144,6 +147,7 @@ impl PersistentPolicy {
     pub fn replace_definitions(&mut self, definitions: Definitions) -> Result<(), WriteError> {
         definitions.policy()?;
         definitions.check_scopes()?;
+        definitions.check_mcp_servers()?;
         self.store.replace_definitions(&definitions)?;
         let requests = self.policy.requests().cloned().collect();
         self.policy = build(&definitions, self.policy.request_limits(), requests);
@@ -401,6 +405,7 @@ mod tests {
                 Principal::User(alice()),
             )],
             contacts: BTreeMap::new(),
+            mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
             secrets: BTreeMap::new(),
         };

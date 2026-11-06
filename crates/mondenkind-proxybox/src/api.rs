@@ -38,6 +38,10 @@ pub struct ApiState {
     pub authority: Option<std::sync::Arc<mondenkind_tls::Authority>>,
     /// Mints GitHub App installation tokens.
     pub github: std::sync::Arc<crate::github::Minter>,
+    /// Puts the policy's injected secrets onto requests ProxyBox makes for an environment.
+    pub injector: std::sync::Arc<crate::http::PolicyRequestHandler>,
+    /// Relays MCP servers.
+    pub mcp: std::sync::Arc<crate::mcp::Relay>,
 }
 
 /// Routes for environments. Serve with `into_make_service_with_connect_info::<SocketAddr>()`.
@@ -49,6 +53,13 @@ pub fn environment_router(state: ApiState) -> Router {
         .route("/v1/secrets", get(list_secrets))
         .route("/v1/secrets/{name}", get(get_secret))
         .route("/v1/ca", get(get_ca))
+        .route("/v1/mcp", get(list_mcp_servers))
+        .route(
+            "/v1/mcp/{server}",
+            post(crate::mcp::post)
+                .get(crate::mcp::get)
+                .delete(crate::mcp::delete),
+        )
         .with_state(state)
 }
 
@@ -72,7 +83,11 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, code: api::ErrorCode, message: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        status: StatusCode,
+        code: api::ErrorCode,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             status,
             body: api::Error {
@@ -176,6 +191,11 @@ impl From<WriteError> for ApiError {
                 api::ErrorCode::InvalidRequest,
                 error.to_string(),
             ),
+            WriteError::McpServer(error) => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                api::ErrorCode::InvalidRequest,
+                error.to_string(),
+            ),
             WriteError::Store(_) => {
                 Self::new(S_INTERNAL, api::ErrorCode::Internal, error.to_string())
             }
@@ -194,7 +214,7 @@ impl IntoResponse for ApiError {
 type ApiResult<T> = Result<Json<T>, ApiError>;
 
 /// The environment behind `peer`, or the error every environment route answers with.
-fn identify(policy: &Policy, peer: IpAddr) -> Result<&IsolatedEnvironment, ApiError> {
+pub(crate) fn identify(policy: &Policy, peer: IpAddr) -> Result<&IsolatedEnvironment, ApiError> {
     policy
         .identify(peer)
         .ok_or_else(ApiError::unknown_environment)
@@ -250,6 +270,32 @@ async fn get_ca(State(ApiState { authority, .. }): State<ApiState>) -> Response 
         )
         .into_response(),
     }
+}
+
+/// Every relayed MCP server the environment may use right now, with its tools.
+async fn list_mcp_servers(
+    State(ApiState { policy, .. }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> ApiResult<Vec<api::McpServer>> {
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let servers = policy
+        .mcp_servers(environment, Timestamp::now())
+        .into_iter()
+        .filter_map(|(id, tools)| {
+            let Some(spec) = policy.definitions().mcp_servers.get(&id) else {
+                warn!(environment = %environment.id, server = %id, "granted MCP server is no longer declared");
+                return None;
+            };
+            Some(api::McpServer {
+                name: id.to_string(),
+                path: format!("{}/mcp/{id}", api::VERSION_PREFIX),
+                description: spec.description.clone(),
+                tools: tools.names(),
+            })
+        })
+        .collect();
+    Ok(Json(servers))
 }
 
 /// Every secret the environment may use right now.
@@ -608,6 +654,20 @@ fn requested_item(
                 inject: Vec::new(),
             })
         }
+        api::RequestedItem::Permission(api::Permission::Mcp { server, tools }) => {
+            let access = mondenkind_core::McpAccess::from_parts(server, tools.as_deref())
+                .map_err(|e| ApiError::invalid(format!("mcp {server:?}: {e}")))?;
+            if !policy
+                .definitions()
+                .mcp_servers
+                .contains_key(&access.server)
+            {
+                return Err(ApiError::invalid(format!(
+                    "mcp {server:?}: no such MCP server"
+                )));
+            }
+            RequestedItem::Permission(Permission::Mcp(access))
+        }
     })
 }
 
@@ -625,6 +685,10 @@ fn item_view(item: &RequestedItem) -> api::RequestedItem {
                     paths,
                 }
             })
+        }
+        RequestedItem::Permission(Permission::Mcp(access)) => {
+            let (server, tools) = access.parts();
+            api::RequestedItem::Permission(api::Permission::Mcp { server, tools })
         }
         RequestedItem::Permission(Permission::Secret { secret, scope, .. }) => {
             api::RequestedItem::Permission(api::Permission::Secret {
@@ -822,6 +886,7 @@ mod tests {
             ]),
             environments: vec![dev],
             contacts: BTreeMap::new(),
+            mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
             secrets: BTreeMap::from([
                 (
@@ -861,11 +926,17 @@ mod tests {
     }
 
     fn state(policy: &SharedPolicy) -> ApiState {
+        let github = std::sync::Arc::new(crate::github::Minter::new().unwrap());
         ApiState {
             policy: policy.clone(),
             notifications: Notifications::none(),
             authority: None,
-            github: std::sync::Arc::new(crate::github::Minter::new().unwrap()),
+            injector: std::sync::Arc::new(crate::http::PolicyRequestHandler::new(
+                policy.clone(),
+                github.clone(),
+            )),
+            github,
+            mcp: std::sync::Arc::new(crate::mcp::Relay::new().unwrap()),
         }
     }
 

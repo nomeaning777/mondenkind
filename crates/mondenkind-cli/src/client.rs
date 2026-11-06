@@ -118,6 +118,15 @@ impl Client {
         self.call(Method::GET, "/secrets", None::<&()>).await
     }
 
+    pub async fn mcp_servers(&self) -> Result<Vec<api::McpServer>, ClientError> {
+        self.call(Method::GET, "/mcp", None::<&()>).await
+    }
+
+    /// The API endpoint, without a trailing slash: what relay paths are relative to.
+    pub fn endpoint(&self) -> String {
+        self.endpoint.to_string().trim_end_matches('/').to_owned()
+    }
+
     pub async fn secret(&self, name: &str) -> Result<api::SecretValue, ClientError> {
         // The reference holds a slash; keep it one path segment.
         let encoded = name.replace('/', "%2F");

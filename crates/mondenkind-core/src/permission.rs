@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use crate::{DomainMatcher, DomainName, HttpAccess, Injection, Scope, SecretRef, display_scope};
+use crate::{
+    DomainMatcher, DomainName, HttpAccess, Injection, McpAccess, Scope, SecretRef, display_scope,
+};
 
 /// One rule allowing something. mondenkind denies everything that no permission allows.
 ///
@@ -19,6 +21,8 @@ pub enum Permission {
         scope: Scope,
         inject: Vec<Injection>,
     },
+    /// Call the tools of a relayed MCP server, within the access's limits.
+    Mcp(McpAccess),
 }
 
 impl Permission {
@@ -35,7 +39,7 @@ impl Permission {
     pub fn covers_domain(&self, name: &DomainName) -> bool {
         match self {
             Self::Http(access) => access.covers_host(name),
-            Self::Secret { .. } => false,
+            Self::Secret { .. } | Self::Mcp(_) => false,
         }
     }
 
@@ -43,14 +47,14 @@ impl Permission {
     pub fn http(&self) -> Option<&HttpAccess> {
         match self {
             Self::Http(access) => Some(access),
-            Self::Secret { .. } => None,
+            Self::Secret { .. } | Self::Mcp(_) => None,
         }
     }
 
     /// The secret this permission grants, if it is one.
     pub fn secret(&self) -> Option<(&SecretRef, &Scope)> {
         match self {
-            Self::Http(_) => None,
+            Self::Http(_) | Self::Mcp(_) => None,
             Self::Secret { secret, scope, .. } => Some((secret, scope)),
         }
     }
@@ -58,8 +62,16 @@ impl Permission {
     /// Where this permission injects its secret; empty for anything but an injected secret.
     pub fn injections(&self) -> &[Injection] {
         match self {
-            Self::Http(_) => &[],
+            Self::Http(_) | Self::Mcp(_) => &[],
             Self::Secret { inject, .. } => inject,
+        }
+    }
+
+    /// The MCP access this permission grants, if it is one.
+    pub fn mcp(&self) -> Option<&McpAccess> {
+        match self {
+            Self::Mcp(access) => Some(access),
+            Self::Http(_) | Self::Secret { .. } => None,
         }
     }
 }
@@ -68,6 +80,7 @@ impl fmt::Display for Permission {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Http(access) => write!(f, "{access}"),
+            Self::Mcp(access) => write!(f, "{access}"),
             Self::Secret {
                 secret,
                 scope,

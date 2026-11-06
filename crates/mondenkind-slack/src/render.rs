@@ -210,6 +210,10 @@ fn item(item: &RequestedItem) -> String {
             let pairs: Vec<String> = scope.iter().map(|(k, v)| format!("{k}={v}")).collect();
             format!("• secret `{name}` {{{}}}", pairs.join(", "))
         }
+        RequestedItem::Permission(Permission::Mcp { server, tools }) => match tools {
+            Some(tools) => format!("• mcp `{server}` `{}`", tools.join("`, `")),
+            None => format!("• mcp `{server}` (every tool)"),
+        },
     }
 }
 

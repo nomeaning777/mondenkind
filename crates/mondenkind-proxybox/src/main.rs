@@ -132,6 +132,8 @@ enum Error {
     UpstreamTls(#[from] rustls::Error),
     #[error("GitHub client: {0}")]
     Github(#[from] mondenkind_proxybox::github::GithubError),
+    #[error("MCP relay: {0}")]
+    Mcp(#[from] mondenkind_proxybox::mcp::RelayError),
 }
 
 /// What `load` reads from the configuration file.
@@ -437,7 +439,12 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
         policy: policy.clone(),
         notifications: notifications.clone(),
         authority: Some(authority.clone()),
+        injector: Arc::new(mondenkind_proxybox::http::PolicyRequestHandler::new(
+            policy.clone(),
+            github.clone(),
+        )),
         github,
+        mcp: Arc::new(mondenkind_proxybox::mcp::Relay::new()?),
     };
     let mut api_servers = tokio::task::JoinSet::new();
     for (addresses, router, what) in [

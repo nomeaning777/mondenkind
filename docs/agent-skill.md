@@ -60,6 +60,11 @@ eval "$(mondenkind secret env)"           # export GITHUB_TOKEN='...' and the li
 mondenkind secret get github-token        # one value, for tools that take it on the command line
 ```
 
+MCP servers may be available through ProxyBox as well; `mondenkind mcp list` names them,
+the tools you may call on each, and the URL to register (`claude mcp add --transport http
+<name> "$(mondenkind mcp url <name>)"`). A tool that is not allowed answers with a JSON-RPC
+error; ask for it with `mondenkind request --mcp <name>:<tool>` if you need it.
+
 A secret that ProxyBox puts into your requests itself is exported as the placeholder
 `mondenkind-injected`; keep it, tools work with it. If a GitHub request that names no
 repository (GraphQL) must go to a particular account, set

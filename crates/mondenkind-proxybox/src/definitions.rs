@@ -14,6 +14,15 @@
 //! max_request_duration = "1h"
 //! domains = ["api.prod.example.com"]
 //!
+//! [mcp_servers.context7]            # a remote MCP server ProxyBox relays to environments
+//! url = "https://mcp.context7.com/mcp"
+//! description = "library docs"
+//!
+//! [permission_sets.context7]
+//! mcp = [{ server = "context7", tools = ["resolve-library-id", "get-library-docs"] }]  # tools omitted: all
+//! secrets = ["context7-key"]
+//! inject = [{ secret = "context7-key", domain = "mcp.context7.com", header = "CONTEXT7_API_KEY" }]
+//!
 //! [permission_sets.github]
 //! domains = ["github.com"]           # the whole host, any method
 //! http = [{ domain = "api.github.com", methods = ["GET", "HEAD"], paths = ["/repos/nomeaning777/**", "/user"] }]
@@ -76,7 +85,8 @@ use mondenkind_core::{
     UserId,
 };
 use mondenkind_store::{
-    Contacts, Definitions, KindError, ScopeProblem, SecretKind, SecretSource, SecretSpec, Secrets,
+    Contacts, Definitions, KindError, McpServerSpec, ScopeProblem, SecretKind, SecretSource,
+    SecretSpec, Secrets, UnknownMcpServer,
 };
 use serde::Deserialize;
 
@@ -172,6 +182,19 @@ pub enum DefinitionsError {
     },
     #[error("permission set {set}: inject: secret {secret:?} is not among the set's secrets")]
     InjectSecret { set: String, secret: String },
+    #[error("permission set {set}: mcp {server:?}: {source}")]
+    Mcp {
+        set: String,
+        server: String,
+        #[source]
+        source: mondenkind_core::McpError,
+    },
+    #[error("MCP server name {0:?}: {1}")]
+    McpServerId(String, #[source] mondenkind_core::IdError),
+    #[error("MCP server {server}: url {url:?} must start with https:// or http://")]
+    McpUrl { server: String, url: String },
+    #[error(transparent)]
+    UnknownMcpServer(#[from] UnknownMcpServer),
     #[error("permission set {set}: inject {secret:?} into {domain:?}: {source}")]
     Inject {
         set: String,
@@ -190,6 +213,8 @@ pub enum DefinitionsError {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DefinitionsFile {
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, McpServerConfig>,
     #[serde(default)]
     pub permission_sets: BTreeMap<String, PermissionSetConfig>,
     #[serde(default)]
@@ -215,12 +240,34 @@ pub struct PermissionSetConfig {
     /// Hosts reachable within limits; such connections are intercepted and checked.
     #[serde(default)]
     pub http: Vec<HttpRuleConfig>,
+    /// Relayed MCP servers, each limited to tools (omitted: every tool).
+    #[serde(default)]
+    pub mcp: Vec<McpRuleConfig>,
     /// Secrets of the principal the set is bound to, by name, with an optional scope.
     #[serde(default)]
     pub secrets: Vec<SecretEntry>,
     /// Where the proxy puts the set's secrets into requests.
     #[serde(default)]
     pub inject: Vec<InjectConfig>,
+}
+
+/// A remote MCP server, by the name permission sets use.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    /// The Streamable HTTP endpoint, `https://...`.
+    pub url: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Access to a relayed MCP server: its name, and the tools allowed (omitted: every tool).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct McpRuleConfig {
+    pub server: String,
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
 }
 
 /// One secret of the set goes into one header of requests to the hosts `domain` matches.
@@ -420,6 +467,24 @@ impl DefinitionsFile {
             .map(|(name, env)| environment(&name, env))
             .collect::<Result<Vec<_>, _>>()?;
 
+        let mut mcp_servers = BTreeMap::new();
+        for (name, server) in self.mcp_servers {
+            let id = mondenkind_core::McpServerId::new(&name)
+                .map_err(|e| DefinitionsError::McpServerId(name.clone(), e))?;
+            if !(server.url.starts_with("https://") || server.url.starts_with("http://")) {
+                return Err(DefinitionsError::McpUrl {
+                    server: name,
+                    url: server.url,
+                });
+            }
+            mcp_servers.insert(
+                id,
+                McpServerSpec {
+                    url: server.url,
+                    description: server.description,
+                },
+            );
+        }
         let definitions = Definitions {
             permission_sets,
             attachments,
@@ -427,9 +492,11 @@ impl DefinitionsFile {
             contacts,
             secrets,
             members,
+            mcp_servers,
         };
         definitions.policy()?;
         definitions.check_scopes()?;
+        definitions.check_mcp_servers()?;
         Ok(definitions)
     }
 }
@@ -549,6 +616,15 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
             source,
         })?;
         permissions.push(Permission::Http(access));
+    }
+    for rule in &set.mcp {
+        let access = mondenkind_core::McpAccess::from_parts(&rule.server, rule.tools.as_deref())
+            .map_err(|source| DefinitionsError::Mcp {
+                set: name.to_owned(),
+                server: rule.server.clone(),
+                source,
+            })?;
+        permissions.push(Permission::Mcp(access));
     }
     let mut permission_set = PermissionSet::new(id, permissions);
     permission_set.description = set.description;
@@ -692,6 +768,13 @@ domains = ["*.amazonaws.com"]
 [permission_sets.prod]
 max_request_duration = "1h 30m"
 domains = ["api.prod.example.com"]
+
+[mcp_servers.context7]
+url = "https://mcp.context7.com/mcp"
+description = "library docs"
+
+[permission_sets.docs]
+mcp = [{ server = "context7", tools = ["get-library-docs"] }]
 
 [permission_sets.github]
 domains = ["github.com"]
@@ -916,6 +999,44 @@ addresses = ["10.1.0.0/16"]
             ),
             "{error}"
         );
+    }
+
+    #[test]
+    fn mcp_servers_are_declared_and_named_by_sets() {
+        let defs = definitions(EXAMPLE).unwrap();
+        let context7 = mondenkind_core::McpServerId::new("context7").unwrap();
+        assert_eq!(
+            defs.mcp_servers[&context7].url,
+            "https://mcp.context7.com/mcp"
+        );
+        let docs = defs
+            .permission_sets
+            .iter()
+            .find(|s| s.id.as_str() == "docs")
+            .unwrap();
+        assert_eq!(
+            docs.permissions[0].to_string(),
+            "mcp context7 get-library-docs"
+        );
+
+        let error =
+            definitions("[permission_sets.a]\nmcp = [{ server = \"ghost\" }]\n").unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::UnknownMcpServer(ref e) if e.server.as_str() == "ghost"),
+            "{error}"
+        );
+        let error = definitions("[mcp_servers.x]\nurl = \"ftp://x\"\n").unwrap_err();
+        assert!(matches!(error, DefinitionsError::McpUrl { .. }), "{error}");
+        let error = definitions("[mcp_servers.\"Bad\"]\nurl = \"https://x\"\n").unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::McpServerId(..)),
+            "{error}"
+        );
+        let error = definitions(
+            "[mcp_servers.x]\nurl = \"https://x\"\n[permission_sets.a]\nmcp = [{ server = \"x\", tools = [\"no good\"] }]\n",
+        )
+        .unwrap_err();
+        assert!(matches!(error, DefinitionsError::Mcp { .. }), "{error}");
     }
 
     #[test]

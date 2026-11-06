@@ -168,6 +168,9 @@ it at start). A header the client set itself is replaced. When two grants put di
 secrets into the same header of the same host, the environment owner's secret wins, then
 the first by name, and ProxyBox warns.
 
+Injection also serves relayed MCP servers: the requests ProxyBox makes to a server's host
+get the same headers ([mcp.md](mcp.md)).
+
 `mondenkind secret list` shows where each secret is injected, as `-> api.github.com
 Authorization`. For an injected secret, `secret env` exports the placeholder
 `mondenkind-injected` rather than the value, so that tools which insist on a token have one

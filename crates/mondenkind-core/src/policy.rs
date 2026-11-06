@@ -7,9 +7,10 @@ use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::{
-    DomainName, EnvironmentId, Grant, GroupId, Injection, IsolatedEnvironment, Permission,
-    PermissionRequest, PermissionSet, PermissionSetId, Principal, Provenance, RequestError,
-    RequestId, RequestState, RequestedItem, Scope, SecretName, SecretRef, UserId,
+    DomainName, EnvironmentId, Grant, GroupId, Injection, IsolatedEnvironment, McpServerId,
+    Permission, PermissionRequest, PermissionSet, PermissionSetId, Principal, Provenance,
+    RequestError, RequestId, RequestState, RequestedItem, Scope, SecretName, SecretRef, Tools,
+    UserId,
 };
 
 /// The permission sets a principal uses.
@@ -437,7 +438,7 @@ impl Policy {
                         });
                     }
                 }
-                RequestedItem::Permission(Permission::Http(_)) => {}
+                RequestedItem::Permission(Permission::Http(_) | Permission::Mcp(_)) => {}
             }
         }
         self.requests.insert(request.id.clone(), request);
@@ -773,6 +774,48 @@ impl Policy {
         self.effective_grants(environment, now)
             .find(|grant| grant.permission.covers_domain(name))
             .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
+    }
+
+    /// Whether `environment` may call `tool` of the relayed MCP server `server`: any covering
+    /// grant allows it.
+    pub fn check_tool(
+        &self,
+        environment: &EnvironmentId,
+        server: &McpServerId,
+        tool: &str,
+        now: Timestamp,
+    ) -> Decision {
+        let Some(environment) = self.environment(environment) else {
+            return Decision::Deny(DenyReason::UnknownEnvironment);
+        };
+        self.effective_grants(environment, now)
+            .find(|grant| {
+                grant
+                    .permission
+                    .mcp()
+                    .is_some_and(|access| access.allows(server, tool))
+            })
+            .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
+    }
+
+    /// The relayed MCP servers `environment` may use, with the tools allowed on each: the
+    /// union over its grants.
+    pub fn mcp_servers(
+        &self,
+        environment: &IsolatedEnvironment,
+        now: Timestamp,
+    ) -> BTreeMap<McpServerId, Tools> {
+        let mut servers: BTreeMap<McpServerId, Tools> = BTreeMap::new();
+        for grant in self.effective_grants(environment, now) {
+            let Some(access) = grant.permission.mcp() else {
+                continue;
+            };
+            servers
+                .entry(access.server.clone())
+                .and_modify(|tools| tools.add(&access.tools))
+                .or_insert_with(|| access.tools.clone());
+        }
+        servers
     }
 
     /// How a connection from `environment` to `name` over HTTP(S) is to be handled: passed
@@ -1816,6 +1859,79 @@ mod tests {
             policy.restore_request(kept).unwrap_err(),
             PolicyError::DuplicateRequest(request_id("kept"))
         );
+    }
+
+    #[test]
+    fn mcp_tools_are_allowed_by_any_covering_grant() {
+        use crate::McpAccess;
+        let mcp = |id: &str, server: &str, tools: Option<&[&str]>| {
+            let tools = tools.map(|t| t.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+            PermissionSet::new(
+                set_id(id),
+                vec![Permission::Mcp(
+                    McpAccess::from_parts(server, tools.as_deref()).unwrap(),
+                )],
+            )
+        };
+        let policy = Policy::new(
+            vec![
+                mcp("docs", "context7", Some(&["get-library-docs"])),
+                mcp("docs-more", "context7", Some(&["resolve-library-id"])),
+                mcp("all-of-it", "github", None),
+            ],
+            BTreeMap::from([
+                (user("alice"), granted(&["docs", "docs-more"])),
+                (group("infra"), granted(&["all-of-it"])),
+            ]),
+            vec![
+                environment("dev", user("alice"), &[]),
+                environment("dev-plus", user("alice"), &["infra"]),
+            ],
+        )
+        .unwrap();
+        let context7 = McpServerId::new("context7").unwrap();
+        let github = McpServerId::new("github").unwrap();
+        let dev = env_id("dev");
+        assert!(
+            policy
+                .check_tool(&dev, &context7, "get-library-docs", now())
+                .is_allowed()
+        );
+        assert!(
+            policy
+                .check_tool(&dev, &context7, "resolve-library-id", now())
+                .is_allowed()
+        );
+        assert_eq!(
+            policy.check_tool(&dev, &context7, "other", now()),
+            Decision::Deny(DenyReason::NoMatchingGrant)
+        );
+        assert_eq!(
+            policy.check_tool(&dev, &github, "anything", now()),
+            Decision::Deny(DenyReason::NoMatchingGrant)
+        );
+        assert!(
+            policy
+                .check_tool(&env_id("dev-plus"), &github, "anything", now())
+                .is_allowed()
+        );
+        assert_eq!(
+            policy.check_tool(&env_id("nope"), &context7, "x", now()),
+            Decision::Deny(DenyReason::UnknownEnvironment)
+        );
+
+        let servers = policy.mcp_servers(policy.environment(&dev).unwrap(), now());
+        assert_eq!(servers.len(), 1);
+        assert_eq!(
+            servers[&context7].names(),
+            Some(vec![
+                "get-library-docs".to_owned(),
+                "resolve-library-id".to_owned()
+            ])
+        );
+        let servers = policy.mcp_servers(policy.environment(&env_id("dev-plus")).unwrap(), now());
+        assert_eq!(servers[&github], Tools::Any);
+        assert!(!Permission::Mcp(McpAccess::any(github)).covers_domain(&name("github.com")));
     }
 
     #[test]

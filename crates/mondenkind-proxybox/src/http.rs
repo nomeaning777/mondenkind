@@ -254,9 +254,13 @@ enum Plan {
 }
 
 impl PolicyRequestHandler {
+    pub fn new(policy: SharedPolicy, github: Arc<Minter>) -> Self {
+        Self { policy, github }
+    }
+
     /// Puts every secret the grants inject into requests to `name` onto `request`, replacing
     /// headers the client set. Names the secrets used.
-    async fn inject(
+    pub(crate) async fn inject(
         &self,
         peer: SocketAddr,
         environment: &EnvironmentId,
@@ -714,6 +718,7 @@ mod tests {
             ]),
             environments: vec![dev],
             contacts: BTreeMap::new(),
+            mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
             secrets: BTreeMap::from([
                 (
@@ -838,6 +843,7 @@ mod tests {
             )]),
             environments: vec![dev],
             contacts: BTreeMap::new(),
+            mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
             secrets: BTreeMap::from([(
                 alice,

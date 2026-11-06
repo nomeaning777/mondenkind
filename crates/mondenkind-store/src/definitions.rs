@@ -6,14 +6,15 @@ use std::path::PathBuf;
 use ipnet::IpNet;
 use jiff::SignedDuration;
 use mondenkind_core::{
-    Attachment, DomainMatcher, EnvironmentId, GroupId, IsolatedEnvironment, Permission,
-    PermissionSet, PermissionSetId, Policy, PolicyError, Principal, SecretName, UserId,
+    Attachment, DomainMatcher, EnvironmentId, GroupId, IsolatedEnvironment, McpServerId,
+    Permission, PermissionSet, PermissionSetId, Policy, PolicyError, Principal, SecretName, UserId,
 };
 use rusqlite::{Connection, Transaction, params};
 
 use crate::{
     SecretKind, SecretSource, SecretSpec, StoreError, corrupt, http_from_value, http_value,
-    injections_from_value, injections_value, secret_from_value, secret_value,
+    injections_from_value, injections_value, mcp_from_value, mcp_value, secret_from_value,
+    secret_value,
 };
 
 /// Where a user can be reached, per channel: `slack` → `U0…`.
@@ -45,6 +46,25 @@ pub struct Definitions {
     pub secrets: BTreeMap<Principal, Secrets>,
     /// The users in each group; any of them approves requests from the group's environments.
     pub members: BTreeMap<GroupId, BTreeSet<UserId>>,
+    /// The MCP servers ProxyBox relays, by name.
+    pub mcp_servers: BTreeMap<McpServerId, McpServerSpec>,
+}
+
+/// A remote MCP server ProxyBox relays: where it is. How ProxyBox authenticates to it is a
+/// matter of injection on its host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpServerSpec {
+    /// The server's Streamable HTTP endpoint, `https://...`.
+    pub url: String,
+    pub description: String,
+}
+
+/// A permission set names an MCP server the definitions do not declare.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("permission set {permission_set}: MCP server {server} is not declared")]
+pub struct UnknownMcpServer {
+    pub permission_set: mondenkind_core::PermissionSetId,
+    pub server: McpServerId,
 }
 
 impl Definitions {
@@ -65,6 +85,23 @@ impl Definitions {
     /// The definition of `owner`'s secret `name`, if declared.
     pub fn secret(&self, owner: &Principal, name: &SecretName) -> Option<&SecretSpec> {
         self.secrets.get(owner)?.get(name)
+    }
+
+    /// Checks that every MCP server the permission sets name is declared.
+    pub fn check_mcp_servers(&self) -> Result<(), UnknownMcpServer> {
+        for set in &self.permission_sets {
+            for permission in &set.permissions {
+                if let Some(access) = permission.mcp()
+                    && !self.mcp_servers.contains_key(&access.server)
+                {
+                    return Err(UnknownMcpServer {
+                        permission_set: set.id.clone(),
+                        server: access.server.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Checks that every scope a permission set puts on a secret fits the secret of each
@@ -105,6 +142,7 @@ impl Definitions {
 const KIND_DOMAIN: &str = "domain";
 const KIND_HTTP: &str = "http";
 const KIND_SECRET: &str = "secret";
+const KIND_MCP: &str = "mcp";
 const SOURCE_FILE: &str = "file";
 const MODE_GRANTED: &str = "granted";
 const MODE_REQUESTABLE: &str = "requestable";
@@ -137,6 +175,7 @@ fn permission_row(permission: &Permission) -> (&'static str, String) {
         }
         Permission::Http(access) => (KIND_HTTP, http_value(access)),
         Permission::Secret { secret, scope, .. } => (KIND_SECRET, secret_value(secret, scope)),
+        Permission::Mcp(access) => (KIND_MCP, mcp_value(access)),
     }
 }
 
@@ -148,6 +187,7 @@ fn permission_from_row(kind: &str, value: &str) -> Result<Permission, StoreError
             .map_err(|e| corrupt("permissions", format!("domain {value:?}: {e}"))),
         KIND_HTTP => http_from_value("permissions", value),
         KIND_SECRET => secret_from_value("permissions", value),
+        KIND_MCP => mcp_from_value("permissions", value),
         other => Err(corrupt(
             "permissions",
             format!("unknown permission kind {other:?}"),
@@ -174,7 +214,8 @@ pub(crate) fn replace(
     definitions: &Definitions,
 ) -> Result<(), StoreError> {
     transaction.execute_batch(
-        "DELETE FROM group_members;
+        "DELETE FROM mcp_servers;
+         DELETE FROM group_members;
          DELETE FROM environment_groups;
          DELETE FROM environment_addresses;
          DELETE FROM environments;
@@ -187,6 +228,13 @@ pub(crate) fn replace(
          DELETE FROM permission_set_secrets;
          DELETE FROM permission_sets;",
     )?;
+
+    for (id, server) in &definitions.mcp_servers {
+        transaction.execute(
+            "INSERT INTO mcp_servers (id, url, description) VALUES (?1, ?2, ?3)",
+            params![id.as_str(), server.url, server.description],
+        )?;
+    }
 
     for set in &definitions.permission_sets {
         transaction.execute(
@@ -319,6 +367,25 @@ pub(crate) fn replace(
 pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreError> {
     let transaction = connection.transaction()?;
     let mut definitions = Definitions::default();
+
+    {
+        let mut statement =
+            transaction.prepare("SELECT id, url, description FROM mcp_servers ORDER BY id")?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (server, url, description) = row?;
+            definitions.mcp_servers.insert(
+                id::<McpServerId>("mcp_servers", &server)?,
+                McpServerSpec { url, description },
+            );
+        }
+    }
 
     let mut sets: BTreeMap<String, PermissionSet> = BTreeMap::new();
     {
@@ -661,8 +728,26 @@ mod tests {
         dev.addresses.insert("fd00::/64".parse().unwrap());
         dev.additional_groups.insert(GroupId::new("infra").unwrap());
 
+        let mut docs = PermissionSet::new(
+            set_id("docs"),
+            vec![Permission::Mcp(
+                mondenkind_core::McpAccess::from_parts(
+                    "context7",
+                    Some(&["get-library-docs".to_owned()]),
+                )
+                .unwrap(),
+            )],
+        );
+        docs.description = "library docs".into();
         let mut definitions = Definitions {
-            permission_sets: vec![prod, vault, web],
+            mcp_servers: BTreeMap::from([(
+                McpServerId::new("context7").unwrap(),
+                McpServerSpec {
+                    url: "https://mcp.context7.com/mcp".into(),
+                    description: "docs".into(),
+                },
+            )]),
+            permission_sets: vec![docs, prod, vault, web],
             attachments,
             environments: vec![dev],
             contacts: BTreeMap::from([(
@@ -718,6 +803,18 @@ mod tests {
         assert_eq!(read.contacts, written.contacts);
         assert_eq!(read.secrets, written.secrets);
         assert_eq!(read.members, written.members);
+        assert_eq!(read.mcp_servers, written.mcp_servers);
+        assert_eq!(
+            read.permission_sets[0].permissions[0].to_string(),
+            "mcp context7 get-library-docs"
+        );
+        read.check_mcp_servers().unwrap();
+        let mut orphan = read.clone();
+        orphan.mcp_servers.clear();
+        assert!(matches!(
+            orphan.check_mcp_servers(),
+            Err(UnknownMcpServer { ref server, .. }) if server.as_str() == "context7"
+        ));
         assert_eq!(
             read.policy()
                 .unwrap()
@@ -833,13 +930,13 @@ mod tests {
         store
             .execute(
                 "INSERT INTO permission_sets (id, description) VALUES ('s', '');
-                 INSERT INTO permissions (set_id, position, kind, value) VALUES ('s', 0, 'mcp', 'x');",
+                 INSERT INTO permissions (set_id, position, kind, value) VALUES ('s', 0, 'teleport', 'x');",
             )
             .unwrap();
         let error = store.definitions().unwrap_err();
         assert_eq!(
             error.to_string(),
-            "permissions: unknown permission kind \"mcp\""
+            "permissions: unknown permission kind \"teleport\""
         );
     }
 }

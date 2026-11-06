@@ -40,6 +40,12 @@ pub enum Permission {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         scope: BTreeMap<String, String>,
     },
+    /// Tools of a relayed MCP server; `tools` omitted means every tool.
+    Mcp {
+        server: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tools: Option<Vec<String>>,
+    },
 }
 
 /// One thing a request asks for.
@@ -128,6 +134,18 @@ pub struct Environment {
     pub granted_sets: Vec<PermissionSet>,
     /// Permission sets the environment may ask for.
     pub requestable_sets: Vec<PermissionSet>,
+}
+
+/// One relayed MCP server an environment may use, from `GET /v1/mcp`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServer {
+    pub name: String,
+    /// Where the environment talks to it, relative to the API: `/v1/mcp/<name>`.
+    pub path: String,
+    pub description: String,
+    /// The tools allowed; `None` means every tool the server has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
 }
 
 /// One secret an environment may use, from `GET /v1/secrets`.
