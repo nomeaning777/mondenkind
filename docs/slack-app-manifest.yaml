@@ -1,0 +1,22 @@
+# Slack app manifest for mondenkind.
+# Create the app at https://api.slack.com/apps > "Create New App" > "From a manifest",
+# then follow docs/slack.md.
+display_information:
+  name: mondenkind
+  description: Approves network permission requests from agent environments
+  background_color: "#1f2933"
+features:
+  bot_user:
+    display_name: mondenkind
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - chat:write # post and update request messages
+      - im:write # open a direct message with the approver
+settings:
+  interactivity:
+    is_enabled: true # buttons and modals
+  socket_mode_enabled: true # interactions arrive over a WebSocket the app opens
+  org_deploy_enabled: false
+  token_rotation_enabled: false

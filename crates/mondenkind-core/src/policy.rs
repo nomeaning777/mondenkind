@@ -70,7 +70,9 @@ pub enum PolicyError {
     NoApprover(EnvironmentId),
     #[error("request {request}: {user} is not its approver")]
     NotAnApprover { request: RequestId, user: UserId },
-    #[error("request {request}: the approval must expire, and no later than {max} after approval")]
+    #[error(
+        "request {request}: the approval must expire, and no later than {max:#} after approval"
+    )]
     ApprovalTooLong {
         request: RequestId,
         max: SignedDuration,
@@ -901,10 +903,16 @@ mod tests {
             .approve_request(&request_id("lab"), &alice(), now(), None)
             .unwrap();
         // 1h limit: permanent and 61 minutes are too long, exactly 1h is fine.
-        assert!(matches!(
-            policy.approve_request(&request_id("both"), &alice(), now(), None),
-            Err(PolicyError::ApprovalTooLong { max, .. }) if max == SignedDuration::from_hours(1)
-        ));
+        let error = policy
+            .approve_request(&request_id("both"), &alice(), now(), None)
+            .unwrap_err();
+        assert!(
+            matches!(error, PolicyError::ApprovalTooLong { max, .. } if max == SignedDuration::from_hours(1))
+        );
+        assert_eq!(
+            error.to_string(),
+            "request both: the approval must expire, and no later than 1h after approval"
+        );
         assert!(matches!(
             policy.approve_request(
                 &request_id("both"),

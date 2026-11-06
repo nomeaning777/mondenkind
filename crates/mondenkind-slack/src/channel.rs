@@ -223,9 +223,10 @@ impl<H: DecisionHandler> SlackChannel<H> {
                     None => None,
                     Some(Ok(span)) => Some(span),
                     Some(Err(error)) => {
+                        info!(%user, %error, "expiry not understood");
                         return Some(modal_error(
                             INPUT_EXPIRY,
-                            format!("Not a duration (try 1h 30m): {error}"),
+                            "Not a duration. Try 1h 30m or 2d, or leave it empty.",
                         ));
                     }
                 };
@@ -641,11 +642,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ack["response_action"], "errors");
-        assert!(
-            ack["errors"][INPUT_EXPIRY]
-                .as_str()
-                .unwrap()
-                .starts_with("Not a duration")
+        assert_eq!(
+            ack["errors"][INPUT_EXPIRY],
+            "Not a duration. Try 1h 30m or 2d, or leave it empty."
         );
         assert!(channel.handler.decisions.lock().unwrap().is_empty());
 
