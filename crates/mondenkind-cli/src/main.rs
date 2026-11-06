@@ -1,0 +1,559 @@
+//! `mondenkind`: the command line for an isolated environment.
+//!
+//! Shows what the environment may reach, asks for more, and prints the settings the
+//! environment's tools need. Talks to ProxyBox over the environment API.
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Args, Parser, Subcommand};
+use jiff::Span;
+use mondenkind_api as api;
+
+mod client;
+mod endpoint;
+
+use client::{Client, ClientError};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "mondenkind",
+    version,
+    about = "Talk to ProxyBox from an isolated environment"
+)]
+struct Cli {
+    /// Where ProxyBox's API is, such as http://proxybox:8080. Found automatically otherwise.
+    #[arg(long, global = true)]
+    api: Option<String>,
+    /// Print JSON instead of text.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Show this environment, what it holds and what it may ask for.
+    Status,
+    /// List this environment's permission requests, or show one.
+    Requests {
+        /// Id of the request to show.
+        id: Option<String>,
+    },
+    /// Print the environment variables that point tools at ProxyBox, for `eval "$(mondenkind env)"`.
+    Env(EnvArgs),
+    /// Ask the environment's owner for more access.
+    ///
+    /// Exit status: 0 once approved (or submitted, without --wait), 3 when denied or revoked,
+    /// 4 when the request expired undecided, 5 when --wait ran out of time, 1 on any other
+    /// error (2 is left to usage errors).
+    Request(RequestArgs),
+}
+
+#[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("items").required(true).multiple(true))]
+struct RequestArgs {
+    /// A permission set to ask for, by name; repeatable. See `status` for the names.
+    #[arg(long = "set", value_name = "NAME", group = "items")]
+    sets: Vec<String>,
+    /// A domain to ask for: exact, `*.suffix`, or `regex:...`; repeatable.
+    #[arg(long = "domain", value_name = "DOMAIN", group = "items")]
+    domains: Vec<String>,
+    /// Why the access is needed. Shown to the approver.
+    #[arg(long)]
+    reason: String,
+    /// How long the access should last, such as 2h or 1d. Omit for no expiry.
+    #[arg(long = "for", value_name = "DURATION")]
+    requested_for: Option<Span>,
+    /// Wait for the decision instead of returning right away.
+    #[arg(long)]
+    wait: bool,
+    /// Give up waiting after this long. The request stays pending.
+    #[arg(long, value_name = "DURATION", default_value = "1h", requires = "wait")]
+    timeout: Span,
+}
+
+#[derive(Debug, Args)]
+struct EnvArgs {
+    /// Port of the HTTP(S) proxy on ProxyBox.
+    #[arg(long, value_name = "PORT", default_value_t = DEFAULT_PROXY_PORT)]
+    proxy_port: u16,
+    /// Host name or address of ProxyBox, if not the one the API was found at.
+    #[arg(long, value_name = "HOST")]
+    host: Option<String>,
+}
+
+/// Port the HTTP(S) proxy listens on by default.
+const DEFAULT_PROXY_PORT: u16 = 3128;
+
+/// Exit statuses of `request`, beyond success and generic failure.
+const EXIT_DENIED: u8 = 3;
+const EXIT_EXPIRED: u8 = 4;
+const EXIT_WAIT_TIMEOUT: u8 = 5;
+
+/// How often a pending request is checked while waiting.
+const POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+#[derive(Debug, thiserror::Error)]
+enum Error {
+    #[error(transparent)]
+    Endpoint(#[from] endpoint::EndpointError),
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error("could not write the output: {0}")]
+    Output(#[from] serde_json::Error),
+    #[error("--timeout {0:#} is not a positive duration")]
+    Timeout(Span),
+    #[error("the API endpoint {0} names no host; pass --host")]
+    NoHost(http::Uri),
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli).await {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("mondenkind: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<ExitCode, Error> {
+    let endpoint = endpoint::discover(cli.api.as_deref())?;
+    if let Command::Env(args) = &cli.command {
+        let host = match &args.host {
+            Some(host) => host.clone(),
+            None => endpoint
+                .host()
+                .ok_or_else(|| Error::NoHost(endpoint.clone()))?
+                .to_owned(),
+        };
+        let variables = environment_variables(&host, args.proxy_port, &endpoint);
+        if cli.json {
+            let object: serde_json::Map<String, serde_json::Value> = variables
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.into()))
+                .collect();
+            println!("{}", serde_json::to_string_pretty(&object)?);
+        } else {
+            print!("{}", render_exports(&variables));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let client = Client::new(endpoint);
+    match cli.command {
+        Command::Env(_) => unreachable!("handled above"),
+        Command::Request(args) => return request(&client, args, cli.json).await,
+        Command::Status => {
+            let environment = client.environment().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&environment)?);
+            } else {
+                print!("{}", render_status(&environment));
+            }
+        }
+        Command::Requests { id: Some(id) } => {
+            let request = client.request(&id).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&request)?);
+            } else {
+                print!("{}", render_request(&request));
+            }
+        }
+        Command::Requests { id: None } => {
+            let requests = client.requests().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&requests)?);
+            } else if requests.is_empty() {
+                println!("no requests");
+            } else {
+                for request in &requests {
+                    println!("{}", render_request_line(request));
+                }
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn request(client: &Client, args: RequestArgs, json: bool) -> Result<ExitCode, Error> {
+    let timeout = wait_duration(args.timeout)?;
+    let mut request = client.submit(&submission(&args)).await?;
+    if args.wait {
+        eprintln!(
+            "mondenkind: request {} submitted; waiting for a decision (the request stays pending if you stop waiting)",
+            request.id
+        );
+        let deadline = tokio::time::Instant::now() + timeout;
+        while matches!(request.state, api::RequestState::Pending) {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+            request = client.request(&request.id).await?;
+        }
+    }
+    if json {
+        println!("{}", serde_json::to_string_pretty(&request)?);
+    } else {
+        print!("{}", render_request(&request));
+    }
+    Ok(exit_code(&request.state, args.wait))
+}
+
+fn submission(args: &RequestArgs) -> api::SubmitRequest {
+    let items =
+        args.sets
+            .iter()
+            .map(|set| api::RequestedItem::Set(set.clone()))
+            .chain(args.domains.iter().map(|domain| {
+                api::RequestedItem::Permission(api::Permission::Domain(domain.clone()))
+            }))
+            .collect();
+    api::SubmitRequest {
+        items,
+        reason: args.reason.clone(),
+        requested_for: args.requested_for,
+    }
+}
+
+/// The exit status for a request in `state`, after `waited` or not.
+fn exit_code(state: &api::RequestState, waited: bool) -> ExitCode {
+    match state {
+        api::RequestState::Pending if waited => ExitCode::from(EXIT_WAIT_TIMEOUT),
+        api::RequestState::Pending | api::RequestState::Approved { .. } => ExitCode::SUCCESS,
+        api::RequestState::Denied { .. } | api::RequestState::Revoked { .. } => {
+            ExitCode::from(EXIT_DENIED)
+        }
+        api::RequestState::Expired => ExitCode::from(EXIT_EXPIRED),
+    }
+}
+
+/// `--timeout` as a duration; days are 24 hours, and calendar units are refused.
+fn wait_duration(span: Span) -> Result<Duration, Error> {
+    let seconds = span
+        .total((
+            jiff::Unit::Second,
+            jiff::SpanRelativeTo::days_are_24_hours(),
+        ))
+        .map_err(|_| Error::Timeout(span))?;
+    if seconds <= 0.0 {
+        return Err(Error::Timeout(span));
+    }
+    Ok(Duration::from_secs_f64(seconds))
+}
+
+/// The variables an environment's tools need, in the order they are printed.
+fn environment_variables(
+    host: &str,
+    proxy_port: u16,
+    api: &http::Uri,
+) -> Vec<(&'static str, String)> {
+    let proxy = format!("http://{host}:{proxy_port}");
+    let no_proxy = format!("{host},localhost,127.0.0.1");
+    vec![
+        ("HTTP_PROXY", proxy.clone()),
+        ("HTTPS_PROXY", proxy.clone()),
+        ("http_proxy", proxy.clone()),
+        ("https_proxy", proxy),
+        ("NO_PROXY", no_proxy.clone()),
+        ("no_proxy", no_proxy),
+        (
+            endpoint::API_ENV,
+            api.to_string().trim_end_matches('/').to_owned(),
+        ),
+    ]
+}
+
+/// `export` lines a POSIX shell can evaluate.
+fn render_exports(variables: &[(&str, String)]) -> String {
+    variables
+        .iter()
+        .map(|(name, value)| format!("export {name}='{}'\n", value.replace('\'', "'\\''")))
+        .collect()
+}
+
+/// One line per request: id, outcome, what was asked.
+fn render_request_line(request: &api::PermissionRequest) -> String {
+    format!(
+        "{}  {}  {}",
+        request.id,
+        render_state(&request.state),
+        render_items(&request.items).join(", ")
+    )
+}
+
+fn render_request(request: &api::PermissionRequest) -> String {
+    let mut out = format!("request: {}\n", request.id);
+    out.push_str(&format!("environment: {}\n", request.environment));
+    out.push_str(&format!("state: {}\n", render_state(&request.state)));
+    out.push_str(&format!("requested: {}\n", time(request.requested_at)));
+    out.push_str(&format!(
+        "requested for: {}\n",
+        match request.requested_for {
+            Some(span) => format!("{span:#}"),
+            None => "no expiry".to_owned(),
+        }
+    ));
+    if let Some(max) = request.max_duration {
+        out.push_str(&format!("longest allowed: {max:#}\n"));
+    }
+    out.push_str("asks for:\n");
+    for item in render_items(&request.items) {
+        out.push_str(&format!("  {item}\n"));
+    }
+    out.push_str(&format!("reason: {}\n", request.reason));
+    out
+}
+
+fn render_items(items: &[api::RequestedItem]) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| match item {
+            api::RequestedItem::Set(id) => format!("set {id}"),
+            api::RequestedItem::Permission(api::Permission::Domain(matcher)) => {
+                format!("domain {matcher}")
+            }
+        })
+        .collect()
+}
+
+fn render_state(state: &api::RequestState) -> String {
+    match state {
+        api::RequestState::Pending => "pending".to_owned(),
+        api::RequestState::Approved { by, expires_at, .. } => match expires_at {
+            Some(expires_at) => format!("approved by {by} until {}", time(*expires_at)),
+            None => format!("approved by {by}"),
+        },
+        api::RequestState::Denied {
+            by, denial_reason, ..
+        } => match denial_reason {
+            Some(reason) => format!("denied by {by}: {reason}"),
+            None => format!("denied by {by}"),
+        },
+        api::RequestState::Expired => "expired without a decision".to_owned(),
+        api::RequestState::Revoked { by, .. } => format!("revoked by {by}"),
+    }
+}
+
+/// A timestamp to the second, in UTC.
+fn time(at: jiff::Timestamp) -> String {
+    at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn render_status(environment: &api::Environment) -> String {
+    let mut out = format!(
+        "environment: {} (owner {})\n",
+        environment.id, environment.owner
+    );
+    out.push_str("granted:\n");
+    out.push_str(&render_sets(&environment.granted_sets));
+    out.push_str("requestable:\n");
+    out.push_str(&render_sets(&environment.requestable_sets));
+    out
+}
+
+fn render_sets(sets: &[api::PermissionSet]) -> String {
+    if sets.is_empty() {
+        return "  (none)\n".to_owned();
+    }
+    let width = sets.iter().map(|s| s.id.len()).max().unwrap_or(0);
+    sets.iter()
+        .map(|set| {
+            let limit = match set.max_request_duration {
+                Some(span) => format!(" (approvals up to {span:#})"),
+                None => String::new(),
+            };
+            format!("  {:width$}  {}{limit}\n", set.id, set.description)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_is_rendered_as_a_table() {
+        let environment = api::Environment {
+            id: "sandbox".into(),
+            owner: "user:alice".into(),
+            granted_sets: vec![api::PermissionSet {
+                id: "web".into(),
+                description: "example.com".into(),
+                max_request_duration: None,
+            }],
+            requestable_sets: vec![
+                api::PermissionSet {
+                    id: "nodejs".into(),
+                    description: "npm registry".into(),
+                    max_request_duration: Some("8h".parse().unwrap()),
+                },
+                api::PermissionSet {
+                    id: "gh".into(),
+                    description: String::new(),
+                    max_request_duration: None,
+                },
+            ],
+        };
+        assert_eq!(
+            render_status(&environment),
+            "environment: sandbox (owner user:alice)\n\
+             granted:\n\
+             \x20 web  example.com\n\
+             requestable:\n\
+             \x20 nodejs  npm registry (approvals up to 8h)\n\
+             \x20 gh      \n"
+        );
+        let empty = api::Environment {
+            granted_sets: vec![],
+            requestable_sets: vec![],
+            ..environment
+        };
+        assert!(render_status(&empty).contains("granted:\n  (none)\n"));
+    }
+
+    #[test]
+    fn env_prints_proxy_settings_for_the_api_host() {
+        let variables =
+            environment_variables("proxybox", 3128, &"http://proxybox:8080/".parse().unwrap());
+        assert_eq!(
+            render_exports(&variables),
+            "export HTTP_PROXY='http://proxybox:3128'\n\
+             export HTTPS_PROXY='http://proxybox:3128'\n\
+             export http_proxy='http://proxybox:3128'\n\
+             export https_proxy='http://proxybox:3128'\n\
+             export NO_PROXY='proxybox,localhost,127.0.0.1'\n\
+             export no_proxy='proxybox,localhost,127.0.0.1'\n\
+             export MONDENKIND_API='http://proxybox:8080'\n"
+        );
+        assert_eq!(
+            render_exports(&[("X", "it's".to_owned())]),
+            "export X='it'\\''s'\n"
+        );
+    }
+
+    #[test]
+    fn a_submission_lists_sets_then_domains() {
+        let args = RequestArgs {
+            sets: vec!["nodejs".into()],
+            domains: vec![
+                "*.example.net".into(),
+                "regex:cdn[0-9]+\\.example\\.com".into(),
+            ],
+            reason: "deploy".into(),
+            requested_for: Some("2h".parse().unwrap()),
+            wait: false,
+            timeout: "1h".parse().unwrap(),
+        };
+        let body = submission(&args);
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            serde_json::json!({
+                "items": [
+                    {"set": "nodejs"},
+                    {"permission": {"domain": "*.example.net"}},
+                    {"permission": {"domain": "regex:cdn[0-9]+\\.example\\.com"}},
+                ],
+                "reason": "deploy",
+                "requested_for": "PT2H",
+            })
+        );
+    }
+
+    #[test]
+    fn exit_codes_follow_the_outcome() {
+        let at = jiff::Timestamp::UNIX_EPOCH;
+        let approved = api::RequestState::Approved {
+            by: "a".into(),
+            at,
+            expires_at: None,
+        };
+        let denied = api::RequestState::Denied {
+            by: "a".into(),
+            at,
+            denial_reason: None,
+        };
+        let revoked = api::RequestState::Revoked { by: "a".into(), at };
+        assert_eq!(
+            exit_code(&api::RequestState::Pending, false),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            exit_code(&api::RequestState::Pending, true),
+            ExitCode::from(EXIT_WAIT_TIMEOUT)
+        );
+        assert_eq!(exit_code(&approved, true), ExitCode::SUCCESS);
+        assert_eq!(exit_code(&denied, true), ExitCode::from(EXIT_DENIED));
+        assert_eq!(exit_code(&revoked, false), ExitCode::from(EXIT_DENIED));
+        assert_eq!(
+            exit_code(&api::RequestState::Expired, true),
+            ExitCode::from(EXIT_EXPIRED)
+        );
+    }
+
+    #[test]
+    fn wait_durations_are_positive_and_use_24_hour_days() {
+        assert_eq!(
+            wait_duration("1d".parse().unwrap()).unwrap(),
+            Duration::from_secs(86_400)
+        );
+        assert!(wait_duration("0s".parse().unwrap()).is_err());
+        assert!(wait_duration("1 month".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn requests_are_rendered_as_lines_and_details() {
+        let request = api::PermissionRequest {
+            id: "r1".into(),
+            environment: "sandbox".into(),
+            items: vec![
+                api::RequestedItem::Set("nodejs".into()),
+                api::RequestedItem::Permission(api::Permission::Domain("*.example.net".into())),
+            ],
+            reason: "npm install".into(),
+            requested_for: Some("2h".parse().unwrap()),
+            requested_at: "2026-11-06T03:14:11Z".parse().unwrap(),
+            max_duration: Some("8h".parse().unwrap()),
+            state: api::RequestState::Approved {
+                by: "alice".into(),
+                at: "2026-11-06T03:14:15Z".parse().unwrap(),
+                expires_at: Some("2026-11-06T05:14:15.829Z".parse().unwrap()),
+            },
+        };
+        assert_eq!(
+            render_request_line(&request),
+            "r1  approved by alice until 2026-11-06T05:14:15Z  set nodejs, domain *.example.net"
+        );
+        assert_eq!(
+            render_request(&request),
+            "request: r1\n\
+             environment: sandbox\n\
+             state: approved by alice until 2026-11-06T05:14:15Z\n\
+             requested: 2026-11-06T03:14:11Z\n\
+             requested for: 2h\n\
+             longest allowed: 8h\n\
+             asks for:\n\
+             \x20 set nodejs\n\
+             \x20 domain *.example.net\n\
+             reason: npm install\n"
+        );
+        let denied = api::PermissionRequest {
+            state: api::RequestState::Denied {
+                by: "alice".into(),
+                at: "2026-11-06T03:14:15Z".parse().unwrap(),
+                denial_reason: Some("not now".into()),
+            },
+            requested_for: None,
+            max_duration: None,
+            ..request
+        };
+        let text = render_request(&denied);
+        assert!(text.contains("state: denied by alice: not now\n"), "{text}");
+        assert!(text.contains("requested for: no expiry\n"), "{text}");
+        assert!(!text.contains("longest allowed"), "{text}");
+    }
+}

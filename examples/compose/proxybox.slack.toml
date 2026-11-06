@@ -1,0 +1,43 @@
+# ProxyBox for the compose example, with approvals over Slack (compose.slack.yaml).
+
+[dns]
+listen = ["0.0.0.0:53"]
+upstream = ["1.1.1.1:53", "1.0.0.1:53"]
+
+[http]
+listen = ["0.0.0.0:3128"]
+
+[api]
+listen = ["0.0.0.0:8080"]
+admin_listen = ["127.0.0.1:9090"] # loopback only: the sandbox must not approve its own requests
+
+[slack]
+bot_token_file = "/run/secrets/slack-bot-token"
+app_token_file = "/run/secrets/slack-app-token"
+
+[requests]
+pending_timeout = "30m"
+default_max_duration = "2h"
+
+[permission_sets.web]
+description = "example.com, for a first try"
+domains = ["*.example.com"]
+
+[permission_sets.nodejs]
+description = "npm registry and Node.js downloads"
+max_request_duration = "8h"
+domains = ["*.npmjs.org", "nodejs.org"]
+
+[permission_sets.github]
+description = "GitHub over HTTPS"
+max_request_duration = "8h"
+domains = ["github.com", "*.github.com", "*.githubusercontent.com"]
+
+[users.alice]
+permission_sets = ["web"]
+requestable_permission_sets = ["nodejs", "github"]
+slack = "U0123ABCDE" # your Slack member ID
+
+[environments.sandbox]
+owner = "user:alice"
+addresses = ["10.90.0.10/32"]

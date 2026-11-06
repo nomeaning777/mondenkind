@@ -1,0 +1,136 @@
+//! A small client for the environment API: JSON in, JSON out, errors as the API reports them.
+
+use bytes::Bytes;
+use http::header::CONTENT_TYPE;
+use http::{Method, Request, StatusCode, Uri};
+use http_body_util::{BodyExt, Full};
+use hyper_util::client::legacy::Client as HyperClient;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use mondenkind_api as api;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("cannot reach ProxyBox at {endpoint}: {}", root_cause(source))]
+    Transport {
+        endpoint: Uri,
+        #[source]
+        source: Box<hyper_util::client::legacy::Error>,
+    },
+    #[error("could not read the response: {0}")]
+    Body(#[source] hyper::Error),
+    #[error("ProxyBox answered HTTP {status} with something other than an API response")]
+    Unexpected { status: StatusCode },
+    #[error("could not build the request: {0}")]
+    Request(#[source] http::Error),
+    #[error("could not encode the request: {0}")]
+    Encode(#[source] serde_json::Error),
+    /// ProxyBox refused the call; the message is meant for the user.
+    #[error("{} ({})", .error.message, code(.error.code))]
+    Api {
+        status: StatusCode,
+        error: api::Error,
+    },
+}
+
+/// The innermost cause, which for connection failures is the OS error worth reading.
+fn root_cause(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut cause = error;
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    cause.to_string()
+}
+
+/// The wire name of an error code, as in `not_requestable`.
+fn code(code: api::ErrorCode) -> String {
+    serde_json::to_value(code)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| format!("{code:?}"))
+}
+
+/// Talks to one ProxyBox.
+#[derive(Clone, Debug)]
+pub struct Client {
+    endpoint: Uri,
+    http: HyperClient<HttpConnector, Full<Bytes>>,
+}
+
+impl Client {
+    pub fn new(endpoint: Uri) -> Self {
+        Self {
+            endpoint,
+            http: HyperClient::builder(TokioExecutor::new()).build_http(),
+        }
+    }
+
+    pub async fn environment(&self) -> Result<api::Environment, ClientError> {
+        self.call(Method::GET, "/environment", None::<&()>).await
+    }
+
+    pub async fn requests(&self) -> Result<Vec<api::PermissionRequest>, ClientError> {
+        self.call(Method::GET, "/requests", None::<&()>).await
+    }
+
+    pub async fn request(&self, id: &str) -> Result<api::PermissionRequest, ClientError> {
+        self.call(Method::GET, &format!("/requests/{id}"), None::<&()>)
+            .await
+    }
+
+    pub async fn submit(
+        &self,
+        body: &api::SubmitRequest,
+    ) -> Result<api::PermissionRequest, ClientError> {
+        self.call(Method::POST, "/requests", Some(body)).await
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> Result<T, ClientError> {
+        let uri = format!(
+            "{}{}{path}",
+            self.endpoint.to_string().trim_end_matches('/'),
+            api::VERSION_PREFIX
+        );
+        let mut request = Request::builder().method(method).uri(uri);
+        let body = match body {
+            Some(body) => {
+                request = request.header(CONTENT_TYPE, "application/json");
+                Bytes::from(serde_json::to_vec(body).map_err(ClientError::Encode)?)
+            }
+            None => Bytes::new(),
+        };
+        let request = request
+            .body(Full::new(body))
+            .map_err(ClientError::Request)?;
+        let response =
+            self.http
+                .request(request)
+                .await
+                .map_err(|source| ClientError::Transport {
+                    endpoint: self.endpoint.clone(),
+                    source: Box::new(source),
+                })?;
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(ClientError::Body)?
+            .to_bytes();
+        if status.is_success() {
+            serde_json::from_slice(&bytes).map_err(|_| ClientError::Unexpected { status })
+        } else {
+            match serde_json::from_slice::<api::Error>(&bytes) {
+                Ok(error) => Err(ClientError::Api { status, error }),
+                Err(_) => Err(ClientError::Unexpected { status }),
+            }
+        }
+    }
+}

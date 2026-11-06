@@ -1072,6 +1072,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mondenkind-cli"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "jiff",
+ "mondenkind-api",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "mondenkind-core"
 version = "0.1.0"
 dependencies = [

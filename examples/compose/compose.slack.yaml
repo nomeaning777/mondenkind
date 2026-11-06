@@ -1,0 +1,16 @@
+# Adds approvals over Slack. Put the tokens in secrets/ (see docs/slack.md), set your Slack
+# member ID in proxybox.slack.toml, then:
+#   docker compose -f compose.yaml -f compose.slack.yaml up
+services:
+  proxybox:
+    volumes:
+      - ./proxybox.slack.toml:/etc/mondenkind/proxybox.toml:ro
+    secrets:
+      - slack-bot-token
+      - slack-app-token
+
+secrets:
+  slack-bot-token:
+    file: ./secrets/slack-bot-token
+  slack-app-token:
+    file: ./secrets/slack-app-token

@@ -12,7 +12,25 @@ COPY --from=planner /app/recipe.json recipe.json
 RUN cargo chef cook --release --locked --recipe-path recipe.json
 
 COPY . .
-RUN cargo build --release --locked -p mondenkind-proxybox
+RUN cargo build --release --locked -p mondenkind-proxybox -p mondenkind-cli
+
+# The environment CLI on its own; also the source of the binary for the sandbox below.
+FROM debian:trixie-slim AS cli
+
+COPY --from=builder /app/target/release/mondenkind /usr/local/bin/mondenkind
+ENTRYPOINT ["mondenkind"]
+
+# An isolated environment for examples/compose: the tools an agent typically needs, plus the
+# CLI, and nothing that lets it out.
+FROM debian:trixie-slim AS sandbox
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends \
+    ca-certificates curl dnsutils git jq nodejs npm python3 \
+  && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /app/target/release/mondenkind /usr/local/bin/mondenkind
+WORKDIR /work
+CMD ["sleep", "infinity"]
 
 FROM debian:trixie-slim AS runtime
 

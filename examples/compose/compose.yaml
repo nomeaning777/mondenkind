@@ -1,0 +1,60 @@
+# ProxyBox plus one isolated environment, for trying mondenkind out. See docs/sandbox.md.
+#
+# The `isolated` network is internal: the sandbox has no route anywhere but ProxyBox.
+# ProxyBox also sits on a normal network, through which it reaches upstream DNS and the sites
+# the policy allows.
+
+services:
+  proxybox:
+    build:
+      context: ../..
+      target: runtime
+    volumes:
+      - ./proxybox.toml:/etc/mondenkind/proxybox.toml:ro
+    environment:
+      RUST_LOG: ${RUST_LOG:-info}
+    networks:
+      isolated:
+        ipv4_address: 10.90.0.2
+      egress: {}
+
+  sandbox:
+    build:
+      context: ../..
+      target: sandbox
+    depends_on:
+      - proxybox
+    dns:
+      - 10.90.0.2
+    environment:
+      HTTP_PROXY: http://proxybox:3128
+      HTTPS_PROXY: http://proxybox:3128
+      http_proxy: http://proxybox:3128
+      https_proxy: http://proxybox:3128
+      NO_PROXY: proxybox,localhost,127.0.0.1
+      no_proxy: proxybox,localhost,127.0.0.1
+      MONDENKIND_API: http://proxybox:8080
+    networks:
+      isolated:
+        ipv4_address: 10.90.0.10
+
+  # Reaches the admin API on ProxyBox's loopback, which the sandbox cannot:
+  #   docker compose run --rm admin http://127.0.0.1:9090/v1/requests
+  admin:
+    image: curlimages/curl:8.17.0
+    network_mode: "service:proxybox"
+    profiles: ["tools"]
+    entrypoint: ["curl", "-sS", "-H", "content-type: application/json"]
+
+networks:
+  isolated:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.90.0.0/24
+  egress:
+    driver_opts:
+      # Keep ProxyBox's packets within the smallest MTU on the way out. A larger MTU here
+      # makes the first TLS handshake to a host stall whenever path-MTU discovery has to
+      # kick in; set this to your uplink's MTU (1500 if nothing is in the way).
+      com.docker.network.driver.mtu: "${EGRESS_MTU:-1280}"

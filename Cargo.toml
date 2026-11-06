@@ -2,6 +2,7 @@
 members = [
   "crates/mondenkind-api",
   "crates/mondenkind-approval",
+  "crates/mondenkind-cli",
   "crates/mondenkind-core",
   "crates/mondenkind-dns",
   "crates/mondenkind-http",

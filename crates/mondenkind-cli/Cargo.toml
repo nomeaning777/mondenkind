@@ -1,0 +1,25 @@
+[package]
+name = "mondenkind-cli"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "mondenkind"
+path = "src/main.rs"
+
+[dependencies]
+bytes = { workspace = true }
+clap = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true, features = ["client-legacy", "http1"] }
+jiff = { workspace = true }
+mondenkind-api = { path = "../mondenkind-api" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["net"] }
