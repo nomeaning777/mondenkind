@@ -9,7 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use jiff::Timestamp;
 use mondenkind_api as api;
@@ -21,6 +21,7 @@ use mondenkind_core::{
 use serde::Deserialize;
 use tracing::{info, warn};
 
+use crate::definitions::DefinitionsFile;
 use crate::duration::{duration_to_span, span_to_duration};
 use crate::notify::Notifications;
 use crate::state::{SharedPolicy, WriteError};
@@ -51,6 +52,7 @@ pub fn admin_router(state: ApiState) -> Router {
         .route("/v1/requests/{id}/approve", post(approve))
         .route("/v1/requests/{id}/deny", post(deny))
         .route("/v1/requests/{id}/revoke", post(revoke))
+        .route("/v1/definitions", put(put_definitions))
         .with_state(state)
 }
 
@@ -119,6 +121,7 @@ impl From<PolicyError> for ApiError {
             | PolicyError::DuplicatePermissionSet(_)
             | PolicyError::DuplicateEnvironment(_)
             | PolicyError::UnknownPermissionSet { .. }
+            | PolicyError::UnknownPrincipal { .. }
             | PolicyError::OverlappingAddresses { .. } => {
                 warn!(%error, "unexpected policy error in the API");
                 (S::INTERNAL_SERVER_ERROR, Code::Internal)
@@ -350,6 +353,42 @@ async fn revoke(
         &policy,
         &policy.request(&id).expect("exists").clone(),
     )))
+}
+
+/// Replaces every definition with the definitions file in the body (TOML, as written for
+/// `mondenkind-proxybox apply`).
+async fn put_definitions(
+    State(ApiState { policy, .. }): State<ApiState>,
+    body: String,
+) -> ApiResult<api::DefinitionsSummary> {
+    let definitions = DefinitionsFile::parse(&body)
+        .map_err(|e| ApiError::invalid(e.to_string()))?
+        .into_definitions()
+        .map_err(|e| ApiError::invalid(e.to_string()))?;
+    let mut policy = write(&policy);
+    policy.replace_definitions(definitions)?;
+    let definitions = policy.definitions();
+    let (users, groups) =
+        definitions
+            .attachments
+            .keys()
+            .fold((0, 0), |(users, groups), principal| match principal {
+                mondenkind_core::Principal::User(_) => (users + 1, groups),
+                mondenkind_core::Principal::Group(_) => (users, groups + 1),
+            });
+    info!(
+        permission_sets = definitions.permission_sets.len(),
+        users,
+        groups,
+        environments = definitions.environments.len(),
+        "definitions replaced over the admin API"
+    );
+    Ok(Json(api::DefinitionsSummary {
+        permission_sets: definitions.permission_sets.len(),
+        users,
+        groups,
+        environments: definitions.environments.len(),
+    }))
 }
 
 // ---- conversions ----
@@ -691,6 +730,63 @@ mod tests {
         }
         let (_, json) = env(&policy, DEV_IP, "GET", "/v1/requests", None).await;
         assert_eq!(json, json!([]));
+    }
+
+    #[tokio::test]
+    async fn definitions_are_replaced_over_the_admin_api() {
+        let policy = policy();
+        let router = admin_router(state(&policy));
+        let mut request = Request::builder()
+            .method("PUT")
+            .uri("/v1/definitions")
+            .header(header::CONTENT_TYPE, "application/toml")
+            .body(Body::from(
+                "[permission_sets.web]\ndomains = [\"example.org\"]\n\
+                 [users.carol]\npermission_sets = [\"web\"]\n\
+                 [groups.ops]\n\
+                 [environments.lab]\nowner = \"user:carol\"\naddresses = [\"10.9.0.0/24\"]\n",
+            ))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 40000))));
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"permission_sets": 1, "users": 1, "groups": 1, "environments": 1})
+        );
+        // The new environment is live; the old one is gone.
+        assert!(
+            read(&policy)
+                .identify("10.9.0.7".parse().unwrap())
+                .is_some_and(|e| e.id.as_str() == "lab")
+        );
+        assert!(read(&policy).identify(DEV_IP.into()).is_none());
+
+        // An inconsistent file is refused and changes nothing.
+        let mut request = Request::builder()
+            .method("PUT")
+            .uri("/v1/definitions")
+            .body(Body::from(
+                "[users.dave]\npermission_sets = [\"missing\"]\n",
+            ))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 40000))));
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let error: api::Error = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error.code, api::ErrorCode::InvalidRequest);
+        assert!(error.message.contains("missing"), "{}", error.message);
+        assert!(
+            read(&policy)
+                .identify("10.9.0.7".parse().unwrap())
+                .is_some()
+        );
     }
 
     #[tokio::test]

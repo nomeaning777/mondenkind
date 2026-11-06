@@ -34,8 +34,8 @@ bot_token_file = "/etc/mondenkind/slack-bot-token"
 app_token_file = "/etc/mondenkind/slack-app-token"
 ```
 
-In the definitions file, which is applied with `mondenkind-proxybox apply <file>` or
-`run --apply <file>`:
+In the definitions file, which is applied to a running ProxyBox with
+`mondenkind-proxybox apply <file>` (or at start-up with `run --apply <file>`):
 
 ```toml
 [users.alice]

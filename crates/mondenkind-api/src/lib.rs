@@ -106,6 +106,15 @@ pub struct Environment {
     pub requestable_sets: Vec<PermissionSet>,
 }
 
+/// Answer of `PUT /v1/definitions`: what the store now holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DefinitionsSummary {
+    pub permission_sets: usize,
+    pub users: usize,
+    pub groups: usize,
+    pub environments: usize,
+}
+
 /// Body of `POST /v1/requests/{id}/approve`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApproveRequest {

@@ -23,7 +23,12 @@ docker compose logs proxybox
 `proxybox.toml` says how ProxyBox runs; `definitions.toml` says what it enforces: the sandbox
 belongs to `alice`, who holds `web` (`*.example.com`) and may request `nodejs` and `github`.
 ProxyBox starts with `run --apply /etc/mondenkind/definitions.toml`, which writes the file's
-definitions into its store before serving. Edit the file and restart to change them.
+definitions into its store before serving. To change them while it runs, edit the file and
+apply it over the admin API:
+
+```sh
+docker compose exec proxybox mondenkind-proxybox apply /etc/mondenkind/definitions.toml
+```
 
 ## Use the sandbox
 

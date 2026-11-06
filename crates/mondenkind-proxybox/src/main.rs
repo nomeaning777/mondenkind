@@ -8,19 +8,21 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
-use mondenkind_approval::{Actor, MessageRef, Recipient};
-use mondenkind_core::{Policy, UserId};
+use http_body_util::{BodyExt, Full};
+use mondenkind_api as apitypes;
+use mondenkind_approval::MessageRef;
 use mondenkind_dns::{HickoryResolver, HickoryServer, ServerOptions};
 use mondenkind_http::HttpProxy;
 use mondenkind_proxybox::SharedPolicy;
 use mondenkind_proxybox::api;
-use mondenkind_proxybox::approval::{ActorMap, PolicyDecisionHandler};
+use mondenkind_proxybox::approval::PolicyDecisionHandler;
 use mondenkind_proxybox::config::{ApiConfig, Config, ConfigError, DnsConfig, HttpConfig};
-use mondenkind_proxybox::definitions::{DefinitionsError, DefinitionsFile, SLACK_CHANNEL};
+use mondenkind_proxybox::definitions::{DefinitionsError, DefinitionsFile};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
 use mondenkind_proxybox::http::PolicyConnectHandler;
-use mondenkind_proxybox::notify::{Notifications, Notifier, RecipientMap};
-use mondenkind_slack::{SlackChannel, SocketMode, Token, WebApi};
+use mondenkind_proxybox::notify::{Notifications, Notifier};
+use mondenkind_proxybox::state::{self, LoadError, PersistentPolicy};
+use mondenkind_slack::{CHANNEL_NAME, SlackChannel, SocketMode, Token, WebApi};
 use mondenkind_store::{Definitions, Store, StoreError};
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{error, info, warn};
@@ -55,12 +57,16 @@ enum Command {
     },
     /// Validate the configuration and exit.
     Check,
-    /// Replace the store's definitions with the contents of a definitions file.
+    /// Replace the definitions with the contents of a definitions file.
     ///
-    /// A running ProxyBox does not pick the change up yet; restart it, or use `run --apply`.
+    /// Sent to the running ProxyBox over the admin API, which takes effect at once. With
+    /// --offline the store is written directly instead, for when ProxyBox is not running.
     Apply {
         /// The definitions file (permission sets, users, groups, environments).
         file: PathBuf,
+        /// Write the store directly instead of talking to the running ProxyBox.
+        #[arg(long)]
+        offline: bool,
     },
 }
 
@@ -106,8 +112,20 @@ enum Error {
         #[source]
         source: Box<DefinitionsError>,
     },
-    #[error("the store's definitions do not fit together: {0}")]
-    Policy(#[from] mondenkind_core::PolicyError),
+    #[error(transparent)]
+    Load(#[from] LoadError),
+    #[error("api.admin_listen is empty; there is no admin API to apply to (use --offline)")]
+    NoAdminApi,
+    #[error(
+        "cannot reach the admin API at {address}: {source}; is ProxyBox running? (use --offline otherwise)"
+    )]
+    AdminApi {
+        address: SocketAddr,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error("the admin API refused the definitions: {0}")]
+    Refused(String),
 }
 
 /// What `load` reads from the configuration file.
@@ -135,7 +153,9 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Check => check(&cli.config),
-        Command::Apply { file } => apply(&cli.config, &file),
+        Command::Apply { file, offline } => tokio::runtime::Runtime::new()
+            .expect("tokio runtime")
+            .block_on(apply(&cli.config, &file, offline)),
         Command::Run { apply } => tokio::runtime::Runtime::new()
             .expect("tokio runtime")
             .block_on(run(&cli.config, apply.as_deref())),
@@ -181,8 +201,8 @@ fn load(path: &Path) -> Result<Servers, Error> {
     })
 }
 
-/// Reads, validates and stores a definitions file.
-fn apply_definitions(store: &Store, file: &Path) -> Result<Definitions, Error> {
+/// Reads and validates a definitions file: the text as written, and what it defines.
+fn read_definitions(file: &Path) -> Result<(String, Definitions), Error> {
     let text = std::fs::read_to_string(file).map_err(|source| Error::Read {
         path: file.to_owned(),
         source,
@@ -195,49 +215,72 @@ fn apply_definitions(store: &Store, file: &Path) -> Result<Definitions, Error> {
         .map_err(definitions_error)?
         .into_definitions()
         .map_err(definitions_error)?;
+    Ok((text, definitions))
+}
+
+/// Writes a definitions file straight into the store.
+fn apply_offline(store: &Store, file: &Path) -> Result<(), Error> {
+    let (_, definitions) = read_definitions(file)?;
     store.replace_definitions(&definitions)?;
     info!(
         file = %file.display(),
         permission_sets = definitions.permission_sets.len(),
         principals = definitions.attachments.len(),
         environments = definitions.environments.len(),
-        "definitions applied"
+        "definitions written to the store"
     );
-    Ok(definitions)
-}
-
-fn apply(config: &Path, file: &Path) -> Result<(), Error> {
-    let servers = load(config)?;
-    let store = Store::open(&servers.state)?;
-    apply_definitions(&store, file)?;
     Ok(())
 }
 
-/// The policy as the store describes it, with every recorded request put back.
-fn load_policy(
-    store: &Store,
-    limits: mondenkind_core::RequestLimits,
-) -> Result<(Policy, Definitions), Error> {
-    let definitions = store.definitions()?;
-    let mut policy = definitions.policy()?;
-    policy.set_request_limits(limits);
-    let mut restored = 0;
-    for request in store.requests()? {
-        if policy.environment(&request.environment).is_none() {
-            warn!(request = %request.id, environment = %request.environment, "restored request refers to an environment that no longer exists");
-        }
-        match policy.restore_request(request) {
-            Ok(()) => restored += 1,
-            Err(error) => warn!(%error, "could not restore a request"),
-        }
+/// Sends a definitions file to the running ProxyBox's admin API.
+async fn apply_online(address: SocketAddr, file: &Path) -> Result<(), Error> {
+    let (text, _) = read_definitions(file)?;
+    let admin_error =
+        |source: Box<dyn std::error::Error + Send + Sync>| Error::AdminApi { address, source };
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<Full<bytes::Bytes>>();
+    let request = http::Request::put(format!("http://{address}/v1/definitions"))
+        .header(http::header::CONTENT_TYPE, "application/toml")
+        .body(Full::new(bytes::Bytes::from(text)))
+        .map_err(|e| admin_error(Box::new(e)))?;
+    let response = client
+        .request(request)
+        .await
+        .map_err(|e| admin_error(Box::new(e)))?;
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| admin_error(Box::new(e)))?
+        .to_bytes();
+    if !status.is_success() {
+        let message = serde_json::from_slice::<apitypes::Error>(&body)
+            .map(|e| e.message)
+            .unwrap_or_else(|_| format!("HTTP {status}"));
+        return Err(Error::Refused(message));
     }
+    let summary: apitypes::DefinitionsSummary =
+        serde_json::from_slice(&body).map_err(|e| admin_error(Box::new(e)))?;
     info!(
-        permission_sets = definitions.permission_sets.len(),
-        environments = definitions.environments.len(),
-        requests = restored,
-        "state loaded from the store"
+        file = %file.display(),
+        permission_sets = summary.permission_sets,
+        users = summary.users,
+        groups = summary.groups,
+        environments = summary.environments,
+        "definitions applied"
     );
-    Ok((policy, definitions))
+    Ok(())
+}
+
+async fn apply(config: &Path, file: &Path, offline: bool) -> Result<(), Error> {
+    let servers = load(config)?;
+    if offline {
+        let store = Store::open(&servers.state)?;
+        return apply_offline(&store, file);
+    }
+    let address = *servers.api.admin_listen.first().ok_or(Error::NoAdminApi)?;
+    apply_online(address, file).await
 }
 
 /// Reads a token file, ignoring surrounding whitespace.
@@ -272,16 +315,15 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
     let store = Arc::new(Store::open(&servers.state)?);
     info!(path = %servers.state.display(), "store opened");
     if let Some(file) = apply {
-        apply_definitions(&store, file)?;
+        apply_offline(&store, file)?;
     }
-    let (policy, definitions) = load_policy(&store, servers.limits)?;
     let posted: BTreeMap<_, _> = store
         .channel_messages()?
         .into_iter()
-        .filter(|(_, message)| message.channel == SLACK_CHANNEL)
+        .filter(|(_, message)| message.channel == CHANNEL_NAME)
         .map(|(id, message)| (id, MessageRef::new(message.message)))
         .collect();
-    let policy: SharedPolicy = mondenkind_proxybox::state::shared(policy, store);
+    let policy: SharedPolicy = state::share(PersistentPolicy::load(store, servers.limits)?);
     let resolver = HickoryResolver::from_name_servers(
         servers
             .dns
@@ -335,9 +377,7 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
 
     let (notifications, serve_slack) = match servers.slack {
         Some(slack) => {
-            let users = slack_users(&definitions);
-            let (notifications, notifier, socket) =
-                start_slack(slack, users, posted, policy.clone())?;
+            let (notifications, notifier, socket) = start_slack(slack, posted, policy.clone())?;
             let serve = async move {
                 tokio::select! {
                     _ = notifier => {},
@@ -413,18 +453,8 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
 
 /// Builds the Slack channel around the policy: the notifier that posts requests, and the
 /// Socket Mode client that brings decisions back.
-/// Each user's Slack id, from the definitions' contacts.
-fn slack_users(definitions: &Definitions) -> BTreeMap<UserId, String> {
-    definitions
-        .contacts
-        .iter()
-        .filter_map(|(user, contacts)| Some((user.clone(), contacts.get(SLACK_CHANNEL)?.clone())))
-        .collect()
-}
-
 fn start_slack(
     slack: Slack,
-    users: BTreeMap<UserId, String>,
     posted: BTreeMap<mondenkind_core::RequestId, MessageRef>,
     policy: SharedPolicy,
 ) -> Result<
@@ -437,19 +467,20 @@ fn start_slack(
 > {
     let bot = WebApi::new(slack.bot).map_err(Error::Slack)?;
     let app = WebApi::new(slack.app).map_err(Error::Slack)?;
-    let actors: ActorMap = users
-        .iter()
-        .map(|(user, id)| (Actor::new(id), user.clone()))
-        .collect();
-    let recipients: RecipientMap = users
-        .iter()
-        .map(|(user, id)| (user.clone(), Recipient::new(id)))
-        .collect();
-    let channel = SlackChannel::new(bot, PolicyDecisionHandler::new(policy.clone(), actors));
-    let (notifications, notifier) = Notifier::new(policy, Box::new(channel.clone()), recipients);
+    let users = state::read(&policy)
+        .definitions()
+        .contacts
+        .values()
+        .filter(|contacts| contacts.contains_key(CHANNEL_NAME))
+        .count();
+    let channel = SlackChannel::new(
+        bot,
+        PolicyDecisionHandler::new(policy.clone(), CHANNEL_NAME),
+    );
+    let (notifications, notifier) = Notifier::new(policy, Box::new(channel.clone()));
     let notifier = notifier.with_posted(posted);
     let socket = SocketMode::new(app).with_debug_reconnects(slack.debug_reconnects);
-    info!(users = users.len(), "approvals over Slack");
+    info!(users, "approvals over Slack");
     Ok((notifications, notifier.run(), socket.run(Arc::new(channel))))
 }
 
@@ -461,8 +492,8 @@ async fn expire_overdue_requests(policy: SharedPolicy, notifications: Notificati
     let mut ticks = tokio::time::interval(SWEEP_INTERVAL);
     loop {
         ticks.tick().await;
-        let (expired, saved) = mondenkind_proxybox::state::write(&policy)
-            .expire_overdue_requests(jiff::Timestamp::now());
+        let (expired, saved) =
+            state::write(&policy).expire_overdue_requests(jiff::Timestamp::now());
         if let Err(error) = saved {
             error!(%error, "expiry not saved");
         }

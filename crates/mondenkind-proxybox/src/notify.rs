@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use mondenkind_approval::{ApprovalChannel, MessageRef, Recipient};
-use mondenkind_core::{RequestId, UserId};
+use mondenkind_core::RequestId;
 use mondenkind_store::ChannelMessage;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -53,29 +53,21 @@ impl Notifications {
     }
 }
 
-/// Where each user is reached on one channel. Users not listed are never notified.
-pub type RecipientMap = BTreeMap<UserId, Recipient>;
-
-/// Receiver side: owns the channel and remembers what it posted.
+/// Receiver side: owns the channel and remembers what it posted. Approvers are reached at
+/// the contact the definitions give them for the channel, as they stand at posting time.
 pub struct Notifier {
     policy: SharedPolicy,
     channel: Box<dyn ApprovalChannel>,
-    recipients: RecipientMap,
     posted: BTreeMap<RequestId, MessageRef>,
     events: mpsc::UnboundedReceiver<RequestEvent>,
 }
 
 impl Notifier {
-    pub fn new(
-        policy: SharedPolicy,
-        channel: Box<dyn ApprovalChannel>,
-        recipients: RecipientMap,
-    ) -> (Notifications, Self) {
+    pub fn new(policy: SharedPolicy, channel: Box<dyn ApprovalChannel>) -> (Notifications, Self) {
         let (sender, events) = mpsc::unbounded_channel();
         let notifier = Self {
             policy,
             channel,
-            recipients,
             posted: BTreeMap::new(),
             events,
         };
@@ -119,12 +111,12 @@ impl Notifier {
                 warn!(request = %id, environment = %request.environment, "nobody can approve this request; not posting it");
                 return;
             };
-            let Some(recipient) = self.recipients.get(approver) else {
-                warn!(request = %id, %approver, "approver has no recipient on the channel; not posting");
+            let Some(recipient) = policy.contact(approver, self.channel.name()) else {
+                warn!(request = %id, %approver, channel = self.channel.name(), "approver has no contact on the channel; not posting");
                 return;
             };
             (
-                recipient.clone(),
+                Recipient::new(recipient),
                 approver.clone(),
                 request_view(&policy, request),
             )
@@ -177,6 +169,7 @@ pub(crate) mod tests {
     use mondenkind_core::{
         Attachment, DomainMatcher, DomainName, EnvironmentId, IsolatedEnvironment, Permission,
         PermissionRequest, PermissionSet, PermissionSetId, Policy, Principal, RequestedItem,
+        UserId,
     };
 
     use super::*;
@@ -250,7 +243,7 @@ pub(crate) mod tests {
         UserId::new(name).unwrap()
     }
 
-    /// alice owns `dev`, bob owns `other`; both may request `prod`. Only alice has a recipient.
+    /// alice owns `dev`, bob owns `other`; both may request `prod`. Only alice has a contact.
     fn notifier(channel: FakeChannel) -> (Notifications, Notifier, SharedPolicy) {
         let prod = PermissionSet::new(
             PermissionSetId::new("prod").unwrap(),
@@ -280,12 +273,13 @@ pub(crate) mod tests {
             ],
         )
         .unwrap();
-        let policy = crate::state::shared_in_memory(policy);
-        let (notifications, notifier) = Notifier::new(
-            policy.clone(),
-            Box::new(channel),
-            RecipientMap::from([(user("alice"), Recipient::new("D0ALICE"))]),
+        let mut definitions = mondenkind_store::Definitions::default();
+        definitions.contacts.insert(
+            user("alice"),
+            BTreeMap::from([("fake".to_owned(), "D0ALICE".to_owned())]),
         );
+        let policy = crate::state::shared_in_memory_with(policy, definitions);
+        let (notifications, notifier) = Notifier::new(policy.clone(), Box::new(channel));
         (notifications, notifier, policy)
     }
 

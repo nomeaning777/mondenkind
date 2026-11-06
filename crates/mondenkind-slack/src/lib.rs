@@ -10,7 +10,7 @@ pub mod render;
 pub mod socket;
 pub mod web;
 
-pub use channel::SlackChannel;
+pub use channel::{CHANNEL_NAME, SlackChannel};
 pub use render::{Message, render};
 pub use socket::{Envelope, EnvelopeHandler, SocketMode};
 pub use web::{Token, WebApi, WebApiError};

@@ -5,8 +5,6 @@
 //! answers with the same view and the same error codes, so an approver sees one behaviour
 //! whichever way they decide.
 
-use std::collections::BTreeMap;
-
 use jiff::Timestamp;
 use mondenkind_api as api;
 use mondenkind_approval::{Action, Actor, Decision, DecisionError, DecisionHandler};
@@ -15,25 +13,25 @@ use tracing::info;
 
 use crate::api::{ApiError, request_id, request_view};
 use crate::duration::span_to_duration;
-use crate::state::{SharedPolicy, write};
+use crate::state::{SharedPolicy, read, write};
 
-/// Which user each actor of one channel is. Actors not listed cannot decide anything.
-pub type ActorMap = BTreeMap<Actor, UserId>;
-
-/// Applies channel decisions to a shared policy.
+/// Applies the decisions of one channel to a shared policy.
 pub struct PolicyDecisionHandler {
     policy: SharedPolicy,
-    actors: ActorMap,
+    /// The channel's name, under which the users' contacts are kept.
+    channel: &'static str,
 }
 
 impl PolicyDecisionHandler {
-    pub fn new(policy: SharedPolicy, actors: ActorMap) -> Self {
-        Self { policy, actors }
+    pub fn new(policy: SharedPolicy, channel: &'static str) -> Self {
+        Self { policy, channel }
     }
 
-    fn user(&self, actor: &Actor) -> Result<&UserId, DecisionError> {
-        self.actors
-            .get(actor)
+    /// The user behind `actor`, by the contacts of the moment.
+    fn user(&self, actor: &Actor) -> Result<UserId, DecisionError> {
+        read(&self.policy)
+            .user_by_contact(self.channel, actor.as_str())
+            .cloned()
             .ok_or_else(|| DecisionError::UnknownActor(actor.clone()))
     }
 }
@@ -46,7 +44,7 @@ impl From<ApiError> for DecisionError {
 
 impl DecisionHandler for PolicyDecisionHandler {
     async fn decide(&self, decision: Decision) -> Result<api::PermissionRequest, DecisionError> {
-        let by = self.user(&decision.actor)?;
+        let by = &self.user(&decision.actor)?;
         let id = request_id(&decision.request)?;
         let now = Timestamp::now();
         let mut policy = write(&self.policy);
@@ -79,6 +77,8 @@ impl DecisionHandler for PolicyDecisionHandler {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use jiff::SignedDuration;
     use mondenkind_core::{
         Attachment, DomainMatcher, DomainName, EnvironmentId, IsolatedEnvironment, Permission,
@@ -133,9 +133,14 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
+        let mut definitions = mondenkind_store::Definitions::default();
+        definitions.contacts.insert(
+            alice,
+            BTreeMap::from([("slack".to_owned(), ALICE_IN_SLACK.to_owned())]),
+        );
         PolicyDecisionHandler::new(
-            crate::state::shared_in_memory(policy),
-            ActorMap::from([(Actor::new(ALICE_IN_SLACK), alice)]),
+            crate::state::shared_in_memory_with(policy, definitions),
+            "slack",
         )
     }
 

@@ -5,10 +5,15 @@ edition = "2024"
 
 [dependencies]
 axum = { workspace = true }
+bytes = { workspace = true }
 clap = { workspace = true }
 hickory-proto = { workspace = true }
 hickory-resolver = { workspace = true }
 hickory-server = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
 ipnet = { workspace = true }
 jiff = { workspace = true }
 mondenkind-api = { path = "../mondenkind-api" }
@@ -20,6 +25,7 @@ mondenkind-slack = { path = "../mondenkind-slack" }
 mondenkind-store = { path = "../mondenkind-store" }
 regex = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { workspace = true }
@@ -29,6 +35,4 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 async-trait = { workspace = true }
-http-body-util = { workspace = true }
-serde_json = { workspace = true }
 tower = { workspace = true, features = ["util"] }

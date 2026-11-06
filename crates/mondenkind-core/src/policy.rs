@@ -52,6 +52,12 @@ pub enum PolicyError {
         principal: Principal,
         permission_set: PermissionSetId,
     },
+    /// An environment's owner, or one of its additional groups, is not a declared principal.
+    #[error("environment {environment}: {principal} is not a declared user or group")]
+    UnknownPrincipal {
+        environment: EnvironmentId,
+        principal: Principal,
+    },
     #[error("unknown environment {0}")]
     UnknownEnvironment(EnvironmentId),
     #[error("request {0} already exists")]
@@ -165,6 +171,15 @@ impl Policy {
             }
             if let Some(error) = policy.find_overlap(&environment) {
                 return Err(error);
+            }
+            let unknown = environment
+                .principals()
+                .find(|principal| !policy.attachments.contains_key(principal));
+            if let Some(principal) = unknown {
+                return Err(PolicyError::UnknownPrincipal {
+                    environment: environment.id,
+                    principal,
+                });
             }
             policy
                 .environments
@@ -589,6 +604,14 @@ mod tests {
 
     fn ip(value: &str) -> IpAddr {
         value.parse().unwrap()
+    }
+
+    /// alice and bob declared, with nothing attached.
+    fn declared() -> BTreeMap<Principal, Attachment> {
+        BTreeMap::from([
+            (user("alice"), Attachment::default()),
+            (user("bob"), Attachment::default()),
+        ])
     }
 
     /// alice uses `nodejs`; group `infra` uses `cloud`; `dev` is alice's, `shared` is infra's,
@@ -1067,7 +1090,7 @@ mod tests {
     fn identify_finds_the_environment_by_address() {
         let policy = Policy::new(
             Vec::new(),
-            BTreeMap::new(),
+            declared(),
             vec![
                 addressed("vm", &["10.0.0.5/32", "fd00::5/128"]),
                 addressed("net", &["10.1.0.0/16"]),
@@ -1103,7 +1126,7 @@ mod tests {
         ] {
             let error = Policy::new(
                 Vec::new(),
-                BTreeMap::new(),
+                declared(),
                 vec![addressed("first", &[a]), addressed("second", &[b])],
             )
             .unwrap_err();
@@ -1124,7 +1147,7 @@ mod tests {
     fn non_overlapping_and_same_environment_ranges_are_accepted() {
         Policy::new(
             Vec::new(),
-            BTreeMap::new(),
+            declared(),
             vec![
                 addressed("first", &["10.0.0.0/24", "10.0.0.7/32", "fd00::/64"]),
                 addressed("second", &["10.0.1.0/24", "fd01::/64"]),
@@ -1134,7 +1157,7 @@ mod tests {
         .unwrap_err();
         Policy::new(
             Vec::new(),
-            BTreeMap::new(),
+            declared(),
             vec![
                 addressed("first", &["10.0.0.0/24", "10.0.0.7/32", "fd00::/64"]),
                 addressed("second", &["10.0.1.0/24", "fd01::/64"]),
@@ -1239,6 +1262,37 @@ mod tests {
     }
 
     #[test]
+    fn environments_must_belong_to_declared_principals() {
+        let error = Policy::new(
+            Vec::new(),
+            BTreeMap::new(),
+            vec![environment("dev", user("alice"), &[])],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            PolicyError::UnknownPrincipal {
+                environment: env_id("dev"),
+                principal: user("alice"),
+            }
+        );
+
+        let error = Policy::new(
+            Vec::new(),
+            BTreeMap::from([(user("alice"), Attachment::default())]),
+            vec![environment("dev", user("alice"), &["ghosts"])],
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            PolicyError::UnknownPrincipal {
+                environment: env_id("dev"),
+                principal: group("ghosts"),
+            }
+        );
+    }
+
+    #[test]
     fn duplicate_identifiers_are_rejected() {
         let error = Policy::new(
             vec![suffix_set("nodejs", &[]), suffix_set("nodejs", &[])],
@@ -1250,7 +1304,7 @@ mod tests {
 
         let error = Policy::new(
             Vec::new(),
-            BTreeMap::new(),
+            declared(),
             vec![
                 environment("dev", user("alice"), &[]),
                 environment("dev", user("bob"), &[]),

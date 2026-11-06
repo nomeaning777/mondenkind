@@ -48,8 +48,8 @@ use serde::Deserialize;
 
 use crate::duration::{DurationError, span_to_duration};
 
-/// The channel name under which a user's Slack id is kept.
-pub const SLACK_CHANNEL: &str = "slack";
+/// The channel name under which a user's Slack id is kept: the Slack channel's own name.
+pub const SLACK_CHANNEL: &str = mondenkind_slack::CHANNEL_NAME;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DefinitionsError {
@@ -579,11 +579,27 @@ addresses = ["10.1.0.0/16"]
         assert!(matches!(error, DefinitionsError::Policy(_)), "{error}");
 
         let error = policy(
-            "[environments.a]\nowner = \"user:alice\"\naddresses = [\"10.0.0.0/24\"]\n\
+            "[users.alice]\n\
+             [environments.a]\nowner = \"user:alice\"\naddresses = [\"10.0.0.0/24\"]\n\
              [environments.b]\nowner = \"user:alice\"\naddresses = [\"10.0.0.1/32\"]\n",
         )
         .unwrap_err();
-        assert!(matches!(error, DefinitionsError::Policy(_)), "{error}");
+        assert!(
+            matches!(
+                error,
+                DefinitionsError::Policy(mondenkind_core::PolicyError::OverlappingAddresses { .. })
+            ),
+            "{error}"
+        );
+
+        let error = policy("[environments.dev]\nowner = \"user:nobody\"\n").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DefinitionsError::Policy(mondenkind_core::PolicyError::UnknownPrincipal { .. })
+            ),
+            "{error}"
+        );
     }
 
     #[test]
