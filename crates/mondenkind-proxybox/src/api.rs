@@ -401,7 +401,7 @@ fn state_view(state: &RequestState) -> api::RequestState {
         RequestState::Denied { by, at, reason } => api::RequestState::Denied {
             by: by.to_string(),
             at: *at,
-            reason: reason.clone(),
+            denial_reason: reason.clone(),
         },
         RequestState::Expired => api::RequestState::Expired,
         RequestState::Revoked { by, at } => api::RequestState::Revoked {
@@ -801,9 +801,11 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["state"], "denied");
-        assert_eq!(json["reason"], "not today");
+        assert_eq!(json["denial_reason"], "not today");
+        assert_eq!(json["reason"], "deploy");
         let (_, json) = env(&policy, DEV_IP, "GET", &format!("/v1/requests/{id}"), None).await;
-        assert_eq!(json["reason"], "not today");
+        assert_eq!(json["denial_reason"], "not today");
+        assert_eq!(json["reason"], "deploy");
 
         for path in ["/v1/requests/nope", "/v1/requests/Not%20An%20Id"] {
             let (status, json) = admin(&policy, "GET", path, None).await;

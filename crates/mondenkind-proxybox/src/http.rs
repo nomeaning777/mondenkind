@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
 use mondenkind_dns::Resolver;
 use mondenkind_http::{ConnectHandler, Rejection, StatusCode, Target, TargetKind};
@@ -22,13 +23,41 @@ pub trait Dial: Send + Sync + 'static {
     fn dial(&self, address: SocketAddr) -> impl Future<Output = std::io::Result<TcpStream>> + Send;
 }
 
-/// Connects with [`TcpStream::connect`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TcpDial;
+/// How long [`TcpDial`] waits for one address to accept, unless configured.
+pub const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Connects with [`TcpStream::connect`], giving up on an address after a timeout.
+///
+/// Without the timeout an address that drops packets would hold the client for the kernel's
+/// SYN retries, minutes, before the next address is tried.
+#[derive(Clone, Copy, Debug)]
+pub struct TcpDial {
+    timeout: Duration,
+}
+
+impl Default for TcpDial {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_DIAL_TIMEOUT,
+        }
+    }
+}
+
+impl TcpDial {
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+}
 
 impl Dial for TcpDial {
     async fn dial(&self, address: SocketAddr) -> std::io::Result<TcpStream> {
-        TcpStream::connect(address).await
+        match tokio::time::timeout(self.timeout, TcpStream::connect(address)).await {
+            Ok(result) => result,
+            Err(_elapsed) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no answer from {address} within {:?}", self.timeout),
+            )),
+        }
     }
 }
 
@@ -41,7 +70,7 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
 
 impl<R: Resolver> PolicyConnectHandler<R> {
     pub fn new(policy: SharedPolicy, resolver: R) -> Self {
-        Self::with_dial(policy, resolver, TcpDial)
+        Self::with_dial(policy, resolver, TcpDial::default())
     }
 }
 
@@ -143,6 +172,18 @@ mod tests {
     use super::*;
     use crate::access::tests::{DEV_IP, STRANGER_IP, policy};
     use crate::resolve::tests::{Failed, FakeResolver, a, answer};
+
+    #[tokio::test]
+    async fn dialing_gives_up_after_the_timeout() {
+        // TEST-NET-1 is never routed; the SYN goes unanswered (or is refused outright).
+        let dial = TcpDial::with_timeout(Duration::from_millis(200));
+        let started = tokio::time::Instant::now();
+        let error = dial
+            .dial("192.0.2.1:443".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "{error}");
+    }
 
     const PUBLIC: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
     const PUBLIC_2: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 35);

@@ -183,7 +183,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(&request.state, api::RequestState::Denied { reason: Some(reason), .. } if reason == "not now"),
+            matches!(&request.state, api::RequestState::Denied { denial_reason: Some(reason), .. } if reason == "not now"),
             "{:?}",
             request.state
         );

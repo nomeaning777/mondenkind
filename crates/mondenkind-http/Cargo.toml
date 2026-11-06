@@ -9,7 +9,7 @@ http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "net", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

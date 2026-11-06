@@ -151,10 +151,14 @@ fn outcome(state: &RequestState) -> String {
                 None => "never expires".to_owned(),
             }
         ),
-        RequestState::Denied { by, at, reason } => format!(
+        RequestState::Denied {
+            by,
+            at,
+            denial_reason,
+        } => format!(
             ":no_entry: Denied by {by} on {}{}",
             date(*at),
-            match reason {
+            match denial_reason {
                 Some(reason) => format!(": {reason}"),
                 None => String::new(),
             }
@@ -356,7 +360,7 @@ mod tests {
                 RequestState::Denied {
                     by: "alice".into(),
                     at,
-                    reason: Some("not now".into()),
+                    denial_reason: Some("not now".into()),
                 },
                 "denied",
                 "Denied by alice on <!date^1793959500^{date_short_pretty} {time}|2026-11-06T10:05:00Z>: not now",

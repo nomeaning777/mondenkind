@@ -2,7 +2,9 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::uri::{PathAndQuery, Scheme};
@@ -14,7 +16,7 @@ use hyper::client::conn::http1 as client;
 use hyper::server::conn::http1 as server;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, warn};
 
@@ -35,17 +37,22 @@ const HOP_BY_HOP: [HeaderName; 9] = [
     header::UPGRADE,
 ];
 
+/// How long a tunnel stays half open after one side has closed, unless configured.
+pub const DEFAULT_HALF_CLOSE_GRACE: Duration = Duration::from_secs(30);
+
 /// An HTTP forward proxy serving `CONNECT` tunnels and plain HTTP requests.
 ///
 /// Cloning shares the handler, so one proxy can serve several listeners.
 pub struct HttpProxy<H> {
     handler: Arc<H>,
+    half_close_grace: Duration,
 }
 
 impl<H> Clone for HttpProxy<H> {
     fn clone(&self) -> Self {
         Self {
             handler: self.handler.clone(),
+            half_close_grace: self.half_close_grace,
         }
     }
 }
@@ -54,7 +61,16 @@ impl<H: ConnectHandler> HttpProxy<H> {
     pub fn new(handler: H) -> Self {
         Self {
             handler: Arc::new(handler),
+            half_close_grace: DEFAULT_HALF_CLOSE_GRACE,
         }
+    }
+
+    /// When one side of a tunnel closes, the other side gets this long to finish and close
+    /// too; after that the tunnel is torn down. A peer that never answers a close would
+    /// otherwise keep the tunnel, and its sockets, forever.
+    pub fn with_half_close_grace(mut self, grace: Duration) -> Self {
+        self.half_close_grace = grace;
+        self
     }
 
     /// Serves connections accepted on `listener` until the future is dropped.
@@ -65,8 +81,9 @@ impl<H: ConnectHandler> HttpProxy<H> {
         loop {
             let (stream, peer) = listener.accept().await?;
             let handler = self.handler.clone();
+            let grace = self.half_close_grace;
             tokio::spawn(async move {
-                if let Err(error) = serve_connection(stream, peer, handler).await {
+                if let Err(error) = serve_connection(stream, peer, handler, grace).await {
                     debug!(%peer, %error, "connection ended with an error");
                 }
             });
@@ -78,10 +95,11 @@ async fn serve_connection<H: ConnectHandler>(
     stream: TcpStream,
     peer: SocketAddr,
     handler: Arc<H>,
+    grace: Duration,
 ) -> hyper::Result<()> {
     let service = service_fn(move |request| {
         let handler = handler.clone();
-        async move { Ok::<_, Infallible>(handle(request, peer, handler).await) }
+        async move { Ok::<_, Infallible>(handle(request, peer, handler, grace).await) }
     });
     server::Builder::new()
         .preserve_header_case(true)
@@ -95,9 +113,10 @@ async fn handle<H: ConnectHandler>(
     request: Request<Incoming>,
     peer: SocketAddr,
     handler: Arc<H>,
+    grace: Duration,
 ) -> Response<Body> {
     let result = if request.method() == Method::CONNECT {
-        tunnel(request, peer, handler).await
+        tunnel(request, peer, handler, grace).await
     } else {
         forward(request, peer, handler).await
     };
@@ -108,29 +127,135 @@ async fn tunnel<H: ConnectHandler>(
     request: Request<Incoming>,
     peer: SocketAddr,
     handler: Arc<H>,
+    grace: Duration,
 ) -> Result<Response<Body>, Rejection> {
     let target = connect_target(&request, peer)?;
-    let mut upstream = connect(&*handler, &target).await?;
+    let upstream = connect(&*handler, &target).await?;
     debug!(%peer, host = %target.host, port = target.port, "tunnel opened");
 
     // The tunnel starts once hyper has sent the response below and handed us the raw socket.
     tokio::spawn(async move {
         match hyper::upgrade::on(request).await {
             Ok(upgraded) => {
-                let mut client = TokioIo::new(upgraded);
-                match copy_bidirectional(&mut client, &mut upstream).await {
-                    Ok((sent, received)) => {
-                        debug!(%peer, host = %target.host, port = target.port, sent, received, "tunnel closed")
-                    }
-                    Err(error) => {
-                        debug!(%peer, host = %target.host, port = target.port, %error, "tunnel closed with an error")
-                    }
-                }
+                let outcome = relay(TokioIo::new(upgraded), upstream, grace).await;
+                debug!(
+                    %peer,
+                    host = %target.host,
+                    port = target.port,
+                    sent = outcome.sent,
+                    received = outcome.received,
+                    "tunnel closed: {}",
+                    outcome.end
+                );
             }
             Err(error) => warn!(%peer, %error, "client did not upgrade the connection"),
         }
     });
     Ok(Response::new(empty()))
+}
+
+/// Which side of a tunnel closed first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Client,
+    Upstream,
+}
+
+impl std::fmt::Display for Side {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Side::Client => "client",
+            Side::Upstream => "upstream",
+        })
+    }
+}
+
+/// How a tunnel ended.
+#[derive(Debug)]
+enum TunnelEnd {
+    /// `first` closed, then the other side closed within the grace period.
+    BothClosed { first: Side },
+    /// `first` closed and the other side did not follow; the tunnel was torn down.
+    GraceExpired { first: Side },
+    /// Copying in one direction failed, for example because a peer reset the connection.
+    Failed(std::io::Error),
+}
+
+impl std::fmt::Display for TunnelEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TunnelEnd::BothClosed { first } => write!(f, "{first} closed first, both closed"),
+            TunnelEnd::GraceExpired { first } => {
+                write!(f, "{first} closed, the other side did not follow in time")
+            }
+            TunnelEnd::Failed(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+struct TunnelOutcome {
+    /// Bytes from the client to the upstream.
+    sent: u64,
+    /// Bytes from the upstream to the client.
+    received: u64,
+    end: TunnelEnd,
+}
+
+/// Copies bytes both ways until both sides have closed.
+///
+/// When one side closes, its end of stream is passed on by shutting down the write half of the
+/// other side, and that side gets `grace` to send what it still has and close. Dropping the
+/// streams after that closes both connections, resetting whichever is still open.
+async fn relay<C, U>(client: C, upstream: U, grace: Duration) -> TunnelOutcome
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let (mut upstream_read, mut upstream_write) = tokio::io::split(upstream);
+    let mut to_upstream = pin!(async move {
+        let n = copy(&mut client_read, &mut upstream_write).await?;
+        upstream_write.shutdown().await?;
+        Ok::<_, std::io::Error>(n)
+    });
+    let mut to_client = pin!(async move {
+        let n = copy(&mut upstream_read, &mut client_write).await?;
+        client_write.shutdown().await?;
+        Ok::<_, std::io::Error>(n)
+    });
+
+    let (first, first_result) = tokio::select! {
+        result = &mut to_upstream => (Side::Client, result),
+        result = &mut to_client => (Side::Upstream, result),
+    };
+    let first_count = match first_result {
+        Ok(n) => n,
+        Err(error) => {
+            return TunnelOutcome {
+                sent: 0,
+                received: 0,
+                end: TunnelEnd::Failed(error),
+            };
+        }
+    };
+    let rest = match first {
+        Side::Client => tokio::time::timeout(grace, to_client).await,
+        Side::Upstream => tokio::time::timeout(grace, to_upstream).await,
+    };
+    let (other_count, end) = match rest {
+        Ok(Ok(n)) => (n, TunnelEnd::BothClosed { first }),
+        Ok(Err(error)) => (0, TunnelEnd::Failed(error)),
+        Err(_elapsed) => (0, TunnelEnd::GraceExpired { first }),
+    };
+    let (sent, received) = match first {
+        Side::Client => (first_count, other_count),
+        Side::Upstream => (other_count, first_count),
+    };
+    TunnelOutcome {
+        sent,
+        received,
+        end,
+    }
 }
 
 async fn forward<H: ConnectHandler>(

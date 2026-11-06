@@ -51,6 +51,9 @@ async fn start_echo() -> SocketAddr {
     address
 }
 
+/// Short enough for tests that wait for it, long enough to tell a prompt close apart.
+const GRACE: Duration = Duration::from_millis(300);
+
 async fn start_proxy(
     upstream: Result<SocketAddr, Rejection>,
 ) -> (SocketAddr, Arc<Mutex<Vec<Target>>>) {
@@ -60,7 +63,8 @@ async fn start_proxy(
     let proxy = HttpProxy::new(Recording {
         upstream,
         seen: seen.clone(),
-    });
+    })
+    .with_half_close_grace(GRACE);
     tokio::spawn(async move { proxy.serve(listener).await.unwrap() });
     (address, seen)
 }
@@ -135,6 +139,86 @@ async fn closing_the_client_closes_the_upstream() {
         .expect("upstream was not closed")
         .unwrap();
     assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn an_upstream_that_ignores_the_close_is_cut_off_after_the_grace() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let (proxy, _) = start_proxy(Ok(upstream)).await;
+
+    let (mut stream, head) = send(proxy, "CONNECT example.com:443 HTTP/1.1\r\n\r\n").await;
+    assert_eq!(status_line(&head), "HTTP/1.1 200 OK");
+    let (mut accepted, _) = listener.accept().await.unwrap();
+
+    // The client is done sending and waits for the upstream to finish; the upstream sees the
+    // half close but neither answers nor closes.
+    stream.shutdown().await.unwrap();
+    let mut buf = [0; 1];
+    assert_eq!(accepted.read(&mut buf).await.unwrap(), 0);
+    let started = tokio::time::Instant::now();
+
+    // Once the grace has passed the tunnel is torn down, which the waiting client notices.
+    let outcome = timeout(IO_TIMEOUT, stream.read(&mut buf))
+        .await
+        .expect("client was never released");
+    assert!(matches!(outcome, Ok(0) | Err(_)), "{outcome:?}");
+    assert!(started.elapsed() >= GRACE, "released too early");
+}
+
+#[tokio::test]
+async fn a_client_that_ignores_the_close_is_cut_off_after_the_grace() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let (proxy, _) = start_proxy(Ok(upstream)).await;
+
+    let (mut stream, head) = send(proxy, "CONNECT example.com:443 HTTP/1.1\r\n\r\n").await;
+    assert_eq!(status_line(&head), "HTTP/1.1 200 OK");
+    let (mut accepted, _) = listener.accept().await.unwrap();
+
+    // The upstream is done sending; the client sees the half close but holds on.
+    accepted.shutdown().await.unwrap();
+    let mut buf = [0; 1];
+    assert_eq!(
+        timeout(IO_TIMEOUT, stream.read(&mut buf))
+            .await
+            .expect("client was not told")
+            .unwrap(),
+        0
+    );
+    let started = tokio::time::Instant::now();
+
+    // The upstream, still reading, is released once the grace has passed.
+    let outcome = timeout(IO_TIMEOUT, accepted.read(&mut buf))
+        .await
+        .expect("upstream was never released");
+    assert!(matches!(outcome, Ok(0) | Err(_)), "{outcome:?}");
+    assert!(started.elapsed() >= GRACE, "released too early");
+}
+
+#[tokio::test]
+async fn a_prompt_close_from_both_sides_does_not_wait_for_the_grace() {
+    let echo = start_echo().await;
+    let (proxy, _) = start_proxy(Ok(echo)).await;
+
+    let (mut stream, head) = send(proxy, "CONNECT example.com:443 HTTP/1.1\r\n\r\n").await;
+    assert_eq!(status_line(&head), "HTTP/1.1 200 OK");
+    stream.write_all(b"bye").await.unwrap();
+    let mut reply = [0; 3];
+    stream.read_exact(&mut reply).await.unwrap();
+
+    // Half-closing makes the echo server close in turn; the client then reads EOF right away.
+    let started = tokio::time::Instant::now();
+    stream.shutdown().await.unwrap();
+    let mut buf = [0; 1];
+    assert_eq!(
+        timeout(IO_TIMEOUT, stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    assert!(started.elapsed() < GRACE);
 }
 
 #[tokio::test]

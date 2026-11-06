@@ -57,8 +57,9 @@ pub enum RequestState {
     Denied {
         by: String,
         at: Timestamp,
+        /// Named apart from the request's own `reason`, next to which it is flattened.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
+        denial_reason: Option<String>,
     },
     Expired,
     Revoked {
@@ -214,11 +215,12 @@ mod tests {
             state: RequestState::Denied {
                 by: "alice".into(),
                 at: "2026-11-05T10:05:00Z".parse().unwrap(),
-                reason: Some("not now".into()),
+                denial_reason: Some("not now".into()),
             },
         };
+        let json = roundtrip(&request);
         assert_eq!(
-            roundtrip(&request),
+            json,
             json!({
                 "id": "r1",
                 "environment": "dev",
@@ -229,8 +231,16 @@ mod tests {
                 "state": "denied",
                 "by": "alice",
                 "at": "2026-11-05T10:05:00Z",
-                "reason": "not now",
+                "denial_reason": "not now",
             })
+        );
+        // Both reasons survive: the text has no duplicate keys.
+        let text = serde_json::to_string(&request).unwrap();
+        assert_eq!(text.matches("\"reason\"").count(), 1, "{text}");
+        let back: PermissionRequest = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.reason, "deploy");
+        assert!(
+            matches!(back.state, RequestState::Denied { denial_reason: Some(r), .. } if r == "not now")
         );
     }
 
