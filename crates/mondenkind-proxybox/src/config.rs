@@ -7,7 +7,9 @@
 //! upstream = ["1.1.1.1:53", "1.0.0.1:53"]
 //!
 //! [http]
-//! listen = ["0.0.0.0:3128"]
+//! listen = ["0.0.0.0:3128"]               # forward proxy, for HTTP_PROXY-style clients
+//! transparent_tls_listen = ["0.0.0.0:3443"]   # TLS redirected from port 443 (needs netfilter)
+//! transparent_http_listen = ["0.0.0.0:3080"]  # HTTP redirected from port 80
 //!
 //! [requests]
 //! pending_timeout = "1h"
@@ -105,9 +107,17 @@ impl Default for DnsConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
-    /// Addresses to accept proxy connections on. Empty disables the proxy.
+    /// Addresses to accept proxy connections on. Empty disables the forward proxy.
     #[serde(default = "default_http_listen")]
     pub listen: Vec<SocketAddr>,
+    /// Addresses receiving TLS connections the network redirected from port 443; the server
+    /// name decides where they go. Empty, the default, disables it.
+    #[serde(default)]
+    pub transparent_tls_listen: Vec<SocketAddr>,
+    /// Addresses receiving HTTP connections the network redirected from port 80; the Host
+    /// header decides where they go. Empty, the default, disables it.
+    #[serde(default)]
+    pub transparent_http_listen: Vec<SocketAddr>,
 }
 
 fn default_http_listen() -> Vec<SocketAddr> {
@@ -118,6 +128,8 @@ impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             listen: default_http_listen(),
+            transparent_tls_listen: Vec::new(),
+            transparent_http_listen: Vec::new(),
         }
     }
 }
@@ -258,6 +270,8 @@ upstream = ["1.1.1.1:53"]
 
 [http]
 listen = ["127.0.0.1:3128"]
+transparent_tls_listen = ["127.0.0.1:3443"]
+transparent_http_listen = ["127.0.0.1:3080"]
 
 [requests]
 pending_timeout = "30m"
@@ -289,6 +303,14 @@ path = "/tmp/proxybox.db"
             }
         );
         assert_eq!(config.http.listen, vec!["127.0.0.1:3128".parse().unwrap()]);
+        assert_eq!(
+            config.http.transparent_tls_listen,
+            vec!["127.0.0.1:3443".parse().unwrap()]
+        );
+        assert_eq!(
+            config.http.transparent_http_listen,
+            vec!["127.0.0.1:3080".parse().unwrap()]
+        );
         assert_eq!(config.api.listen, vec!["127.0.0.1:8080".parse().unwrap()]);
         assert!(config.api.admin_listen.is_empty());
         assert_eq!(
@@ -315,6 +337,8 @@ path = "/tmp/proxybox.db"
         assert_eq!(config.dns.listen, vec!["0.0.0.0:53".parse().unwrap()]);
         assert!(config.dns.upstream.is_empty());
         assert_eq!(config.http.listen, vec!["0.0.0.0:3128".parse().unwrap()]);
+        assert!(config.http.transparent_tls_listen.is_empty());
+        assert!(config.http.transparent_http_listen.is_empty());
         assert_eq!(config.api.listen, vec!["0.0.0.0:8080".parse().unwrap()]);
         assert_eq!(
             config.api.admin_listen,

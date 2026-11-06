@@ -1,16 +1,25 @@
 # Trying mondenkind with an isolated sandbox
 
 `examples/compose` runs ProxyBox next to one isolated environment, the sandbox, on a
-Docker network with no way out. Everything the sandbox does on the network goes through
-ProxyBox, which lets through only what the policy allows.
+Docker network with no way out. ProxyBox is the sandbox's default gateway and its only
+name server; connections to ports 80 and 443 are redirected into ProxyBox's transparent
+proxy, which lets through only what the policy allows, and nothing else is forwarded.
 
 ```
 host ──(admin sidecar, loopback)──┐
                                   ▼
            isolated 10.90.0.0/24 ┌─────────┐ egress
 sandbox 10.90.0.10 ─────────────►│ proxybox │──────► Internet
-  dns, HTTP_PROXY, API           └─────────┘
+  default route, dns, API        └─────────┘
+                         tcp/443 ─► :3443 (TLS, by server name)
+                         tcp/80  ─► :3080 (HTTP, by Host)
 ```
+
+Two one-shot services set this up with `NET_ADMIN` so that the images that keep running
+need no privileges: `netfilter` adds the redirect rules in ProxyBox's network namespace,
+`sandbox-route` sets the default route in the sandbox's. The sandbox has no proxy
+variables; tools just connect. (`eval "$(mondenkind env)"` would point them at the forward
+proxy on port 3128 instead, which works the same way.)
 
 ## Start it
 
@@ -36,19 +45,27 @@ docker compose exec proxybox mondenkind-proxybox apply /etc/mondenkind/definitio
 docker compose exec sandbox bash
 ```
 
-Inside, names outside the policy are refused by DNS, and the proxy answers 403:
+Inside, names outside the policy are refused by DNS first. A client that brings its own
+address for such a name gets no further: the transparent proxy checks the server name (or
+the Host header) and cuts the connection off with a TLS alert, or a 403 for plain HTTP:
 
 ```sh
 dig +short www.example.com        # answers
 dig example.org                   # status: SERVFAIL (ProxyBox answers REFUSED; Docker's
                                   # embedded DNS, which forwards to it, reports SERVFAIL)
 curl -sI https://www.example.com  # HTTP/1.1 200 OK
-curl -sI https://example.org      # HTTP/1.1 403 Forbidden
-curl -sI https://93.184.216.34    # 403: IP literals are never allowed
+curl -sI https://example.org      # curl: (6) Could not resolve host: example.org
+curl -sI --resolve example.org:443:93.184.216.34 https://example.org
+                                  # curl: (35) ... tlsv1 alert access denied
+curl -sI --resolve example.org:80:93.184.216.34 http://example.org
+                                  # HTTP/1.1 403 Forbidden
+curl -sI https://93.184.216.34    # alert unrecognized name: no server name, no access
+curl -s https://www.example.com:8443/  # times out: only ports 80 and 443 are redirected
 ```
 
-The sandbox cannot bypass the proxy: it has no route to the Internet, and ProxyBox is the
-only name server it knows.
+The sandbox cannot bypass ProxyBox: everything it sends leaves through ProxyBox, which
+forwards nothing and only answers the redirected ports, and ProxyBox is the only name server
+it knows.
 
 ## Ask for more
 
@@ -75,7 +92,7 @@ docker compose run --rm admin http://127.0.0.1:9090/v1/requests/<id>/approve \
 ```
 
 Back in the sandbox, the waiting `mondenkind request` returns, and `npm view express
-version` works, through the proxy.
+version` works, transparently.
 
 With Slack, follow [slack.md](slack.md) to create the app, put the tokens in
 `examples/compose/secrets/slack-bot-token` and `slack-app-token`, set your member ID in

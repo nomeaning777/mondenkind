@@ -22,7 +22,7 @@ use tracing::{debug, warn};
 
 use crate::{ConnectHandler, Rejection, Target, TargetKind};
 
-type Body = BoxBody<Bytes, hyper::Error>;
+pub(crate) type Body = BoxBody<Bytes, hyper::Error>;
 
 /// Headers that describe one hop and must not be forwarded (RFC 9110 §7.6.1).
 const HOP_BY_HOP: [HeaderName; 9] = [
@@ -156,7 +156,7 @@ async fn tunnel<H: ConnectHandler>(
 
 /// Which side of a tunnel closed first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side {
+pub(crate) enum Side {
     Client,
     Upstream,
 }
@@ -172,7 +172,7 @@ impl std::fmt::Display for Side {
 
 /// How a tunnel ended.
 #[derive(Debug)]
-enum TunnelEnd {
+pub(crate) enum TunnelEnd {
     /// `first` closed, then the other side closed within the grace period.
     BothClosed { first: Side },
     /// `first` closed and the other side did not follow; the tunnel was torn down.
@@ -193,12 +193,12 @@ impl std::fmt::Display for TunnelEnd {
     }
 }
 
-struct TunnelOutcome {
+pub(crate) struct TunnelOutcome {
     /// Bytes from the client to the upstream.
-    sent: u64,
+    pub(crate) sent: u64,
     /// Bytes from the upstream to the client.
-    received: u64,
-    end: TunnelEnd,
+    pub(crate) received: u64,
+    pub(crate) end: TunnelEnd,
 }
 
 /// Copies bytes both ways until both sides have closed.
@@ -206,7 +206,7 @@ struct TunnelOutcome {
 /// When one side closes, its end of stream is passed on by shutting down the write half of the
 /// other side, and that side gets `grace` to send what it still has and close. Dropping the
 /// streams after that closes both connections, resetting whichever is still open.
-async fn relay<C, U>(client: C, upstream: U, grace: Duration) -> TunnelOutcome
+pub(crate) async fn relay<C, U>(client: C, upstream: U, grace: Duration) -> TunnelOutcome
 where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -259,11 +259,21 @@ where
 }
 
 async fn forward<H: ConnectHandler>(
-    mut request: Request<Incoming>,
+    request: Request<Incoming>,
     peer: SocketAddr,
     handler: Arc<H>,
 ) -> Result<Response<Body>, Rejection> {
     let target = forward_target(&request, peer)?;
+    forward_to(request, target, peer, handler).await
+}
+
+/// Sends `request` to `target` as an origin-form request and relays the response.
+pub(crate) async fn forward_to<H: ConnectHandler>(
+    mut request: Request<Incoming>,
+    target: Target,
+    peer: SocketAddr,
+    handler: Arc<H>,
+) -> Result<Response<Body>, Rejection> {
     let upstream = connect(&*handler, &target).await?;
 
     let (mut sender, connection) = client::Builder::new()
@@ -309,7 +319,10 @@ async fn forward<H: ConnectHandler>(
     Ok(Response::from_parts(parts, body.boxed()))
 }
 
-async fn connect<H: ConnectHandler>(handler: &H, target: &Target) -> Result<TcpStream, Rejection> {
+pub(crate) async fn connect<H: ConnectHandler>(
+    handler: &H,
+    target: &Target,
+) -> Result<TcpStream, Rejection> {
     handler
         .connect(target.clone())
         .await
@@ -343,6 +356,37 @@ fn connect_target(request: &Request<Incoming>, peer: SocketAddr) -> Result<Targe
 }
 
 /// Reads the origin from an absolute-form `http://` request.
+/// Where a request redirected to the transparent proxy was going: the `Host` header, or the
+/// authority of an absolute URI from a client that was configured for a proxy after all.
+pub(crate) fn transparent_target(
+    request: &Request<Incoming>,
+    peer: SocketAddr,
+) -> Result<Target, Rejection> {
+    if let Some(authority) = request.uri().authority() {
+        return Ok(Target {
+            peer,
+            host: authority.host().to_owned(),
+            port: authority.port_u16().unwrap_or(80),
+            kind: TargetKind::Http,
+        });
+    }
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .ok_or_else(|| bad_request("the request names no host"))?
+        .to_str()
+        .map_err(|_| bad_request("the Host header is not valid text"))?;
+    let authority: http::uri::Authority = host
+        .parse()
+        .map_err(|_| bad_request("the Host header is not a valid host"))?;
+    Ok(Target {
+        peer,
+        host: authority.host().to_owned(),
+        port: authority.port_u16().unwrap_or(80),
+        kind: TargetKind::Http,
+    })
+}
+
 fn forward_target(request: &Request<Incoming>, peer: SocketAddr) -> Result<Target, Rejection> {
     let uri = request.uri();
     let authority = uri
@@ -379,7 +423,7 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
     }
 }
 
-fn bad_request(reason: &str) -> Rejection {
+pub(crate) fn bad_request(reason: &str) -> Rejection {
     Rejection::new(StatusCode::BAD_REQUEST, reason)
 }
 
@@ -391,7 +435,7 @@ fn empty() -> Body {
     Full::default().map_err(|never| match never {}).boxed()
 }
 
-fn reply(rejection: Rejection) -> Response<Body> {
+pub(crate) fn reply(rejection: Rejection) -> Response<Body> {
     let mut body = rejection.reason;
     body.push('\n');
     Response::builder()

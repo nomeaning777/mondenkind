@@ -1,8 +1,9 @@
 # ProxyBox plus one isolated environment, for trying mondenkind out. See docs/sandbox.md.
 #
-# The `isolated` network is internal: the sandbox has no route anywhere but ProxyBox.
-# ProxyBox also sits on a normal network, through which it reaches upstream DNS and the sites
-# the policy allows.
+# The `isolated` network is internal: the sandbox has no route anywhere but ProxyBox, which is
+# its default gateway. Connections to ports 80 and 443 are redirected into ProxyBox's
+# transparent proxy by netfilter rules; everything else is dropped. ProxyBox also sits on a
+# normal network, through which it reaches upstream DNS and the sites the policy allows.
 
 services:
   proxybox:
@@ -21,25 +22,53 @@ services:
         ipv4_address: 10.90.0.2
       egress: {}
 
+  # Runs once in ProxyBox's network namespace: redirects the sandbox's port 80 and 443
+  # connections to the transparent proxy and forwards nothing.
+  netfilter:
+    build:
+      context: ../..
+      target: netfilter
+    network_mode: "service:proxybox"
+    cap_add: ["NET_ADMIN"]
+    depends_on:
+      - proxybox
+    restart: "no"
+    command:
+      - sh
+      - -ec
+      - |
+        iptables -t nat -A PREROUTING -s 10.90.0.0/24 -p tcp --dport 443 -j REDIRECT --to-ports 3443
+        iptables -t nat -A PREROUTING -s 10.90.0.0/24 -p tcp --dport 80 -j REDIRECT --to-ports 3080
+        iptables -P FORWARD DROP
+        iptables -t nat -S PREROUTING
+
   sandbox:
     build:
       context: ../..
       target: sandbox
     depends_on:
-      - proxybox
+      netfilter:
+        condition: service_completed_successfully
     dns:
       - 10.90.0.2
     environment:
-      HTTP_PROXY: http://proxybox:3128
-      HTTPS_PROXY: http://proxybox:3128
-      http_proxy: http://proxybox:3128
-      https_proxy: http://proxybox:3128
-      NO_PROXY: proxybox,localhost,127.0.0.1
-      no_proxy: proxybox,localhost,127.0.0.1
+      # The CLI would also find ProxyBox as the default gateway; naming it is just explicit.
       MONDENKIND_API: http://proxybox:8080
     networks:
       isolated:
         ipv4_address: 10.90.0.10
+
+  # Runs once in the sandbox's network namespace: makes ProxyBox the default gateway.
+  sandbox-route:
+    build:
+      context: ../..
+      target: netfilter
+    network_mode: "service:sandbox"
+    cap_add: ["NET_ADMIN"]
+    depends_on:
+      - sandbox
+    restart: "no"
+    command: ["ip", "route", "replace", "default", "via", "10.90.0.2"]
 
   # Reaches the admin API on ProxyBox's loopback, which the sandbox cannot:
   #   docker compose run --rm admin http://127.0.0.1:9090/v1/requests

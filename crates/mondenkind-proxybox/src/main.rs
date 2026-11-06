@@ -12,7 +12,7 @@ use http_body_util::{BodyExt, Full};
 use mondenkind_api as apitypes;
 use mondenkind_approval::MessageRef;
 use mondenkind_dns::{HickoryResolver, HickoryServer, ServerOptions};
-use mondenkind_http::HttpProxy;
+use mondenkind_http::{HttpProxy, TransparentProxy};
 use mondenkind_proxybox::SharedPolicy;
 use mondenkind_proxybox::api;
 use mondenkind_proxybox::approval::PolicyDecisionHandler;
@@ -350,29 +350,42 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
     }
     info!(upstream = ?servers.dns.upstream, "forwarding allowed queries");
 
-    let http = HttpProxy::new(PolicyConnectHandler::new(policy.clone(), resolver));
-    let mut http_listeners = Vec::new();
-    for address in &servers.http.listen {
-        http_listeners.push(
-            TcpListener::bind(address)
+    let http = HttpProxy::new(PolicyConnectHandler::new(policy.clone(), resolver.clone()));
+    let transparent = TransparentProxy::new(PolicyConnectHandler::new(policy.clone(), resolver));
+    let bind = |address: &SocketAddr, what: &'static str| {
+        let address = *address;
+        async move {
+            let listener = TcpListener::bind(address)
                 .await
-                .map_err(|source| Error::Bind {
-                    address: *address,
-                    source,
-                })?,
-        );
-        info!(%address, "listening for HTTP proxy connections");
+                .map_err(|source| Error::Bind { address, source })?;
+            info!(%address, "listening for {what}");
+            Ok::<_, Error>(listener)
+        }
+    };
+    let mut proxy_tasks = tokio::task::JoinSet::new();
+    for address in &servers.http.listen {
+        let listener = bind(address, "HTTP proxy connections").await?;
+        let http = http.clone();
+        proxy_tasks.spawn(async move { http.serve(listener).await });
+    }
+    for address in &servers.http.transparent_tls_listen {
+        let listener = bind(address, "redirected TLS connections").await?;
+        let transparent = transparent.clone();
+        proxy_tasks.spawn(async move { transparent.serve_tls(listener).await });
+    }
+    for address in &servers.http.transparent_http_listen {
+        let listener = bind(address, "redirected HTTP connections").await?;
+        let transparent = transparent.clone();
+        proxy_tasks.spawn(async move { transparent.serve_http(listener).await });
     }
     let serve_http = async {
-        if http_listeners.is_empty() {
+        if proxy_tasks.is_empty() {
             std::future::pending::<()>().await;
         }
-        let mut tasks = tokio::task::JoinSet::new();
-        for listener in http_listeners {
-            let http = http.clone();
-            tasks.spawn(async move { http.serve(listener).await });
-        }
-        tasks.join_next().await.expect("at least one listener")
+        proxy_tasks
+            .join_next()
+            .await
+            .expect("at least one listener")
     };
 
     let (notifications, serve_slack) = match servers.slack {

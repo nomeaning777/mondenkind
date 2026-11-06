@@ -1,8 +1,9 @@
 //! Mondenkind HTTP
 //!
-//! An HTTP forward proxy that delegates every decision about where to connect to a
-//! [`ConnectHandler`]. The crate speaks HTTP to the client and moves bytes; it does not resolve
-//! names and applies no access control.
+//! An HTTP forward proxy, and a transparent proxy for traffic redirected to it, that delegate
+//! every decision about where to connect to a [`ConnectHandler`]. The crate speaks HTTP (or
+//! peeks at TLS) on the client side and moves bytes; it does not resolve names and applies no
+//! access control.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -11,8 +12,10 @@ pub use http::StatusCode;
 use tokio::net::TcpStream;
 
 mod server;
+mod transparent;
 
 pub use server::HttpProxy;
+pub use transparent::TransparentProxy;
 
 /// What the client wants to do with the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

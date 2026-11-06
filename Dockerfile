@@ -32,6 +32,12 @@ COPY --from=builder /app/target/release/mondenkind /usr/local/bin/mondenkind
 WORKDIR /work
 CMD ["sleep", "infinity"]
 
+# For examples/compose: sets up redirection in ProxyBox's network namespace and the default
+# route in the sandbox's, then exits. Keeps NET_ADMIN out of the images that stay running.
+FROM alpine:3.21 AS netfilter
+
+RUN apk add --no-cache iptables iproute2
+
 FROM debian:trixie-slim AS runtime
 
 # libcap2-bin provides setcap, so that the server can bind port 53 without running as root.
