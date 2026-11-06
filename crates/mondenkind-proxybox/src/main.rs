@@ -1,5 +1,6 @@
 //! Command line entry point of ProxyBox.
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -7,15 +8,21 @@ use std::sync::{Arc, RwLock};
 
 use clap::{Parser, Subcommand};
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
+use mondenkind_approval::{Actor, Recipient};
 use mondenkind_core::Policy;
+use mondenkind_core::UserId;
 use mondenkind_dns::{HickoryResolver, HickoryServer, ServerOptions};
 use mondenkind_http::HttpProxy;
 use mondenkind_proxybox::SharedPolicy;
 use mondenkind_proxybox::api;
-use mondenkind_proxybox::config::{ApiConfig, Config, ConfigError, DnsConfig, HttpConfig};
+use mondenkind_proxybox::approval::{ActorMap, PolicyDecisionHandler};
+use mondenkind_proxybox::config::{
+    ApiConfig, Config, ConfigError, DnsConfig, HttpConfig, SlackConfig,
+};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
 use mondenkind_proxybox::http::PolicyConnectHandler;
-use mondenkind_proxybox::notify::Notifications;
+use mondenkind_proxybox::notify::{Notifications, Notifier, RecipientMap};
+use mondenkind_slack::{SlackChannel, SocketMode, Token, WebApi};
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -77,6 +84,10 @@ enum Error {
     Proxy(#[source] std::io::Error),
     #[error("API server failed: {0}")]
     Api(#[source] std::io::Error),
+    #[error("{path} holds no token")]
+    EmptyToken { path: PathBuf },
+    #[error("cannot set up the Slack client: {0}")]
+    Slack(#[source] mondenkind_slack::WebApiError),
 }
 
 /// What `load` reads from the file besides the policy.
@@ -84,6 +95,16 @@ struct Servers {
     dns: DnsConfig,
     http: HttpConfig,
     api: ApiConfig,
+    slack: Option<Slack>,
+}
+
+/// The Slack section, with the tokens already read and the users mapped.
+struct Slack {
+    bot: Token,
+    app: Token,
+    debug_reconnects: bool,
+    /// Each user's Slack id.
+    users: BTreeMap<UserId, String>,
 }
 
 fn main() -> ExitCode {
@@ -116,16 +137,52 @@ fn load(path: &Path) -> Result<(Servers, Policy), Error> {
         path: path.to_owned(),
         source: Box::new(source),
     })?;
+    let slack = config
+        .slack
+        .as_ref()
+        .map(|slack| {
+            let users = config.slack_users().map_err(|source| Error::Config {
+                path: path.to_owned(),
+                source: Box::new(source),
+            })?;
+            load_slack(slack, users)
+        })
+        .transpose()?;
     let servers = Servers {
         dns: config.dns.clone(),
         http: config.http.clone(),
         api: config.api.clone(),
+        slack,
     };
     let policy = config.into_policy().map_err(|source| Error::Config {
         path: path.to_owned(),
         source: Box::new(source),
     })?;
     Ok((servers, policy))
+}
+
+fn load_slack(config: &SlackConfig, users: BTreeMap<UserId, String>) -> Result<Slack, Error> {
+    Ok(Slack {
+        bot: read_token(&config.bot_token_file)?,
+        app: read_token(&config.app_token_file)?,
+        debug_reconnects: config.debug_reconnects,
+        users,
+    })
+}
+
+/// Reads a token file, ignoring surrounding whitespace.
+fn read_token(path: &Path) -> Result<Token, Error> {
+    let text = std::fs::read_to_string(path).map_err(|source| Error::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    let token = text.trim();
+    if token.is_empty() {
+        return Err(Error::EmptyToken {
+            path: path.to_owned(),
+        });
+    }
+    Ok(Token::new(token))
 }
 
 fn check(path: &Path) -> Result<(), Error> {
@@ -194,8 +251,25 @@ async fn run(path: &Path) -> Result<(), Error> {
         tasks.join_next().await.expect("at least one listener")
     };
 
-    // No approval channel is wired yet, so notifications go nowhere.
-    let notifications = Notifications::none();
+    let (notifications, serve_slack) = match servers.slack {
+        Some(slack) => {
+            let (notifications, notifier, socket) = start_slack(slack, policy.clone())?;
+            let serve = async move {
+                tokio::select! {
+                    _ = notifier => {},
+                    _ = socket => {},
+                }
+            };
+            (
+                notifications,
+                Box::pin(serve) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+            )
+        }
+        None => {
+            info!("no approval channel configured; requests are decided over the admin API");
+            (Notifications::none(), Box::pin(std::future::pending()) as _)
+        }
+    };
     let api_state = api::ApiState {
         policy: policy.clone(),
         notifications: notifications.clone(),
@@ -241,6 +315,7 @@ async fn run(path: &Path) -> Result<(), Error> {
 
     tokio::select! {
         _ = sweep => unreachable!("the sweep never ends"),
+        _ = serve_slack => unreachable!("the Slack tasks never end"),
         result = dns.block_until_done() => result.map_err(Error::Server)?,
         result = serve_http => result.expect("serve task panicked").map_err(Error::Proxy)?,
         result = serve_api => result.expect("api task panicked").map_err(Error::Api)?,
@@ -250,6 +325,38 @@ async fn run(path: &Path) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// Builds the Slack channel around the policy: the notifier that posts requests, and the
+/// Socket Mode client that brings decisions back.
+fn start_slack(
+    slack: Slack,
+    policy: SharedPolicy,
+) -> Result<
+    (
+        Notifications,
+        impl std::future::Future<Output = ()>,
+        impl std::future::Future<Output = ()>,
+    ),
+    Error,
+> {
+    let bot = WebApi::new(slack.bot).map_err(Error::Slack)?;
+    let app = WebApi::new(slack.app).map_err(Error::Slack)?;
+    let actors: ActorMap = slack
+        .users
+        .iter()
+        .map(|(user, id)| (Actor::new(id), user.clone()))
+        .collect();
+    let recipients: RecipientMap = slack
+        .users
+        .iter()
+        .map(|(user, id)| (user.clone(), Recipient::new(id)))
+        .collect();
+    let channel = SlackChannel::new(bot, PolicyDecisionHandler::new(policy.clone(), actors));
+    let (notifications, notifier) = Notifier::new(policy, Box::new(channel.clone()), recipients);
+    let socket = SocketMode::new(app).with_debug_reconnects(slack.debug_reconnects);
+    info!(users = slack.users.len(), "approvals over Slack");
+    Ok((notifications, notifier.run(), socket.run(Arc::new(channel))))
 }
 
 /// How often pending requests are checked against the pending timeout.

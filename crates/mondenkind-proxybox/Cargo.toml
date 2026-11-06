@@ -16,6 +16,7 @@ mondenkind-approval = { path = "../mondenkind-approval" }
 mondenkind-core = { path = "../mondenkind-core" }
 mondenkind-dns = { path = "../mondenkind-dns" }
 mondenkind-http = { path = "../mondenkind-http" }
+mondenkind-slack = { path = "../mondenkind-slack" }
 regex = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

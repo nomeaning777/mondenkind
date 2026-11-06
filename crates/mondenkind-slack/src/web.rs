@@ -155,7 +155,7 @@ impl WebApi {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
@@ -172,18 +172,30 @@ mod tests {
 
     /// One request as the fake Slack saw it.
     #[derive(Clone, Debug)]
-    struct Seen {
-        path: String,
-        authorization: String,
-        content_type: String,
-        body: Value,
+    pub(crate) struct Seen {
+        pub(crate) path: String,
+        pub(crate) authorization: String,
+        pub(crate) content_type: String,
+        pub(crate) body: Value,
     }
 
-    /// Serves one canned response, and records what it received.
-    async fn fake_slack(
+    /// Serves one canned response to every request, and records what it received.
+    pub(crate) async fn fake_slack(
         status: StatusCode,
         headers: Vec<(&'static str, &'static str)>,
         body: Value,
+    ) -> (String, Arc<Mutex<Vec<Seen>>>) {
+        fake_slack_with(move |_, _| (status, headers.clone(), body.clone())).await
+    }
+
+    /// Answers each request with whatever `respond` says for its path and body, and records
+    /// what it received.
+    pub(crate) async fn fake_slack_with(
+        respond: impl Fn(&str, &Value) -> (StatusCode, Vec<(&'static str, &'static str)>, Value)
+        + Clone
+        + Send
+        + Sync
+        + 'static,
     ) -> (String, Arc<Mutex<Vec<Seen>>>) {
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
@@ -192,40 +204,48 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorded = seen.clone();
         tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let service = service_fn(move |request: Request<Incoming>| {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
                 let recorded = recorded.clone();
-                let body = body.clone();
-                let headers = headers.clone();
-                async move {
-                    let header = |name: &str| {
-                        request
-                            .headers()
-                            .get(name)
-                            .map(|v| v.to_str().unwrap().to_owned())
-                            .unwrap_or_default()
-                    };
-                    let path = request.uri().path().to_owned();
-                    let authorization = header("authorization");
-                    let content_type = header("content-type");
-                    let bytes = request.into_body().collect().await.unwrap().to_bytes();
-                    recorded.lock().unwrap().push(Seen {
-                        path,
-                        authorization,
-                        content_type,
-                        body: serde_json::from_slice(&bytes).unwrap(),
-                    });
-                    let mut response = http::Response::builder().status(status);
-                    for (name, value) in headers {
-                        response = response.header(name, value);
+                let respond = respond.clone();
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let recorded = recorded.clone();
+                    let respond = respond.clone();
+                    async move {
+                        let header = |name: &str| {
+                            request
+                                .headers()
+                                .get(name)
+                                .map(|v| v.to_str().unwrap().to_owned())
+                                .unwrap_or_default()
+                        };
+                        let path = request.uri().path().to_owned();
+                        let authorization = header("authorization");
+                        let content_type = header("content-type");
+                        let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                        let body: Value = serde_json::from_slice(&bytes).unwrap();
+                        let (status, headers, body_out) = respond(&path, &body);
+                        recorded.lock().unwrap().push(Seen {
+                            path,
+                            authorization,
+                            content_type,
+                            body,
+                        });
+                        let body = body_out;
+                        let mut response = http::Response::builder().status(status);
+                        for (name, value) in headers {
+                            response = response.header(name, value);
+                        }
+                        response.body(Full::new(Bytes::from(body.to_string())))
                     }
-                    response.body(Full::new(Bytes::from(body.to_string())))
-                }
-            });
-            http1::Builder::new()
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-                .unwrap();
+                });
+                tokio::spawn(async move {
+                    http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await
+                        .ok();
+                });
+            }
         });
         (format!("http://{address}/api/"), seen)
     }

@@ -21,6 +21,10 @@
 //! listen = ["0.0.0.0:8080"]          # for environments
 //! admin_listen = ["127.0.0.1:9090"]  # for approvers; no authentication yet
 //!
+//! [slack]                            # optional: approvals over Slack
+//! bot_token_file = "/etc/mondenkind/slack-bot-token"   # xoxb-…
+//! app_token_file = "/etc/mondenkind/slack-app-token"   # xapp-…, for Socket Mode
+//!
 //! [permission_sets.nodejs]
 //! description = "npm registry and Node.js downloads"
 //! domains = ["*.npmjs.org", "nodejs.org", "regex:cdn[0-9]+\\.example\\.com"]
@@ -33,6 +37,7 @@
 //! [users.alice]
 //! permission_sets = ["nodejs"]
 //! requestable_permission_sets = ["prod"]
+//! slack = "U0ALICE"                  # requests for alice's environments are sent here
 //!
 //! [groups.infra]
 //! permission_sets = ["cloud"]
@@ -52,6 +57,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 
 use ipnet::IpNet;
 use jiff::{SignedDuration, Span};
@@ -93,6 +99,12 @@ pub enum ConfigError {
         "environment {environment}: owner {owner:?} must be \"user:<name>\" or \"group:<name>\""
     )]
     Owner { environment: String, owner: String },
+    #[error("users {first} and {second} share the Slack id {id:?}")]
+    DuplicateSlackId {
+        id: String,
+        first: String,
+        second: String,
+    },
     #[error(transparent)]
     Policy(#[from] mondenkind_core::PolicyError),
 }
@@ -109,10 +121,13 @@ pub struct Config {
     pub requests: RequestsConfig,
     #[serde(default)]
     pub api: ApiConfig,
+    /// Approvals over Slack; omit to run without.
+    #[serde(default)]
+    pub slack: Option<SlackConfig>,
     #[serde(default)]
     pub permission_sets: BTreeMap<String, PermissionSetConfig>,
     #[serde(default)]
-    pub users: BTreeMap<String, PrincipalConfig>,
+    pub users: BTreeMap<String, UserConfig>,
     #[serde(default)]
     pub groups: BTreeMap<String, PrincipalConfig>,
     #[serde(default)]
@@ -195,6 +210,19 @@ impl Default for ApiConfig {
     }
 }
 
+/// The Slack app.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SlackConfig {
+    /// File holding the bot token (`xoxb-…`), which posts and updates messages.
+    pub bot_token_file: PathBuf,
+    /// File holding the app-level token (`xapp-…`), which opens Socket Mode connections.
+    pub app_token_file: PathBuf,
+    /// Asks Slack to drop connections every few minutes, to exercise reconnection.
+    #[serde(default)]
+    pub debug_reconnects: bool,
+}
+
 /// Limits on permission requests.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -234,7 +262,22 @@ pub struct PermissionSetConfig {
     pub domains: Vec<String>,
 }
 
-/// What a user or group attaches to its environments.
+/// A user: what they attach to their environments, and where to reach them.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UserConfig {
+    /// Granted without asking.
+    #[serde(default)]
+    pub permission_sets: Vec<String>,
+    /// Obtainable through an approved request.
+    #[serde(default)]
+    pub requestable_permission_sets: Vec<String>,
+    /// The user's Slack id (`U…`): who they are when they click, and where their requests go.
+    #[serde(default)]
+    pub slack: Option<String>,
+}
+
+/// What a group attaches to its environments.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PrincipalConfig {
@@ -262,6 +305,27 @@ impl Config {
         Ok(toml::from_str(text)?)
     }
 
+    /// Each user's Slack id, checked to be unique.
+    pub fn slack_users(&self) -> Result<BTreeMap<UserId, String>, ConfigError> {
+        let mut users = BTreeMap::new();
+        let mut owners: BTreeMap<&str, &str> = BTreeMap::new();
+        for (name, user) in &self.users {
+            let Some(slack) = &user.slack else {
+                continue;
+            };
+            if let Some(first) = owners.insert(slack, name) {
+                return Err(ConfigError::DuplicateSlackId {
+                    id: slack.clone(),
+                    first: first.to_owned(),
+                    second: name.clone(),
+                });
+            }
+            let id = UserId::new(name).map_err(|e| ConfigError::UserId(name.clone(), e))?;
+            users.insert(id, slack.clone());
+        }
+        Ok(users)
+    }
+
     /// Builds the policy, validating every identifier and reference.
     pub fn into_policy(self) -> Result<Policy, ConfigError> {
         let permission_sets = self
@@ -271,13 +335,19 @@ impl Config {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut attachments = BTreeMap::new();
-        for (name, principal) in self.users {
+        for (name, user) in self.users {
             let id = UserId::new(&name).map_err(|e| ConfigError::UserId(name, e))?;
-            attachments.insert(Principal::User(id), attachment(principal)?);
+            attachments.insert(
+                Principal::User(id),
+                attachment(user.permission_sets, user.requestable_permission_sets)?,
+            );
         }
-        for (name, principal) in self.groups {
+        for (name, group) in self.groups {
             let id = GroupId::new(&name).map_err(|e| ConfigError::GroupId(name, e))?;
-            attachments.insert(Principal::Group(id), attachment(principal)?);
+            attachments.insert(
+                Principal::Group(id),
+                attachment(group.permission_sets, group.requestable_permission_sets)?,
+            );
         }
 
         let environments = self
@@ -339,10 +409,10 @@ fn duration(field: &str, span: Span) -> Result<SignedDuration, ConfigError> {
     })
 }
 
-fn attachment(principal: PrincipalConfig) -> Result<Attachment, ConfigError> {
+fn attachment(granted: Vec<String>, requestable: Vec<String>) -> Result<Attachment, ConfigError> {
     Ok(Attachment {
-        granted: permission_set_ids(principal.permission_sets)?,
-        requestable: permission_set_ids(principal.requestable_permission_sets)?,
+        granted: permission_set_ids(granted)?,
+        requestable: permission_set_ids(requestable)?,
     })
 }
 
@@ -405,6 +475,10 @@ default_max_duration = "1d"
 listen = ["127.0.0.1:8080"]
 admin_listen = []
 
+[slack]
+bot_token_file = "/run/secrets/slack-bot"
+app_token_file = "/run/secrets/slack-app"
+
 [permission_sets.nodejs]
 description = "npm registry"
 domains = ["*.npmjs.org", "nodejs.org", "regex:cdn[0-9]+\\.example\\.com"]
@@ -419,6 +493,9 @@ domains = ["api.prod.example.com"]
 [users.alice]
 permission_sets = ["nodejs"]
 requestable_permission_sets = ["prod"]
+slack = "U0ALICE"
+
+[users.bob]
 
 [groups.infra]
 permission_sets = ["cloud"]
@@ -455,6 +532,38 @@ addresses = ["10.1.0.0/16"]
             Decision::Allow(grant) => Some(grant.provenance),
             Decision::Deny(_) => None,
         }
+    }
+
+    #[test]
+    fn slack_section_and_user_ids_are_read() {
+        let config = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(
+            config.slack,
+            Some(SlackConfig {
+                bot_token_file: "/run/secrets/slack-bot".into(),
+                app_token_file: "/run/secrets/slack-app".into(),
+                debug_reconnects: false,
+            })
+        );
+        assert_eq!(
+            config.slack_users().unwrap(),
+            BTreeMap::from([(UserId::new("alice").unwrap(), "U0ALICE".to_owned())])
+        );
+
+        let config = Config::parse("").unwrap();
+        assert!(config.slack.is_none());
+        assert!(config.slack_users().unwrap().is_empty());
+
+        let config =
+            Config::parse("[users.alice]\nslack = \"U1\"\n[users.bob]\nslack = \"U1\"\n").unwrap();
+        let error = config.slack_users().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "users alice and bob share the Slack id \"U1\""
+        );
+
+        let error = Config::parse("[groups.infra]\nslack = \"U1\"\n").unwrap_err();
+        assert!(error.to_string().contains("slack"), "{error}");
     }
 
     #[test]
