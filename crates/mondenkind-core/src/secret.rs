@@ -8,7 +8,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
-use crate::{IdError, Principal, PrincipalError, SecretName};
+use base64::Engine;
+
+use crate::{
+    DomainMatcher, DomainMatcherError, DomainName, IdError, Principal, PrincipalError, SecretName,
+};
 
 /// Identifies one secret: its owner's `name`. Displays as `user:alice/github-token`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -63,6 +67,9 @@ pub type Scope = BTreeMap<String, String>;
 pub struct SecretParameter {
     pub name: SecretName,
     pub scope: Scope,
+    /// Where the set puts the secret into requests. Nothing means the secret is only handed
+    /// out.
+    pub inject: Vec<Injection>,
 }
 
 impl SecretParameter {
@@ -70,8 +77,179 @@ impl SecretParameter {
         Self {
             name,
             scope: Scope::new(),
+            inject: Vec::new(),
         }
     }
+}
+
+/// Where a secret's value goes into requests: a header on requests to the hosts `domain`
+/// matches, made from the value as `format` says.
+///
+/// Injection never widens access: it applies only to requests the policy allows anyway.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Injection {
+    pub domain: DomainMatcher,
+    /// As written; header names are compared without regard to case.
+    header: String,
+    format: InjectionFormat,
+}
+
+/// Why written parts do not make an injection.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum InjectionError {
+    #[error("domain: {0}")]
+    Domain(#[from] DomainMatcherError),
+    #[error("header name {0:?} is not a valid HTTP header name")]
+    Header(String),
+    #[error("format {0:?}: {1}")]
+    Format(String, FormatError),
+}
+
+/// Why text is not an injection format.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum FormatError {
+    #[error("exactly one placeholder is needed, {{value}} or {{basic:<user>}}")]
+    PlaceholderCount,
+    #[error("unknown placeholder {{{0}}}; use {{value}} or {{basic:<user>}}")]
+    UnknownPlaceholder(String),
+    #[error("the Basic user name must not be empty or contain ':'")]
+    BasicUser,
+    #[error("a lone '{{' or '}}' outside the placeholder")]
+    Brace,
+}
+
+impl Injection {
+    pub fn new(domain: DomainMatcher, header: &str, format: &str) -> Result<Self, InjectionError> {
+        if header.is_empty() || !header.bytes().all(is_token_byte) {
+            return Err(InjectionError::Header(header.to_owned()));
+        }
+        let format = InjectionFormat::parse(format)
+            .map_err(|e| InjectionError::Format(format.to_owned(), e))?;
+        Ok(Self {
+            domain,
+            header: header.to_owned(),
+            format,
+        })
+    }
+
+    /// From the parts as written in definitions; `format` defaults to the value itself.
+    pub fn from_parts(
+        domain: &str,
+        header: &str,
+        format: Option<&str>,
+    ) -> Result<Self, InjectionError> {
+        Self::new(
+            domain.parse()?,
+            header,
+            format.unwrap_or(InjectionFormat::DEFAULT),
+        )
+    }
+
+    pub fn header(&self) -> &str {
+        &self.header
+    }
+
+    /// The format as it was written.
+    pub fn format(&self) -> String {
+        self.format.to_string()
+    }
+
+    /// Whether requests to `name` get this injection.
+    pub fn covers_host(&self, name: &DomainName) -> bool {
+        self.domain.matches(name)
+    }
+
+    /// The header value for a secret's `value`.
+    pub fn render(&self, value: &str) -> String {
+        self.format.render(value)
+    }
+}
+
+impl fmt::Display for Injection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} {}", self.domain, self.header)
+    }
+}
+
+/// A header value template: text around one placeholder, `{value}` for the value itself or
+/// `{basic:<user>}` for the Base64 of `<user>:<value>` that HTTP Basic authentication takes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InjectionFormat {
+    prefix: String,
+    placeholder: Placeholder,
+    suffix: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Placeholder {
+    Value,
+    Basic { user: String },
+}
+
+impl InjectionFormat {
+    const DEFAULT: &str = "{value}";
+
+    fn parse(text: &str) -> Result<Self, FormatError> {
+        let Some(open) = text.find('{') else {
+            return Err(FormatError::PlaceholderCount);
+        };
+        let close = text[open..]
+            .find('}')
+            .map(|i| open + i)
+            .ok_or(FormatError::Brace)?;
+        let prefix = &text[..open];
+        let inner = &text[open + 1..close];
+        let suffix = &text[close + 1..];
+        if inner.contains('{') {
+            return Err(FormatError::Brace);
+        }
+        if suffix.contains('{') {
+            return Err(FormatError::PlaceholderCount);
+        }
+        if prefix.contains('}') || suffix.contains('}') {
+            return Err(FormatError::Brace);
+        }
+        let placeholder = match inner {
+            "value" => Placeholder::Value,
+            _ => match inner.strip_prefix("basic:") {
+                Some(user) if !user.is_empty() && !user.contains(':') => Placeholder::Basic {
+                    user: user.to_owned(),
+                },
+                Some(_) => return Err(FormatError::BasicUser),
+                None => return Err(FormatError::UnknownPlaceholder(inner.to_owned())),
+            },
+        };
+        Ok(Self {
+            prefix: prefix.to_owned(),
+            placeholder,
+            suffix: suffix.to_owned(),
+        })
+    }
+
+    fn render(&self, value: &str) -> String {
+        let middle = match &self.placeholder {
+            Placeholder::Value => value.to_owned(),
+            Placeholder::Basic { user } => {
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{value}"))
+            }
+        };
+        format!("{}{middle}{}", self.prefix, self.suffix)
+    }
+}
+
+impl fmt::Display for InjectionFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let placeholder = match &self.placeholder {
+            Placeholder::Value => "{value}".to_owned(),
+            Placeholder::Basic { user } => format!("{{basic:{user}}}"),
+        };
+        write!(f, "{}{placeholder}{}", self.prefix, self.suffix)
+    }
+}
+
+/// A `tchar` of RFC 9110: what an HTTP header name is made of.
+fn is_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
 }
 
 /// A scope written for people: `{repositories=nomeaning777/tot, permissions.contents=read}`.
@@ -115,6 +293,73 @@ mod tests {
             "user:alice/GitHub".parse::<SecretRef>(),
             Err(SecretRefError::Name(_))
         ));
+    }
+
+    #[test]
+    fn injections_render_header_values_from_their_format() {
+        let bearer =
+            Injection::from_parts("api.github.com", "Authorization", Some("Bearer {value}"))
+                .unwrap();
+        assert_eq!(bearer.render("ghp_abc"), "Bearer ghp_abc");
+        assert_eq!(bearer.to_string(), "api.github.com Authorization");
+        assert_eq!(bearer.format(), "Bearer {value}");
+        assert!(bearer.covers_host(&DomainName::parse("api.github.com").unwrap()));
+        assert!(!bearer.covers_host(&DomainName::parse("github.com").unwrap()));
+
+        let plain = Injection::from_parts("*.context7.com", "CONTEXT7_API_KEY", None).unwrap();
+        assert_eq!(plain.render("k3y"), "k3y");
+        assert_eq!(plain.format(), "{value}");
+        assert!(plain.covers_host(&DomainName::parse("mcp.context7.com").unwrap()));
+
+        let basic = Injection::from_parts(
+            "github.com",
+            "Authorization",
+            Some("Basic {basic:x-access-token}"),
+        )
+        .unwrap();
+        // base64("x-access-token:ghp_abc")
+        assert_eq!(
+            basic.render("ghp_abc"),
+            "Basic eC1hY2Nlc3MtdG9rZW46Z2hwX2FiYw=="
+        );
+        assert_eq!(basic.format(), "Basic {basic:x-access-token}");
+    }
+
+    #[test]
+    fn injections_reject_bad_parts() {
+        let bad =
+            |domain, header, format| Injection::from_parts(domain, header, format).unwrap_err();
+        assert!(matches!(
+            bad("not a host", "X", None),
+            InjectionError::Domain(_)
+        ));
+        assert!(matches!(
+            bad("example.com", "", None),
+            InjectionError::Header(_)
+        ));
+        assert!(matches!(
+            bad("example.com", "X Y", None),
+            InjectionError::Header(_)
+        ));
+        for (format, error) in [
+            ("Bearer", FormatError::PlaceholderCount),
+            ("{value} {value}", FormatError::PlaceholderCount),
+            (
+                "{token}",
+                FormatError::UnknownPlaceholder("token".to_owned()),
+            ),
+            ("{basic:}", FormatError::BasicUser),
+            ("{basic:a:b}", FormatError::BasicUser),
+            ("{value", FormatError::Brace),
+            ("}{value}", FormatError::Brace),
+            ("{{value}}", FormatError::Brace),
+        ] {
+            assert_eq!(
+                bad("example.com", "X", Some(format)),
+                InjectionError::Format(format.to_owned(), error),
+                "{format}"
+            );
+        }
     }
 
     #[test]

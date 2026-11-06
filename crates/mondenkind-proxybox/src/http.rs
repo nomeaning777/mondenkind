@@ -6,6 +6,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use http::header::{HeaderName, HeaderValue};
+use jiff::Timestamp;
+use mondenkind_core::{DomainName, EnvironmentId, Injected, Principal, SecretRef};
 use mondenkind_dns::Resolver;
 use mondenkind_http::{
     ConnectHandler, Connection, Interception, Rejection, RequestHandler, StatusCode, Target,
@@ -18,6 +21,7 @@ use crate::access::{
     Access, AccessDenied, ConnectionMode, SharedPolicy, authorize_connection, authorize_request,
 };
 use crate::resolve::resolve_public;
+use crate::secrets;
 
 /// The only port a `CONNECT` may target: the proxy carries HTTPS, not arbitrary TCP.
 pub const HTTPS_PORT: u16 = 443;
@@ -207,12 +211,96 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
     }
 }
 
-/// Checks each request of an intercepted connection against the policy.
+/// Checks each request of an intercepted connection against the policy, and puts the secrets
+/// the grants inject into it.
 ///
-/// The connection was allowed because some limited grant covers the host; each request must
-/// be covered by one too, in method and path. This is the access log of limited access.
+/// The connection was allowed because some grant covers the host; each request must be
+/// covered by one too, in method and path. This is the access log of intercepted hosts.
 pub struct PolicyRequestHandler {
     policy: SharedPolicy,
+}
+
+impl PolicyRequestHandler {
+    /// Puts every secret the grants inject into requests to `name` onto `request`, replacing
+    /// headers the client set. Names the secrets used.
+    fn inject(
+        &self,
+        peer: SocketAddr,
+        environment: &EnvironmentId,
+        name: &DomainName,
+        request: &mut http::request::Parts,
+    ) -> Result<Vec<SecretRef>, Rejection> {
+        let policy = self
+            .policy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let found = policy.injections(environment, name, Timestamp::now());
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owner = policy.environment(environment).map(|env| env.owner.clone());
+        let mut used = Vec::new();
+        for (chosen, others) in choose_injections(&found, owner.as_ref()) {
+            if !others.is_empty() {
+                let others: Vec<String> = others.iter().map(|i| i.secret.to_string()).collect();
+                warn!(
+                    %environment,
+                    %name,
+                    header = chosen.injection.header(),
+                    secret = %chosen.secret,
+                    instead_of = others.join(","),
+                    "several secrets want the same header; using the owner's, else the first by name"
+                );
+            }
+            let unavailable = |error: secrets::SecretError| {
+                warn!(%environment, %peer, %name, %error, "rejected: an injected secret is unavailable");
+                bad_gateway(error.to_string())
+            };
+            let spec = secrets::spec(&policy, &chosen.secret).map_err(unavailable)?;
+            let value = secrets::read_value(&chosen.secret, spec).map_err(unavailable)?;
+            let header = HeaderName::from_bytes(chosen.injection.header().as_bytes())
+                .map_err(|_| bad_gateway(format!("{}: invalid header name", chosen.injection)))?;
+            let mut value = HeaderValue::from_str(&chosen.injection.render(value.expose()))
+                .map_err(|_| {
+                    warn!(%environment, %name, secret = %chosen.secret, "rejected: the secret's value cannot be sent as a header");
+                    bad_gateway(format!(
+                        "secret {} cannot be sent as a header value",
+                        chosen.secret
+                    ))
+                })?;
+            value.set_sensitive(true);
+            if request.headers.insert(header, value).is_some() {
+                debug!(%environment, %name, header = chosen.injection.header(), "replaced the client's header");
+            }
+            used.push(chosen.secret.clone());
+        }
+        Ok(used)
+    }
+}
+
+/// One injection per header: the environment owner's secret when one is offered, else the
+/// first by name, with the ones passed over. The same secret offered twice counts once.
+fn choose_injections<'a>(
+    found: &'a [Injected],
+    owner: Option<&Principal>,
+) -> Vec<(&'a Injected, Vec<&'a Injected>)> {
+    let mut by_header: std::collections::BTreeMap<String, Vec<&'a Injected>> =
+        std::collections::BTreeMap::new();
+    for injected in found {
+        by_header
+            .entry(injected.injection.header().to_ascii_lowercase())
+            .or_default()
+            .push(injected);
+    }
+    by_header
+        .into_values()
+        .map(|mut candidates| {
+            candidates.sort_by_key(|i| (Some(&i.secret.owner) != owner, &i.secret));
+            candidates.dedup_by(|a, b| a.secret == b.secret);
+            let chosen = candidates[0];
+            (chosen, candidates[1..].to_vec())
+        })
+        .collect()
 }
 
 impl RequestHandler for PolicyRequestHandler {
@@ -222,10 +310,12 @@ impl RequestHandler for PolicyRequestHandler {
         host: &str,
         request: &mut http::request::Parts,
     ) -> Result<(), Rejection> {
-        let method = request.method.as_str();
-        let path = request.uri.path();
-        match authorize_request(&self.policy, peer.ip(), host, method, path) {
+        let method = request.method.to_string();
+        let path = request.uri.path().to_owned();
+        match authorize_request(&self.policy, peer.ip(), host, &method, &path) {
             Ok(access) => {
+                let injected = self.inject(peer, &access.environment, &access.name, request)?;
+                let injected: Vec<String> = injected.iter().map(ToString::to_string).collect();
                 info!(
                     environment = %access.environment,
                     %peer,
@@ -233,6 +323,7 @@ impl RequestHandler for PolicyRequestHandler {
                     method,
                     path,
                     provenance = ?access.grant.provenance,
+                    injected = injected.join(","),
                     "allowed"
                 );
                 Ok(())
@@ -267,6 +358,8 @@ mod tests {
     use hickory_proto::rr::RecordType;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    use std::collections::BTreeMap;
 
     use super::*;
     use crate::access::tests::{DEV_IP, STRANGER_IP, policy};
@@ -382,19 +475,198 @@ mod tests {
         );
     }
 
+    fn parts(method: &str, uri: &str) -> http::request::Parts {
+        http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    /// alice owns `dev` (also in group `infra`). alice's set `api` allows `GET /v1/**` on
+    /// `api.example.org` and injects her `token` there as a Bearer; infra's `cloud` allows the
+    /// same and injects its `shared` secret into the same header (losing to the owner's) and
+    /// into `X-Shared`. alice's `broken` allows `broken.example.org` and injects `missing`,
+    /// whose file does not exist.
+    fn injecting_policy() -> (SharedPolicy, std::path::PathBuf) {
+        use mondenkind_core::{
+            Attachment, GroupId, HttpAccess, Injection, IsolatedEnvironment, Permission,
+            PermissionSet, PermissionSetId, SecretName, SecretParameter, UserId,
+        };
+        use mondenkind_store::{Definitions, SecretKind, SecretSource, SecretSpec, Secrets};
+
+        let dir = std::env::temp_dir().join(format!(
+            "mondenkind-inject-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("token"), "ghp_alice\n").unwrap();
+        std::fs::write(dir.join("shared"), "s3cret").unwrap();
+
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        let infra = Principal::Group(GroupId::new("infra").unwrap());
+        let limited = |domain: &str| {
+            Permission::Http(
+                HttpAccess::from_parts(
+                    domain,
+                    Some(&["GET".to_owned()]),
+                    Some(&["/v1/**".to_owned()]),
+                )
+                .unwrap(),
+            )
+        };
+        let inject = |domain: &str, header: &str, format: &str| {
+            Injection::from_parts(domain, header, Some(format)).unwrap()
+        };
+        let set = |id: &str, permission: Permission, secret: &str, inject: Vec<Injection>| {
+            let mut set = PermissionSet::new(PermissionSetId::new(id).unwrap(), vec![permission]);
+            set.secrets.push(SecretParameter {
+                name: SecretName::new(secret).unwrap(),
+                scope: Default::default(),
+                inject,
+            });
+            set
+        };
+        let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
+        dev.addresses
+            .insert(format!("{DEV_IP}/32").parse().unwrap());
+        dev.additional_groups.insert(GroupId::new("infra").unwrap());
+        let spec = |file: &str| SecretSpec {
+            kind: SecretKind::Opaque,
+            source: SecretSource::File(dir.join(file)),
+            env: None,
+            description: String::new(),
+        };
+        let definitions = Definitions {
+            permission_sets: vec![
+                set(
+                    "api",
+                    limited("api.example.org"),
+                    "token",
+                    vec![inject("api.example.org", "Authorization", "Bearer {value}")],
+                ),
+                set(
+                    "cloud",
+                    limited("api.example.org"),
+                    "shared",
+                    vec![
+                        inject("api.example.org", "authorization", "Token {value}"),
+                        inject("api.example.org", "X-Shared", "{value}"),
+                    ],
+                ),
+                set(
+                    "broken",
+                    Permission::domain("broken.example.org".parse().unwrap()),
+                    "missing",
+                    vec![inject("broken.example.org", "X-Key", "{value}")],
+                ),
+            ],
+            attachments: BTreeMap::from([
+                (
+                    alice.clone(),
+                    Attachment {
+                        granted: vec![
+                            PermissionSetId::new("api").unwrap(),
+                            PermissionSetId::new("broken").unwrap(),
+                        ],
+                        requestable: Vec::new(),
+                    },
+                ),
+                (
+                    infra.clone(),
+                    Attachment {
+                        granted: vec![PermissionSetId::new("cloud").unwrap()],
+                        requestable: Vec::new(),
+                    },
+                ),
+            ]),
+            environments: vec![dev],
+            contacts: BTreeMap::new(),
+            secrets: BTreeMap::from([
+                (
+                    alice,
+                    Secrets::from([
+                        (SecretName::new("token").unwrap(), spec("token")),
+                        (SecretName::new("missing").unwrap(), spec("missing")),
+                    ]),
+                ),
+                (
+                    infra,
+                    Secrets::from([(SecretName::new("shared").unwrap(), spec("shared"))]),
+                ),
+            ]),
+        };
+        let policy = definitions.policy().unwrap();
+        (
+            crate::state::shared_in_memory_with(policy, definitions),
+            dir,
+        )
+    }
+
+    #[test]
+    fn intercepted_requests_get_their_secrets_injected() {
+        let (policy, dir) = injecting_policy();
+        let handler = PolicyRequestHandler {
+            policy: policy.clone(),
+        };
+        let peer = SocketAddr::from((DEV_IP, 40000));
+
+        // The owner's secret wins the shared header and replaces what the client sent; the
+        // other header is filled in too.
+        let mut request = parts("GET", "/v1/items");
+        request
+            .headers
+            .insert("authorization", "Bearer mine".parse().unwrap());
+        handler
+            .inspect(peer, "api.example.org", &mut request)
+            .unwrap();
+        assert_eq!(
+            request.headers.get("authorization").unwrap(),
+            "Bearer ghp_alice"
+        );
+        assert_eq!(request.headers.get("x-shared").unwrap(), "s3cret");
+        assert_eq!(request.headers.len(), 2);
+
+        // A refused request gets nothing.
+        let mut request = parts("POST", "/v1/items");
+        assert!(
+            handler
+                .inspect(peer, "api.example.org", &mut request)
+                .is_err()
+        );
+        assert!(request.headers.is_empty());
+
+        // A secret that cannot be read fails the request rather than sending it bare.
+        let mut request = parts("GET", "/");
+        let rejection = handler
+            .inspect(peer, "broken.example.org", &mut request)
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert!(
+            rejection.reason.contains("user:alice/missing"),
+            "{}",
+            rejection.reason
+        );
+        assert!(request.headers.is_empty());
+
+        // Injected hosts are intercepted even when allowed whole.
+        assert!(matches!(
+            authorize_connection(&policy, DEV_IP.into(), "broken.example.org"),
+            Ok(ConnectionMode::Intercept(_))
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn intercepted_requests_are_checked_one_by_one() {
         let handler = PolicyRequestHandler { policy: policy() };
         let peer = SocketAddr::from((DEV_IP, 40000));
-        let parts = |method: &str, uri: &str| {
-            http::Request::builder()
-                .method(method)
-                .uri(uri)
-                .body(())
-                .unwrap()
-                .into_parts()
-                .0
-        };
         handler
             .inspect(
                 peer,

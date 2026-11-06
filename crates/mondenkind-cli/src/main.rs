@@ -306,6 +306,14 @@ fn render_secret_grants(grants: &[api::SecretGrant]) -> String {
                     .collect();
                 line.push_str(&format!("  {{{}}}", pairs.join(", ")));
             }
+            if !grant.inject.is_empty() {
+                let targets: Vec<String> = grant
+                    .inject
+                    .iter()
+                    .map(|i| format!("{} {}", i.domain, i.header))
+                    .collect();
+                line.push_str(&format!("  -> {}", targets.join(", ")));
+            }
             if !grant.description.is_empty() {
                 line.push_str(&format!("  {}", grant.description));
             }
@@ -659,6 +667,10 @@ mod tests {
                 scope: std::collections::BTreeMap::new(),
                 source: "set:github".into(),
                 expires_at: None,
+                inject: vec![api::InjectionTarget {
+                    domain: "api.github.com".into(),
+                    header: "Authorization".into(),
+                }],
             },
             api::SecretGrant {
                 name: "group:infra/app".into(),
@@ -671,11 +683,12 @@ mod tests {
                 )]),
                 source: "request:r1".into(),
                 expires_at: Some("2026-11-06T05:00:00Z".parse().unwrap()),
+                inject: Vec::new(),
             },
         ];
         assert_eq!(
             render_secret_grants(&grants),
-            "user:alice/github-token  github-token  GITHUB_TOKEN  from set:github  PAT\n\
+            "user:alice/github-token  github-token  GITHUB_TOKEN  from set:github  -> api.github.com Authorization  PAT\n\
              group:infra/app          opaque  -  from request:r1 until 2026-11-06T05:00:00Z  {repositories=x/*}\n"
         );
         assert!(secret_matches(&grants[0], "github-token"));

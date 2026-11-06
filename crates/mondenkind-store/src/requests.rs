@@ -135,7 +135,7 @@ fn item_row(item: &RequestedItem) -> (&'static str, String) {
             (ITEM_DOMAIN, access.domain.to_string())
         }
         RequestedItem::Permission(Permission::Http(access)) => (ITEM_HTTP, http_value(access)),
-        RequestedItem::Permission(Permission::Secret { secret, scope }) => {
+        RequestedItem::Permission(Permission::Secret { secret, scope, .. }) => {
             (ITEM_SECRET, secret_value(secret, scope))
         }
     }
@@ -410,6 +410,7 @@ mod tests {
                         "repositories".to_owned(),
                         "nomeaning777/tot".to_owned(),
                     )]),
+                    inject: Vec::new(),
                 }),
             ],
             "deploy",

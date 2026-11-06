@@ -259,6 +259,15 @@ async fn list_secrets(
                 scope: scope.clone(),
                 source: secrets::source_of(&grant),
                 expires_at: secrets::expiry_of(&grant),
+                inject: grant
+                    .permission
+                    .injections()
+                    .iter()
+                    .map(|injection| api::InjectionTarget {
+                        domain: injection.domain.to_string(),
+                        header: injection.header().to_owned(),
+                    })
+                    .collect(),
             })
         })
         .collect();
@@ -557,6 +566,7 @@ fn requested_item(
             RequestedItem::Permission(Permission::Secret {
                 secret,
                 scope: scope.clone(),
+                inject: Vec::new(),
             })
         }
     })
@@ -577,7 +587,7 @@ fn item_view(item: &RequestedItem) -> api::RequestedItem {
                 }
             })
         }
-        RequestedItem::Permission(Permission::Secret { secret, scope }) => {
+        RequestedItem::Permission(Permission::Secret { secret, scope, .. }) => {
             api::RequestedItem::Permission(api::Permission::Secret {
                 name: secret.to_string(),
                 scope: scope.clone(),

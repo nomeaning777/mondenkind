@@ -7,9 +7,9 @@ use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::{
-    DomainName, EnvironmentId, Grant, IsolatedEnvironment, Permission, PermissionRequest,
-    PermissionSet, PermissionSetId, Principal, Provenance, RequestError, RequestId, RequestState,
-    RequestedItem, SecretName, SecretRef, UserId,
+    DomainName, EnvironmentId, Grant, Injection, IsolatedEnvironment, Permission,
+    PermissionRequest, PermissionSet, PermissionSetId, Principal, Provenance, RequestError,
+    RequestId, RequestState, RequestedItem, Scope, SecretName, SecretRef, UserId,
 };
 
 /// The permission sets a principal uses.
@@ -662,6 +662,7 @@ impl Policy {
                                         parameter.name.clone(),
                                     ),
                                     scope: parameter.scope.clone(),
+                                    inject: parameter.inject.clone(),
                                 });
                             set.permissions
                                 .iter()
@@ -722,8 +723,9 @@ impl Policy {
     }
 
     /// How a connection from `environment` to `name` over HTTP(S) is to be handled: passed
-    /// through whole when some grant allows the host without limits, intercepted and checked
-    /// per request when only limited grants cover it, refused when none does.
+    /// through whole when some grant allows the host without limits and nothing is injected
+    /// into its requests, intercepted when only limited grants cover it or a secret goes into
+    /// its requests, refused when no grant covers it.
     pub fn access_mode(
         &self,
         environment: &EnvironmentId,
@@ -733,23 +735,67 @@ impl Policy {
         let Some(environment) = self.environment(environment) else {
             return AccessMode::Deny(DenyReason::UnknownEnvironment);
         };
+        let mut unrestricted = None;
         let mut limited = None;
+        let mut injected = false;
         for grant in self.effective_grants(environment, now) {
-            let Some(access) = grant.permission.http() else {
+            match &grant.permission {
+                Permission::Http(access) if access.covers_host(name) => {
+                    if access.is_unrestricted() {
+                        unrestricted.get_or_insert(grant);
+                    } else {
+                        limited.get_or_insert(grant);
+                    }
+                }
+                Permission::Secret { inject, .. }
+                    if inject.iter().any(|injection| injection.covers_host(name)) =>
+                {
+                    injected = true;
+                }
+                _ => {}
+            }
+        }
+        match (unrestricted, limited) {
+            (Some(grant), _) if !injected => AccessMode::Tunnel(grant),
+            // Putting the secret into the requests takes looking at them.
+            (Some(grant), _) => AccessMode::Intercept(grant),
+            (None, Some(grant)) => AccessMode::Intercept(grant),
+            (None, None) => AccessMode::Deny(DenyReason::NoMatchingGrant),
+        }
+    }
+
+    /// Every secret some effective grant puts into requests from `environment` to `name`, in
+    /// the order of the grants: the owner's sets, then the groups', then approvals. Which one
+    /// wins when two name the same header is for the caller to decide.
+    pub fn injections(
+        &self,
+        environment: &EnvironmentId,
+        name: &DomainName,
+        now: Timestamp,
+    ) -> Vec<Injected> {
+        let Some(environment) = self.environment(environment) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for grant in self.effective_grants(environment, now) {
+            let Permission::Secret {
+                secret,
+                scope,
+                inject,
+            } = &grant.permission
+            else {
                 continue;
             };
-            if !access.covers_host(name) {
-                continue;
+            for injection in inject.iter().filter(|i| i.covers_host(name)) {
+                found.push(Injected {
+                    secret: secret.clone(),
+                    scope: scope.clone(),
+                    injection: injection.clone(),
+                    provenance: grant.provenance.clone(),
+                });
             }
-            if access.is_unrestricted() {
-                return AccessMode::Tunnel(grant);
-            }
-            limited.get_or_insert(grant);
         }
-        limited.map_or(
-            AccessMode::Deny(DenyReason::NoMatchingGrant),
-            AccessMode::Intercept,
-        )
+        found
     }
 
     /// Whether `environment` may send a `method` request for `path` to `name`: any covering
@@ -774,6 +820,15 @@ impl Policy {
             })
             .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
     }
+}
+
+/// A secret some grant puts into requests to a host: what to inject, and under which grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Injected {
+    pub secret: SecretRef,
+    pub scope: Scope,
+    pub injection: Injection,
+    pub provenance: Provenance,
 }
 
 /// How the proxy handles a connection to a host.
@@ -1596,6 +1651,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn injected_secrets_force_interception_and_are_listed() {
+        let inject = |domain: &str| {
+            Injection::from_parts(domain, "Authorization", Some("Bearer {value}")).unwrap()
+        };
+        let mut github = suffix_set("github", &["github.com"]);
+        github.secrets.push(crate::SecretParameter {
+            name: SecretName::new("github-token").unwrap(),
+            scope: Scope::new(),
+            inject: vec![inject("api.github.com")],
+        });
+        let mut cloud = secret_set("cloud", "aws-key");
+        cloud.secrets[0].inject.push(inject("aws.example.com"));
+        let policy = Policy::with_secrets(
+            vec![github, cloud],
+            BTreeMap::from([
+                (user("alice"), granted(&["github"])),
+                (group("infra"), granted(&["cloud"])),
+            ]),
+            vec![environment("dev", user("alice"), &["infra"])],
+            declare(&[
+                ("user:alice", &["github-token"]),
+                ("group:infra", &["aws-key"]),
+            ]),
+        )
+        .unwrap();
+        let dev = env_id("dev");
+
+        // The host is allowed whole, but a secret goes into its requests: look inside.
+        assert!(matches!(
+            policy.access_mode(&dev, &name("api.github.com"), now()),
+            AccessMode::Intercept(_)
+        ));
+        assert!(matches!(
+            policy.access_mode(&dev, &name("github.com"), now()),
+            AccessMode::Tunnel(_)
+        ));
+        // An injection never widens access: no grant covers this host.
+        assert_eq!(
+            policy.access_mode(&dev, &name("aws.example.com"), now()),
+            AccessMode::Deny(DenyReason::NoMatchingGrant)
+        );
+
+        let injected = policy.injections(&dev, &name("api.github.com"), now());
+        assert_eq!(injected.len(), 1);
+        assert_eq!(injected[0].secret, secret("user:alice/github-token"));
+        assert_eq!(injected[0].injection.header(), "Authorization");
+        assert!(matches!(
+            injected[0].provenance,
+            Provenance::Static { ref permission_set, .. } if permission_set.as_str() == "github"
+        ));
+        assert!(
+            policy
+                .injections(&dev, &name("github.com"), now())
+                .is_empty()
+        );
+        assert!(
+            policy
+                .injections(&env_id("nope"), &name("api.github.com"), now())
+                .is_empty()
+        );
+    }
+
     /// A set asking for the secret `name`, with no network permissions.
     fn secret_set(id: &str, name: &str) -> PermissionSet {
         let mut set = PermissionSet::new(set_id(id), Vec::new());
@@ -1839,6 +1957,7 @@ mod tests {
                 vec![RequestedItem::Permission(Permission::Secret {
                     secret: secret.parse().unwrap(),
                     scope: crate::Scope::new(),
+                    inject: Vec::new(),
                 })],
             )
         };

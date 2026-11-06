@@ -54,6 +54,7 @@ impl PermissionSet {
             .map(move |parameter| Permission::Secret {
                 secret: SecretRef::new(principal.clone(), parameter.name.clone()),
                 scope: parameter.scope.clone(),
+                inject: parameter.inject.clone(),
             });
         permissions.chain(secrets).map(move |permission| Grant {
             permission,
@@ -118,6 +119,14 @@ mod tests {
         set.secrets.push(SecretParameter {
             name: crate::SecretName::new("github-app").unwrap(),
             scope: crate::Scope::from([("repositories".to_owned(), "nomeaning777/*".to_owned())]),
+            inject: vec![
+                crate::Injection::from_parts(
+                    "api.github.com",
+                    "Authorization",
+                    Some("Bearer {value}"),
+                )
+                .unwrap(),
+            ],
         });
         let infra = Principal::Group(crate::GroupId::new("infra").unwrap());
 
@@ -129,11 +138,12 @@ mod tests {
             Permission::Secret {
                 secret: "group:infra/github-token".parse().unwrap(),
                 scope: crate::Scope::new(),
+                inject: Vec::new(),
             }
         );
         assert_eq!(
             grants[1].permission.to_string(),
-            "secret group:infra/github-app {repositories=nomeaning777/*}"
+            "secret group:infra/github-app {repositories=nomeaning777/*} -> api.github.com Authorization"
         );
         assert!(matches!(
             &grants[0].provenance,

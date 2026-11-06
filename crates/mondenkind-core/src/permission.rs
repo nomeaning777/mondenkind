@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::{DomainMatcher, DomainName, HttpAccess, Scope, SecretRef, display_scope};
+use crate::{DomainMatcher, DomainName, HttpAccess, Injection, Scope, SecretRef, display_scope};
 
 /// One rule allowing something. mondenkind denies everything that no permission allows.
 ///
@@ -12,8 +12,13 @@ use crate::{DomainMatcher, DomainName, HttpAccess, Scope, SecretRef, display_sco
 pub enum Permission {
     /// Resolve the matching hosts and reach them over HTTP(S), within the access's limits.
     Http(HttpAccess),
-    /// Use one secret, within `scope`.
-    Secret { secret: SecretRef, scope: Scope },
+    /// Use one secret, within `scope`; `inject` says where the proxy puts it into requests.
+    /// Requests made from an environment never carry injections; only sets do.
+    Secret {
+        secret: SecretRef,
+        scope: Scope,
+        inject: Vec<Injection>,
+    },
 }
 
 impl Permission {
@@ -46,7 +51,15 @@ impl Permission {
     pub fn secret(&self) -> Option<(&SecretRef, &Scope)> {
         match self {
             Self::Http(_) => None,
-            Self::Secret { secret, scope } => Some((secret, scope)),
+            Self::Secret { secret, scope, .. } => Some((secret, scope)),
+        }
+    }
+
+    /// Where this permission injects its secret; empty for anything but an injected secret.
+    pub fn injections(&self) -> &[Injection] {
+        match self {
+            Self::Http(_) => &[],
+            Self::Secret { inject, .. } => inject,
         }
     }
 }
@@ -55,9 +68,20 @@ impl fmt::Display for Permission {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Http(access) => write!(f, "{access}"),
-            Self::Secret { secret, scope } if scope.is_empty() => write!(f, "secret {secret}"),
-            Self::Secret { secret, scope } => {
-                write!(f, "secret {secret} {}", display_scope(scope))
+            Self::Secret {
+                secret,
+                scope,
+                inject,
+            } => {
+                write!(f, "secret {secret}")?;
+                if !scope.is_empty() {
+                    write!(f, " {}", display_scope(scope))?;
+                }
+                if !inject.is_empty() {
+                    let targets: Vec<String> = inject.iter().map(|i| i.to_string()).collect();
+                    write!(f, " -> {}", targets.join(", "))?;
+                }
+                Ok(())
             }
         }
     }
@@ -88,17 +112,35 @@ mod tests {
         let whole = Permission::Secret {
             secret: secret.clone(),
             scope: Scope::new(),
+            inject: Vec::new(),
         };
         assert!(!whole.covers_domain(&name("example.com")));
         assert_eq!(whole.secret().unwrap().0, &secret);
         assert_eq!(whole.to_string(), "secret user:alice/github-app");
         let scoped = Permission::Secret {
-            secret,
+            secret: secret.clone(),
             scope: Scope::from([("repositories".to_owned(), "nomeaning777/tot".to_owned())]),
+            inject: Vec::new(),
         };
         assert_eq!(
             scoped.to_string(),
             "secret user:alice/github-app {repositories=nomeaning777/tot}"
         );
+        assert!(scoped.injections().is_empty());
+        let injected = Permission::Secret {
+            secret,
+            scope: Scope::new(),
+            inject: vec![
+                Injection::from_parts("api.github.com", "Authorization", Some("Bearer {value}"))
+                    .unwrap(),
+                Injection::from_parts("github.com", "Authorization", None).unwrap(),
+            ],
+        };
+        assert_eq!(
+            injected.to_string(),
+            "secret user:alice/github-app -> api.github.com Authorization, github.com Authorization"
+        );
+        assert_eq!(injected.injections().len(), 2);
+        assert!(!injected.covers_domain(&name("api.github.com")));
     }
 }

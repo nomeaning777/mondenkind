@@ -213,6 +213,46 @@ pub(crate) fn secret_value(
     .expect("plain data")
 }
 
+/// One injection as stored: `{"domain": "api.github.com", "header": "Authorization",
+/// "format": "Bearer {value}"}`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct InjectionValue {
+    pub(crate) domain: String,
+    pub(crate) header: String,
+    pub(crate) format: String,
+}
+
+pub(crate) fn injections_value(injections: &[mondenkind_core::Injection]) -> String {
+    let values: Vec<InjectionValue> = injections
+        .iter()
+        .map(|injection| InjectionValue {
+            domain: injection.domain.to_string(),
+            header: injection.header().to_owned(),
+            format: injection.format(),
+        })
+        .collect();
+    serde_json::to_string(&values).expect("plain data")
+}
+
+pub(crate) fn injections_from_value(
+    table: &'static str,
+    value: &str,
+) -> Result<Vec<mondenkind_core::Injection>, StoreError> {
+    let parsed: Vec<InjectionValue> = serde_json::from_str(value)
+        .map_err(|e| corrupt(table, format!("inject {value:?}: {e}")))?;
+    parsed
+        .iter()
+        .map(|injection| {
+            mondenkind_core::Injection::from_parts(
+                &injection.domain,
+                &injection.header,
+                Some(&injection.format),
+            )
+            .map_err(|e| corrupt(table, format!("inject {value:?}: {e}")))
+        })
+        .collect()
+}
+
 pub(crate) fn secret_from_value(
     table: &'static str,
     value: &str,
@@ -226,6 +266,7 @@ pub(crate) fn secret_from_value(
     Ok(mondenkind_core::Permission::Secret {
         secret,
         scope: parsed.scope,
+        inject: Vec::new(),
     })
 }
 

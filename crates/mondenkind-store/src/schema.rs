@@ -122,6 +122,8 @@ const MIGRATIONS: &[&str] = &[
          recorded_at TEXT NOT NULL
      );
      CREATE INDEX secret_events_by_secret ON secret_events (secret, seq);",
+    // 6: where a set puts each of its secrets into requests
+    "ALTER TABLE permission_set_secrets ADD COLUMN inject TEXT NOT NULL DEFAULT '[]';",
 ];
 
 /// The schema version this build writes.

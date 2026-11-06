@@ -144,6 +144,16 @@ pub struct SecretGrant {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
+    /// Where ProxyBox puts the value into requests by itself.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inject: Vec<InjectionTarget>,
+}
+
+/// A header ProxyBox fills in on requests to the hosts `domain` matches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InjectionTarget {
+    pub domain: String,
+    pub header: String,
 }
 
 /// A secret's value, from `GET /v1/secrets/{name}`.

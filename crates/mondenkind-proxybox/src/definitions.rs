@@ -20,6 +20,11 @@
 //! secrets = ["github-token"]         # the bound principal's secret of that name
 //! # or, with a scope its kind understands:
 //! # secrets = [{ name = "github-app", scope = { repositories = "nomeaning777/*" } }]
+//! # where the proxy puts the secret into requests; such hosts are intercepted
+//! inject = [
+//!   { secret = "github-token", domain = "api.github.com", header = "Authorization", format = "Bearer {value}" },
+//!   { secret = "github-token", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}" },
+//! ]
 //!
 //! [users.alice]
 //! permission_sets = ["nodejs"]
@@ -139,6 +144,16 @@ pub enum DefinitionsError {
         #[source]
         source: mondenkind_core::IdError,
     },
+    #[error("permission set {set}: inject: secret {secret:?} is not among the set's secrets")]
+    InjectSecret { set: String, secret: String },
+    #[error("permission set {set}: inject {secret:?} into {domain:?}: {source}")]
+    Inject {
+        set: String,
+        secret: String,
+        domain: String,
+        #[source]
+        source: mondenkind_core::InjectionError,
+    },
     /// The definitions do not fit together: a reference to an unknown set, overlapping
     /// environment addresses, and so on.
     #[error(transparent)]
@@ -177,6 +192,22 @@ pub struct PermissionSetConfig {
     /// Secrets of the principal the set is bound to, by name, with an optional scope.
     #[serde(default)]
     pub secrets: Vec<SecretEntry>,
+    /// Where the proxy puts the set's secrets into requests.
+    #[serde(default)]
+    pub inject: Vec<InjectConfig>,
+}
+
+/// One secret of the set goes into one header of requests to the hosts `domain` matches.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InjectConfig {
+    /// A name from the set's `secrets`.
+    pub secret: String,
+    pub domain: String,
+    pub header: String,
+    /// `{value}` (the default), or text around `{value}` or `{basic:<user>}`.
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 /// Limited HTTP access: the domain, and the methods and path patterns allowed (omitted:
@@ -425,6 +456,7 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
                 .map(|secret| SecretParameter {
                     name: secret,
                     scope,
+                    inject: Vec::new(),
                 })
                 .map_err(|source| DefinitionsError::SecretParameter {
                     set: name.to_owned(),
@@ -433,6 +465,28 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
                 })
         })
         .collect::<Result<Vec<_>, _>>()?;
+    for inject in set.inject {
+        let parameter = permission_set
+            .secrets
+            .iter_mut()
+            .find(|parameter| parameter.name.as_str() == inject.secret)
+            .ok_or_else(|| DefinitionsError::InjectSecret {
+                set: name.to_owned(),
+                secret: inject.secret.clone(),
+            })?;
+        let injection = mondenkind_core::Injection::from_parts(
+            &inject.domain,
+            &inject.header,
+            inject.format.as_deref(),
+        )
+        .map_err(|source| DefinitionsError::Inject {
+            set: name.to_owned(),
+            secret: inject.secret.clone(),
+            domain: inject.domain.clone(),
+            source,
+        })?;
+        parameter.inject.push(injection);
+    }
     permission_set.max_request_duration = set
         .max_request_duration
         .map(|span| {
@@ -535,6 +589,10 @@ domains = ["api.prod.example.com"]
 domains = ["github.com"]
 http = [{ domain = "api.github.com", methods = ["GET", "HEAD"], paths = ["/repos/nomeaning777/**", "/user"] }]
 secrets = ["github-token", { name = "github-app", scope = { repositories = "nomeaning777/*" } }]
+inject = [
+  { secret = "github-token", domain = "api.github.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "github-token", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}" },
+]
 
 [users.alice]
 permission_sets = ["nodejs"]
@@ -685,6 +743,20 @@ addresses = ["10.1.0.0/16"]
         assert_eq!(github.secrets.len(), 2);
         assert_eq!(github.secrets[0].name.as_str(), "github-token");
         assert!(github.secrets[0].scope.is_empty());
+        let targets: Vec<String> = github.secrets[0]
+            .inject
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            targets,
+            ["api.github.com Authorization", "github.com Authorization"]
+        );
+        assert_eq!(
+            github.secrets[0].inject[1].format(),
+            "Basic {basic:x-access-token}"
+        );
+        assert!(github.secrets[1].inject.is_empty());
         assert_eq!(github.secrets[1].name.as_str(), "github-app");
         assert_eq!(
             github.secrets[1]
@@ -726,6 +798,35 @@ addresses = ["10.1.0.0/16"]
         );
         let error =
             definitions("[permission_sets.a]\nhttp = [{ methods = [\"GET\"] }]\n").unwrap_err();
+        assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
+    }
+
+    #[test]
+    fn injections_must_name_a_secret_of_the_set_and_be_well_formed() {
+        let error = definitions(
+            "[permission_sets.a]\nsecrets = [\"t\"]\ninject = [{ secret = \"u\", domain = \"x.com\", header = \"X\" }]\n",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::InjectSecret { ref set, ref secret } if set == "a" && secret == "u"),
+            "{error}"
+        );
+        let error = definitions(
+            "[permission_sets.a]\nsecrets = [\"t\"]\ninject = [{ secret = \"t\", domain = \"x.com\", header = \"X\", format = \"Bearer\" }]\n",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::Inject { ref set, ref secret, ref domain, .. } if set == "a" && secret == "t" && domain == "x.com"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("exactly one placeholder"),
+            "{error}"
+        );
+        let error = definitions(
+            "[permission_sets.a]\nsecrets = [\"t\"]\ninject = [{ secret = \"t\", domain = \"x.com\" }]\n",
+        )
+        .unwrap_err();
         assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
     }
 

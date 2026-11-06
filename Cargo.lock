@@ -1214,6 +1214,7 @@ dependencies = [
 name = "mondenkind-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "derive_more",
  "ipnet",
  "jiff",

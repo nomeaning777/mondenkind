@@ -13,7 +13,7 @@ use rusqlite::{Connection, Transaction, params};
 
 use crate::{
     SecretKind, SecretSource, SecretSpec, StoreError, corrupt, http_from_value, http_value,
-    secret_from_value, secret_value,
+    injections_from_value, injections_value, secret_from_value, secret_value,
 };
 
 /// Where a user can be reached, per channel: `slack` → `U0…`.
@@ -96,7 +96,7 @@ fn permission_row(permission: &Permission) -> (&'static str, String) {
             (KIND_DOMAIN, access.domain.to_string())
         }
         Permission::Http(access) => (KIND_HTTP, http_value(access)),
-        Permission::Secret { secret, scope } => (KIND_SECRET, secret_value(secret, scope)),
+        Permission::Secret { secret, scope, .. } => (KIND_SECRET, secret_value(secret, scope)),
     }
 }
 
@@ -166,13 +166,14 @@ pub(crate) fn replace(
         }
         for (position, parameter) in set.secrets.iter().enumerate() {
             transaction.execute(
-                "INSERT INTO permission_set_secrets (set_id, position, name, scope)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO permission_set_secrets (set_id, position, name, scope, inject)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![
                     set.id.as_str(),
                     position as i64,
                     parameter.name.as_str(),
                     serde_json::to_string(&parameter.scope).expect("plain data"),
+                    injections_value(&parameter.inject),
                 ],
             )?;
         }
@@ -306,17 +307,19 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
             set.permissions.push(permission_from_row(&kind, &value)?);
         }
         let mut statement = transaction.prepare(
-            "SELECT set_id, name, scope FROM permission_set_secrets ORDER BY set_id, position",
+            "SELECT set_id, name, scope, inject FROM permission_set_secrets
+             ORDER BY set_id, position",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
             ))
         })?;
         for row in rows {
-            let (set_id, name, scope) = row?;
+            let (set_id, name, scope, inject) = row?;
             let set = sets.get_mut(&set_id).ok_or_else(|| {
                 corrupt(
                     "permission_set_secrets",
@@ -328,6 +331,7 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 scope: serde_json::from_str(&scope).map_err(|e| {
                     corrupt("permission_set_secrets", format!("scope {scope:?}: {e}"))
                 })?,
+                inject: injections_from_value("permission_set_secrets", &inject)?,
             });
         }
     }
@@ -539,6 +543,7 @@ mod tests {
             vec![Permission::Secret {
                 secret: "group:infra/deploy-key".parse().unwrap(),
                 scope: mondenkind_core::Scope::new(),
+                inject: Vec::new(),
             }],
         );
         vault.secrets.push(mondenkind_core::SecretParameter::new(
@@ -550,6 +555,20 @@ mod tests {
                 "repositories".to_owned(),
                 "nomeaning777/*".to_owned(),
             )]),
+            inject: vec![
+                mondenkind_core::Injection::from_parts(
+                    "api.github.com",
+                    "Authorization",
+                    Some("Bearer {value}"),
+                )
+                .unwrap(),
+                mondenkind_core::Injection::from_parts(
+                    "github.com",
+                    "Authorization",
+                    Some("Basic {basic:x-access-token}"),
+                )
+                .unwrap(),
+            ],
         });
 
         let mut attachments = BTreeMap::new();

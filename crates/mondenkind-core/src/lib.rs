@@ -28,9 +28,12 @@ pub use id::{
 pub use permission::Permission;
 pub use permission_set::PermissionSet;
 pub use policy::{
-    AccessMode, Attachment, Decision, DenyReason, Policy, PolicyError, RequestLimits,
+    AccessMode, Attachment, Decision, DenyReason, Injected, Policy, PolicyError, RequestLimits,
     SecretLookupError,
 };
 pub use principal::{Principal, PrincipalError};
 pub use request::{PermissionRequest, RequestError, RequestState, RequestedItem};
-pub use secret::{Scope, SecretParameter, SecretRef, SecretRefError, display_scope};
+pub use secret::{
+    FormatError, Injection, InjectionError, Scope, SecretParameter, SecretRef, SecretRefError,
+    display_scope,
+};
