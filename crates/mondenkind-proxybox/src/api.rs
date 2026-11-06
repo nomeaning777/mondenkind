@@ -34,6 +34,8 @@ pub struct ApiState {
     pub policy: SharedPolicy,
     /// Told about submitted and changed requests.
     pub notifications: Notifications,
+    /// The CA environments must trust for intercepted connections, when there is one.
+    pub authority: Option<std::sync::Arc<mondenkind_tls::Authority>>,
 }
 
 /// Routes for environments. Serve with `into_make_service_with_connect_info::<SocketAddr>()`.
@@ -44,6 +46,7 @@ pub fn environment_router(state: ApiState) -> Router {
         .route("/v1/requests/{id}", get(get_own_request))
         .route("/v1/secrets", get(list_secrets))
         .route("/v1/secrets/{name}", get(get_secret))
+        .route("/v1/ca", get(get_ca))
         .with_state(state)
 }
 
@@ -214,6 +217,24 @@ async fn environment(
     }))
 }
 
+/// The CA certificate, PEM encoded, for any caller that can reach the environment API.
+async fn get_ca(State(ApiState { authority, .. }): State<ApiState>) -> Response {
+    match authority {
+        Some(authority) => (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/x-pem-file")],
+            authority.certificate_pem().to_owned(),
+        )
+            .into_response(),
+        None => ApiError::new(
+            StatusCode::NOT_FOUND,
+            api::ErrorCode::Internal,
+            "this ProxyBox has no certificate authority",
+        )
+        .into_response(),
+    }
+}
+
 /// Every secret the environment may use right now.
 async fn list_secrets(
     State(ApiState { policy, .. }): State<ApiState>,
@@ -269,6 +290,7 @@ async fn submit_request(
     State(ApiState {
         policy,
         notifications,
+        ..
     }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(body): Json<api::SubmitRequest>,
@@ -373,6 +395,7 @@ async fn approve(
     State(ApiState {
         policy,
         notifications,
+        ..
     }): State<ApiState>,
     Path(id): Path<String>,
     Json(body): Json<api::ApproveRequest>,
@@ -399,6 +422,7 @@ async fn deny(
     State(ApiState {
         policy,
         notifications,
+        ..
     }): State<ApiState>,
     Path(id): Path<String>,
     Json(body): Json<api::DenyRequest>,
@@ -419,6 +443,7 @@ async fn revoke(
     State(ApiState {
         policy,
         notifications,
+        ..
     }): State<ApiState>,
     Path(id): Path<String>,
     Json(body): Json<api::RevokeRequest>,
@@ -503,7 +528,20 @@ fn requested_item(
             let matcher: DomainMatcher = written
                 .parse()
                 .map_err(|e| ApiError::invalid(format!("domain {written:?}: {e}")))?;
-            RequestedItem::Permission(Permission::Domain(matcher))
+            RequestedItem::Permission(Permission::domain(matcher))
+        }
+        api::RequestedItem::Permission(api::Permission::Http {
+            domain,
+            methods,
+            paths,
+        }) => {
+            let access = mondenkind_core::HttpAccess::from_parts(
+                domain,
+                methods.as_deref(),
+                paths.as_deref(),
+            )
+            .map_err(|e| ApiError::invalid(format!("http {domain:?}: {e}")))?;
+            RequestedItem::Permission(Permission::Http(access))
         }
         api::RequestedItem::Permission(api::Permission::Secret { name, scope }) => {
             let secret = if name.contains('/') {
@@ -527,8 +565,17 @@ fn requested_item(
 fn item_view(item: &RequestedItem) -> api::RequestedItem {
     match item {
         RequestedItem::Set(id) => api::RequestedItem::Set(id.to_string()),
-        RequestedItem::Permission(Permission::Domain(matcher)) => {
-            api::RequestedItem::Permission(api::Permission::Domain(matcher.to_string()))
+        RequestedItem::Permission(Permission::Http(access)) => {
+            let (domain, methods, paths) = access.parts();
+            api::RequestedItem::Permission(if access.is_unrestricted() {
+                api::Permission::Domain(domain)
+            } else {
+                api::Permission::Http {
+                    domain,
+                    methods,
+                    paths,
+                }
+            })
         }
         RequestedItem::Permission(Permission::Secret { secret, scope }) => {
             api::RequestedItem::Permission(api::Permission::Secret {
@@ -616,7 +663,7 @@ mod tests {
         let set = |id: &str, domain: &str| {
             PermissionSet::new(
                 PermissionSetId::new(id).unwrap(),
-                vec![Permission::Domain(DomainMatcher::Suffix(
+                vec![Permission::domain(DomainMatcher::Suffix(
                     DomainName::parse(domain).unwrap(),
                 ))],
             )
@@ -767,7 +814,24 @@ mod tests {
         ApiState {
             policy: policy.clone(),
             notifications: Notifications::none(),
+            authority: None,
         }
+    }
+
+    #[tokio::test]
+    async fn the_ca_certificate_is_served_as_pem() {
+        let policy = policy();
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/ca", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+
+        let authority = std::sync::Arc::new(mondenkind_tls::Authority::ephemeral().unwrap());
+        let router = environment_router(ApiState {
+            authority: Some(authority.clone()),
+            ..state(&policy)
+        });
+        let (status, body) = call(router, DEV_IP, "GET", "/v1/ca", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, Value::String(authority.certificate_pem().to_owned()));
     }
 
     async fn call(

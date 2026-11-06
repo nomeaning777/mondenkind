@@ -20,8 +20,17 @@ pub const VERSION_PREFIX: &str = "/v1";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Permission {
-    /// A domain to resolve and reach: exact, `*.` for a suffix, or `regex:` for a pattern.
+    /// A domain to resolve and reach without limits: exact, `*.` for a suffix, or `regex:`
+    /// for a pattern. The same as `http` with no methods and no paths.
     Domain(String),
+    /// HTTP(S) access to a domain, limited to methods and path patterns; omitted means any.
+    Http {
+        domain: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        methods: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paths: Option<Vec<String>>,
+    },
     /// A secret, within a scope.
     Secret {
         /// `user:alice/github-token`; when submitting, a bare name means the environment
@@ -258,6 +267,19 @@ mod tests {
             serde_json::from_value(json!({"items": [], "reason": "", "requested_for": "2d"}))
                 .unwrap();
         assert_eq!(friendly.requested_for.unwrap().get_days(), 2);
+    }
+
+    #[test]
+    fn http_permissions_omit_what_is_not_limited() {
+        let limited = RequestedItem::Permission(Permission::Http {
+            domain: "api.github.com".into(),
+            methods: Some(vec!["GET".into()]),
+            paths: None,
+        });
+        assert_eq!(
+            roundtrip(&limited),
+            json!({"permission": {"http": {"domain": "api.github.com", "methods": ["GET"]}}})
+        );
     }
 
     #[test]

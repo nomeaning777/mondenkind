@@ -1,0 +1,16 @@
+[package]
+name = "mondenkind-tls"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rcgen = { workspace = true }
+rustls = { workspace = true, features = ["ring"] }
+rustls-pki-types = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }
+tokio-rustls = { workspace = true }

@@ -229,6 +229,41 @@ pub(crate) fn secret_from_value(
     })
 }
 
+/// How a limited HTTP permission is written in a `value` column.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct HttpValue {
+    pub(crate) domain: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) methods: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) paths: Option<Vec<String>>,
+}
+
+pub(crate) fn http_value(access: &mondenkind_core::HttpAccess) -> String {
+    let (domain, methods, paths) = access.parts();
+    serde_json::to_string(&HttpValue {
+        domain,
+        methods,
+        paths,
+    })
+    .expect("plain data")
+}
+
+pub(crate) fn http_from_value(
+    table: &'static str,
+    value: &str,
+) -> Result<mondenkind_core::Permission, StoreError> {
+    let parsed: HttpValue =
+        serde_json::from_str(value).map_err(|e| corrupt(table, format!("http {value:?}: {e}")))?;
+    mondenkind_core::HttpAccess::from_parts(
+        &parsed.domain,
+        parsed.methods.as_deref(),
+        parsed.paths.as_deref(),
+    )
+    .map(mondenkind_core::Permission::Http)
+    .map_err(|e| corrupt(table, format!("http {value:?}: {e}")))
+}
+
 /// A corrupt-row error for `table`.
 fn corrupt(table: &'static str, problem: impl ToString) -> StoreError {
     StoreError::Corrupt {

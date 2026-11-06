@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use crate::{DomainMatcher, DomainName, Scope, SecretRef, display_scope};
+use crate::{DomainMatcher, DomainName, HttpAccess, Scope, SecretRef, display_scope};
 
 /// One rule allowing something. mondenkind denies everything that no permission allows.
 ///
@@ -10,28 +10,42 @@ use crate::{DomainMatcher, DomainName, Scope, SecretRef, display_scope};
 /// that evaluates permissions, so that each one decides how the new kind applies to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Permission {
-    /// Resolve the matching names and reach them over HTTP(S).
-    Domain(DomainMatcher),
+    /// Resolve the matching hosts and reach them over HTTP(S), within the access's limits.
+    Http(HttpAccess),
     /// Use one secret, within `scope`.
     Secret { secret: SecretRef, scope: Scope },
 }
 
 impl Permission {
+    /// Unrestricted HTTP(S) access to the hosts `domain` matches: the common case, written
+    /// `domains = [...]` in definitions.
+    pub fn domain(domain: DomainMatcher) -> Self {
+        Self::Http(HttpAccess::any(domain))
+    }
+
     /// Whether this permission allows `name` to be resolved and reached.
     ///
     /// Every kind that implies network access to a name answers here, so that components which
     /// only see names, such as DNS, do not need to know about the other kinds.
     pub fn covers_domain(&self, name: &DomainName) -> bool {
         match self {
-            Self::Domain(matcher) => matcher.matches(name),
+            Self::Http(access) => access.covers_host(name),
             Self::Secret { .. } => false,
+        }
+    }
+
+    /// The HTTP access this permission grants, if it is one.
+    pub fn http(&self) -> Option<&HttpAccess> {
+        match self {
+            Self::Http(access) => Some(access),
+            Self::Secret { .. } => None,
         }
     }
 
     /// The secret this permission grants, if it is one.
     pub fn secret(&self) -> Option<(&SecretRef, &Scope)> {
         match self {
-            Self::Domain(_) => None,
+            Self::Http(_) => None,
             Self::Secret { secret, scope } => Some((secret, scope)),
         }
     }
@@ -40,7 +54,7 @@ impl Permission {
 impl fmt::Display for Permission {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Domain(matcher) => write!(f, "domain {matcher}"),
+            Self::Http(access) => write!(f, "{access}"),
             Self::Secret { secret, scope } if scope.is_empty() => write!(f, "secret {secret}"),
             Self::Secret { secret, scope } => {
                 write!(f, "secret {secret} {}", display_scope(scope))
@@ -59,11 +73,12 @@ mod tests {
 
     #[test]
     fn domain_permission_covers_matching_names() {
-        let permission = Permission::Domain(DomainMatcher::Suffix(name("example.com")));
+        let permission = Permission::domain(DomainMatcher::Suffix(name("example.com")));
         assert!(permission.covers_domain(&name("example.com")));
         assert!(permission.covers_domain(&name("api.example.com")));
         assert!(!permission.covers_domain(&name("example.org")));
         assert!(permission.secret().is_none());
+        assert!(permission.http().unwrap().is_unrestricted());
         assert_eq!(permission.to_string(), "domain *.example.com");
     }
 

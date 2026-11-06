@@ -247,7 +247,7 @@ pub(crate) mod tests {
     fn notifier(channel: FakeChannel) -> (Notifications, Notifier, SharedPolicy) {
         let prod = PermissionSet::new(
             PermissionSetId::new("prod").unwrap(),
-            vec![Permission::Domain(DomainMatcher::Suffix(
+            vec![Permission::domain(DomainMatcher::Suffix(
                 DomainName::parse("prod.example.net").unwrap(),
             ))],
         );

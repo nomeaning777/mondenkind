@@ -12,7 +12,8 @@ use mondenkind_core::{
 use rusqlite::{Connection, Transaction, params};
 
 use crate::{
-    SecretKind, SecretSource, SecretSpec, StoreError, corrupt, secret_from_value, secret_value,
+    SecretKind, SecretSource, SecretSpec, StoreError, corrupt, http_from_value, http_value,
+    secret_from_value, secret_value,
 };
 
 /// Where a user can be reached, per channel: `slack` → `U0…`.
@@ -62,6 +63,7 @@ impl Definitions {
 // ---- rows ----
 
 const KIND_DOMAIN: &str = "domain";
+const KIND_HTTP: &str = "http";
 const KIND_SECRET: &str = "secret";
 const SOURCE_FILE: &str = "file";
 const MODE_GRANTED: &str = "granted";
@@ -90,7 +92,10 @@ fn principal_from_row(table: &'static str, kind: &str, id: &str) -> Result<Princ
 
 fn permission_row(permission: &Permission) -> (&'static str, String) {
     match permission {
-        Permission::Domain(matcher) => (KIND_DOMAIN, matcher.to_string()),
+        Permission::Http(access) if access.is_unrestricted() => {
+            (KIND_DOMAIN, access.domain.to_string())
+        }
+        Permission::Http(access) => (KIND_HTTP, http_value(access)),
         Permission::Secret { secret, scope } => (KIND_SECRET, secret_value(secret, scope)),
     }
 }
@@ -99,8 +104,9 @@ fn permission_from_row(kind: &str, value: &str) -> Result<Permission, StoreError
     match kind {
         KIND_DOMAIN => value
             .parse::<DomainMatcher>()
-            .map(Permission::Domain)
+            .map(Permission::domain)
             .map_err(|e| corrupt("permissions", format!("domain {value:?}: {e}"))),
+        KIND_HTTP => http_from_value("permissions", value),
         KIND_SECRET => secret_from_value("permissions", value),
         other => Err(corrupt(
             "permissions",
@@ -507,13 +513,21 @@ mod tests {
         let mut web = PermissionSet::new(
             set_id("web"),
             vec![
-                Permission::Domain(DomainMatcher::Suffix(
+                Permission::domain(DomainMatcher::Suffix(
                     DomainName::parse("example.com").unwrap(),
                 )),
-                Permission::Domain(DomainMatcher::Exact(
+                Permission::domain(DomainMatcher::Exact(
                     DomainName::parse("cdn.example.net").unwrap(),
                 )),
-                Permission::Domain("regex:cdn[0-9]+\\.example\\.org".parse().unwrap()),
+                Permission::domain("regex:cdn[0-9]+\\.example\\.org".parse().unwrap()),
+                Permission::Http(
+                    mondenkind_core::HttpAccess::from_parts(
+                        "api.github.com",
+                        Some(&["GET".to_owned(), "HEAD".to_owned()]),
+                        Some(&["/repos/nomeaning777/**".to_owned()]),
+                    )
+                    .unwrap(),
+                ),
             ],
         );
         web.description = "the web".into();

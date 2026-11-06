@@ -68,7 +68,7 @@ mod tests {
     use crate::{DomainMatcher, DomainName, UserId};
 
     fn domain(matcher: DomainMatcher) -> Permission {
-        Permission::Domain(matcher)
+        Permission::domain(matcher)
     }
 
     fn name(value: &str) -> DomainName {

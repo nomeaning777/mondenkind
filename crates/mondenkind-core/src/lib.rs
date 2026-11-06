@@ -6,6 +6,7 @@
 mod domain;
 mod environment;
 mod grant;
+mod http;
 mod id;
 mod permission;
 mod permission_set;
@@ -20,13 +21,15 @@ pub use domain::{
 };
 pub use environment::IsolatedEnvironment;
 pub use grant::{Grant, Provenance};
+pub use http::{HttpAccess, HttpAccessError, HttpError, HttpMethod, Methods, PathPattern, Paths};
 pub use id::{
     EnvironmentId, GroupId, IdError, MAX_ID_LEN, PermissionSetId, RequestId, SecretName, UserId,
 };
 pub use permission::Permission;
 pub use permission_set::PermissionSet;
 pub use policy::{
-    Attachment, Decision, DenyReason, Policy, PolicyError, RequestLimits, SecretLookupError,
+    AccessMode, Attachment, Decision, DenyReason, Policy, PolicyError, RequestLimits,
+    SecretLookupError,
 };
 pub use principal::{Principal, PrincipalError};
 pub use request::{PermissionRequest, RequestError, RequestState, RequestedItem};

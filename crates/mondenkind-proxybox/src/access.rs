@@ -4,7 +4,9 @@
 use std::net::IpAddr;
 
 use jiff::Timestamp;
-use mondenkind_core::{Decision, DenyReason, DomainError, DomainName, EnvironmentId, Grant};
+use mondenkind_core::{
+    AccessMode, Decision, DenyReason, DomainError, DomainName, EnvironmentId, Grant,
+};
 
 pub use crate::state::SharedPolicy;
 
@@ -49,6 +51,39 @@ pub fn authorize(policy: &SharedPolicy, peer: IpAddr, name: &str) -> Result<Acce
     }
 }
 
+/// How a connection from `peer` to `name` is to be handled: passed through, or intercepted
+/// and checked per request.
+pub enum ConnectionMode {
+    Tunnel(Access),
+    Intercept(Access),
+}
+
+/// Decides whether, and how, the environment at `peer` may connect to `name` over HTTP(S).
+pub fn authorize_connection(
+    policy: &SharedPolicy,
+    peer: IpAddr,
+    name: &str,
+) -> Result<ConnectionMode, AccessDenied> {
+    let name = DomainName::parse(name).map_err(AccessDenied::MalformedName)?;
+    let policy = policy
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let environment = policy
+        .identify(peer)
+        .ok_or(AccessDenied::UnknownEnvironment)?;
+    let access = |grant| Access {
+        environment: environment.id.clone(),
+        name: name.clone(),
+        grant,
+    };
+    match policy.access_mode(&environment.id, &name, Timestamp::now()) {
+        AccessMode::Tunnel(grant) => Ok(ConnectionMode::Tunnel(access(grant))),
+        AccessMode::Intercept(grant) => Ok(ConnectionMode::Intercept(access(grant))),
+        AccessMode::Deny(DenyReason::UnknownEnvironment) => Err(AccessDenied::UnknownEnvironment),
+        AccessMode::Deny(DenyReason::NoMatchingGrant) => Err(AccessDenied::NoMatchingGrant),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::BTreeMap;
@@ -70,7 +105,7 @@ pub(crate) mod tests {
         let alice = Principal::User(UserId::new("alice").unwrap());
         let set = PermissionSet::new(
             PermissionSetId::new("web").unwrap(),
-            vec![Permission::Domain(DomainMatcher::Suffix(
+            vec![Permission::domain(DomainMatcher::Suffix(
                 DomainName::parse("example.com").unwrap(),
             ))],
         );

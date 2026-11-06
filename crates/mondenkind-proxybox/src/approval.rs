@@ -95,7 +95,7 @@ mod tests {
         let alice = UserId::new("alice").unwrap();
         let mut prod = PermissionSet::new(
             PermissionSetId::new("prod").unwrap(),
-            vec![Permission::Domain(DomainMatcher::Suffix(
+            vec![Permission::domain(DomainMatcher::Suffix(
                 DomainName::parse("prod.example.net").unwrap(),
             ))],
         );

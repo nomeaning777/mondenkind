@@ -59,3 +59,15 @@ This supports followings:
 - Install related skills.
 - Request permission.
 - Retrive secret.
+
+# Use-Cases
+
+## Development Agent
+
+For example, set up a development agent environment like the following:
+
+- Allow access to the Codex API and the Claude API
+- For GitHub, allow access only to specific repositories via a GitHub App token. POST requests to other repositories are not allowed (including creating PRs against external repositories)
+- Allow Rust toolchain downloads and access to crates.io
+- Allow access to the context7 MCP (credentials are held by the proxy)
+- The agent can request additional internet access as needed

@@ -15,7 +15,8 @@
 //! domains = ["api.prod.example.com"]
 //!
 //! [permission_sets.github]
-//! domains = ["github.com", "api.github.com"]
+//! domains = ["github.com"]           # the whole host, any method
+//! http = [{ domain = "api.github.com", methods = ["GET", "HEAD"], paths = ["/repos/nomeaning777/**", "/user"] }]
 //! secrets = ["github-token"]         # the bound principal's secret of that name
 //! # or, with a scope its kind understands:
 //! # secrets = [{ name = "github-app", scope = { repositories = "nomeaning777/*" } }]
@@ -86,6 +87,13 @@ pub enum DefinitionsError {
         entry: String,
         #[source]
         source: DomainMatcherError,
+    },
+    #[error("permission set {set}: http {domain:?}: {source}")]
+    Http {
+        set: String,
+        domain: String,
+        #[source]
+        source: mondenkind_core::HttpAccessError,
     },
     #[error("{field}: {source}")]
     Duration {
@@ -160,11 +168,27 @@ pub struct PermissionSetConfig {
     /// Longest approval of a request for this set. Omit to allow approvals without expiry.
     #[serde(default)]
     pub max_request_duration: Option<Span>,
+    /// Hosts reachable without limits.
     #[serde(default)]
     pub domains: Vec<String>,
+    /// Hosts reachable within limits; such connections are intercepted and checked.
+    #[serde(default)]
+    pub http: Vec<HttpRuleConfig>,
     /// Secrets of the principal the set is bound to, by name, with an optional scope.
     #[serde(default)]
     pub secrets: Vec<SecretEntry>,
+}
+
+/// Limited HTTP access: the domain, and the methods and path patterns allowed (omitted:
+/// any). Paths match by segment; `*` is one segment, `**` any number.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpRuleConfig {
+    pub domain: String,
+    #[serde(default)]
+    pub methods: Option<Vec<String>>,
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
 }
 
 /// A secret a permission set asks for: `"name"`, or `{ name = "...", scope = { ... } }`.
@@ -369,11 +393,24 @@ fn is_env_name(value: &str) -> bool {
 fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet, DefinitionsError> {
     let id = PermissionSetId::new(name)
         .map_err(|e| DefinitionsError::PermissionSetId(name.to_owned(), e))?;
-    let permissions = set
+    let mut permissions = set
         .domains
         .iter()
-        .map(|entry| domain_matcher(name, entry).map(Permission::Domain))
+        .map(|entry| domain_matcher(name, entry).map(Permission::domain))
         .collect::<Result<Vec<_>, _>>()?;
+    for rule in &set.http {
+        let access = mondenkind_core::HttpAccess::from_parts(
+            &rule.domain,
+            rule.methods.as_deref(),
+            rule.paths.as_deref(),
+        )
+        .map_err(|source| DefinitionsError::Http {
+            set: name.to_owned(),
+            domain: rule.domain.clone(),
+            source,
+        })?;
+        permissions.push(Permission::Http(access));
+    }
     let mut permission_set = PermissionSet::new(id, permissions);
     permission_set.description = set.description;
     permission_set.secrets = set
@@ -495,7 +532,8 @@ max_request_duration = "1h 30m"
 domains = ["api.prod.example.com"]
 
 [permission_sets.github]
-domains = ["api.github.com"]
+domains = ["github.com"]
+http = [{ domain = "api.github.com", methods = ["GET", "HEAD"], paths = ["/repos/nomeaning777/**", "/user"] }]
 secrets = ["github-token", { name = "github-app", scope = { repositories = "nomeaning777/*" } }]
 
 [users.alice]
@@ -660,6 +698,35 @@ addresses = ["10.1.0.0/16"]
         let policy = defs.policy().unwrap();
         let dev = policy.identify(ip("10.0.0.5")).unwrap();
         assert!(policy.secret_grants(dev, Timestamp::now()).next().is_none());
+    }
+
+    #[test]
+    fn http_rules_are_limited_accesses() {
+        let defs = definitions(EXAMPLE).unwrap();
+        let github = defs
+            .permission_sets
+            .iter()
+            .find(|s| s.id.as_str() == "github")
+            .unwrap();
+        let texts: Vec<String> = github.permissions.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "domain github.com",
+                "http api.github.com GET,HEAD /repos/nomeaning777/**,/user",
+            ]
+        );
+        let error = definitions(
+            "[permission_sets.a]\nhttp = [{ domain = \"x.com\", paths = [\"nope\"] }]\n",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::Http { ref set, ref domain, .. } if set == "a" && domain == "x.com"),
+            "{error}"
+        );
+        let error =
+            definitions("[permission_sets.a]\nhttp = [{ methods = [\"GET\"] }]\n").unwrap_err();
+        assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
     }
 
     #[test]

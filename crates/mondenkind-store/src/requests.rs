@@ -9,7 +9,7 @@ use mondenkind_core::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
-use crate::{StoreError, corrupt, secret_from_value, secret_value};
+use crate::{StoreError, corrupt, http_from_value, http_value, secret_from_value, secret_value};
 
 /// One entry of a request's history: the state it entered, and when that was recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +32,7 @@ pub struct ChannelMessage {
 
 const ITEM_SET: &str = "set";
 const ITEM_DOMAIN: &str = "domain";
+const ITEM_HTTP: &str = "http";
 const ITEM_SECRET: &str = "secret";
 
 /// The row of a state: name, decider, time, expiry, denial reason.
@@ -130,9 +131,10 @@ fn state_from_row(
 fn item_row(item: &RequestedItem) -> (&'static str, String) {
     match item {
         RequestedItem::Set(id) => (ITEM_SET, id.to_string()),
-        RequestedItem::Permission(Permission::Domain(matcher)) => {
-            (ITEM_DOMAIN, matcher.to_string())
+        RequestedItem::Permission(Permission::Http(access)) if access.is_unrestricted() => {
+            (ITEM_DOMAIN, access.domain.to_string())
         }
+        RequestedItem::Permission(Permission::Http(access)) => (ITEM_HTTP, http_value(access)),
         RequestedItem::Permission(Permission::Secret { secret, scope }) => {
             (ITEM_SECRET, secret_value(secret, scope))
         }
@@ -147,8 +149,9 @@ fn item_from_row(kind: &str, value: &str) -> Result<RequestedItem, StoreError> {
             .map_err(|e| corrupt("request_items", format!("set {value:?}: {e}"))),
         ITEM_DOMAIN => value
             .parse::<DomainMatcher>()
-            .map(|m| RequestedItem::Permission(Permission::Domain(m)))
+            .map(|m| RequestedItem::Permission(Permission::domain(m)))
             .map_err(|e| corrupt("request_items", format!("domain {value:?}: {e}"))),
+        ITEM_HTTP => http_from_value("request_items", value).map(RequestedItem::Permission),
         ITEM_SECRET => secret_from_value("request_items", value).map(RequestedItem::Permission),
         other => Err(corrupt(
             "request_items",
@@ -390,9 +393,17 @@ mod tests {
             EnvironmentId::new("dev").unwrap(),
             vec![
                 RequestedItem::Set(PermissionSetId::new("prod").unwrap()),
-                RequestedItem::Permission(Permission::Domain(DomainMatcher::Suffix(
+                RequestedItem::Permission(Permission::domain(DomainMatcher::Suffix(
                     DomainName::parse("example.net").unwrap(),
                 ))),
+                RequestedItem::Permission(Permission::Http(
+                    mondenkind_core::HttpAccess::from_parts(
+                        "api.github.com",
+                        Some(&["GET".to_owned()]),
+                        None,
+                    )
+                    .unwrap(),
+                )),
                 RequestedItem::Permission(Permission::Secret {
                     secret: "user:alice/github-app".parse().unwrap(),
                     scope: mondenkind_core::Scope::from([(

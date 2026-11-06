@@ -126,6 +126,8 @@ enum Error {
     },
     #[error("the admin API refused the definitions: {0}")]
     Refused(String),
+    #[error("certificate authority: {0}")]
+    Tls(#[from] mondenkind_tls::TlsError),
 }
 
 /// What `load` reads from the configuration file.
@@ -135,6 +137,7 @@ struct Servers {
     api: ApiConfig,
     slack: Option<Slack>,
     state: PathBuf,
+    ca_dir: PathBuf,
     limits: mondenkind_core::RequestLimits,
 }
 
@@ -197,6 +200,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
         api: config.api,
         slack,
         state: config.state.path,
+        ca_dir: config.tls.ca_dir,
         limits,
     })
 }
@@ -324,6 +328,7 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
         .map(|(id, message)| (id, MessageRef::new(message.message)))
         .collect();
     let policy: SharedPolicy = state::share(PersistentPolicy::load(store, servers.limits)?);
+    let authority = Arc::new(mondenkind_tls::Authority::load_or_create(&servers.ca_dir)?);
     let resolver = HickoryResolver::from_name_servers(
         servers
             .dns
@@ -410,6 +415,7 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
     let api_state = api::ApiState {
         policy: policy.clone(),
         notifications: notifications.clone(),
+        authority: Some(authority.clone()),
     };
     let mut api_servers = tokio::task::JoinSet::new();
     for (addresses, router, what) in [

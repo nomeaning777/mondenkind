@@ -267,7 +267,7 @@ mod tests {
     fn policy() -> Policy {
         let prod = PermissionSet::new(
             PermissionSetId::new("prod").unwrap(),
-            vec![Permission::Domain(DomainMatcher::Suffix(
+            vec![Permission::domain(DomainMatcher::Suffix(
                 DomainName::parse("prod.example.net").unwrap(),
             ))],
         );
@@ -381,7 +381,7 @@ mod tests {
         let mut definitions = Definitions {
             permission_sets: vec![PermissionSet::new(
                 PermissionSetId::new("prod").unwrap(),
-                vec![Permission::Domain(DomainMatcher::Suffix(
+                vec![Permission::domain(DomainMatcher::Suffix(
                     DomainName::parse("prod.example.net").unwrap(),
                 ))],
             )],

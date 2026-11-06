@@ -125,6 +125,9 @@ pub enum DenyReason {
 
 /// The answer to a question asked of a [`Policy`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+// A decision lives only as long as the check that produced it; boxing the grant would cost an
+// allocation per DNS query for nothing.
+#[allow(clippy::large_enum_variant)]
 pub enum Decision {
     /// Allowed because of this grant.
     Allow(Grant),
@@ -382,7 +385,7 @@ impl Policy {
                         });
                     }
                 }
-                RequestedItem::Permission(Permission::Domain(_)) => {}
+                RequestedItem::Permission(Permission::Http(_)) => {}
             }
         }
         self.requests.insert(request.id.clone(), request);
@@ -717,6 +720,71 @@ impl Policy {
             .find(|grant| grant.permission.covers_domain(name))
             .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
     }
+
+    /// How a connection from `environment` to `name` over HTTP(S) is to be handled: passed
+    /// through whole when some grant allows the host without limits, intercepted and checked
+    /// per request when only limited grants cover it, refused when none does.
+    pub fn access_mode(
+        &self,
+        environment: &EnvironmentId,
+        name: &DomainName,
+        now: Timestamp,
+    ) -> AccessMode {
+        let Some(environment) = self.environment(environment) else {
+            return AccessMode::Deny(DenyReason::UnknownEnvironment);
+        };
+        let mut limited = None;
+        for grant in self.effective_grants(environment, now) {
+            let Some(access) = grant.permission.http() else {
+                continue;
+            };
+            if !access.covers_host(name) {
+                continue;
+            }
+            if access.is_unrestricted() {
+                return AccessMode::Tunnel(grant);
+            }
+            limited.get_or_insert(grant);
+        }
+        limited.map_or(
+            AccessMode::Deny(DenyReason::NoMatchingGrant),
+            AccessMode::Intercept,
+        )
+    }
+
+    /// Whether `environment` may send a `method` request for `path` to `name`: any covering
+    /// grant allows it.
+    pub fn check_request(
+        &self,
+        environment: &EnvironmentId,
+        name: &DomainName,
+        method: &str,
+        path: &str,
+        now: Timestamp,
+    ) -> Decision {
+        let Some(environment) = self.environment(environment) else {
+            return Decision::Deny(DenyReason::UnknownEnvironment);
+        };
+        self.effective_grants(environment, now)
+            .find(|grant| {
+                grant
+                    .permission
+                    .http()
+                    .is_some_and(|access| access.covers_request(name, method, path))
+            })
+            .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
+    }
+}
+
+/// How the proxy handles a connection to a host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum AccessMode {
+    /// Pass the connection through untouched; the grant allows the host as a whole.
+    Tunnel(Grant),
+    /// Look inside: only limited grants cover the host. The first of them, for the record.
+    Intercept(Grant),
+    Deny(DenyReason),
 }
 
 #[cfg(test)]
@@ -768,7 +836,7 @@ mod tests {
     }
 
     fn exact(domain: &str) -> Permission {
-        Permission::Domain(DomainMatcher::Exact(name(domain)))
+        Permission::domain(DomainMatcher::Exact(name(domain)))
     }
 
     fn request(id: &str, env: &str, items: Vec<RequestedItem>) -> PermissionRequest {
@@ -780,7 +848,7 @@ mod tests {
             set_id(id),
             domains
                 .iter()
-                .map(|d| Permission::Domain(DomainMatcher::Suffix(name(d))))
+                .map(|d| Permission::domain(DomainMatcher::Suffix(name(d))))
                 .collect(),
         )
     }
@@ -844,6 +912,78 @@ mod tests {
             ),
             other => panic!("expected allow, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn access_mode_tunnels_whole_hosts_and_intercepts_limited_ones() {
+        use crate::HttpAccess;
+        let limited = |id: &str, domain: &str, methods: &[&str]| {
+            PermissionSet::new(
+                set_id(id),
+                vec![Permission::Http(
+                    HttpAccess::from_parts(
+                        domain,
+                        Some(&methods.iter().map(|m| m.to_string()).collect::<Vec<_>>()),
+                        Some(&["/repos/**".to_owned()]),
+                    )
+                    .unwrap(),
+                )],
+            )
+        };
+        let policy = Policy::new(
+            vec![
+                suffix_set("whole", &["example.com"]),
+                limited("readonly", "api.github.com", &["GET", "HEAD"]),
+                limited("issues", "api.github.com", &["POST"]),
+                limited("narrow", "example.com", &["GET"]),
+            ],
+            BTreeMap::from([(
+                user("alice"),
+                granted(&["whole", "readonly", "issues", "narrow"]),
+            )]),
+            vec![environment("dev", user("alice"), &[])],
+        )
+        .unwrap();
+        let dev = env_id("dev");
+
+        // A whole-host grant wins over a limited one for the same host.
+        assert!(matches!(
+            policy.access_mode(&dev, &name("example.com"), now()),
+            AccessMode::Tunnel(_)
+        ));
+        assert!(matches!(
+            policy.access_mode(&dev, &name("api.github.com"), now()),
+            AccessMode::Intercept(_)
+        ));
+        assert_eq!(
+            policy.access_mode(&dev, &name("example.org"), now()),
+            AccessMode::Deny(DenyReason::NoMatchingGrant)
+        );
+        assert_eq!(
+            policy.access_mode(&env_id("nope"), &name("example.com"), now()),
+            AccessMode::Deny(DenyReason::UnknownEnvironment)
+        );
+        // DNS still answers for limited hosts.
+        assert!(matches!(
+            policy.check_domain(&dev, &name("api.github.com"), now()),
+            Decision::Allow(_)
+        ));
+
+        // Requests are allowed if any covering grant allows them.
+        let check = |method: &str, path: &str| {
+            matches!(
+                policy.check_request(&dev, &name("api.github.com"), method, path, now()),
+                Decision::Allow(_)
+            )
+        };
+        assert!(check("GET", "/repos/x"));
+        assert!(check("POST", "/repos/x/issues"));
+        assert!(!check("DELETE", "/repos/x"));
+        assert!(!check("GET", "/user"));
+        assert!(matches!(
+            policy.check_request(&dev, &name("example.com"), "DELETE", "/anything", now()),
+            Decision::Allow(_)
+        ));
     }
 
     #[test]

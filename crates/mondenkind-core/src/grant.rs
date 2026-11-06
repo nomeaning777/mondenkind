@@ -55,7 +55,7 @@ mod tests {
     use crate::{DomainMatcher, DomainName};
 
     fn permission() -> Permission {
-        Permission::Domain(DomainMatcher::Exact(
+        Permission::domain(DomainMatcher::Exact(
             DomainName::parse("example.com").unwrap(),
         ))
     }

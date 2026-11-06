@@ -189,6 +189,20 @@ fn item(item: &RequestedItem) -> String {
         RequestedItem::Permission(Permission::Domain(matcher)) => {
             format!("• domain `{matcher}`")
         }
+        RequestedItem::Permission(Permission::Http {
+            domain,
+            methods,
+            paths,
+        }) => {
+            let mut text = format!("• http `{domain}`");
+            if let Some(methods) = methods {
+                text.push_str(&format!(" {}", methods.join(",")));
+            }
+            if let Some(paths) = paths {
+                text.push_str(&format!(" `{}`", paths.join("`, `")));
+            }
+            text
+        }
         RequestedItem::Permission(Permission::Secret { name, scope }) if scope.is_empty() => {
             format!("• secret `{name}`")
         }

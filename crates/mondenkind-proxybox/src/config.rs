@@ -25,6 +25,9 @@
 //!
 //! [state]
 //! path = "/var/lib/mondenkind/proxybox.db"
+//!
+//! [tls]
+//! ca_dir = "/var/lib/mondenkind"     # ca.key and ca.crt; created there when missing
 //! ```
 //!
 //! Durations use units of hours and smaller, days and weeks (`"30m"`, `"1h 30m"`, `"7d"`,
@@ -76,6 +79,8 @@ pub struct Config {
     pub slack: Option<SlackConfig>,
     #[serde(default)]
     pub state: StateConfig,
+    #[serde(default)]
+    pub tls: TlsConfig,
 }
 
 /// The DNS server.
@@ -224,6 +229,27 @@ impl Default for StateConfig {
     }
 }
 
+/// The certificate authority for intercepted connections.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TlsConfig {
+    /// Directory holding `ca.key` and `ca.crt`. A CA is created there when there is none.
+    #[serde(default = "default_ca_dir")]
+    pub ca_dir: PathBuf,
+}
+
+fn default_ca_dir() -> PathBuf {
+    PathBuf::from("/var/lib/mondenkind")
+}
+
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            ca_dir: default_ca_dir(),
+        }
+    }
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let table: toml::Table = toml::from_str(text)?;
@@ -287,6 +313,9 @@ app_token_file = "/run/secrets/slack-app"
 
 [state]
 path = "/tmp/proxybox.db"
+
+[tls]
+ca_dir = "/tmp/ca"
 "#;
 
     #[test]
@@ -322,6 +351,7 @@ path = "/tmp/proxybox.db"
             })
         );
         assert_eq!(config.state.path, PathBuf::from("/tmp/proxybox.db"));
+        assert_eq!(config.tls.ca_dir, PathBuf::from("/tmp/ca"));
         assert_eq!(
             config.request_limits().unwrap(),
             RequestLimits {
@@ -350,6 +380,7 @@ path = "/tmp/proxybox.db"
             PathBuf::from("/var/lib/mondenkind/proxybox.db")
         );
         assert_eq!(config.request_limits().unwrap(), RequestLimits::default());
+        assert_eq!(config.tls.ca_dir, PathBuf::from("/var/lib/mondenkind"));
         let config = Config::parse("[http]\nlisten = []\n").unwrap();
         assert!(config.http.listen.is_empty());
     }
@@ -384,6 +415,7 @@ path = "/tmp/proxybox.db"
             "[requests]\ntimeout = \"1h\"",
             "[api]\nadmin = []",
             "[state]\nfile = \"x\"",
+            "[tls]\nca = \"x\"",
         ] {
             assert!(
                 matches!(Config::parse(text), Err(ConfigError::Toml(_))),

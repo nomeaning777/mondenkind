@@ -10,7 +10,7 @@ use mondenkind_http::{ConnectHandler, Rejection, StatusCode, Target, TargetKind}
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
-use crate::access::{Access, AccessDenied, SharedPolicy, authorize};
+use crate::access::{Access, AccessDenied, ConnectionMode, SharedPolicy, authorize_connection};
 use crate::resolve::resolve_public;
 
 /// The only port a `CONNECT` may target: the proxy carries HTTPS, not arbitrary TCP.
@@ -98,8 +98,8 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             info!(%peer, %host, "rejected: IP literal");
             return Err(forbidden("connect by name, not by address"));
         }
-        match authorize(&self.policy, peer.ip(), host) {
-            Ok(access) => {
+        match authorize_connection(&self.policy, peer.ip(), host) {
+            Ok(ConnectionMode::Tunnel(access)) => {
                 debug!(
                     environment = %access.environment,
                     %peer,
@@ -108,6 +108,14 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                     "allowed"
                 );
                 Ok(access)
+            }
+            // Limited grants need the requests to be checked, which takes interception.
+            // Until that exists, limited access cannot be used at all.
+            Ok(ConnectionMode::Intercept(access)) => {
+                info!(environment = %access.environment, %peer, name = %access.name, "rejected: only limited access is granted and interception is not available yet");
+                Err(forbidden(
+                    "only limited access is granted to this host; interception is not available yet",
+                ))
             }
             Err(denied @ AccessDenied::UnknownEnvironment) => {
                 warn!(%peer, %host, "rejected: {denied}");

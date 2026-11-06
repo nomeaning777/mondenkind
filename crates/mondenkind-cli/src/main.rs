@@ -46,6 +46,8 @@ enum Command {
     /// Secrets this environment may use.
     #[command(subcommand)]
     Secret(SecretCommand),
+    /// Print ProxyBox's CA certificate (PEM), which tools must trust for intercepted hosts.
+    Ca,
     /// Ask the environment's owner for more access.
     ///
     /// Exit status: 0 once approved (or submitted, without --wait), 3 when denied or revoked,
@@ -175,6 +177,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Env(_) => unreachable!("handled above"),
         Command::Request(args) => return request(&client, *args, cli.json).await,
         Command::Secret(command) => return secret(&client, command, cli.json).await,
+        Command::Ca => {
+            print!("{}", client.ca().await?);
+            return Ok(ExitCode::SUCCESS);
+        }
         Command::Status => {
             let environment = client.environment().await?;
             if cli.json {
@@ -462,6 +468,20 @@ fn render_items(items: &[api::RequestedItem]) -> Vec<String> {
             api::RequestedItem::Set(id) => format!("set {id}"),
             api::RequestedItem::Permission(api::Permission::Domain(matcher)) => {
                 format!("domain {matcher}")
+            }
+            api::RequestedItem::Permission(api::Permission::Http {
+                domain,
+                methods,
+                paths,
+            }) => {
+                let mut text = format!("http {domain}");
+                if let Some(methods) = methods {
+                    text.push_str(&format!(" {}", methods.join(",")));
+                }
+                if let Some(paths) = paths {
+                    text.push_str(&format!(" {}", paths.join(",")));
+                }
+                text
             }
             api::RequestedItem::Permission(api::Permission::Secret { name, scope })
                 if scope.is_empty() =>

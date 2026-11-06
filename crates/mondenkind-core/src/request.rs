@@ -157,7 +157,7 @@ mod tests {
     fn items() -> Vec<RequestedItem> {
         vec![
             RequestedItem::Set(PermissionSetId::new("prod").unwrap()),
-            RequestedItem::Permission(Permission::Domain(DomainMatcher::Exact(
+            RequestedItem::Permission(Permission::domain(DomainMatcher::Exact(
                 DomainName::parse("api.github.com").unwrap(),
             ))),
         ]

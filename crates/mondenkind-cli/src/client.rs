@@ -80,6 +80,40 @@ impl Client {
             .await
     }
 
+    /// The CA certificate, PEM encoded.
+    pub async fn ca(&self) -> Result<String, ClientError> {
+        let uri = format!(
+            "{}{}/ca",
+            self.endpoint.to_string().trim_end_matches('/'),
+            api::VERSION_PREFIX
+        );
+        let request = Request::get(uri)
+            .body(Full::new(Bytes::new()))
+            .map_err(ClientError::Request)?;
+        let response =
+            self.http
+                .request(request)
+                .await
+                .map_err(|source| ClientError::Transport {
+                    endpoint: self.endpoint.clone(),
+                    source: Box::new(source),
+                })?;
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(ClientError::Body)?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(match serde_json::from_slice::<api::Error>(&bytes) {
+                Ok(error) => ClientError::Api { status, error },
+                Err(_) => ClientError::Unexpected { status },
+            });
+        }
+        String::from_utf8(bytes.to_vec()).map_err(|_| ClientError::Unexpected { status })
+    }
+
     pub async fn secrets(&self) -> Result<Vec<api::SecretGrant>, ClientError> {
         self.call(Method::GET, "/secrets", None::<&()>).await
     }
