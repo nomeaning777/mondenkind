@@ -20,7 +20,8 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, warn};
 
-use crate::{ConnectHandler, Rejection, Target, TargetKind};
+use crate::intercept::intercept_tls;
+use crate::{ConnectHandler, Connection, Rejection, Target, TargetKind};
 
 pub(crate) type Body = BoxBody<Bytes, hyper::Error>;
 
@@ -46,6 +47,8 @@ pub const DEFAULT_HALF_CLOSE_GRACE: Duration = Duration::from_secs(30);
 pub struct HttpProxy<H> {
     handler: Arc<H>,
     half_close_grace: Duration,
+    /// How the proxy itself speaks TLS to origins, for intercepted connections.
+    upstream_tls: Arc<rustls::ClientConfig>,
 }
 
 impl<H> Clone for HttpProxy<H> {
@@ -53,15 +56,19 @@ impl<H> Clone for HttpProxy<H> {
         Self {
             handler: self.handler.clone(),
             half_close_grace: self.half_close_grace,
+            upstream_tls: self.upstream_tls.clone(),
         }
     }
 }
 
 impl<H: ConnectHandler> HttpProxy<H> {
-    pub fn new(handler: H) -> Self {
+    /// A proxy deciding through `handler`, speaking TLS to origins as `upstream_tls` says
+    /// (see [`upstream_tls_config`](crate::upstream_tls_config)).
+    pub fn new(handler: H, upstream_tls: Arc<rustls::ClientConfig>) -> Self {
         Self {
             handler: Arc::new(handler),
             half_close_grace: DEFAULT_HALF_CLOSE_GRACE,
+            upstream_tls,
         }
     }
 
@@ -82,8 +89,11 @@ impl<H: ConnectHandler> HttpProxy<H> {
             let (stream, peer) = listener.accept().await?;
             let handler = self.handler.clone();
             let grace = self.half_close_grace;
+            let upstream_tls = self.upstream_tls.clone();
             tokio::spawn(async move {
-                if let Err(error) = serve_connection(stream, peer, handler, grace).await {
+                if let Err(error) =
+                    serve_connection(stream, peer, handler, grace, upstream_tls).await
+                {
                     debug!(%peer, %error, "connection ended with an error");
                 }
             });
@@ -96,10 +106,12 @@ async fn serve_connection<H: ConnectHandler>(
     peer: SocketAddr,
     handler: Arc<H>,
     grace: Duration,
+    upstream_tls: Arc<rustls::ClientConfig>,
 ) -> hyper::Result<()> {
     let service = service_fn(move |request| {
         let handler = handler.clone();
-        async move { Ok::<_, Infallible>(handle(request, peer, handler, grace).await) }
+        let upstream_tls = upstream_tls.clone();
+        async move { Ok::<_, Infallible>(handle(request, peer, handler, grace, upstream_tls).await) }
     });
     server::Builder::new()
         .preserve_header_case(true)
@@ -114,9 +126,10 @@ async fn handle<H: ConnectHandler>(
     peer: SocketAddr,
     handler: Arc<H>,
     grace: Duration,
+    upstream_tls: Arc<rustls::ClientConfig>,
 ) -> Response<Body> {
     let result = if request.method() == Method::CONNECT {
-        tunnel(request, peer, handler, grace).await
+        tunnel(request, peer, handler, grace, upstream_tls).await
     } else {
         forward(request, peer, handler).await
     };
@@ -128,16 +141,24 @@ async fn tunnel<H: ConnectHandler>(
     peer: SocketAddr,
     handler: Arc<H>,
     grace: Duration,
+    upstream_tls: Arc<rustls::ClientConfig>,
 ) -> Result<Response<Body>, Rejection> {
     let target = connect_target(&request, peer)?;
-    let upstream = connect(&*handler, &target).await?;
+    let connection = connect(&*handler, &target).await?;
     debug!(%peer, host = %target.host, port = target.port, "tunnel opened");
 
     // The tunnel starts once hyper has sent the response below and handed us the raw socket.
     tokio::spawn(async move {
-        match hyper::upgrade::on(request).await {
-            Ok(upgraded) => {
-                let outcome = relay(TokioIo::new(upgraded), upstream, grace).await;
+        let upgraded = match hyper::upgrade::on(request).await {
+            Ok(upgraded) => TokioIo::new(upgraded),
+            Err(error) => {
+                warn!(%peer, %error, "client did not upgrade the connection");
+                return;
+            }
+        };
+        match connection {
+            Connection::Tunnel(upstream) => {
+                let outcome = relay(upgraded, upstream, grace).await;
                 debug!(
                     %peer,
                     host = %target.host,
@@ -148,7 +169,20 @@ async fn tunnel<H: ConnectHandler>(
                     outcome.end
                 );
             }
-            Err(error) => warn!(%peer, %error, "client did not upgrade the connection"),
+            Connection::Intercept {
+                upstream,
+                interception,
+            } => {
+                intercept_tls(
+                    upgraded,
+                    target,
+                    handler,
+                    interception,
+                    upstream_tls,
+                    upstream,
+                )
+                .await;
+            }
         }
     });
     Ok(Response::new(empty()))
@@ -267,15 +301,39 @@ async fn forward<H: ConnectHandler>(
     forward_to(request, target, peer, handler).await
 }
 
-/// Sends `request` to `target` as an origin-form request and relays the response.
+/// Connects to `target` through the handler and sends `request` there; when the handler asks
+/// for the requests to be checked, this one is checked first.
 pub(crate) async fn forward_to<H: ConnectHandler>(
-    mut request: Request<Incoming>,
+    request: Request<Incoming>,
     target: Target,
     peer: SocketAddr,
     handler: Arc<H>,
 ) -> Result<Response<Body>, Rejection> {
-    let upstream = connect(&*handler, &target).await?;
+    match connect(&*handler, &target).await? {
+        Connection::Tunnel(upstream) => forward_over(request, target, peer, upstream).await,
+        Connection::Intercept {
+            upstream,
+            interception,
+        } => {
+            let (mut parts, body) = request.into_parts();
+            interception
+                .requests
+                .inspect(peer, &target.host, &mut parts)?;
+            forward_over(Request::from_parts(parts, body), target, peer, upstream).await
+        }
+    }
+}
 
+/// Sends `request` over `upstream` as an origin-form request and relays the response.
+pub(crate) async fn forward_over<U>(
+    mut request: Request<Incoming>,
+    target: Target,
+    peer: SocketAddr,
+    upstream: U,
+) -> Result<Response<Body>, Rejection>
+where
+    U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sender, connection) = client::Builder::new()
         .preserve_header_case(true)
         .title_case_headers(true)
@@ -322,7 +380,7 @@ pub(crate) async fn forward_to<H: ConnectHandler>(
 pub(crate) async fn connect<H: ConnectHandler>(
     handler: &H,
     target: &Target,
-) -> Result<TcpStream, Rejection> {
+) -> Result<Connection, Rejection> {
     handler
         .connect(target.clone())
         .await

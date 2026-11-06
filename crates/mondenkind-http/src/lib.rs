@@ -7,13 +7,16 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 pub use http::StatusCode;
 use tokio::net::TcpStream;
 
+mod intercept;
 mod server;
 mod transparent;
 
+pub use intercept::upstream_tls_config;
 pub use server::HttpProxy;
 pub use transparent::TransparentProxy;
 
@@ -54,10 +57,62 @@ impl Rejection {
     }
 }
 
+/// Checks, and may change, each request of an intercepted connection before it is sent.
+///
+/// The handler sees the request head only. It may reject the request, which the client gets
+/// as the response, or edit its headers, which is how credentials are added.
+pub trait RequestHandler: Send + Sync + 'static {
+    fn inspect(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &mut http::request::Parts,
+    ) -> Result<(), Rejection>;
+}
+
+/// What it takes to look inside a connection: the certificates to present, and who checks
+/// the requests.
+#[derive(Clone)]
+pub struct Interception {
+    pub tls: Arc<rustls::ServerConfig>,
+    pub requests: Arc<dyn RequestHandler>,
+}
+
+impl std::fmt::Debug for Interception {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Interception").finish_non_exhaustive()
+    }
+}
+
+/// How a connection to a target is to be served.
+#[derive(Debug)]
+pub enum Connection {
+    /// Move bytes between the client and `upstream` without looking at them.
+    Tunnel(TcpStream),
+    /// Terminate the client's TLS, check each request, and send it on over a connection like
+    /// `upstream` (used for the first request; later ones connect again).
+    Intercept {
+        upstream: TcpStream,
+        interception: Interception,
+    },
+}
+
+impl Connection {
+    /// The upstream stream, whichever way the connection is served.
+    pub fn into_upstream(self) -> TcpStream {
+        match self {
+            Connection::Tunnel(stream) => stream,
+            Connection::Intercept { upstream, .. } => upstream,
+        }
+    }
+}
+
 /// Decides whether to connect to a [`Target`], and does so.
 ///
 /// Returning a connected stream lets the handler choose the addresses it connects to; the proxy
-/// never resolves a name itself.
+/// never resolves a name itself. Returning [`Connection::Intercept`] asks the proxy to look at
+/// the requests before they go through.
 pub trait ConnectHandler: Send + Sync + 'static {
-    fn connect(&self, target: Target) -> impl Future<Output = Result<TcpStream, Rejection>> + Send;
+    fn connect(&self, target: Target)
+    -> impl Future<Output = Result<Connection, Rejection>> + Send;
 }

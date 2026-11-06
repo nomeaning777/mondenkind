@@ -3,14 +3,20 @@
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use mondenkind_dns::Resolver;
-use mondenkind_http::{ConnectHandler, Rejection, StatusCode, Target, TargetKind};
+use mondenkind_http::{
+    ConnectHandler, Connection, Interception, Rejection, RequestHandler, StatusCode, Target,
+    TargetKind,
+};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
-use crate::access::{Access, AccessDenied, ConnectionMode, SharedPolicy, authorize_connection};
+use crate::access::{
+    Access, AccessDenied, ConnectionMode, SharedPolicy, authorize_connection, authorize_request,
+};
 use crate::resolve::resolve_public;
 
 /// The only port a `CONNECT` may target: the proxy carries HTTPS, not arbitrary TCP.
@@ -66,6 +72,8 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     policy: SharedPolicy,
     resolver: R,
     dial: D,
+    /// How hosts with limited access are looked into. Without it they cannot be reached.
+    interception: Option<Interception>,
 }
 
 impl<R: Resolver> PolicyConnectHandler<R> {
@@ -74,16 +82,35 @@ impl<R: Resolver> PolicyConnectHandler<R> {
     }
 }
 
+/// What the policy decided about a connection: the access, and whether to look inside.
+struct Authorized {
+    access: Access,
+    interception: Option<Interception>,
+}
+
 impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     pub fn with_dial(policy: SharedPolicy, resolver: R, dial: D) -> Self {
         Self {
             policy,
             resolver,
             dial,
+            interception: None,
         }
     }
 
-    fn authorize(&self, target: &Target) -> Result<Access, Rejection> {
+    /// Intercepts connections to hosts with limited access, presenting certificates from `tls`
+    /// and checking each request against the policy.
+    pub fn with_tls(mut self, tls: Arc<rustls::ServerConfig>) -> Self {
+        self.interception = Some(Interception {
+            tls,
+            requests: Arc::new(PolicyRequestHandler {
+                policy: self.policy.clone(),
+            }),
+        });
+        self
+    }
+
+    fn authorize(&self, target: &Target) -> Result<Authorized, Rejection> {
         let peer = target.peer;
         let host = &target.host;
         let allowed_port = match target.kind {
@@ -107,16 +134,27 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                     provenance = ?access.grant.provenance,
                     "allowed"
                 );
-                Ok(access)
+                Ok(Authorized {
+                    access,
+                    interception: None,
+                })
             }
             // Limited grants need the requests to be checked, which takes interception.
-            // Until that exists, limited access cannot be used at all.
-            Ok(ConnectionMode::Intercept(access)) => {
-                info!(environment = %access.environment, %peer, name = %access.name, "rejected: only limited access is granted and interception is not available yet");
-                Err(forbidden(
-                    "only limited access is granted to this host; interception is not available yet",
-                ))
-            }
+            Ok(ConnectionMode::Intercept(access)) => match &self.interception {
+                Some(interception) => {
+                    debug!(environment = %access.environment, %peer, name = %access.name, "allowed with limits; intercepting");
+                    Ok(Authorized {
+                        access,
+                        interception: Some(interception.clone()),
+                    })
+                }
+                None => {
+                    info!(environment = %access.environment, %peer, name = %access.name, "rejected: only limited access is granted and interception is not configured");
+                    Err(forbidden(
+                        "only limited access is granted to this host and interception is not configured",
+                    ))
+                }
+            },
             Err(denied @ AccessDenied::UnknownEnvironment) => {
                 warn!(%peer, %host, "rejected: {denied}");
                 Err(forbidden(denied.to_string()))
@@ -130,8 +168,11 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
 }
 
 impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
-    async fn connect(&self, target: Target) -> Result<TcpStream, Rejection> {
-        let access = self.authorize(&target)?;
+    async fn connect(&self, target: Target) -> Result<Connection, Rejection> {
+        let Authorized {
+            access,
+            interception,
+        } = self.authorize(&target)?;
         let environment = &access.environment;
         let name = &access.name;
 
@@ -147,7 +188,13 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             match self.dial.dial(SocketAddr::new(address, target.port)).await {
                 Ok(stream) => {
                     debug!(%environment, %name, %address, "connected");
-                    return Ok(stream);
+                    return Ok(match interception {
+                        None => Connection::Tunnel(stream),
+                        Some(interception) => Connection::Intercept {
+                            upstream: stream,
+                            interception,
+                        },
+                    });
                 }
                 Err(error) => {
                     debug!(%environment, %name, %address, %error, "connection attempt failed");
@@ -157,6 +204,50 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
         }
         warn!(%environment, %name, error = ?last_error, "rejected: could not connect");
         Err(bad_gateway("could not connect"))
+    }
+}
+
+/// Checks each request of an intercepted connection against the policy.
+///
+/// The connection was allowed because some limited grant covers the host; each request must
+/// be covered by one too, in method and path. This is the access log of limited access.
+pub struct PolicyRequestHandler {
+    policy: SharedPolicy,
+}
+
+impl RequestHandler for PolicyRequestHandler {
+    fn inspect(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &mut http::request::Parts,
+    ) -> Result<(), Rejection> {
+        let method = request.method.as_str();
+        let path = request.uri.path();
+        match authorize_request(&self.policy, peer.ip(), host, method, path) {
+            Ok(access) => {
+                info!(
+                    environment = %access.environment,
+                    %peer,
+                    name = %access.name,
+                    method,
+                    path,
+                    provenance = ?access.grant.provenance,
+                    "allowed"
+                );
+                Ok(())
+            }
+            Err(denied @ AccessDenied::UnknownEnvironment) => {
+                warn!(%peer, %host, method, path, "rejected: {denied}");
+                Err(forbidden(denied.to_string()))
+            }
+            Err(denied) => {
+                info!(%peer, %host, method, path, "rejected: {denied}");
+                Err(forbidden(format!(
+                    "{method} {path} on {host} is not allowed: {denied}"
+                )))
+            }
+        }
     }
 }
 
@@ -252,6 +343,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn limited_hosts_are_intercepted_once_tls_is_configured() {
+        let f = fixture(Ok(answer(vec![a("api.example.org.", PUBLIC)])), vec![]).await;
+        let rejection = f
+            .handler
+            .connect(target(DEV_IP, "api.example.org", 443))
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        assert!(
+            rejection.reason.contains("not configured"),
+            "{}",
+            rejection.reason
+        );
+        assert!(f.dialed.lock().unwrap().is_empty());
+
+        let tls = Arc::new(mondenkind_tls::Authority::ephemeral().unwrap())
+            .server_config()
+            .unwrap();
+        let handler = f.handler.with_tls(tls);
+        let connection = handler
+            .connect(target(DEV_IP, "api.example.org", 443))
+            .await
+            .unwrap();
+        assert!(
+            matches!(connection, Connection::Intercept { .. }),
+            "{connection:?}"
+        );
+        let (_accepted, _) = f.listener.accept().await.unwrap();
+        // Hosts allowed as a whole are still tunnelled.
+        let connection = handler
+            .connect(target(DEV_IP, "www.example.com", 443))
+            .await
+            .unwrap();
+        assert!(
+            matches!(connection, Connection::Tunnel(_)),
+            "{connection:?}"
+        );
+    }
+
+    #[test]
+    fn intercepted_requests_are_checked_one_by_one() {
+        let handler = PolicyRequestHandler { policy: policy() };
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let parts = |method: &str, uri: &str| {
+            http::Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0
+        };
+        handler
+            .inspect(
+                peer,
+                "api.example.org",
+                &mut parts("GET", "/v1/items?page=2"),
+            )
+            .unwrap();
+        handler
+            .inspect(peer, "www.example.com", &mut parts("DELETE", "/anything"))
+            .unwrap();
+        for (method, uri) in [("POST", "/v1/items"), ("GET", "/v2/items"), ("GET", "/")] {
+            let rejection = handler
+                .inspect(peer, "api.example.org", &mut parts(method, uri))
+                .unwrap_err();
+            assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{method} {uri}");
+            assert_eq!(
+                rejection.reason,
+                format!("{method} {uri} on api.example.org is not allowed: no matching grant")
+            );
+        }
+        let stranger = SocketAddr::from((STRANGER_IP, 40000));
+        let rejection = handler
+            .inspect(stranger, "api.example.org", &mut parts("GET", "/v1/items"))
+            .unwrap_err();
+        assert_eq!(rejection.reason, "unknown environment");
+    }
+
+    #[tokio::test]
     async fn allowed_names_are_resolved_and_connected() {
         let f = fixture(Ok(answer(vec![a("www.example.com.", PUBLIC)])), vec![]).await;
 
@@ -259,7 +430,8 @@ mod tests {
             .handler
             .connect(target(DEV_IP, "WWW.example.com", 443))
             .await
-            .unwrap();
+            .unwrap()
+            .into_upstream();
         let (mut accepted, _) = f.listener.accept().await.unwrap();
         stream.write_all(b"ping").await.unwrap();
         let mut buf = [0; 4];
@@ -288,7 +460,8 @@ mod tests {
         f.handler
             .connect(target(DEV_IP, "www.example.com", 443))
             .await
-            .unwrap();
+            .unwrap()
+            .into_upstream();
 
         assert_eq!(
             *f.dialed.lock().unwrap(),
@@ -362,7 +535,8 @@ mod tests {
         f.handler
             .connect(target(DEV_IP, "www.example.com", 80))
             .await
-            .unwrap();
+            .unwrap()
+            .into_upstream();
 
         assert_eq!(
             *f.dialed.lock().unwrap(),

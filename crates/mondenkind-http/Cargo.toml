@@ -9,11 +9,16 @@ http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
-rustls = { workspace = true }
+rustls = { workspace = true, features = ["ring"] }
+rustls-native-certs = { workspace = true }
+rustls-pki-types = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+tokio-rustls = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+bytes = { workspace = true }
+mondenkind-tls = { path = "../mondenkind-tls" }
 rustls = { workspace = true, features = ["ring"] }
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

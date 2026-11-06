@@ -128,6 +128,8 @@ enum Error {
     Refused(String),
     #[error("certificate authority: {0}")]
     Tls(#[from] mondenkind_tls::TlsError),
+    #[error("TLS to origins: {0}")]
+    UpstreamTls(#[from] rustls::Error),
 }
 
 /// What `load` reads from the configuration file.
@@ -355,8 +357,16 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
     }
     info!(upstream = ?servers.dns.upstream, "forwarding allowed queries");
 
-    let http = HttpProxy::new(PolicyConnectHandler::new(policy.clone(), resolver.clone()));
-    let transparent = TransparentProxy::new(PolicyConnectHandler::new(policy.clone(), resolver));
+    let upstream_tls = mondenkind_http::upstream_tls_config()?;
+    let tls = authority.server_config()?;
+    let http = HttpProxy::new(
+        PolicyConnectHandler::new(policy.clone(), resolver.clone()).with_tls(tls.clone()),
+        upstream_tls.clone(),
+    );
+    let transparent = TransparentProxy::new(
+        PolicyConnectHandler::new(policy.clone(), resolver).with_tls(tls),
+        upstream_tls,
+    );
     let bind = |address: &SocketAddr, what: &'static str| {
         let address = *address;
         async move {

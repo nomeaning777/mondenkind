@@ -84,14 +84,41 @@ pub fn authorize_connection(
     }
 }
 
+/// Decides whether the environment at `peer` may send a `method` request for `path` to `name`,
+/// a host it was allowed to connect to.
+pub fn authorize_request(
+    policy: &SharedPolicy,
+    peer: IpAddr,
+    name: &str,
+    method: &str,
+    path: &str,
+) -> Result<Access, AccessDenied> {
+    let name = DomainName::parse(name).map_err(AccessDenied::MalformedName)?;
+    let policy = policy
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let environment = policy
+        .identify(peer)
+        .ok_or(AccessDenied::UnknownEnvironment)?;
+    match policy.check_request(&environment.id, &name, method, path, Timestamp::now()) {
+        Decision::Allow(grant) => Ok(Access {
+            environment: environment.id.clone(),
+            name,
+            grant,
+        }),
+        Decision::Deny(DenyReason::UnknownEnvironment) => Err(AccessDenied::UnknownEnvironment),
+        Decision::Deny(DenyReason::NoMatchingGrant) => Err(AccessDenied::NoMatchingGrant),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::net::Ipv4Addr;
 
     use mondenkind_core::{
-        Attachment, DomainMatcher, IsolatedEnvironment, Permission, PermissionSet, PermissionSetId,
-        Policy, Principal, Provenance, UserId,
+        Attachment, DomainMatcher, HttpAccess, IsolatedEnvironment, Permission, PermissionSet,
+        PermissionSetId, Policy, Principal, Provenance, UserId,
     };
 
     use super::*;
@@ -100,24 +127,39 @@ pub(crate) mod tests {
     pub(crate) const DEV_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
     pub(crate) const STRANGER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 6);
 
-    /// Environment `dev` at 10.0.0.5 owned by alice, who may reach `*.example.com`.
+    /// Environment `dev` at 10.0.0.5 owned by alice, who may reach `*.example.com` and send
+    /// `GET` requests under `/v1/` to `api.example.org`.
     pub(crate) fn policy() -> SharedPolicy {
         let alice = Principal::User(UserId::new("alice").unwrap());
-        let set = PermissionSet::new(
+        let web = PermissionSet::new(
             PermissionSetId::new("web").unwrap(),
             vec![Permission::domain(DomainMatcher::Suffix(
                 DomainName::parse("example.com").unwrap(),
             ))],
         );
+        let api = PermissionSet::new(
+            PermissionSetId::new("api").unwrap(),
+            vec![Permission::Http(
+                HttpAccess::from_parts(
+                    "api.example.org",
+                    Some(&["GET".to_owned()]),
+                    Some(&["/v1/**".to_owned()]),
+                )
+                .unwrap(),
+            )],
+        );
         let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
         dev.addresses
             .insert(format!("{DEV_IP}/32").parse().unwrap());
         let policy = Policy::new(
-            vec![set],
+            vec![web, api],
             BTreeMap::from([(
                 alice,
                 Attachment {
-                    granted: vec![PermissionSetId::new("web").unwrap()],
+                    granted: vec![
+                        PermissionSetId::new("web").unwrap(),
+                        PermissionSetId::new("api").unwrap(),
+                    ],
                     requestable: Vec::new(),
                 },
             )]),
@@ -125,6 +167,58 @@ pub(crate) mod tests {
         )
         .unwrap();
         shared_in_memory(policy)
+    }
+
+    #[test]
+    fn limited_hosts_are_intercepted_and_their_requests_checked() {
+        let policy = policy();
+        assert!(matches!(
+            authorize_connection(&policy, DEV_IP.into(), "www.example.com"),
+            Ok(ConnectionMode::Tunnel(_))
+        ));
+        assert!(matches!(
+            authorize_connection(&policy, DEV_IP.into(), "API.example.org"),
+            Ok(ConnectionMode::Intercept(_))
+        ));
+        assert_eq!(
+            authorize_connection(&policy, DEV_IP.into(), "example.org").err(),
+            Some(AccessDenied::NoMatchingGrant)
+        );
+
+        let allowed = authorize_request(
+            &policy,
+            DEV_IP.into(),
+            "api.example.org",
+            "GET",
+            "/v1/items",
+        )
+        .unwrap();
+        assert!(matches!(
+            allowed.grant.provenance,
+            Provenance::Static { ref permission_set, .. } if permission_set.as_str() == "api"
+        ));
+        for (method, path) in [("POST", "/v1/items"), ("GET", "/v2/items"), ("GET", "/")] {
+            assert_eq!(
+                authorize_request(&policy, DEV_IP.into(), "api.example.org", method, path).err(),
+                Some(AccessDenied::NoMatchingGrant),
+                "{method} {path}"
+            );
+        }
+        // An unrestricted grant allows every request.
+        assert!(
+            authorize_request(&policy, DEV_IP.into(), "www.example.com", "DELETE", "/x").is_ok()
+        );
+        assert_eq!(
+            authorize_request(
+                &policy,
+                STRANGER_IP.into(),
+                "api.example.org",
+                "GET",
+                "/v1/x"
+            )
+            .err(),
+            Some(AccessDenied::UnknownEnvironment)
+        );
     }
 
     #[test]

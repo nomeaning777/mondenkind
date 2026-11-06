@@ -4,7 +4,9 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mondenkind_http::{ConnectHandler, HttpProxy, Rejection, StatusCode, Target, TargetKind};
+use mondenkind_http::{
+    ConnectHandler, Connection, HttpProxy, Rejection, StatusCode, Target, TargetKind,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
@@ -18,13 +20,27 @@ struct Recording {
 }
 
 impl ConnectHandler for Recording {
-    async fn connect(&self, target: Target) -> Result<TcpStream, Rejection> {
+    async fn connect(&self, target: Target) -> Result<Connection, Rejection> {
         self.seen.lock().unwrap().push(target);
         let upstream = self.upstream.clone()?;
         TcpStream::connect(upstream)
             .await
+            .map(Connection::Tunnel)
             .map_err(|e| Rejection::new(StatusCode::BAD_GATEWAY, e.to_string()))
     }
+}
+
+/// A TLS client configuration trusting nothing; these tests never intercept.
+fn no_upstream_tls() -> Arc<rustls::ClientConfig> {
+    Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth(),
+    )
 }
 
 /// TCP server that echoes everything it receives, uppercased, so that direction is visible.
@@ -60,10 +76,13 @@ async fn start_proxy(
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let proxy = HttpProxy::new(Recording {
-        upstream,
-        seen: seen.clone(),
-    })
+    let proxy = HttpProxy::new(
+        Recording {
+            upstream,
+            seen: seen.clone(),
+        },
+        no_upstream_tls(),
+    )
     .with_half_close_grace(GRACE);
     tokio::spawn(async move { proxy.serve(listener).await.unwrap() });
     (address, seen)

@@ -24,11 +24,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, warn};
 
+use crate::intercept::{PrefixedStream, intercept_tls};
 use crate::server::{
     Body, DEFAULT_HALF_CLOSE_GRACE, bad_request, connect, forward_to, relay, reply,
     transparent_target,
 };
-use crate::{ConnectHandler, Target, TargetKind};
+use crate::{ConnectHandler, Connection, Target, TargetKind};
 
 /// Longest a client gets to finish its ClientHello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
@@ -51,6 +52,7 @@ enum Alert {
 pub struct TransparentProxy<H> {
     handler: Arc<H>,
     half_close_grace: Duration,
+    upstream_tls: Arc<rustls::ClientConfig>,
 }
 
 impl<H> Clone for TransparentProxy<H> {
@@ -58,15 +60,18 @@ impl<H> Clone for TransparentProxy<H> {
         Self {
             handler: self.handler.clone(),
             half_close_grace: self.half_close_grace,
+            upstream_tls: self.upstream_tls.clone(),
         }
     }
 }
 
 impl<H: ConnectHandler> TransparentProxy<H> {
-    pub fn new(handler: H) -> Self {
+    /// See [`HttpProxy::new`](crate::HttpProxy::new).
+    pub fn new(handler: H, upstream_tls: Arc<rustls::ClientConfig>) -> Self {
         Self {
             handler: Arc::new(handler),
             half_close_grace: DEFAULT_HALF_CLOSE_GRACE,
+            upstream_tls,
         }
     }
 
@@ -83,7 +88,8 @@ impl<H: ConnectHandler> TransparentProxy<H> {
             let (stream, peer) = listener.accept().await?;
             let handler = self.handler.clone();
             let grace = self.half_close_grace;
-            tokio::spawn(splice_tls(stream, peer, handler, grace));
+            let upstream_tls = self.upstream_tls.clone();
+            tokio::spawn(splice_tls(stream, peer, handler, grace, upstream_tls));
         }
     }
 
@@ -140,6 +146,7 @@ async fn splice_tls<H: ConnectHandler>(
     peer: SocketAddr,
     handler: Arc<H>,
     grace: Duration,
+    upstream_tls: Arc<rustls::ClientConfig>,
 ) {
     let hello = match tokio::time::timeout(HELLO_TIMEOUT, read_client_hello(&mut client)).await {
         Ok(Ok(hello)) => hello,
@@ -164,7 +171,23 @@ async fn splice_tls<H: ConnectHandler>(
         kind: TargetKind::Tunnel,
     };
     let mut upstream = match connect(&*handler, &target).await {
-        Ok(upstream) => upstream,
+        Ok(Connection::Tunnel(upstream)) => upstream,
+        Ok(Connection::Intercept {
+            upstream,
+            interception,
+        }) => {
+            // The ClientHello already read is replayed into the TLS acceptor.
+            intercept_tls(
+                PrefixedStream::new(hello.bytes, client),
+                target,
+                handler,
+                interception,
+                upstream_tls,
+                upstream,
+            )
+            .await;
+            return;
+        }
         Err(_rejection) => {
             refuse(client, Alert::AccessDenied).await;
             return;

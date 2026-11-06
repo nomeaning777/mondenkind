@@ -1242,9 +1242,13 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "mondenkind-tls",
  "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -1274,6 +1278,7 @@ dependencies = [
  "mondenkind-store",
  "mondenkind-tls",
  "regex",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror",
