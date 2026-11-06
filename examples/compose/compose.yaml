@@ -55,6 +55,22 @@ services:
     environment:
       # The CLI would also find ProxyBox as the default gateway; naming it is just explicit.
       MONDENKIND_API: http://proxybox:8080
+      # Hosts allowed only in part, and hosts a secret is injected into, are intercepted
+      # with certificates from ProxyBox's CA. `mondenkind ca install --system` (below) adds
+      # the CA to the system store and writes these files for tools with their own roots.
+      SSL_CERT_FILE: /etc/mondenkind/ca-bundle.crt
+      CURL_CA_BUNDLE: /etc/mondenkind/ca-bundle.crt
+      REQUESTS_CA_BUNDLE: /etc/mondenkind/ca-bundle.crt
+      GIT_SSL_CAINFO: /etc/mondenkind/ca-bundle.crt
+      CARGO_HTTP_CAINFO: /etc/mondenkind/ca-bundle.crt
+      NODE_EXTRA_CA_CERTS: /etc/mondenkind/ca.crt
+      DENO_CERT: /etc/mondenkind/ca.crt
+    command:
+      - sh
+      - -ec
+      - |
+        until mondenkind ca install --system; do sleep 1; done
+        exec sleep infinity
     networks:
       isolated:
         ipv4_address: 10.90.0.10

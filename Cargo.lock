@@ -1203,6 +1203,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jiff",
+ "libc",
  "mondenkind-api",
  "serde",
  "serde_json",
@@ -1340,6 +1341,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "x509-parser",
 ]
 
 [[package]]

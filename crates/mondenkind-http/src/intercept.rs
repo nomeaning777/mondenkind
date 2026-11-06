@@ -35,6 +35,13 @@ pub fn upstream_tls_config() -> Result<Arc<rustls::ClientConfig>, rustls::Error>
     for certificate in loaded.certs {
         let _ = roots.add(certificate);
     }
+    if roots.is_empty() {
+        warn!(
+            "no system root certificates found; intercepted hosts cannot be reached (install ca-certificates or set SSL_CERT_FILE)"
+        );
+    } else {
+        debug!(roots = roots.len(), "system root certificates loaded");
+    }
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

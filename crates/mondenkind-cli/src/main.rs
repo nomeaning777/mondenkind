@@ -10,6 +10,7 @@ use clap::{Args, Parser, Subcommand};
 use jiff::Span;
 use mondenkind_api as api;
 
+mod ca;
 mod client;
 mod endpoint;
 
@@ -46,8 +47,12 @@ enum Command {
     /// Secrets this environment may use.
     #[command(subcommand)]
     Secret(SecretCommand),
-    /// Print ProxyBox's CA certificate (PEM), which tools must trust for intercepted hosts.
-    Ca,
+    /// ProxyBox's CA certificate, which tools must trust for intercepted hosts. Prints it
+    /// (PEM) without a subcommand.
+    Ca {
+        #[command(subcommand)]
+        command: Option<CaCommand>,
+    },
     /// Ask the environment's owner for more access.
     ///
     /// Exit status: 0 once approved (or submitted, without --wait), 3 when denied or revoked,
@@ -101,6 +106,26 @@ enum SecretCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum CaCommand {
+    /// Fetch the CA and write it where tools can find it: `ca.crt`, and `ca-bundle.crt` with
+    /// the system roots added, in /etc/mondenkind as root or ~/.config/mondenkind otherwise;
+    /// also into ~/.pki/nssdb (Chromium) when certutil is installed. `mondenkind env` then
+    /// names the files.
+    Install {
+        /// Directory to write into, instead of the default.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<std::path::PathBuf>,
+        /// Also add the CA to the system certificate store (needs root; Debian, Alpine,
+        /// RHEL and the like).
+        #[arg(long)]
+        system: bool,
+    },
+    /// Print the `export` lines that make tools trust the installed CA, for
+    /// `eval "$(mondenkind ca env)"`.
+    Env,
+}
+
 #[derive(Debug, Args)]
 struct EnvArgs {
     /// Port of the HTTP(S) proxy on ProxyBox.
@@ -132,6 +157,10 @@ enum Error {
     Output(#[from] serde_json::Error),
     #[error("--timeout {0:#} is not a positive duration")]
     Timeout(Span),
+    #[error(transparent)]
+    Ca(#[from] ca::CaError),
+    #[error("the CA is not installed; run `mondenkind ca install` first")]
+    CaNotInstalled,
     #[error("the API endpoint {0} names no host; pass --host")]
     NoHost(http::Uri),
     #[error("--scope {0:?} is not key=value")]
@@ -160,7 +189,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 .ok_or_else(|| Error::NoHost(endpoint.clone()))?
                 .to_owned(),
         };
-        let variables = environment_variables(&host, args.proxy_port, &endpoint);
+        let mut variables = environment_variables(&host, args.proxy_port, &endpoint);
+        if let Some(installed) = ca::locate() {
+            variables.extend(ca::variables(&installed));
+        }
         if cli.json {
             let object: serde_json::Map<String, serde_json::Value> = variables
                 .into_iter()
@@ -177,8 +209,57 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Env(_) => unreachable!("handled above"),
         Command::Request(args) => return request(&client, *args, cli.json).await,
         Command::Secret(command) => return secret(&client, command, cli.json).await,
-        Command::Ca => {
+        Command::Ca { command: None } => {
             print!("{}", client.ca().await?);
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Ca {
+            command: Some(CaCommand::Install { dir, system }),
+        } => {
+            let pem = client.ca().await?;
+            let dir = dir.unwrap_or_else(ca::default_dir);
+            let installed = ca::install(&pem, &dir, system)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ca": installed.ca,
+                        "bundle": installed.bundle,
+                        "with_system_roots": installed.with_system_roots,
+                        "system": installed.system,
+                        "nss": installed.nss,
+                    }))?
+                );
+            } else {
+                if let Some(system) = &installed.system {
+                    println!("added to the system store: {}", system.display());
+                }
+                if let Some(nss) = &installed.nss {
+                    println!("added to the NSS database (Chromium): {}", nss.display());
+                }
+                println!("CA: {}", installed.ca.display());
+                println!("bundle: {}", installed.bundle.display());
+                if !installed.with_system_roots {
+                    eprintln!("mondenkind: no system roots found; the bundle holds the CA alone");
+                }
+                println!("run `eval \"$(mondenkind ca env)\"` to point tools at them");
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Ca {
+            command: Some(CaCommand::Env),
+        } => {
+            let installed = ca::locate().ok_or(Error::CaNotInstalled)?;
+            let variables = ca::variables(&installed);
+            if cli.json {
+                let object: serde_json::Map<String, serde_json::Value> = variables
+                    .into_iter()
+                    .map(|(name, value)| (name.to_owned(), value.into()))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&object)?);
+            } else {
+                print!("{}", render_exports(&variables));
+            }
             return Ok(ExitCode::SUCCESS);
         }
         Command::Status => {

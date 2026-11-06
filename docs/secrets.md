@@ -99,9 +99,11 @@ inject = [
 Injection never widens access: a request gets the header only when some grant allows it.
 And it takes looking inside the connection: a host that some grant injects into is
 intercepted, even when another grant allows it whole, so tools in the environment must
-trust ProxyBox's CA (`mondenkind ca`) for those hosts. A header the client set itself is
-replaced. When two grants put different secrets into the same header of the same host, the
-environment owner's secret wins, then the first by name, and ProxyBox warns.
+trust ProxyBox's CA for those hosts: `mondenkind ca install`, then
+`eval "$(mondenkind ca env)"` ([sandbox.md](sandbox.md) shows how the compose sandbox does
+it at start). A header the client set itself is replaced. When two grants put different
+secrets into the same header of the same host, the environment owner's secret wins, then
+the first by name, and ProxyBox warns.
 
 `mondenkind secret list` shows where each secret is injected, as `-> api.github.com
 Authorization`. A secret that is injected is still readable with `secret get`; a set that

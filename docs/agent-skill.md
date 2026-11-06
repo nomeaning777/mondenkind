@@ -70,5 +70,14 @@ Keep requests specific: one task's worth of access, not everything you might eve
 Approvals expire; if a host stops working after a while, check `mondenkind requests` and ask
 again if needed.
 
+Some hosts are allowed only in part (certain methods and paths), and some get a credential
+that ProxyBox adds to your requests itself. Those connections carry a certificate from
+ProxyBox's own CA. If a tool reports an unknown certificate issuer, run
+`mondenkind ca install` and `eval "$(mondenkind ca env)"`. A `403` from such a host names the
+method and path that are not allowed; it is not a reason to try another way in. Chromium
+trusts the CA once `ca install` has run with `certutil` available; Firefox-based browsers
+(Camoufox included) need `{"policies": {"Certificates": {"Install": ["<path of ca.crt>"]}}}`
+as `distribution/policies.json` next to their binary.
+
 If `mondenkind` cannot find ProxyBox, run `eval "$(mondenkind env --host <proxybox>)"` with
 the gateway's name or address, or set `MONDENKIND_API`.

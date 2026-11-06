@@ -14,12 +14,21 @@ description = "GitHub over HTTPS"
 max_request_duration = "8h"
 domains = ["github.com", "*.github.com", "*.githubusercontent.com"]
 
+# Allowed only in part: these connections are intercepted and each request is checked.
+[permission_sets.github-api]
+description = "a read-only corner of the GitHub API"
+http = [{ domain = "api.github.com", methods = ["GET"], paths = ["/zen", "/rate_limit", "/repos/*/*"] }]
+
+# The token can be read with `mondenkind secret`, and ProxyBox also puts it into requests
+# to httpbin.org, which echoes its headers back.
 [permission_sets.demo-secret]
-description = "A sample secret, to try `mondenkind secret`"
+description = "A sample secret, handed out and injected"
+http = [{ domain = "httpbin.org", methods = ["GET"], paths = ["/headers", "/get"] }]
 secrets = ["demo-token"]
+inject = [{ secret = "demo-token", domain = "httpbin.org", header = "Authorization", format = "Bearer {value}" }]
 
 [users.alice]
-permission_sets = ["web", "demo-secret"]
+permission_sets = ["web", "github-api", "demo-secret"]
 requestable_permission_sets = ["nodejs", "github"]
 # slack = "U0123ABCDE" # your Slack member ID, when using compose.slack.yaml
 

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, SanType,
+    Issuer, KeyPair, KeyUsagePurpose, SanType, SerialNumber,
 };
 use rustls::crypto::ring;
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -64,6 +64,8 @@ pub enum TlsError {
     Generate(#[from] rcgen::Error),
     #[error("{0} is not a host name a certificate can be issued for")]
     HostName(String),
+    #[error("the system's random number source failed")]
+    Random,
     #[error("TLS configuration: {0}")]
     Config(#[from] rustls::Error),
 }
@@ -182,8 +184,21 @@ impl Authority {
         params.distinguished_name.push(DnType::CommonName, host);
         params.not_before = now - CLOCK_SKEW;
         params.not_after = now + LEAF_VALIDITY;
+        // Left to rcgen, the serial would be a digest of the public key, which every minted
+        // certificate shares: NSS (Firefox) then refuses the second certificate it sees from
+        // this issuer with that serial. Each certificate gets its own random serial.
+        let mut serial = [0u8; 20];
+        ring::default_provider()
+            .secure_random
+            .fill(&mut serial)
+            .map_err(|_| TlsError::Random)?;
+        serial[0] &= 0x7f; // positive, and at most 20 bytes once encoded
+        params.serial_number = Some(SerialNumber::from_slice(&serial));
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        // Strict verifiers (OpenSSL's X509_STRICT, which Python 3.13 turns on) want the
+        // issuer named by key identifier, not only by name.
+        params.use_authority_key_identifier_extension = true;
         let certificate = params.signed_by(&self.leaf_key, &self.issuer)?;
         Ok(CertifiedKey::new(
             vec![certificate.der().clone()],
@@ -370,6 +385,61 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn minted_certificates_name_their_issuer_by_key_identifier() {
+        use x509_parser::prelude::*;
+        let authority = Authority::ephemeral().unwrap();
+        let ca_der =
+            CertificateDer::from_pem_slice(authority.certificate_pem().as_bytes()).unwrap();
+        let (_, ca) = X509Certificate::from_der(&ca_der).unwrap();
+        let ca_key_id = ca
+            .extensions()
+            .iter()
+            .find_map(|ext| match ext.parsed_extension() {
+                ParsedExtension::SubjectKeyIdentifier(id) => Some(id.0.to_vec()),
+                _ => None,
+            })
+            .expect("the CA has a subject key identifier");
+        let leaf = authority.certificate_for("api.github.com").unwrap();
+        let (_, leaf) = X509Certificate::from_der(&leaf.cert[0]).unwrap();
+        let akid = leaf
+            .extensions()
+            .iter()
+            .find_map(|ext| match ext.parsed_extension() {
+                ParsedExtension::AuthorityKeyIdentifier(akid) => Some(akid),
+                _ => None,
+            })
+            .expect("the leaf has an authority key identifier");
+        assert_eq!(
+            akid.key_identifier.as_ref().unwrap().0,
+            ca_key_id.as_slice()
+        );
+        assert_eq!(leaf.subject().to_string(), "CN=api.github.com");
+        assert!(leaf.subject_alternative_name().unwrap().is_some());
+        assert!(!leaf.is_ca());
+    }
+
+    #[test]
+    fn every_minted_certificate_has_its_own_serial_number() {
+        use x509_parser::prelude::*;
+        let authority = Authority::ephemeral().unwrap();
+        let serial = |host: &str| {
+            let key = authority.certificate_for(host).unwrap();
+            let (_, certificate) = X509Certificate::from_der(&key.cert[0]).unwrap();
+            assert!(certificate.raw_serial().len() <= 20, "{host}");
+            assert!(
+                certificate.raw_serial()[0] & 0x80 == 0,
+                "{host}: negative serial"
+            );
+            certificate.raw_serial().to_vec()
+        };
+        let github = serial("api.github.com");
+        let example = serial("example.org");
+        assert_ne!(github, example);
+        // The cache hands out the same certificate, serial included.
+        assert_eq!(serial("api.github.com"), github);
     }
 
     #[test]

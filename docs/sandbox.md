@@ -30,7 +30,8 @@ docker compose logs proxybox
 ```
 
 `proxybox.toml` says how ProxyBox runs; `definitions.toml` says what it enforces: the sandbox
-belongs to `alice`, who holds `web` (`*.example.com`) and may request `nodejs` and `github`.
+belongs to `alice`, who holds `web` (`*.example.com`), `github-api` (a read-only corner of
+the GitHub API) and `demo-secret`, and may request `nodejs` and `github`.
 ProxyBox starts with `run --apply /etc/mondenkind/definitions.toml`, which writes the file's
 definitions into its store before serving. To change them while it runs, edit the file and
 apply it over the admin API:
@@ -67,6 +68,40 @@ The sandbox cannot bypass ProxyBox: everything it sends leaves through ProxyBox,
 forwards nothing and only answers the redirected ports, and ProxyBox is the only name server
 it knows.
 
+### Hosts allowed in part
+
+`github-api` allows `GET` on a few paths of `api.github.com` and nothing else there. Such
+connections are intercepted: ProxyBox ends the TLS connection with a certificate from its
+own CA, checks each request, and forwards the allowed ones over its own connection:
+
+```sh
+curl -s https://api.github.com/zen           # a koan
+curl -s -X POST https://api.github.com/zen   # 403: POST /zen on api.github.com is not allowed
+curl -s https://api.github.com/user          # 403: GET /user ...
+```
+
+For that the sandbox trusts ProxyBox's CA. It runs `mondenkind ca install --system` when it
+starts (see `compose.yaml`): the CA goes into the system store, and `/etc/mondenkind/ca.crt`
+and `ca-bundle.crt` (the system roots plus the CA) are written for tools that keep their
+own roots, which `compose.yaml` points at them with `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`
+and the like. `mondenkind ca env` prints those variables for any other shell. Hosts allowed
+whole, such as `www.example.com`, are tunnelled untouched and show their own certificates.
+
+Browsers keep their own roots:
+
+- **Chromium** reads the user's NSS database, `~/.pki/nssdb`. `mondenkind ca install` adds
+  the CA there when `certutil` (package `libnss3-tools`) is installed; by hand that is
+  `certutil -A -d sql:$HOME/.pki/nssdb -n mondenkind-proxybox -t C,, -i /etc/mondenkind/ca.crt`.
+- **Firefox**, and browsers built from it such as Camoufox, take enterprise policies: a
+  `distribution/policies.json` next to the binary (`/usr/lib/firefox-esr/distribution/` on
+  Debian; the directory `camoufox.pkgman.launch_path()` names for Camoufox) holding
+  `{"policies": {"Certificates": {"Install": ["/etc/mondenkind/ca.crt"]}}}`. A persistent
+  profile also takes the CA through `certutil -d sql:<profile>`. The preference
+  `security.enterprise_roots.enabled` does nothing on Linux.
+
+Both were checked in this sandbox with headless Chromium, Camoufox and Firefox ESR against
+intercepted, refused, tunnelled and injected hosts.
+
 ## Ask for more
 
 The sandbox has the `mondenkind` command, which finds ProxyBox through `MONDENKIND_API`
@@ -86,12 +121,19 @@ alice also holds `demo-secret`, a set that lends the sandbox her `demo-token` (a
 value from `demo-secrets/`). The sandbox can list and read what it holds:
 
 ```sh
-mondenkind secret list
+mondenkind secret list            # ... from set:demo-secret  -> httpbin.org Authorization
 mondenkind secret get demo-token
 eval "$(mondenkind secret env)"   # export DEMO_TOKEN='...'
 ```
 
-[secrets.md](secrets.md) explains how secrets are defined and handed out.
+The set also has ProxyBox put the token into requests to `httpbin.org`, which echoes its
+headers back, so the injection can be seen without a real credential:
+
+```sh
+curl -s https://httpbin.org/headers | jq .headers.Authorization   # "Bearer demo-..."
+```
+
+[secrets.md](secrets.md) explains how secrets are defined, handed out and injected.
 
 ## Decide
 

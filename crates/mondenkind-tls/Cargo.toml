@@ -14,3 +14,4 @@ tracing = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread"] }
 tokio-rustls = { workspace = true }
+x509-parser = { workspace = true }
