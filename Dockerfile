@@ -40,13 +40,16 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd --system mondenkind \
   && useradd --system --gid mondenkind --no-create-home --shell /usr/sbin/nologin mondenkind \
-  && mkdir -p /etc/mondenkind
+  && mkdir -p /etc/mondenkind /var/lib/mondenkind \
+  && chown mondenkind:mondenkind /var/lib/mondenkind
 
 COPY --from=builder /app/target/release/mondenkind-proxybox /usr/local/bin/mondenkind-proxybox
 RUN setcap cap_net_bind_service=+ep /usr/local/bin/mondenkind-proxybox
 
 USER mondenkind
-# The configuration is expected at /etc/mondenkind/proxybox.toml; mount it there.
+# The configuration is expected at /etc/mondenkind/proxybox.toml; mount it there. The store
+# lives in /var/lib/mondenkind; mount a volume there so that approvals survive restarts.
+VOLUME /var/lib/mondenkind
 EXPOSE 53/udp 53/tcp
 ENTRYPOINT ["mondenkind-proxybox"]
 CMD ["run"]

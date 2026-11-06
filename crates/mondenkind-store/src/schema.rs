@@ -1,0 +1,146 @@
+//! The tables, and how an older store is brought up to date.
+//!
+//! The schema version lives in SQLite's `user_version`. Each entry of [`MIGRATIONS`] takes the
+//! store from one version to the next and is applied in a transaction.
+
+use rusqlite::Connection;
+use tracing::info;
+
+use crate::StoreError;
+
+/// Upgrades, in order; the store's version is the number applied.
+const MIGRATIONS: &[&str] = &[
+    // 1: definitions
+    "CREATE TABLE permission_sets (
+         id TEXT PRIMARY KEY,
+         description TEXT NOT NULL,
+         max_request_duration_secs INTEGER
+     );
+     CREATE TABLE permissions (
+         set_id TEXT NOT NULL REFERENCES permission_sets(id) ON DELETE CASCADE,
+         position INTEGER NOT NULL,
+         kind TEXT NOT NULL,
+         value TEXT NOT NULL,
+         PRIMARY KEY (set_id, position)
+     );
+     CREATE TABLE users (
+         id TEXT PRIMARY KEY
+     );
+     CREATE TABLE user_contacts (
+         user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+         channel TEXT NOT NULL,
+         external_id TEXT NOT NULL,
+         PRIMARY KEY (user_id, channel),
+         UNIQUE (channel, external_id)
+     );
+     CREATE TABLE groups (
+         id TEXT PRIMARY KEY
+     );
+     CREATE TABLE attachments (
+         principal_kind TEXT NOT NULL CHECK (principal_kind IN ('user', 'group')),
+         principal_id TEXT NOT NULL,
+         mode TEXT NOT NULL CHECK (mode IN ('granted', 'requestable')),
+         position INTEGER NOT NULL,
+         set_id TEXT NOT NULL REFERENCES permission_sets(id),
+         PRIMARY KEY (principal_kind, principal_id, mode, position)
+     );
+     CREATE TABLE environments (
+         id TEXT PRIMARY KEY,
+         owner_kind TEXT NOT NULL CHECK (owner_kind IN ('user', 'group')),
+         owner_id TEXT NOT NULL
+     );
+     CREATE TABLE environment_addresses (
+         environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+         cidr TEXT NOT NULL,
+         PRIMARY KEY (environment_id, cidr)
+     );
+     CREATE TABLE environment_groups (
+         environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+         group_id TEXT NOT NULL REFERENCES groups(id),
+         PRIMARY KEY (environment_id, group_id)
+     );",
+    // 2: requests, their history, and the messages posted about them
+    "CREATE TABLE requests (
+         id TEXT PRIMARY KEY,
+         environment_id TEXT NOT NULL,
+         reason TEXT NOT NULL,
+         requested_for_secs INTEGER,
+         requested_at TEXT NOT NULL,
+         state TEXT NOT NULL CHECK (state IN ('pending', 'approved', 'denied', 'expired', 'revoked')),
+         decided_by TEXT,
+         decided_at TEXT,
+         expires_at TEXT,
+         denial_reason TEXT
+     );
+     CREATE INDEX requests_by_environment ON requests (environment_id);
+     CREATE TABLE request_items (
+         request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+         position INTEGER NOT NULL,
+         kind TEXT NOT NULL,
+         value TEXT NOT NULL,
+         PRIMARY KEY (request_id, position)
+     );
+     CREATE TABLE request_events (
+         seq INTEGER PRIMARY KEY AUTOINCREMENT,
+         request_id TEXT NOT NULL,
+         kind TEXT NOT NULL,
+         recorded_at TEXT NOT NULL,
+         actor TEXT,
+         detail TEXT
+     );
+     CREATE INDEX request_events_by_request ON request_events (request_id, seq);
+     CREATE TABLE channel_messages (
+         request_id TEXT PRIMARY KEY,
+         channel TEXT NOT NULL,
+         message TEXT NOT NULL
+     );",
+];
+
+/// The schema version this build writes.
+pub const CURRENT_VERSION: i32 = MIGRATIONS.len() as i32;
+
+pub fn migrate(connection: &Connection) -> Result<(), StoreError> {
+    let found: i32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if found > CURRENT_VERSION {
+        return Err(StoreError::TooNew {
+            found,
+            known: CURRENT_VERSION,
+        });
+    }
+    for (index, migration) in MIGRATIONS.iter().enumerate().skip(found as usize) {
+        let version = index as i32 + 1;
+        connection.execute_batch(&format!(
+            "BEGIN; {migration} PRAGMA user_version = {version}; COMMIT;"
+        ))?;
+        info!(version, "store schema upgraded");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_store_is_at_the_current_version_and_reopening_changes_nothing() {
+        let connection = Connection::open_in_memory().unwrap();
+        migrate(&connection).unwrap();
+        let version: i32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_VERSION);
+        migrate(&connection).unwrap();
+    }
+
+    #[test]
+    fn a_newer_store_is_refused() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(&format!("PRAGMA user_version = {}", CURRENT_VERSION + 1))
+            .unwrap();
+        assert!(matches!(
+            migrate(&connection),
+            Err(StoreError::TooNew { found, .. }) if found == CURRENT_VERSION + 1
+        ));
+    }
+}

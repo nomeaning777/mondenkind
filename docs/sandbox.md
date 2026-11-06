@@ -20,8 +20,10 @@ docker compose up --build -d
 docker compose logs proxybox
 ```
 
-The policy is in `proxybox.toml`: the sandbox belongs to `alice`, who holds `web`
-(`*.example.com`) and may request `nodejs` and `github`.
+`proxybox.toml` says how ProxyBox runs; `definitions.toml` says what it enforces: the sandbox
+belongs to `alice`, who holds `web` (`*.example.com`) and may request `nodejs` and `github`.
+ProxyBox starts with `run --apply /etc/mondenkind/definitions.toml`, which writes the file's
+definitions into its store before serving. Edit the file and restart to change them.
 
 ## Use the sandbox
 
@@ -72,7 +74,7 @@ version` works, through the proxy.
 
 With Slack, follow [slack.md](slack.md) to create the app, put the tokens in
 `examples/compose/secrets/slack-bot-token` and `slack-app-token`, set your member ID in
-`proxybox.slack.toml`, and start with both files:
+`definitions.toml` (`users.alice.slack`), and start with both files:
 
 ```sh
 docker compose -f compose.yaml -f compose.slack.yaml up --build -d
@@ -96,6 +98,6 @@ handshake succeeds on the next attempt, which makes the failure look random. If
 docker compose down
 ```
 
-Approvals live in ProxyBox's memory for now, so restarting it forgets them; request again
-after a restart. Set `RUST_LOG=debug` in the environment before `docker compose up` to
-see every tunnel ProxyBox opens.
+Requests live in the `state` volume, so they survive `docker compose restart`;
+`docker compose down -v` removes them. Set `RUST_LOG=debug` in the environment before
+`docker compose up` to see every tunnel ProxyBox opens.

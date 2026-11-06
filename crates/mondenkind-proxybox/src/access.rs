@@ -2,15 +2,11 @@
 //! the policy let it reach the name.
 
 use std::net::IpAddr;
-use std::sync::{Arc, RwLock};
 
 use jiff::Timestamp;
-use mondenkind_core::{
-    Decision, DenyReason, DomainError, DomainName, EnvironmentId, Grant, Policy,
-};
+use mondenkind_core::{Decision, DenyReason, DomainError, DomainName, EnvironmentId, Grant};
 
-/// Shared, updatable policy. Approvals change it while the components keep reading it.
-pub type SharedPolicy = Arc<RwLock<Policy>>;
+pub use crate::state::SharedPolicy;
 
 /// Why access was denied. Every variant is a policy refusal, not a failure.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -60,10 +56,11 @@ pub(crate) mod tests {
 
     use mondenkind_core::{
         Attachment, DomainMatcher, IsolatedEnvironment, Permission, PermissionSet, PermissionSetId,
-        Principal, Provenance, UserId,
+        Policy, Principal, Provenance, UserId,
     };
 
     use super::*;
+    use crate::state::shared_in_memory;
 
     pub(crate) const DEV_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
     pub(crate) const STRANGER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 6);
@@ -92,7 +89,7 @@ pub(crate) mod tests {
             vec![dev],
         )
         .unwrap();
-        Arc::new(RwLock::new(policy))
+        shared_in_memory(policy)
     }
 
     #[test]

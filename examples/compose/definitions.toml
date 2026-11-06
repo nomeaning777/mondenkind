@@ -1,0 +1,24 @@
+# What ProxyBox enforces in the compose example: the sandbox is 10.90.0.10 on the isolated
+# network and belongs to alice. Applied at start-up by `run --apply` (see compose.yaml).
+[permission_sets.web]
+description = "example.com, for a first try"
+domains = ["*.example.com"]
+
+[permission_sets.nodejs]
+description = "npm registry and Node.js downloads"
+max_request_duration = "8h"
+domains = ["*.npmjs.org", "nodejs.org"]
+
+[permission_sets.github]
+description = "GitHub over HTTPS"
+max_request_duration = "8h"
+domains = ["github.com", "*.github.com", "*.githubusercontent.com"]
+
+[users.alice]
+permission_sets = ["web"]
+requestable_permission_sets = ["nodejs", "github"]
+# slack = "U0123ABCDE" # your Slack member ID, when using compose.slack.yaml
+
+[environments.sandbox]
+owner = "user:alice"
+addresses = ["10.90.0.10/32"]

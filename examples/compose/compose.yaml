@@ -9,8 +9,11 @@ services:
     build:
       context: ../..
       target: runtime
+    command: ["run", "--apply", "/etc/mondenkind/definitions.toml"]
     volumes:
       - ./proxybox.toml:/etc/mondenkind/proxybox.toml:ro
+      - ./definitions.toml:/etc/mondenkind/definitions.toml:ro
+      - state:/var/lib/mondenkind
     environment:
       RUST_LOG: ${RUST_LOG:-info}
     networks:
@@ -45,6 +48,10 @@ services:
     network_mode: "service:proxybox"
     profiles: ["tools"]
     entrypoint: ["curl", "-sS", "-H", "content-type: application/json"]
+
+volumes:
+  # Requests and their approvals survive restarts here.
+  state: {}
 
 networks:
   isolated:

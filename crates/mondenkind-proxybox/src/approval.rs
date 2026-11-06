@@ -13,9 +13,9 @@ use mondenkind_approval::{Action, Actor, Decision, DecisionError, DecisionHandle
 use mondenkind_core::UserId;
 use tracing::info;
 
-use crate::access::SharedPolicy;
-use crate::api::{ApiError, request_id, request_view, write};
+use crate::api::{ApiError, request_id, request_view};
 use crate::duration::span_to_duration;
+use crate::state::{SharedPolicy, write};
 
 /// Which user each actor of one channel is. Actors not listed cannot decide anything.
 pub type ActorMap = BTreeMap<Actor, UserId>;
@@ -79,8 +79,6 @@ impl DecisionHandler for PolicyDecisionHandler {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, RwLock};
-
     use jiff::SignedDuration;
     use mondenkind_core::{
         Attachment, DomainMatcher, DomainName, EnvironmentId, IsolatedEnvironment, Permission,
@@ -136,7 +134,7 @@ mod tests {
             )
             .unwrap();
         PolicyDecisionHandler::new(
-            Arc::new(RwLock::new(policy)),
+            crate::state::shared_in_memory(policy),
             ActorMap::from([(Actor::new(ALICE_IN_SLACK), alice)]),
         )
     }
@@ -197,7 +195,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error, DecisionError::UnknownActor(Actor::new("U0MALLORY")));
-        let policy = handler.policy.read().unwrap();
+        let policy = crate::state::read(&handler.policy);
         assert!(
             policy
                 .request(&RequestId::new("r1").unwrap())

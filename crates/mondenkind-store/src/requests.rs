@@ -1,0 +1,539 @@
+//! Permission requests: their current state, their history, and the messages about them.
+
+use std::collections::BTreeMap;
+
+use jiff::{SignedDuration, Timestamp};
+use mondenkind_core::{
+    DomainMatcher, EnvironmentId, Permission, PermissionRequest, PermissionSetId, RequestId,
+    RequestState, RequestedItem, UserId,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+
+use crate::{StoreError, corrupt};
+
+/// One entry of a request's history: the state it entered, and when that was recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedEvent {
+    /// `submitted`, `approved`, `denied`, `expired` or `revoked`.
+    pub kind: String,
+    pub recorded_at: Timestamp,
+    /// The deciding user, where there is one.
+    pub actor: Option<String>,
+    /// The expiry of an approval, or the reason of a denial.
+    pub detail: Option<String>,
+}
+
+/// Where a request was posted: the channel's name and its own reference to the message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelMessage {
+    pub channel: String,
+    pub message: String,
+}
+
+const ITEM_SET: &str = "set";
+const ITEM_DOMAIN: &str = "domain";
+
+/// The row of a state: name, decider, time, expiry, denial reason.
+fn state_row(
+    state: &RequestState,
+) -> (
+    &'static str,
+    Option<&str>,
+    Option<String>,
+    Option<String>,
+    Option<&str>,
+) {
+    match state {
+        RequestState::Pending => ("pending", None, None, None, None),
+        RequestState::Approved { by, at, expires_at } => (
+            "approved",
+            Some(by.as_str()),
+            Some(at.to_string()),
+            expires_at.map(|t| t.to_string()),
+            None,
+        ),
+        RequestState::Denied { by, at, reason } => (
+            "denied",
+            Some(by.as_str()),
+            Some(at.to_string()),
+            None,
+            reason.as_deref(),
+        ),
+        RequestState::Expired => ("expired", None, None, None, None),
+        RequestState::Revoked { by, at } => (
+            "revoked",
+            Some(by.as_str()),
+            Some(at.to_string()),
+            None,
+            None,
+        ),
+    }
+}
+
+fn timestamp(table: &'static str, value: &str) -> Result<Timestamp, StoreError> {
+    value
+        .parse()
+        .map_err(|e| corrupt(table, format!("timestamp {value:?}: {e}")))
+}
+
+fn state_from_row(
+    name: &str,
+    decided_by: Option<String>,
+    decided_at: Option<String>,
+    expires_at: Option<String>,
+    denial_reason: Option<String>,
+) -> Result<RequestState, StoreError> {
+    let decision = || -> Result<(UserId, Timestamp), StoreError> {
+        let by = decided_by
+            .as_deref()
+            .ok_or_else(|| corrupt("requests", format!("{name} without decided_by")))?;
+        let at = decided_at
+            .as_deref()
+            .ok_or_else(|| corrupt("requests", format!("{name} without decided_at")))?;
+        Ok((
+            by.parse()
+                .map_err(|e| corrupt("requests", format!("decided_by {by:?}: {e}")))?,
+            timestamp("requests", at)?,
+        ))
+    };
+    Ok(match name {
+        "pending" => RequestState::Pending,
+        "approved" => {
+            let (by, at) = decision()?;
+            RequestState::Approved {
+                by,
+                at,
+                expires_at: expires_at
+                    .as_deref()
+                    .map(|t| timestamp("requests", t))
+                    .transpose()?,
+            }
+        }
+        "denied" => {
+            let (by, at) = decision()?;
+            RequestState::Denied {
+                by,
+                at,
+                reason: denial_reason,
+            }
+        }
+        "expired" => RequestState::Expired,
+        "revoked" => {
+            let (by, at) = decision()?;
+            RequestState::Revoked { by, at }
+        }
+        other => return Err(corrupt("requests", format!("unknown state {other:?}"))),
+    })
+}
+
+fn item_row(item: &RequestedItem) -> (&'static str, String) {
+    match item {
+        RequestedItem::Set(id) => (ITEM_SET, id.to_string()),
+        RequestedItem::Permission(Permission::Domain(matcher)) => {
+            (ITEM_DOMAIN, matcher.to_string())
+        }
+    }
+}
+
+fn item_from_row(kind: &str, value: &str) -> Result<RequestedItem, StoreError> {
+    match kind {
+        ITEM_SET => value
+            .parse::<PermissionSetId>()
+            .map(RequestedItem::Set)
+            .map_err(|e| corrupt("request_items", format!("set {value:?}: {e}"))),
+        ITEM_DOMAIN => value
+            .parse::<DomainMatcher>()
+            .map(|m| RequestedItem::Permission(Permission::Domain(m)))
+            .map_err(|e| corrupt("request_items", format!("domain {value:?}: {e}"))),
+        other => Err(corrupt(
+            "request_items",
+            format!("unknown item kind {other:?}"),
+        )),
+    }
+}
+
+// ---- writing ----
+
+pub(crate) fn record(
+    transaction: &Transaction<'_>,
+    request: &PermissionRequest,
+    now: Timestamp,
+) -> Result<(), StoreError> {
+    let (state, decided_by, decided_at, expires_at, denial_reason) = state_row(&request.state);
+    let existed: bool = transaction
+        .query_row(
+            "SELECT 1 FROM requests WHERE id = ?1",
+            params![request.id.as_str()],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    transaction.execute(
+        "INSERT INTO requests
+             (id, environment_id, reason, requested_for_secs, requested_at,
+              state, decided_by, decided_at, expires_at, denial_reason)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT (id) DO UPDATE SET
+             state = excluded.state,
+             decided_by = excluded.decided_by,
+             decided_at = excluded.decided_at,
+             expires_at = excluded.expires_at,
+             denial_reason = excluded.denial_reason",
+        params![
+            request.id.as_str(),
+            request.environment.as_str(),
+            request.reason,
+            request.requested_for.map(|d| d.as_secs()),
+            request.requested_at.to_string(),
+            state,
+            decided_by,
+            decided_at,
+            expires_at,
+            denial_reason,
+        ],
+    )?;
+    if !existed {
+        for (position, item) in request.items.iter().enumerate() {
+            let (kind, value) = item_row(item);
+            transaction.execute(
+                "INSERT INTO request_items (request_id, position, kind, value)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![request.id.as_str(), position as i64, kind, value],
+            )?;
+        }
+    }
+    let kind = if state == "pending" {
+        "submitted"
+    } else {
+        state
+    };
+    let detail = expires_at.as_deref().or(denial_reason);
+    transaction.execute(
+        "INSERT INTO request_events (request_id, kind, recorded_at, actor, detail)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            request.id.as_str(),
+            kind,
+            now.to_string(),
+            decided_by,
+            detail
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn set_message(
+    connection: &mut Connection,
+    request: &RequestId,
+    message: &ChannelMessage,
+) -> Result<(), StoreError> {
+    connection.execute(
+        "INSERT INTO channel_messages (request_id, channel, message) VALUES (?1, ?2, ?3)
+         ON CONFLICT (request_id) DO UPDATE SET channel = excluded.channel, message = excluded.message",
+        params![request.as_str(), message.channel, message.message],
+    )?;
+    Ok(())
+}
+
+// ---- reading ----
+
+pub(crate) fn read_all(connection: &mut Connection) -> Result<Vec<PermissionRequest>, StoreError> {
+    let transaction = connection.transaction()?;
+    let mut requests: Vec<PermissionRequest> = Vec::new();
+    {
+        let mut statement = transaction.prepare(
+            "SELECT id, environment_id, reason, requested_for_secs, requested_at,
+                    state, decided_by, decided_at, expires_at, denial_reason
+             FROM requests ORDER BY requested_at, id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, environment, reason, for_secs, at, state, by, decided_at, expires, denial) =
+                row?;
+            let id: RequestId = id
+                .parse()
+                .map_err(|e| corrupt("requests", format!("id {id:?}: {e}")))?;
+            let environment: EnvironmentId = environment
+                .parse()
+                .map_err(|e| corrupt("requests", format!("environment_id {environment:?}: {e}")))?;
+            requests.push(PermissionRequest {
+                id,
+                environment,
+                items: Vec::new(),
+                reason,
+                requested_for: for_secs.map(SignedDuration::from_secs),
+                requested_at: timestamp("requests", &at)?,
+                state: state_from_row(&state, by, decided_at, expires, denial)?,
+            });
+        }
+    }
+    {
+        let mut by_id: BTreeMap<String, usize> = requests
+            .iter()
+            .enumerate()
+            .map(|(index, request)| (request.id.to_string(), index))
+            .collect();
+        let mut statement = transaction.prepare(
+            "SELECT request_id, kind, value FROM request_items ORDER BY request_id, position",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (request_id, kind, value) = row?;
+            let index = *by_id.get_mut(&request_id).ok_or_else(|| {
+                corrupt("request_items", format!("orphan row for {request_id:?}"))
+            })?;
+            requests[index].items.push(item_from_row(&kind, &value)?);
+        }
+    }
+    transaction.commit()?;
+    if let Some(empty) = requests.iter().find(|r| r.items.is_empty()) {
+        return Err(corrupt(
+            "requests",
+            format!("request {} has no items", empty.id),
+        ));
+    }
+    Ok(requests)
+}
+
+pub(crate) fn events(
+    connection: &mut Connection,
+    request: &RequestId,
+) -> Result<Vec<RecordedEvent>, StoreError> {
+    let mut statement = connection.prepare(
+        "SELECT kind, recorded_at, actor, detail FROM request_events
+         WHERE request_id = ?1 ORDER BY seq",
+    )?;
+    let rows = statement.query_map(params![request.as_str()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (kind, recorded_at, actor, detail) = row?;
+        Ok(RecordedEvent {
+            kind,
+            recorded_at: timestamp("request_events", &recorded_at)?,
+            actor,
+            detail,
+        })
+    })
+    .collect()
+}
+
+pub(crate) fn read_messages(
+    connection: &mut Connection,
+) -> Result<BTreeMap<RequestId, ChannelMessage>, StoreError> {
+    let mut statement =
+        connection.prepare("SELECT request_id, channel, message FROM channel_messages")?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    rows.map(|row| {
+        let (request_id, channel, message) = row?;
+        let id: RequestId = request_id
+            .parse()
+            .map_err(|e| corrupt("channel_messages", format!("id {request_id:?}: {e}")))?;
+        Ok((id, ChannelMessage { channel, message }))
+    })
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use mondenkind_core::DomainName;
+
+    use super::*;
+    use crate::Store;
+
+    fn at(value: &str) -> Timestamp {
+        value.parse().unwrap()
+    }
+
+    fn alice() -> UserId {
+        UserId::new("alice").unwrap()
+    }
+
+    fn request(id: &str) -> PermissionRequest {
+        PermissionRequest::new(
+            RequestId::new(id).unwrap(),
+            EnvironmentId::new("dev").unwrap(),
+            vec![
+                RequestedItem::Set(PermissionSetId::new("prod").unwrap()),
+                RequestedItem::Permission(Permission::Domain(DomainMatcher::Suffix(
+                    DomainName::parse("example.net").unwrap(),
+                ))),
+            ],
+            "deploy",
+            Some(SignedDuration::from_mins(90)),
+            at("2026-11-06T10:00:00.5Z"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_request_round_trips_through_every_state() {
+        let store = Store::open_in_memory().unwrap();
+        let mut r = request("r1");
+        store
+            .record_request(&r, at("2026-11-06T10:00:01Z"))
+            .unwrap();
+        assert_eq!(store.requests().unwrap(), vec![r.clone()]);
+
+        r.approve(
+            alice(),
+            at("2026-11-06T10:05:00Z"),
+            Some(at("2026-11-06T11:35:00Z")),
+        )
+        .unwrap();
+        store
+            .record_request(&r, at("2026-11-06T10:05:00Z"))
+            .unwrap();
+        assert_eq!(store.requests().unwrap(), vec![r.clone()]);
+
+        r.revoke(alice(), at("2026-11-06T10:30:00Z")).unwrap();
+        store
+            .record_request(&r, at("2026-11-06T10:30:00Z"))
+            .unwrap();
+        assert_eq!(store.requests().unwrap(), vec![r.clone()]);
+
+        let events = store.events(&r.id).unwrap();
+        assert_eq!(
+            events,
+            vec![
+                RecordedEvent {
+                    kind: "submitted".into(),
+                    recorded_at: at("2026-11-06T10:00:01Z"),
+                    actor: None,
+                    detail: None,
+                },
+                RecordedEvent {
+                    kind: "approved".into(),
+                    recorded_at: at("2026-11-06T10:05:00Z"),
+                    actor: Some("alice".into()),
+                    detail: Some("2026-11-06T11:35:00Z".into()),
+                },
+                RecordedEvent {
+                    kind: "revoked".into(),
+                    recorded_at: at("2026-11-06T10:30:00Z"),
+                    actor: Some("alice".into()),
+                    detail: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn denials_expiries_and_no_expiry_approvals_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        let mut denied = request("denied");
+        denied
+            .deny(alice(), at("2026-11-06T10:05:00Z"), Some("not now".into()))
+            .unwrap();
+        let mut expired = request("expired");
+        expired.expire().unwrap();
+        let mut forever = request("forever");
+        forever.requested_for = None;
+        forever
+            .approve(alice(), at("2026-11-06T10:05:00Z"), None)
+            .unwrap();
+        for r in [&denied, &expired, &forever] {
+            store.record_request(r, at("2026-11-06T12:00:00Z")).unwrap();
+        }
+        let read = store.requests().unwrap();
+        assert_eq!(read.len(), 3);
+        for r in [&denied, &expired, &forever] {
+            assert!(read.contains(r), "{:?}", r.id);
+        }
+        let denial = store.events(&denied.id).unwrap();
+        assert_eq!(denial[0].kind, "denied");
+        assert_eq!(denial[0].detail.as_deref(), Some("not now"));
+        assert_eq!(store.events(&expired.id).unwrap()[0].kind, "expired");
+    }
+
+    #[test]
+    fn requests_come_back_oldest_first() {
+        let store = Store::open_in_memory().unwrap();
+        let mut later = request("later");
+        later.requested_at = at("2026-11-07T00:00:00Z");
+        store.record_request(&later, later.requested_at).unwrap();
+        let earlier = request("earlier");
+        store
+            .record_request(&earlier, earlier.requested_at)
+            .unwrap();
+        let ids: Vec<_> = store
+            .requests()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id.to_string())
+            .collect();
+        assert_eq!(ids, vec!["earlier", "later"]);
+    }
+
+    #[test]
+    fn channel_messages_are_remembered_per_request() {
+        let store = Store::open_in_memory().unwrap();
+        let r = request("r1");
+        let message = ChannelMessage {
+            channel: "slack".into(),
+            message: "D0ALICE:1.100".into(),
+        };
+        store.set_channel_message(&r.id, &message).unwrap();
+        let again = ChannelMessage {
+            message: "D0ALICE:1.200".into(),
+            ..message.clone()
+        };
+        store.set_channel_message(&r.id, &again).unwrap();
+        assert_eq!(
+            store.channel_messages().unwrap(),
+            BTreeMap::from([(r.id.clone(), again)])
+        );
+    }
+
+    #[test]
+    fn broken_rows_are_reported() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .execute(
+                "INSERT INTO requests (id, environment_id, reason, requested_at, state, decided_by, decided_at)
+                 VALUES ('r1', 'dev', '', '2026-11-06T10:00:00Z', 'approved', 'alice', '2026-11-06T10:05:00Z');",
+            )
+            .unwrap();
+        let error = store.requests().unwrap_err();
+        assert_eq!(error.to_string(), "requests: request r1 has no items");
+
+        store
+            .execute(
+                "INSERT INTO request_items (request_id, position, kind, value) VALUES ('r1', 0, 'set', 'prod');
+                 UPDATE requests SET decided_by = NULL WHERE id = 'r1';",
+            )
+            .unwrap();
+        let error = store.requests().unwrap_err();
+        assert_eq!(error.to_string(), "requests: approved without decided_by");
+    }
+}

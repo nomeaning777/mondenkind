@@ -113,6 +113,9 @@ pub type ChannelError = Box<dyn std::error::Error + Send + Sync + 'static>;
 /// API, expiry, or revocation.
 #[async_trait]
 pub trait ApprovalChannel: Send + Sync {
+    /// The service's name, as in `slack`; keys the records of where requests were posted.
+    fn name(&self) -> &str;
+
     /// Posts a pending request to `to`, with whatever controls the service offers to decide it.
     async fn post(
         &self,

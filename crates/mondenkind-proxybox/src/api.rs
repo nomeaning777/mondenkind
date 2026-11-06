@@ -21,9 +21,10 @@ use mondenkind_core::{
 use serde::Deserialize;
 use tracing::{info, warn};
 
-use crate::access::SharedPolicy;
 use crate::duration::{duration_to_span, span_to_duration};
 use crate::notify::Notifications;
+use crate::state::{SharedPolicy, WriteError};
+pub(crate) use crate::state::{read, write};
 
 /// What every handler works with.
 #[derive(Clone)]
@@ -127,6 +128,19 @@ impl From<PolicyError> for ApiError {
     }
 }
 
+impl From<WriteError> for ApiError {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::Policy(error) => error.into(),
+            WriteError::Store(_) => {
+                Self::new(S_INTERNAL, api::ErrorCode::Internal, error.to_string())
+            }
+        }
+    }
+}
+
+const S_INTERNAL: StatusCode = StatusCode::INTERNAL_SERVER_ERROR;
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, Json(self.body)).into_response()
@@ -134,18 +148,6 @@ impl IntoResponse for ApiError {
 }
 
 type ApiResult<T> = Result<Json<T>, ApiError>;
-
-pub(crate) fn read(policy: &SharedPolicy) -> std::sync::RwLockReadGuard<'_, Policy> {
-    policy
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-pub(crate) fn write(policy: &SharedPolicy) -> std::sync::RwLockWriteGuard<'_, Policy> {
-    policy
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 /// The environment behind `peer`, or the error every environment route answers with.
 fn identify(policy: &Policy, peer: IpAddr) -> Result<&IsolatedEnvironment, ApiError> {
@@ -444,16 +446,14 @@ fn permission_set_view(set: &PermissionSet) -> api::PermissionSet {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::net::Ipv4Addr;
-    use std::sync::{Arc, RwLock};
-
     use axum::body::Body;
     use axum::http::{Request, header};
     use http_body_util::BodyExt;
     use jiff::SignedDuration;
     use mondenkind_core::{Attachment, DomainName, EnvironmentId, Principal, RequestLimits};
     use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+    use std::net::Ipv4Addr;
     use tower::ServiceExt;
 
     use super::*;
@@ -501,7 +501,7 @@ mod tests {
             pending_timeout: SignedDuration::from_hours(1),
             default_max_duration: Some(SignedDuration::from_mins(30)),
         });
-        Arc::new(RwLock::new(policy))
+        crate::state::shared_in_memory(policy)
     }
 
     fn state(policy: &SharedPolicy) -> ApiState {

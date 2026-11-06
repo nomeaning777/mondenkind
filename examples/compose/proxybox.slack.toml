@@ -1,4 +1,4 @@
-# ProxyBox for the compose example, with approvals over Slack (compose.slack.yaml).
+# How ProxyBox runs in the compose example, with approvals over Slack (compose.slack.yaml).
 
 [dns]
 listen = ["0.0.0.0:53"]
@@ -19,25 +19,5 @@ app_token_file = "/run/secrets/slack-app-token"
 pending_timeout = "30m"
 default_max_duration = "2h"
 
-[permission_sets.web]
-description = "example.com, for a first try"
-domains = ["*.example.com"]
-
-[permission_sets.nodejs]
-description = "npm registry and Node.js downloads"
-max_request_duration = "8h"
-domains = ["*.npmjs.org", "nodejs.org"]
-
-[permission_sets.github]
-description = "GitHub over HTTPS"
-max_request_duration = "8h"
-domains = ["github.com", "*.github.com", "*.githubusercontent.com"]
-
-[users.alice]
-permission_sets = ["web"]
-requestable_permission_sets = ["nodejs", "github"]
-slack = "U0123ABCDE" # your Slack member ID
-
-[environments.sandbox]
-owner = "user:alice"
-addresses = ["10.90.0.10/32"]
+[state]
+path = "/var/lib/mondenkind/proxybox.db"

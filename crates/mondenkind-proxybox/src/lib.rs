@@ -6,12 +6,14 @@ pub mod access;
 pub mod api;
 pub mod approval;
 pub mod config;
+pub mod definitions;
 pub mod dns;
 pub mod duration;
 pub mod http;
 mod net;
 pub mod notify;
 pub mod resolve;
+pub mod state;
 
-pub use access::SharedPolicy;
 pub use net::is_public_address;
+pub use state::SharedPolicy;

@@ -263,6 +263,18 @@ impl Policy {
 
     /// Records a pending request after checking that its environment exists and that every
     /// permission set it names is requestable by that environment.
+    /// Puts back a request recorded earlier, in whatever state it reached, without the checks
+    /// of [`submit_request`](Self::submit_request): the definitions may have changed since it
+    /// was submitted, and the record is kept as history either way. A request for an
+    /// environment that no longer exists is inert; a set that no longer exists grants nothing.
+    pub fn restore_request(&mut self, request: PermissionRequest) -> Result<(), PolicyError> {
+        if self.requests.contains_key(&request.id) {
+            return Err(PolicyError::DuplicateRequest(request.id));
+        }
+        self.requests.insert(request.id.clone(), request);
+        Ok(())
+    }
+
     pub fn submit_request(&mut self, request: PermissionRequest) -> Result<(), PolicyError> {
         if !request.is_pending() {
             return Err(RequestError::NotPending(request.id.clone()).into());
@@ -1186,6 +1198,44 @@ mod tests {
             .map(|set| set.id.to_string())
             .collect();
         assert_eq!(requestable, vec!["prod", "nodejs"]);
+    }
+
+    #[test]
+    fn restored_requests_skip_validation_and_grant_what_still_exists() {
+        let mut policy = policy();
+        // Approved earlier for a set alice may no longer request, and for a set that is gone.
+        let mut kept = request(
+            "kept",
+            "dev",
+            vec![
+                RequestedItem::Set(set_id("cloud")),
+                RequestedItem::Set(set_id("gone")),
+            ],
+        );
+        kept.approve(alice(), now(), None).unwrap();
+        policy.restore_request(kept.clone()).unwrap();
+        // For an environment that no longer exists.
+        let mut orphan = request(
+            "orphan",
+            "retired",
+            vec![RequestedItem::Set(set_id("cloud"))],
+        );
+        orphan.approve(alice(), now(), None).unwrap();
+        policy.restore_request(orphan).unwrap();
+
+        assert!(matches!(
+            policy.check_domain(&env_id("dev"), &name("s3.amazonaws.com"), now()),
+            Decision::Allow(Grant {
+                provenance: Provenance::Approved { ref request, .. },
+                ..
+            }) if *request == request_id("kept")
+        ));
+        assert_eq!(policy.requests().count(), 2);
+        assert_eq!(policy.requests_of(&env_id("dev")).count(), 1);
+        assert_eq!(
+            policy.restore_request(kept).unwrap_err(),
+            PolicyError::DuplicateRequest(request_id("kept"))
+        );
     }
 
     #[test]

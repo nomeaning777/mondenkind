@@ -255,8 +255,15 @@ impl<H: DecisionHandler> SlackChannel<H> {
     }
 }
 
+/// The channel's name in records of where requests were posted.
+pub const CHANNEL_NAME: &str = "slack";
+
 #[async_trait]
 impl<H: DecisionHandler> ApprovalChannel for SlackChannel<H> {
+    fn name(&self) -> &str {
+        CHANNEL_NAME
+    }
+
     async fn post(
         &self,
         to: &Recipient,

@@ -4,25 +4,24 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
-use mondenkind_approval::{Actor, Recipient};
-use mondenkind_core::Policy;
-use mondenkind_core::UserId;
+use mondenkind_approval::{Actor, MessageRef, Recipient};
+use mondenkind_core::{Policy, UserId};
 use mondenkind_dns::{HickoryResolver, HickoryServer, ServerOptions};
 use mondenkind_http::HttpProxy;
 use mondenkind_proxybox::SharedPolicy;
 use mondenkind_proxybox::api;
 use mondenkind_proxybox::approval::{ActorMap, PolicyDecisionHandler};
-use mondenkind_proxybox::config::{
-    ApiConfig, Config, ConfigError, DnsConfig, HttpConfig, SlackConfig,
-};
+use mondenkind_proxybox::config::{ApiConfig, Config, ConfigError, DnsConfig, HttpConfig};
+use mondenkind_proxybox::definitions::{DefinitionsError, DefinitionsFile, SLACK_CHANNEL};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
 use mondenkind_proxybox::http::PolicyConnectHandler;
 use mondenkind_proxybox::notify::{Notifications, Notifier, RecipientMap};
 use mondenkind_slack::{SlackChannel, SocketMode, Token, WebApi};
+use mondenkind_store::{Definitions, Store, StoreError};
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -48,10 +47,21 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Serve DNS according to the configuration.
-    Run,
+    /// Serve according to the configuration and the store.
+    Run {
+        /// Apply this definitions file to the store before serving.
+        #[arg(long, value_name = "FILE")]
+        apply: Option<PathBuf>,
+    },
     /// Validate the configuration and exit.
     Check,
+    /// Replace the store's definitions with the contents of a definitions file.
+    ///
+    /// A running ProxyBox does not pick the change up yet; restart it, or use `run --apply`.
+    Apply {
+        /// The definitions file (permission sets, users, groups, environments).
+        file: PathBuf,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -88,23 +98,33 @@ enum Error {
     EmptyToken { path: PathBuf },
     #[error("cannot set up the Slack client: {0}")]
     Slack(#[source] mondenkind_slack::WebApiError),
+    #[error("store: {0}")]
+    Store(#[from] StoreError),
+    #[error("{path}: {source}")]
+    Definitions {
+        path: PathBuf,
+        #[source]
+        source: Box<DefinitionsError>,
+    },
+    #[error("the store's definitions do not fit together: {0}")]
+    Policy(#[from] mondenkind_core::PolicyError),
 }
 
-/// What `load` reads from the file besides the policy.
+/// What `load` reads from the configuration file.
 struct Servers {
     dns: DnsConfig,
     http: HttpConfig,
     api: ApiConfig,
     slack: Option<Slack>,
+    state: PathBuf,
+    limits: mondenkind_core::RequestLimits,
 }
 
-/// The Slack section, with the tokens already read and the users mapped.
+/// The Slack section, with the tokens already read.
 struct Slack {
     bot: Token,
     app: Token,
     debug_reconnects: bool,
-    /// Each user's Slack id.
-    users: BTreeMap<UserId, String>,
 }
 
 fn main() -> ExitCode {
@@ -115,9 +135,10 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Check => check(&cli.config),
-        Command::Run => tokio::runtime::Runtime::new()
+        Command::Apply { file } => apply(&cli.config, &file),
+        Command::Run { apply } => tokio::runtime::Runtime::new()
             .expect("tokio runtime")
-            .block_on(run(&cli.config)),
+            .block_on(run(&cli.config, apply.as_deref())),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -128,46 +149,95 @@ fn main() -> ExitCode {
     }
 }
 
-fn load(path: &Path) -> Result<(Servers, Policy), Error> {
+fn load(path: &Path) -> Result<Servers, Error> {
     let text = std::fs::read_to_string(path).map_err(|source| Error::Read {
         path: path.to_owned(),
         source,
     })?;
-    let config = Config::parse(&text).map_err(|source| Error::Config {
+    let config_error = |source| Error::Config {
         path: path.to_owned(),
         source: Box::new(source),
-    })?;
+    };
+    let config = Config::parse(&text).map_err(config_error)?;
+    let limits = config.request_limits().map_err(config_error)?;
     let slack = config
         .slack
         .as_ref()
         .map(|slack| {
-            let users = config.slack_users().map_err(|source| Error::Config {
-                path: path.to_owned(),
-                source: Box::new(source),
-            })?;
-            load_slack(slack, users)
+            Ok::<_, Error>(Slack {
+                bot: read_token(&slack.bot_token_file)?,
+                app: read_token(&slack.app_token_file)?,
+                debug_reconnects: slack.debug_reconnects,
+            })
         })
         .transpose()?;
-    let servers = Servers {
-        dns: config.dns.clone(),
-        http: config.http.clone(),
-        api: config.api.clone(),
+    Ok(Servers {
+        dns: config.dns,
+        http: config.http,
+        api: config.api,
         slack,
-    };
-    let policy = config.into_policy().map_err(|source| Error::Config {
-        path: path.to_owned(),
-        source: Box::new(source),
-    })?;
-    Ok((servers, policy))
+        state: config.state.path,
+        limits,
+    })
 }
 
-fn load_slack(config: &SlackConfig, users: BTreeMap<UserId, String>) -> Result<Slack, Error> {
-    Ok(Slack {
-        bot: read_token(&config.bot_token_file)?,
-        app: read_token(&config.app_token_file)?,
-        debug_reconnects: config.debug_reconnects,
-        users,
-    })
+/// Reads, validates and stores a definitions file.
+fn apply_definitions(store: &Store, file: &Path) -> Result<Definitions, Error> {
+    let text = std::fs::read_to_string(file).map_err(|source| Error::Read {
+        path: file.to_owned(),
+        source,
+    })?;
+    let definitions_error = |source| Error::Definitions {
+        path: file.to_owned(),
+        source: Box::new(source),
+    };
+    let definitions = DefinitionsFile::parse(&text)
+        .map_err(definitions_error)?
+        .into_definitions()
+        .map_err(definitions_error)?;
+    store.replace_definitions(&definitions)?;
+    info!(
+        file = %file.display(),
+        permission_sets = definitions.permission_sets.len(),
+        principals = definitions.attachments.len(),
+        environments = definitions.environments.len(),
+        "definitions applied"
+    );
+    Ok(definitions)
+}
+
+fn apply(config: &Path, file: &Path) -> Result<(), Error> {
+    let servers = load(config)?;
+    let store = Store::open(&servers.state)?;
+    apply_definitions(&store, file)?;
+    Ok(())
+}
+
+/// The policy as the store describes it, with every recorded request put back.
+fn load_policy(
+    store: &Store,
+    limits: mondenkind_core::RequestLimits,
+) -> Result<(Policy, Definitions), Error> {
+    let definitions = store.definitions()?;
+    let mut policy = definitions.policy()?;
+    policy.set_request_limits(limits);
+    let mut restored = 0;
+    for request in store.requests()? {
+        if policy.environment(&request.environment).is_none() {
+            warn!(request = %request.id, environment = %request.environment, "restored request refers to an environment that no longer exists");
+        }
+        match policy.restore_request(request) {
+            Ok(()) => restored += 1,
+            Err(error) => warn!(%error, "could not restore a request"),
+        }
+    }
+    info!(
+        permission_sets = definitions.permission_sets.len(),
+        environments = definitions.environments.len(),
+        requests = restored,
+        "state loaded from the store"
+    );
+    Ok((policy, definitions))
 }
 
 /// Reads a token file, ignoring surrounding whitespace.
@@ -186,7 +256,7 @@ fn read_token(path: &Path) -> Result<Token, Error> {
 }
 
 fn check(path: &Path) -> Result<(), Error> {
-    let (servers, _) = load(path)?;
+    let servers = load(path)?;
     if servers.dns.upstream.is_empty() {
         return Err(Error::NoUpstream);
     }
@@ -194,12 +264,24 @@ fn check(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-async fn run(path: &Path) -> Result<(), Error> {
-    let (servers, policy) = load(path)?;
+async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
+    let servers = load(path)?;
     if servers.dns.upstream.is_empty() {
         return Err(Error::NoUpstream);
     }
-    let policy: SharedPolicy = Arc::new(RwLock::new(policy));
+    let store = Arc::new(Store::open(&servers.state)?);
+    info!(path = %servers.state.display(), "store opened");
+    if let Some(file) = apply {
+        apply_definitions(&store, file)?;
+    }
+    let (policy, definitions) = load_policy(&store, servers.limits)?;
+    let posted: BTreeMap<_, _> = store
+        .channel_messages()?
+        .into_iter()
+        .filter(|(_, message)| message.channel == SLACK_CHANNEL)
+        .map(|(id, message)| (id, MessageRef::new(message.message)))
+        .collect();
+    let policy: SharedPolicy = mondenkind_proxybox::state::shared(policy, store);
     let resolver = HickoryResolver::from_name_servers(
         servers
             .dns
@@ -253,7 +335,9 @@ async fn run(path: &Path) -> Result<(), Error> {
 
     let (notifications, serve_slack) = match servers.slack {
         Some(slack) => {
-            let (notifications, notifier, socket) = start_slack(slack, policy.clone())?;
+            let users = slack_users(&definitions);
+            let (notifications, notifier, socket) =
+                start_slack(slack, users, posted, policy.clone())?;
             let serve = async move {
                 tokio::select! {
                     _ = notifier => {},
@@ -329,8 +413,19 @@ async fn run(path: &Path) -> Result<(), Error> {
 
 /// Builds the Slack channel around the policy: the notifier that posts requests, and the
 /// Socket Mode client that brings decisions back.
+/// Each user's Slack id, from the definitions' contacts.
+fn slack_users(definitions: &Definitions) -> BTreeMap<UserId, String> {
+    definitions
+        .contacts
+        .iter()
+        .filter_map(|(user, contacts)| Some((user.clone(), contacts.get(SLACK_CHANNEL)?.clone())))
+        .collect()
+}
+
 fn start_slack(
     slack: Slack,
+    users: BTreeMap<UserId, String>,
+    posted: BTreeMap<mondenkind_core::RequestId, MessageRef>,
     policy: SharedPolicy,
 ) -> Result<
     (
@@ -342,20 +437,19 @@ fn start_slack(
 > {
     let bot = WebApi::new(slack.bot).map_err(Error::Slack)?;
     let app = WebApi::new(slack.app).map_err(Error::Slack)?;
-    let actors: ActorMap = slack
-        .users
+    let actors: ActorMap = users
         .iter()
         .map(|(user, id)| (Actor::new(id), user.clone()))
         .collect();
-    let recipients: RecipientMap = slack
-        .users
+    let recipients: RecipientMap = users
         .iter()
         .map(|(user, id)| (user.clone(), Recipient::new(id)))
         .collect();
     let channel = SlackChannel::new(bot, PolicyDecisionHandler::new(policy.clone(), actors));
     let (notifications, notifier) = Notifier::new(policy, Box::new(channel.clone()), recipients);
+    let notifier = notifier.with_posted(posted);
     let socket = SocketMode::new(app).with_debug_reconnects(slack.debug_reconnects);
-    info!(users = slack.users.len(), "approvals over Slack");
+    info!(users = users.len(), "approvals over Slack");
     Ok((notifications, notifier.run(), socket.run(Arc::new(channel))))
 }
 
@@ -367,10 +461,11 @@ async fn expire_overdue_requests(policy: SharedPolicy, notifications: Notificati
     let mut ticks = tokio::time::interval(SWEEP_INTERVAL);
     loop {
         ticks.tick().await;
-        let expired = policy
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let (expired, saved) = mondenkind_proxybox::state::write(&policy)
             .expire_overdue_requests(jiff::Timestamp::now());
+        if let Err(error) = saved {
+            error!(%error, "expiry not saved");
+        }
         for request in expired {
             warn!(%request, "permission request expired without a decision");
             notifications.changed(&request);

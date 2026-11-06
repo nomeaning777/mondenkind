@@ -26,11 +26,18 @@ printf '%s\n' 'xapp-...' > /etc/mondenkind/slack-app-token
 
 ## 3. Configure ProxyBox
 
+In the configuration file:
+
 ```toml
 [slack]
 bot_token_file = "/etc/mondenkind/slack-bot-token"
 app_token_file = "/etc/mondenkind/slack-app-token"
+```
 
+In the definitions file, which is applied with `mondenkind-proxybox apply <file>` or
+`run --apply <file>`:
+
+```toml
 [users.alice]
 requestable_permission_sets = ["prod"]
 slack = "U0123ABCDE" # alice's Slack member ID
@@ -41,8 +48,8 @@ A user's Slack member ID is on their profile: open the profile, click **⋯** (M
 are sent to this account, and clicks from this account count as alice's decisions. Two
 users cannot share an ID.
 
-Run `mondenkind-proxybox --config ... check` to validate the file; it also checks that
-both token files are readable.
+Run `mondenkind-proxybox --config ... check` to validate the configuration; it also checks
+that both token files are readable.
 
 ## 4. What approvers see
 

@@ -10,11 +10,12 @@ use std::collections::BTreeMap;
 
 use mondenkind_approval::{ApprovalChannel, MessageRef, Recipient};
 use mondenkind_core::{RequestId, UserId};
+use mondenkind_store::ChannelMessage;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::access::SharedPolicy;
-use crate::api::{read, request_view};
+use crate::api::request_view;
+use crate::state::{SharedPolicy, read};
 
 /// Something approvers should hear about.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +82,13 @@ impl Notifier {
         (Notifications(Some(sender)), notifier)
     }
 
+    /// Remembers messages posted before, typically restored from the store, so that their
+    /// requests can still be updated.
+    pub fn with_posted(mut self, posted: BTreeMap<RequestId, MessageRef>) -> Self {
+        self.posted = posted;
+        self
+    }
+
     /// Handles events until every [`Notifications`] handle is dropped.
     pub async fn run(mut self) {
         while let Some(event) = self.events.recv().await {
@@ -125,6 +133,13 @@ impl Notifier {
         match self.channel.post(&recipient, &view).await {
             Ok(message) => {
                 info!(request = %id, %approver, %recipient, %message, "request posted to the approver");
+                let record = ChannelMessage {
+                    channel: self.channel.name().to_owned(),
+                    message: message.to_string(),
+                };
+                if let Err(error) = read(&self.policy).store().set_channel_message(&id, &record) {
+                    warn!(request = %id, %error, "could not save where the request was posted; it cannot be updated after a restart");
+                }
                 self.posted.insert(id, message);
             }
             Err(error) => warn!(request = %id, %recipient, %error, "could not post the request"),
@@ -153,7 +168,7 @@ impl Notifier {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::{Arc, Mutex, RwLock};
+    use std::sync::{Arc, Mutex};
 
     use async_trait::async_trait;
     use jiff::Timestamp;
@@ -197,6 +212,10 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl ApprovalChannel for FakeChannel {
+        fn name(&self) -> &str {
+            "fake"
+        }
+
         async fn post(
             &self,
             to: &Recipient,
@@ -261,7 +280,7 @@ pub(crate) mod tests {
             ],
         )
         .unwrap();
-        let policy = Arc::new(RwLock::new(policy));
+        let policy = crate::state::shared_in_memory(policy);
         let (notifications, notifier) = Notifier::new(
             policy.clone(),
             Box::new(channel),
@@ -272,9 +291,7 @@ pub(crate) mod tests {
 
     fn submit(policy: &SharedPolicy, id: &str, environment: &str) -> RequestId {
         let id = RequestId::new(id).unwrap();
-        policy
-            .write()
-            .unwrap()
+        crate::state::write(policy)
             .submit_request(
                 PermissionRequest::new(
                     id.clone(),
@@ -299,15 +316,23 @@ pub(crate) mod tests {
         notifications.submitted(&id);
         let event = notifier.events.recv().await.unwrap();
         notifier.handle(event).await;
-        policy
-            .write()
-            .unwrap()
+        crate::state::write(&policy)
             .deny_request(&id, &user("alice"), Timestamp::now(), None)
             .unwrap();
         notifications.changed(&id);
         drop(notifications);
         notifier.run().await;
 
+        assert_eq!(
+            read(&policy).store().channel_messages().unwrap(),
+            BTreeMap::from([(
+                id,
+                ChannelMessage {
+                    channel: "fake".into(),
+                    message: "D0ALICE:r1".into()
+                }
+            )])
+        );
         assert_eq!(
             *channel.calls.lock().unwrap(),
             vec![
