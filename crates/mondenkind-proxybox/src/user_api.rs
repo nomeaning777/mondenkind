@@ -1,15 +1,10 @@
 //! The user API: what people reach over the tailnet, on ProxyBox's own node.
 //!
-//! Nobody says who they are. The connection comes from a tailnet address; the tailnet's
-//! directory says whose device that is; the definitions map the login to a user through the
-//! `tailscale` contact. Tagged devices (servers, agent hosts) are nobody to Tailscale and so
-//! to ProxyBox: an agent on one cannot act as the person who set it up.
-//!
-//! A person sees the environments they approve for and the requests from them, and decides
-//! those requests as themselves. Everything else, other people's environments included, is
-//! not there as far as they can tell.
+//! Nobody says who they are; [`Identity`] reads it off the tailnet. A person sees the
+//! environments they approve for and the requests from them, and decides those requests as
+//! themselves. Everything else, other people's environments included, is not there as far
+//! as they can tell.
 
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
@@ -20,14 +15,14 @@ use axum::{Json, Router};
 use jiff::Timestamp;
 use mondenkind_api as api;
 use mondenkind_core::{IsolatedEnvironment, PermissionRequest, Policy, UserId};
-use mondenkind_tailnet::Directory;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::api::{
     ApiError, ApiResult, ListQuery, environment_view, find_request, request_view, state_name,
 };
-use crate::definitions::TAILSCALE_CHANNEL;
 use crate::duration::span_to_duration;
+pub use crate::identity::Person;
+use crate::identity::{Identity, Refusal};
 use crate::notify::Notifications;
 use crate::state::{SharedPolicy, read, write};
 use crate::tailnet::{Nodes, TailnetPeer};
@@ -36,8 +31,8 @@ use crate::tailnet::{Nodes, TailnetPeer};
 #[derive(Clone)]
 pub struct UserApiState {
     pub policy: SharedPolicy,
-    /// Says whose device is behind a tailnet address.
-    pub directory: Arc<dyn Directory>,
+    /// Says who is behind a tailnet address.
+    pub identity: Arc<Identity>,
     /// Told about decided requests.
     pub notifications: Notifications,
     /// The environments' tailnet nodes.
@@ -58,15 +53,6 @@ pub fn user_router(state: UserApiState) -> Router {
 }
 
 /// The person behind a request, as handlers receive them.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Person {
-    pub user: UserId,
-    /// Their tailnet login.
-    pub login: String,
-    /// The device they are calling from.
-    pub device: String,
-}
-
 impl FromRequestParts<UserApiState> for Person {
     type Rejection = ApiError;
 
@@ -82,48 +68,21 @@ impl FromRequestParts<UserApiState> for Person {
                     "the connection's address is unknown",
                 )
             })?;
-        identify(state, peer.ip()).await
+        Ok(state.identity.person_at(peer.ip()).await?)
     }
 }
 
-/// Who is at `address`, or why nobody is.
-async fn identify(state: &UserApiState, address: IpAddr) -> Result<Person, ApiError> {
-    let device = state.directory.device_at(address).await.map_err(|error| {
-        warn!(%address, %error, "the tailnet's directory did not answer");
-        ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            api::ErrorCode::Internal,
-            "the tailnet's directory did not answer",
-        )
-    })?;
-    let Some(device) = device else {
-        info!(%address, "refused: no device at the address");
-        return Err(ApiError::unknown_person(
-            "your address belongs to no device on the tailnet",
-        ));
-    };
-    if device.user.is_empty() || !device.tags.is_empty() {
-        info!(%address, device = %device.hostname, tags = ?device.tags, "refused: a tagged device is nobody");
-        return Err(ApiError::unknown_person(format!(
-            "device {} is tagged, so it is nobody; the user API is for people's own devices",
-            device.hostname
-        )));
+impl From<Refusal> for ApiError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Directory(_) => ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                api::ErrorCode::Internal,
+                refusal.to_string(),
+            ),
+            other => ApiError::unknown_person(other.to_string()),
+        }
     }
-    let user = read(&state.policy)
-        .user_by_contact(TAILSCALE_CHANNEL, &device.user)
-        .cloned();
-    let Some(user) = user else {
-        info!(%address, device = %device.hostname, login = %device.user, "refused: the login belongs to no user");
-        return Err(ApiError::unknown_person(format!(
-            "login {} (device {}) belongs to no user",
-            device.user, device.hostname
-        )));
-    };
-    Ok(Person {
-        user,
-        login: device.user,
-        device: device.hostname,
-    })
 }
 
 /// Whether `user` decides requests from `environment`.
@@ -297,6 +256,7 @@ mod tests {
     use tower::ServiceExt;
 
     use super::*;
+    use crate::definitions::TAILSCALE_CHANNEL;
 
     const LAPTOP: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 10);
     const SERVER: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 11);
@@ -365,7 +325,7 @@ mod tests {
         let policy = crate::state::shared_in_memory_with(policy, definitions);
         let router = user_router(UserApiState {
             policy: policy.clone(),
-            directory: Arc::new(directory),
+            identity: Arc::new(Identity::new(policy.clone(), Arc::new(directory))),
             notifications: Notifications::none(),
             nodes: None,
         });

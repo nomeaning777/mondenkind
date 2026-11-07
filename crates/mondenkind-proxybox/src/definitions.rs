@@ -65,7 +65,9 @@
 //! owner = "user:alice"
 //! addresses = ["10.0.0.5/32"]
 //! additional_groups = ["infra"]
-//! tailnet = { hostname = "dev" }   # a node of its own on the tailnet (needs [tailscale])
+//! # a node of its own on the tailnet (needs [tailscale]); its port 22 leads to the
+//! # sandbox, for the environment's approvers
+//! tailnet = { hostname = "dev", forward = [{ port = 22, to = "10.0.0.5:22" }] }
 //! ```
 //!
 //! A domain is matched exactly, unless it starts with `*.`, which also matches every name below
@@ -75,10 +77,11 @@
 //! Durations use units of hours and smaller, days and weeks (`"30m"`, `"1h 30m"`, `"7d"`,
 //! `"2w"`); a day is always 24 hours. Months and years are not accepted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use jiff::{SignedDuration, Span};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use mondenkind_core::{
@@ -87,7 +90,7 @@ use mondenkind_core::{
     UserId,
 };
 use mondenkind_store::{
-    Contacts, Definitions, KindError, McpServerSpec, NodeSpec, ScopeProblem, SecretKind,
+    Contacts, Definitions, Forward, KindError, McpServerSpec, NodeSpec, ScopeProblem, SecretKind,
     SecretSource, SecretSpec, Secrets, UnknownMcpServer,
 };
 use serde::Deserialize;
@@ -156,6 +159,23 @@ pub enum DefinitionsError {
         hostname: String,
         first: String,
         second: String,
+    },
+    #[error("environment {environment}: forward {port} -> {to}: ports must not be 0")]
+    ForwardPort {
+        environment: String,
+        port: u16,
+        to: SocketAddr,
+    },
+    #[error("environment {environment}: port {port} is forwarded twice")]
+    DuplicateForward { environment: String, port: u16 },
+    #[error(
+        "environment {environment}: forward {port} -> {to}: the address is outside the \
+         environment's addresses"
+    )]
+    ForwardTarget {
+        environment: String,
+        port: u16,
+        to: SocketAddr,
     },
     #[error("users {first} and {second} share the {channel} contact {id:?}")]
     DuplicateContact {
@@ -424,6 +444,19 @@ pub struct EnvironmentConfig {
 pub struct EnvironmentTailnet {
     /// The device name: a DNS label, unique among environments.
     pub hostname: String,
+    /// Ports on the node that lead into the environment, for its approvers.
+    #[serde(default)]
+    pub forward: Vec<ForwardConfig>,
+}
+
+/// A port on the node and the address inside the environment it leads to.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardConfig {
+    /// The port on the node.
+    pub port: u16,
+    /// `ip:port` inside the environment's addresses.
+    pub to: SocketAddr,
 }
 
 impl DefinitionsFile {
@@ -518,7 +551,8 @@ impl DefinitionsFile {
                         second: name,
                     });
                 }
-                nodes.insert(environment.id.clone(), NodeSpec { hostname });
+                let forwards = forwards(&name, &environment, tailnet.forward)?;
+                nodes.insert(environment.id.clone(), NodeSpec { hostname, forwards });
             }
             environments.push(environment);
         }
@@ -812,6 +846,49 @@ fn node_hostname(environment: &str, hostname: String) -> Result<String, Definiti
             hostname,
         })
     }
+}
+
+/// A node's forwards: one per port, each to an address inside the environment. Anything
+/// else would make the node a way out of ProxyBox's own host.
+fn forwards(
+    name: &str,
+    environment: &IsolatedEnvironment,
+    configs: Vec<ForwardConfig>,
+) -> Result<Vec<Forward>, DefinitionsError> {
+    let mut ports = BTreeSet::new();
+    configs
+        .into_iter()
+        .map(|config| {
+            if config.port == 0 || config.to.port() == 0 {
+                return Err(DefinitionsError::ForwardPort {
+                    environment: name.to_owned(),
+                    port: config.port,
+                    to: config.to,
+                });
+            }
+            if !ports.insert(config.port) {
+                return Err(DefinitionsError::DuplicateForward {
+                    environment: name.to_owned(),
+                    port: config.port,
+                });
+            }
+            if !environment
+                .addresses
+                .iter()
+                .any(|range| range.contains(&config.to.ip()))
+            {
+                return Err(DefinitionsError::ForwardTarget {
+                    environment: name.to_owned(),
+                    port: config.port,
+                    to: config.to,
+                });
+            }
+            Ok(Forward {
+                port: config.port,
+                to: config.to,
+            })
+        })
+        .collect()
 }
 
 /// Parses `user:<name>` or `group:<name>`, the form [`Principal`] displays as.
@@ -1477,7 +1554,8 @@ addresses = ["10.1.0.0/16"]
             BTreeMap::from([(
                 EnvironmentId::new("dev").unwrap(),
                 NodeSpec {
-                    hostname: "dev-1".into()
+                    hostname: "dev-1".into(),
+                    forwards: vec![],
                 }
             )])
         );
@@ -1517,6 +1595,59 @@ addresses = ["10.1.0.0/16"]
             "[users.alice]\n[environments.dev]\nowner = \"user:alice\"\ntailnet = { host = \"dev\" }\n",
         )
         .unwrap_err();
+        assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
+    }
+
+    #[test]
+    fn forwards_lead_into_the_environment_only() {
+        let with = |forward: &str| {
+            definitions(&format!(
+                "[users.alice]\n[environments.dev]\nowner = \"user:alice\"\n\
+                 addresses = [\"10.0.0.0/24\"]\n\
+                 tailnet = {{ hostname = \"dev\", forward = [{forward}] }}\n"
+            ))
+        };
+        let parsed =
+            with("{ port = 22, to = \"10.0.0.5:22\" }, { port = 3000, to = \"10.0.0.6:8080\" }")
+                .unwrap();
+        assert_eq!(
+            parsed.nodes[&EnvironmentId::new("dev").unwrap()].forwards,
+            vec![
+                Forward {
+                    port: 22,
+                    to: "10.0.0.5:22".parse().unwrap()
+                },
+                Forward {
+                    port: 3000,
+                    to: "10.0.0.6:8080".parse().unwrap()
+                },
+            ]
+        );
+
+        let error = with("{ port = 22, to = \"127.0.0.1:19090\" }").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "environment dev: forward 22 -> 127.0.0.1:19090: the address is outside the \
+             environment's addresses"
+        );
+        let error =
+            with("{ port = 22, to = \"10.0.0.5:22\" }, { port = 22, to = \"10.0.0.5:2222\" }")
+                .unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::DuplicateForward { port: 22, .. }),
+            "{error}"
+        );
+        for bad in [
+            "{ port = 0, to = \"10.0.0.5:22\" }",
+            "{ port = 22, to = \"10.0.0.5:0\" }",
+        ] {
+            let error = with(bad).unwrap_err();
+            assert!(
+                matches!(error, DefinitionsError::ForwardPort { .. }),
+                "{error}"
+            );
+        }
+        let error = with("{ port = 22 }").unwrap_err();
         assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
     }
 }

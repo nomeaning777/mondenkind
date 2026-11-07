@@ -47,7 +47,7 @@ An environment can have a node of its own, so that it has a name on the tailnet:
 [environments.dev]
 owner = "user:alice"
 addresses = ["10.0.0.5/32"]
-tailnet = { hostname = "dev" } # dev.tail1234.ts.net
+tailnet = { hostname = "dev", forward = [{ port = 22, to = "10.0.0.5:22" }] }
 ```
 
 The hostname is a DNS label (`a-z`, `0-9`, `-`), unique among environments and not
@@ -58,8 +58,21 @@ one, one that lost it or changed its hostname leaves the tailnet for good. An en
 whose node fails to join is logged and goes without; the rest are not affected.
 
 The environment API, the user API and `mondenkind status` show the node under `tailnet`,
-with its addresses once it is up. Nothing listens on it yet; forwarding ports into the
-environment comes next.
+with its addresses once it is up.
+
+### Ports into the environment
+
+Each `forward` opens a port on the node that leads to an address inside the environment:
+`ssh dev.tail1234.ts.net` reaches the sandbox's port 22 above. The target must lie within
+the environment's `addresses`; a node never leads anywhere else. Who gets through is decided
+the way the user API decides who is calling: the connection's tailnet address names a
+device, the device's owner is looked up, and only the environment's approvers (its owner,
+or the members of the owning group) are let in, from their own devices. Everyone else,
+tagged devices included, has the connection closed on them, and the log says why.
+
+The ACL still has to allow the traffic: a rule such as
+`{"action": "accept", "src": ["autogroup:member"], "dst": ["tag:mondenkind-env:22"]}` lets
+members reach port 22 of every environment node; ProxyBox then narrows it to the approvers.
 
 ## Who you are
 

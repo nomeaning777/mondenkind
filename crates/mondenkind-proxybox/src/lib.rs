@@ -11,6 +11,7 @@ pub mod dns;
 pub mod duration;
 pub mod github;
 pub mod http;
+pub mod identity;
 pub mod mcp;
 mod net;
 pub mod notify;

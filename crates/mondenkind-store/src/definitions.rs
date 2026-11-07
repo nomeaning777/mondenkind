@@ -1,6 +1,7 @@
 //! The definitions: what the policy is built from, and their rows.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use ipnet::IpNet;
@@ -57,6 +58,15 @@ pub struct Definitions {
 pub struct NodeSpec {
     /// The device name; `<hostname>.<tailnet>` on MagicDNS.
     pub hostname: String,
+    /// Ports on the node that lead into the environment, for the people who approve for it.
+    pub forwards: Vec<Forward>,
+}
+
+/// A port on an environment's node that leads to an address inside the environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Forward {
+    pub port: u16,
+    pub to: SocketAddr,
 }
 
 /// A remote MCP server ProxyBox relays: where it is. How ProxyBox authenticates to it is a
@@ -224,6 +234,7 @@ pub(crate) fn replace(
 ) -> Result<(), StoreError> {
     transaction.execute_batch(
         "DELETE FROM mcp_servers;
+         DELETE FROM environment_forwards;
          DELETE FROM environment_nodes;
          DELETE FROM group_members;
          DELETE FROM environment_groups;
@@ -374,6 +385,12 @@ pub(crate) fn replace(
             "INSERT INTO environment_nodes (environment_id, hostname) VALUES (?1, ?2)",
             params![environment.as_str(), node.hostname],
         )?;
+        for forward in &node.forwards {
+            transaction.execute(
+                "INSERT INTO environment_forwards (environment_id, port, target) VALUES (?1, ?2, ?3)",
+                params![environment.as_str(), forward.port, forward.to.to_string()],
+            )?;
+        }
     }
     Ok(())
 }
@@ -653,8 +670,34 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
             let (env_id, hostname) = row?;
             definitions.nodes.insert(
                 id::<EnvironmentId>("environment_nodes", &env_id)?,
-                NodeSpec { hostname },
+                NodeSpec {
+                    hostname,
+                    forwards: Vec::new(),
+                },
             );
+        }
+        let mut statement = transaction.prepare(
+            "SELECT environment_id, port, target FROM environment_forwards ORDER BY environment_id, port",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u16>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (env_id, port, target) = row?;
+            let node = definitions
+                .nodes
+                .get_mut(&id::<EnvironmentId>("environment_forwards", &env_id)?)
+                .ok_or_else(|| {
+                    corrupt("environment_forwards", format!("orphan row for {env_id:?}"))
+                })?;
+            let to: SocketAddr = target
+                .parse()
+                .map_err(|e| corrupt("environment_forwards", format!("{target:?}: {e}")))?;
+            node.forwards.push(Forward { port, to });
         }
     }
 
@@ -786,6 +829,16 @@ mod tests {
                 EnvironmentId::new("dev").unwrap(),
                 NodeSpec {
                     hostname: "dev".into(),
+                    forwards: vec![
+                        Forward {
+                            port: 22,
+                            to: "10.0.0.5:22".parse().unwrap(),
+                        },
+                        Forward {
+                            port: 3000,
+                            to: "10.0.0.5:3000".parse().unwrap(),
+                        },
+                    ],
                 },
             )]),
             contacts: BTreeMap::from([(

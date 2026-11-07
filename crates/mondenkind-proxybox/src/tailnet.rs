@@ -1,5 +1,6 @@
 //! ProxyBox's nodes on the tailnet: bringing them up, keeping the environments' nodes in
-//! line with the definitions, and serving HTTP on them.
+//! line with the definitions, leading approvers through them into their environments, and
+//! serving HTTP on them.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -9,12 +10,16 @@ use std::time::Duration;
 
 use axum::extract::connect_info::Connected;
 use axum::serve::IncomingStream;
-use mondenkind_core::EnvironmentId;
-use mondenkind_store::Definitions;
+use mondenkind_core::{EnvironmentId, UserId};
+use mondenkind_store::{Definitions, Forward, NodeSpec};
 use mondenkind_tailnet::{
     ApiError, AuthKeys, Listener, Node, NodeConfig, Stream, Tailnet, TailnetError,
 };
-use tracing::{info, warn};
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+use crate::identity::{Identity, Person, Refusal};
+use crate::state::read;
 
 /// Brings a node up. When the tailnet does not know it (first time, or forgotten), an auth
 /// key is minted through `mint` and the node joins with it.
@@ -47,6 +52,8 @@ pub enum JoinError {
 
 /// The environments' nodes: one per environment whose definition asks for one, kept in line
 /// with the definitions whenever they change. Every node is ephemeral and tagged alike.
+/// Each forward of a node is a listener that leads the environment's approvers, and nobody
+/// else, to an address inside the environment.
 pub struct Nodes {
     tailnet: Arc<dyn Tailnet>,
     keys: Arc<dyn AuthKeys>,
@@ -54,15 +61,28 @@ pub struct Nodes {
     tag: String,
     /// ProxyBox's own hostname, which no environment may take.
     reserved: String,
+    /// Says who is behind a connection to a forward.
+    identity: Arc<Identity>,
     nodes: Mutex<BTreeMap<EnvironmentId, Managed>>,
     /// Syncs run one at a time, so that two quick changes of the definitions cannot race.
     syncing: tokio::sync::Mutex<()>,
 }
 
 struct Managed {
+    spec: NodeSpec,
     config: NodeConfig,
     node: Arc<dyn Node>,
     addresses: Vec<IpAddr>,
+    /// The accept loops of the forwards; aborted when the forwards change or the node goes.
+    forwarders: Vec<JoinHandle<()>>,
+}
+
+impl Managed {
+    fn stop_forwarders(&mut self) {
+        for forwarder in self.forwarders.drain(..) {
+            forwarder.abort();
+        }
+    }
 }
 
 /// What an environment's node is called and where it is.
@@ -79,6 +99,7 @@ impl Nodes {
         key_dir: PathBuf,
         tag: String,
         reserved: String,
+        identity: Arc<Identity>,
     ) -> Self {
         Self {
             tailnet,
@@ -86,34 +107,33 @@ impl Nodes {
             key_dir,
             tag,
             reserved,
+            identity,
             nodes: Mutex::new(BTreeMap::new()),
             syncing: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// The hostnames the definitions ask for, by environment.
-    pub fn wanted(definitions: &Definitions) -> BTreeMap<EnvironmentId, String> {
-        definitions
-            .nodes
-            .iter()
-            .map(|(id, spec)| (id.clone(), spec.hostname.clone()))
-            .collect()
+    /// The nodes the definitions ask for, by environment.
+    pub fn wanted(definitions: &Definitions) -> BTreeMap<EnvironmentId, NodeSpec> {
+        definitions.nodes.clone()
     }
 
     /// Brings the nodes in line with `wanted`. An environment that lost its node, or whose
-    /// hostname changed, leaves the tailnet for good; new ones join, concurrently. One
-    /// environment's failure is logged and returned, the others go ahead.
+    /// hostname changed, leaves the tailnet for good; one whose forwards changed keeps its
+    /// node and gets them anew; new ones join, concurrently. One environment's failure is
+    /// logged and returned, the others go ahead.
     pub async fn sync(
         &self,
-        wanted: BTreeMap<EnvironmentId, String>,
+        wanted: BTreeMap<EnvironmentId, NodeSpec>,
     ) -> Vec<(EnvironmentId, NodeError)> {
         let _one_at_a_time = self.syncing.lock().await;
 
-        let stale: Vec<(EnvironmentId, Managed)> = {
+        type Taken = Vec<(EnvironmentId, Managed)>;
+        let (stale, changed): (Taken, Taken) = {
             let mut nodes = self.nodes.lock().unwrap();
             let ids = nodes
                 .iter()
-                .filter(|(id, managed)| wanted.get(*id) != Some(&managed.config.hostname))
+                .filter(|(id, managed)| wanted.get(*id) != Some(&managed.spec))
                 .map(|(id, _)| id.clone())
                 .collect::<Vec<_>>();
             ids.into_iter()
@@ -121,9 +141,22 @@ impl Nodes {
                     let managed = nodes.remove(&id).expect("listed just now");
                     (id, managed)
                 })
-                .collect()
+                .partition(|(id, managed)| {
+                    wanted.get(id).map(|spec| &spec.hostname) != Some(&managed.spec.hostname)
+                })
         };
-        for (environment, managed) in stale {
+        for (environment, mut managed) in changed {
+            managed.stop_forwarders();
+            let spec = wanted[&environment].clone();
+            managed.forwarders = self
+                .start_forwarders(&environment, &managed.node, &spec.forwards)
+                .await;
+            info!(%environment, hostname = %spec.hostname, forwards = spec.forwards.len(), "environment node's forwards changed");
+            managed.spec = spec;
+            self.nodes.lock().unwrap().insert(environment, managed);
+        }
+        for (environment, mut managed) in stale {
+            managed.stop_forwarders();
             managed.node.shutdown().await;
             match self.tailnet.leave(&managed.config).await {
                 Ok(()) => info!(
@@ -137,7 +170,7 @@ impl Nodes {
             }
         }
 
-        let missing: Vec<(EnvironmentId, String)> = {
+        let missing: Vec<(EnvironmentId, NodeSpec)> = {
             let nodes = self.nodes.lock().unwrap();
             wanted
                 .into_iter()
@@ -146,15 +179,15 @@ impl Nodes {
         };
         let mut failed = Vec::new();
         let mut joins = tokio::task::JoinSet::new();
-        for (environment, hostname) in missing {
-            if hostname == self.reserved {
-                warn!(%environment, %hostname, "environment node not started: the hostname is ProxyBox's own");
-                failed.push((environment, NodeError::Reserved(hostname)));
+        for (environment, spec) in missing {
+            if spec.hostname == self.reserved {
+                warn!(%environment, hostname = %spec.hostname, "environment node not started: the hostname is ProxyBox's own");
+                failed.push((environment, NodeError::Reserved(spec.hostname)));
                 continue;
             }
             let config = NodeConfig {
-                key_file: self.key_dir.join(format!("{hostname}.json")),
-                hostname,
+                key_file: self.key_dir.join(format!("{}.json", spec.hostname)),
+                hostname: spec.hostname.clone(),
                 tags: vec![self.tag.clone()],
                 ephemeral: true,
                 control_url: None,
@@ -169,11 +202,11 @@ impl Nodes {
                         .await
                 };
                 let result = join_or_mint(tailnet.as_ref(), config.clone(), mint).await;
-                (environment, config, result)
+                (environment, spec, config, result)
             });
         }
         while let Some(joined) = joins.join_next().await {
-            let (environment, config, result) = joined.expect("joining a node panicked");
+            let (environment, spec, config, result) = joined.expect("joining a node panicked");
             match result {
                 Ok(node) => {
                     let addresses = match node.addresses().await {
@@ -185,14 +218,19 @@ impl Nodes {
                     };
                     info!(
                         %environment, hostname = %config.hostname, ?addresses,
-                        "environment node on the tailnet"
+                        forwards = spec.forwards.len(), "environment node on the tailnet"
                     );
+                    let forwarders = self
+                        .start_forwarders(&environment, &node, &spec.forwards)
+                        .await;
                     self.nodes.lock().unwrap().insert(
                         environment,
                         Managed {
+                            spec,
                             config,
                             node,
                             addresses,
+                            forwarders,
                         },
                     );
                 }
@@ -228,10 +266,126 @@ impl Nodes {
     /// Stops every node. They stay registered and come back as themselves next time.
     pub async fn shutdown(&self) {
         let nodes = std::mem::take(&mut *self.nodes.lock().unwrap());
-        for managed in nodes.into_values() {
+        for mut managed in nodes.into_values() {
+            managed.stop_forwarders();
             managed.node.shutdown().await;
         }
     }
+
+    /// Opens the node's forwards and starts their accept loops. A port that cannot be opened
+    /// is logged and skipped.
+    async fn start_forwarders(
+        &self,
+        environment: &EnvironmentId,
+        node: &Arc<dyn Node>,
+        forwards: &[Forward],
+    ) -> Vec<JoinHandle<()>> {
+        let mut forwarders = Vec::new();
+        for forward in forwards {
+            match node.listen(forward.port).await {
+                Ok(listener) => {
+                    info!(%environment, hostname = %node.hostname(), port = forward.port, to = %forward.to, "forwarding into the environment");
+                    forwarders.push(tokio::spawn(forward_loop(
+                        environment.clone(),
+                        node.hostname().to_owned(),
+                        listener,
+                        forward.to,
+                        self.identity.clone(),
+                    )));
+                }
+                Err(error) => {
+                    warn!(%environment, hostname = %node.hostname(), port = forward.port, %error, "could not open the forward's port");
+                }
+            }
+        }
+        forwarders
+    }
+}
+
+/// Accepts connections on a forward until the listener closes, and leads each one that an
+/// approver of the environment makes to `to`.
+async fn forward_loop(
+    environment: EnvironmentId,
+    hostname: String,
+    listener: Box<dyn Listener>,
+    to: SocketAddr,
+    identity: Arc<Identity>,
+) {
+    let port = listener.port();
+    loop {
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(TailnetError::Closed) => {
+                debug!(%environment, %hostname, port, "the forward's listener closed");
+                return;
+            }
+            Err(error) => {
+                warn!(%environment, %hostname, port, %error, "accepting on the forward failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let environment = environment.clone();
+        let identity = identity.clone();
+        tokio::spawn(async move {
+            let person = match admit(&identity, &environment, peer.ip()).await {
+                Ok(person) => person,
+                Err(refusal) => {
+                    info!(%environment, port, %peer, "refused: {refusal}");
+                    return;
+                }
+            };
+            match forward(stream, to).await {
+                Ok((inbound, outbound)) => info!(
+                    %environment, port, %peer, user = %person.user, login = %person.login,
+                    device = %person.device, %to, inbound, outbound, "forwarded"
+                ),
+                Err(error) => warn!(
+                    %environment, port, %peer, user = %person.user, %to, %error,
+                    "forwarding failed"
+                ),
+            }
+        });
+    }
+}
+
+/// Why a connection to a forward is not led into the environment.
+#[derive(Debug, thiserror::Error)]
+enum Entry {
+    #[error("{0}")]
+    Nobody(#[from] Refusal),
+    #[error("{user} (device {device}) does not approve for the environment")]
+    NotAnApprover { user: UserId, device: String },
+}
+
+/// The person at `address`, if they approve for `environment`.
+async fn admit(
+    identity: &Identity,
+    environment: &EnvironmentId,
+    address: IpAddr,
+) -> Result<Person, Entry> {
+    let person = identity.person_at(address).await?;
+    let approves = {
+        let policy = read(identity.policy());
+        policy
+            .environment(environment)
+            .is_some_and(|environment| policy.approvers(environment).contains(&&person.user))
+    };
+    if approves {
+        Ok(person)
+    } else {
+        Err(Entry::NotAnApprover {
+            user: person.user,
+            device: person.device,
+        })
+    }
+}
+
+/// Connects to `to` and copies both ways until either side is done; the bytes moved in
+/// and out of the environment.
+async fn forward(mut stream: Stream, to: SocketAddr) -> std::io::Result<(u64, u64)> {
+    let mut inside = tokio::net::TcpStream::connect(to).await?;
+    tokio::io::copy_bidirectional(&mut stream, &mut inside).await
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -349,6 +503,60 @@ mod tests {
         );
     }
 
+    /// alice (`alice@example.com`, laptop at 127.0.0.1) owns `dev` (127.0.0.1/32); bob owns
+    /// `other`.
+    fn identity() -> (Arc<Identity>, crate::state::SharedPolicy) {
+        use std::collections::BTreeMap;
+
+        use mondenkind_core::{Attachment, IsolatedEnvironment, Policy, Principal};
+        use mondenkind_store::{Contacts, Definitions};
+        use mondenkind_tailnet::fake::FakeDirectory;
+
+        let alice = UserId::new("alice").unwrap();
+        let bob = UserId::new("bob").unwrap();
+        let mut dev = IsolatedEnvironment::new(
+            EnvironmentId::new("dev").unwrap(),
+            Principal::User(alice.clone()),
+        );
+        dev.addresses.insert("127.0.0.1/32".parse().unwrap());
+        let mut other = IsolatedEnvironment::new(
+            EnvironmentId::new("other").unwrap(),
+            Principal::User(bob.clone()),
+        );
+        other.addresses.insert("10.0.0.9/32".parse().unwrap());
+        let policy = Policy::new(
+            vec![],
+            BTreeMap::from([
+                (Principal::User(alice.clone()), Attachment::default()),
+                (Principal::User(bob), Attachment::default()),
+            ]),
+            vec![dev, other],
+        )
+        .unwrap();
+        let mut definitions = Definitions::default();
+        definitions.contacts.insert(
+            alice,
+            Contacts::from([(
+                crate::definitions::TAILSCALE_CHANNEL.to_owned(),
+                "alice@example.com".to_owned(),
+            )]),
+        );
+        let directory = FakeDirectory::new();
+        directory.add_personal("laptop", "alice@example.com", [127, 0, 0, 1].into());
+        let policy = crate::state::shared_in_memory_with(policy, definitions);
+        (
+            Arc::new(Identity::new(policy.clone(), Arc::new(directory))),
+            policy,
+        )
+    }
+
+    fn spec(hostname: &str, forwards: Vec<Forward>) -> NodeSpec {
+        NodeSpec {
+            hostname: hostname.to_owned(),
+            forwards,
+        }
+    }
+
     #[tokio::test]
     async fn environment_nodes_follow_the_definitions() {
         let tailnet = Arc::new(FakeTailnet::new());
@@ -360,6 +568,7 @@ mod tests {
             key_dir.clone(),
             "tag:mondenkind-env".to_owned(),
             "mondenkind".to_owned(),
+            identity().0,
         );
         let env = |name: &str| EnvironmentId::new(name).unwrap();
         let hostnames = |configs: Vec<NodeConfig>| {
@@ -372,9 +581,9 @@ mod tests {
         // Two join with minted keys; the one after ProxyBox's own name does not.
         let failed = nodes
             .sync(BTreeMap::from([
-                (env("dev"), "dev".to_owned()),
-                (env("shared"), "shared".to_owned()),
-                (env("clash"), "mondenkind".to_owned()),
+                (env("dev"), spec("dev", vec![])),
+                (env("shared"), spec("shared", vec![])),
+                (env("clash"), spec("mondenkind", vec![])),
             ]))
             .await;
         assert_eq!(failed.len(), 1, "{failed:?}");
@@ -409,7 +618,7 @@ mod tests {
 
         // A renamed node and a dropped one leave for good; nothing else joins twice.
         let failed = nodes
-            .sync(BTreeMap::from([(env("dev"), "dev-2".to_owned())]))
+            .sync(BTreeMap::from([(env("dev"), spec("dev-2", vec![]))]))
             .await;
         assert!(failed.is_empty(), "{failed:?}");
         assert_eq!(
@@ -420,13 +629,92 @@ mod tests {
         assert!(nodes.status(&env("shared")).is_none());
         assert_eq!(tailnet.joined().len(), 3);
         nodes
-            .sync(BTreeMap::from([(env("dev"), "dev-2".to_owned())]))
+            .sync(BTreeMap::from([(env("dev"), spec("dev-2", vec![]))]))
             .await;
         assert_eq!(tailnet.joined().len(), 3);
 
         nodes.shutdown().await;
         assert!(nodes.status(&env("dev")).is_none());
         assert_eq!(tailnet.left().len(), 2, "shutting down is not leaving");
+    }
+
+    #[tokio::test]
+    async fn forwards_lead_approvers_into_their_environment() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        // The "environment": an echo service.
+        let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inside = echo.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = echo.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut reader, mut writer) = socket.split();
+                    let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                });
+            }
+        });
+
+        let tailnet = Arc::new(FakeTailnet::new());
+        let nodes = Nodes::new(
+            tailnet.clone(),
+            tailnet.clone(),
+            std::env::temp_dir().join("mondenkind-forwards-test"),
+            "tag:mondenkind-env".to_owned(),
+            "mondenkind".to_owned(),
+            identity().0,
+        );
+        let env = |name: &str| EnvironmentId::new(name).unwrap();
+        let forward = vec![Forward {
+            port: 22,
+            to: inside,
+        }];
+        let failed = nodes
+            .sync(BTreeMap::from([
+                (env("dev"), spec("dev", forward.clone())),
+                (env("other"), spec("other", forward.clone())),
+            ]))
+            .await;
+        assert!(failed.is_empty(), "{failed:?}");
+
+        // alice (every connection comes from 127.0.0.1, her laptop) gets into dev...
+        let mut client = TcpStream::connect(tailnet.local_address("dev", 22).unwrap())
+            .await
+            .unwrap();
+        client.write_all(b"hello\n").await.unwrap();
+        let mut reply = [0u8; 6];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"hello\n");
+        drop(client);
+
+        // ...but not into bob's environment: the connection is closed on her.
+        let mut client = TcpStream::connect(tailnet.local_address("other", 22).unwrap())
+            .await
+            .unwrap();
+        let _ = client.write_all(b"hello\n").await;
+        let mut buffer = [0u8; 6];
+        let read = client.read(&mut buffer).await;
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+
+        // Dropping the forward closes the port without the node leaving.
+        nodes
+            .sync(BTreeMap::from([
+                (env("dev"), spec("dev", vec![])),
+                (env("other"), spec("other", forward)),
+            ]))
+            .await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            TcpStream::connect(tailnet.local_address("dev", 22).unwrap())
+                .await
+                .is_err()
+        );
+        assert!(tailnet.left().is_empty());
+        assert_eq!(tailnet.joined().len(), 2);
+        nodes.shutdown().await;
     }
 
     #[tokio::test]

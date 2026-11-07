@@ -264,6 +264,14 @@ pub(crate) fn environment_view(
                 .filter(|status| status.hostname == spec.hostname)
                 .map(|status| status.addresses)
                 .unwrap_or_default(),
+            forwards: spec
+                .forwards
+                .iter()
+                .map(|forward| api::Forward {
+                    port: forward.port,
+                    to: forward.to.to_string(),
+                })
+                .collect(),
         });
     let granted_sets = policy
         .effective_grants(environment, Timestamp::now())
@@ -1000,6 +1008,10 @@ mod tests {
             EnvironmentId::new("dev").unwrap(),
             NodeSpec {
                 hostname: "dev".into(),
+                forwards: vec![mondenkind_store::Forward {
+                    port: 22,
+                    to: "10.0.0.5:22".parse().unwrap(),
+                }],
             },
         );
         let policy = crate::state::shared_in_memory_with(core, definitions);
@@ -1007,16 +1019,24 @@ mod tests {
         // Without a tailnet the node is known by name only.
         let router = environment_router(state(&policy));
         let (_, json) = call(router, DEV_IP, "GET", "/v1/environment", None).await;
-        assert_eq!(json["tailnet"], json!({"hostname": "dev", "addresses": []}));
+        assert_eq!(
+            json["tailnet"],
+            json!({"hostname": "dev", "addresses": [], "forwards": [{"port": 22, "to": "10.0.0.5:22"}]})
+        );
 
         // Once the nodes are synced its addresses are there.
         let tailnet = std::sync::Arc::new(FakeTailnet::new());
+        let identity = std::sync::Arc::new(crate::identity::Identity::new(
+            policy.clone(),
+            std::sync::Arc::new(mondenkind_tailnet::fake::FakeDirectory::new()),
+        ));
         let nodes = std::sync::Arc::new(Nodes::new(
             tailnet.clone(),
             tailnet.clone(),
             std::env::temp_dir().join("mondenkind-api-nodes-test"),
             "tag:mondenkind-env".into(),
             "mondenkind".into(),
+            identity,
         ));
         let wanted = Nodes::wanted(read(&policy).definitions());
         nodes.sync(wanted).await;

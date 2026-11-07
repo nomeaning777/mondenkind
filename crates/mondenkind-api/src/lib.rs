@@ -147,6 +147,17 @@ pub struct TailnetNode {
     /// The node's tailnet addresses; empty until the node is up.
     #[serde(default)]
     pub addresses: Vec<std::net::IpAddr>,
+    /// Ports on the node that lead into the environment, for the people who approve for it.
+    #[serde(default)]
+    pub forwards: Vec<Forward>,
+}
+
+/// A port on an environment's node and the address inside the environment it leads to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Forward {
+    pub port: u16,
+    /// `ip:port`.
+    pub to: String,
 }
 
 /// Who a person is to ProxyBox, from `GET /v1/me` on the user API.

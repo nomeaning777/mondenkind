@@ -22,6 +22,7 @@ use mondenkind_proxybox::config::{
 use mondenkind_proxybox::definitions::{DefinitionsError, DefinitionsFile};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
 use mondenkind_proxybox::http::PolicyConnectHandler;
+use mondenkind_proxybox::identity::Identity;
 use mondenkind_proxybox::notify::{Notifications, Notifier};
 use mondenkind_proxybox::state::{self, LoadError, PersistentPolicy};
 use mondenkind_proxybox::tailnet::{JoinError, NodeListener, Nodes, TailnetPeer, join_or_mint};
@@ -477,7 +478,7 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
         }
     };
     let tailscale = match servers.tailscale {
-        Some(tailscale) => Some(start_tailscale(tailscale).await?),
+        Some(tailscale) => Some(start_tailscale(tailscale, policy.clone()).await?),
         None => None,
     };
     let nodes = tailscale.as_ref().map(|up| up.nodes.clone());
@@ -550,12 +551,12 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
         Some(TailscaleUp {
             node,
             listener,
-            directory,
+            identity,
             nodes,
         }) => {
             let service = user_api::user_router(user_api::UserApiState {
                 policy: policy.clone(),
-                directory,
+                identity,
                 notifications: notifications.clone(),
                 nodes: Some(nodes),
             })
@@ -593,19 +594,19 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
     Ok(())
 }
 
-/// ProxyBox on the tailnet: its own node with the user API's listener, the directory that
-/// says whose device a connection comes from, and the environments' nodes.
+/// ProxyBox on the tailnet: its own node with the user API's listener, who is behind a
+/// tailnet address, and the environments' nodes.
 struct TailscaleUp {
     node: Arc<dyn Node>,
     listener: NodeListener,
-    directory: Arc<dyn mondenkind_tailnet::Directory>,
+    identity: Arc<Identity>,
     nodes: Arc<Nodes>,
 }
 
 /// Joins the tailnet as ProxyBox's own node and opens the user API's port on it. The node
 /// is ephemeral, like every node ProxyBox makes, so nothing is left behind when it is gone
 /// for good; its keys in `key_dir` bring it back as the same device after a restart.
-async fn start_tailscale(tailscale: Tailscale) -> Result<TailscaleUp, Error> {
+async fn start_tailscale(tailscale: Tailscale, policy: SharedPolicy) -> Result<TailscaleUp, Error> {
     let config = tailscale.config;
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -656,17 +657,19 @@ async fn start_tailscale(tailscale: Tailscale) -> Result<TailscaleUp, Error> {
         url = %format!("http://{}.{}:{}/", config.hostname, config.tailnet, config.user_api_port),
         "on the tailnet; the user API is on the node"
     );
+    let identity = Arc::new(Identity::new(policy, api.clone()));
     let nodes = Arc::new(Nodes::new(
         Arc::new(TailscaleRs),
-        api.clone(),
+        api,
         config.key_dir,
         config.environment_tag.unwrap_or_else(|| config.tag.clone()),
         config.hostname.clone(),
+        identity.clone(),
     ));
     Ok(TailscaleUp {
         node,
         listener: NodeListener::new(config.hostname, listener),
-        directory: api,
+        identity,
         nodes,
     })
 }

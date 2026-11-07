@@ -154,6 +154,13 @@ const MIGRATIONS: &[&str] = &[
          environment_id TEXT PRIMARY KEY REFERENCES environments(id) ON DELETE CASCADE,
          hostname TEXT NOT NULL UNIQUE
      );",
+    // 12: ports on an environment's node that lead into the environment
+    "CREATE TABLE environment_forwards (
+         environment_id TEXT NOT NULL REFERENCES environment_nodes(environment_id) ON DELETE CASCADE,
+         port INTEGER NOT NULL,
+         target TEXT NOT NULL,
+         PRIMARY KEY (environment_id, port)
+     );",
 ];
 
 /// The schema version this build writes.

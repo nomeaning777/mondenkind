@@ -712,6 +712,9 @@ fn render_status(environment: &api::Environment) -> String {
             addresses.join(", ")
         };
         out.push_str(&format!("tailnet: {} ({state})\n", node.hostname));
+        for forward in &node.forwards {
+            out.push_str(&format!("  :{} -> {}\n", forward.port, forward.to));
+        }
     }
     out.push_str("granted:\n");
     out.push_str(&render_sets(&environment.granted_sets));

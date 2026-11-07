@@ -19,7 +19,8 @@ mod schema;
 mod secrets;
 
 pub use definitions::{
-    Contacts, Definitions, McpServerSpec, NodeSpec, ScopeProblem, Secrets, UnknownMcpServer,
+    Contacts, Definitions, Forward, McpServerSpec, NodeSpec, ScopeProblem, Secrets,
+    UnknownMcpServer,
 };
 pub use requests::{ChannelPost, RecordedEvent};
 pub use secrets::{KIND_NAMES, KindError, SecretKind, SecretSource, SecretSpec, UnknownSecretKind};
