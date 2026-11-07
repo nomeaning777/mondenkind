@@ -113,6 +113,14 @@ impl ApiError {
         )
     }
 
+    pub(crate) fn unknown_person(message: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            api::ErrorCode::UnknownPerson,
+            message,
+        )
+    }
+
     pub(crate) fn unknown_request(id: &str) -> Self {
         Self::new(
             StatusCode::NOT_FOUND,
@@ -211,7 +219,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = Result<Json<T>, ApiError>;
+pub(crate) type ApiResult<T> = Result<Json<T>, ApiError>;
 
 /// The environment behind `peer`, or the error every environment route answers with.
 pub(crate) fn identify(policy: &Policy, peer: IpAddr) -> Result<&IsolatedEnvironment, ApiError> {

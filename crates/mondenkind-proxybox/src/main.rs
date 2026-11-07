@@ -16,14 +16,19 @@ use mondenkind_http::{HttpProxy, TransparentProxy};
 use mondenkind_proxybox::SharedPolicy;
 use mondenkind_proxybox::api;
 use mondenkind_proxybox::approval::PolicyDecisionHandler;
-use mondenkind_proxybox::config::{ApiConfig, Config, ConfigError, DnsConfig, HttpConfig};
+use mondenkind_proxybox::config::{
+    ApiConfig, Config, ConfigError, DnsConfig, HttpConfig, TailscaleConfig,
+};
 use mondenkind_proxybox::definitions::{DefinitionsError, DefinitionsFile};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
 use mondenkind_proxybox::http::PolicyConnectHandler;
 use mondenkind_proxybox::notify::{Notifications, Notifier};
 use mondenkind_proxybox::state::{self, LoadError, PersistentPolicy};
+use mondenkind_proxybox::tailnet::{JoinError, NodeListener, TailnetPeer, join_or_mint};
+use mondenkind_proxybox::user_api;
 use mondenkind_slack::{CHANNEL_NAME, SlackChannel, SocketMode, Token, WebApi};
 use mondenkind_store::{Definitions, Store, StoreError};
+use mondenkind_tailnet::{Node, NodeConfig, TailscaleRs};
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -104,6 +109,18 @@ enum Error {
     EmptyToken { path: PathBuf },
     #[error("cannot set up the Slack client: {0}")]
     Slack(#[source] mondenkind_slack::WebApiError),
+    #[error("cannot create {path}: {source}")]
+    KeyDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("Tailscale API: {0}")]
+    TailscaleApi(#[source] mondenkind_tailnet::ApiError),
+    #[error("joining the tailnet: {0}")]
+    Join(#[source] JoinError),
+    #[error("tailnet node: {0}")]
+    Node(#[source] mondenkind_tailnet::TailnetError),
     #[error("store: {0}")]
     Store(#[from] StoreError),
     #[error("{path}: {source}")]
@@ -142,6 +159,7 @@ struct Servers {
     http: HttpConfig,
     api: ApiConfig,
     slack: Option<Slack>,
+    tailscale: Option<Tailscale>,
     state: PathBuf,
     ca_dir: PathBuf,
     limits: mondenkind_core::RequestLimits,
@@ -152,6 +170,13 @@ struct Slack {
     bot: Token,
     app: Token,
     debug_reconnects: bool,
+}
+
+/// The Tailscale section, with the OAuth client's secret already read. Not `Debug`: the
+/// secret must not end up in logs.
+struct Tailscale {
+    config: TailscaleConfig,
+    client_secret: String,
 }
 
 fn main() -> ExitCode {
@@ -200,11 +225,22 @@ fn load(path: &Path) -> Result<Servers, Error> {
             })
         })
         .transpose()?;
+    let tailscale = config
+        .tailscale
+        .as_ref()
+        .map(|tailscale| {
+            Ok::<_, Error>(Tailscale {
+                client_secret: read_secret(&tailscale.oauth_client_secret_file)?,
+                config: tailscale.clone(),
+            })
+        })
+        .transpose()?;
     Ok(Servers {
         dns: config.dns,
         http: config.http,
         api: config.api,
         slack,
+        tailscale,
         state: config.state.path,
         ca_dir: config.tls.ca_dir,
         limits,
@@ -295,17 +331,22 @@ async fn apply(config: &Path, file: &Path, offline: bool) -> Result<(), Error> {
 
 /// Reads a token file, ignoring surrounding whitespace.
 fn read_token(path: &Path) -> Result<Token, Error> {
+    Ok(Token::new(read_secret(path)?))
+}
+
+/// Reads a file holding one secret, ignoring surrounding whitespace.
+fn read_secret(path: &Path) -> Result<String, Error> {
     let text = std::fs::read_to_string(path).map_err(|source| Error::Read {
         path: path.to_owned(),
         source,
     })?;
-    let token = text.trim();
-    if token.is_empty() {
+    let secret = text.trim();
+    if secret.is_empty() {
         return Err(Error::EmptyToken {
             path: path.to_owned(),
         });
     }
-    Ok(Token::new(token))
+    Ok(secret.to_owned())
 }
 
 fn check(path: &Path) -> Result<(), Error> {
@@ -483,6 +524,24 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
             .expect("at least one listener")
     };
 
+    let (node, serve_user_api) = match servers.tailscale {
+        Some(tailscale) => {
+            let (node, listener, directory) = start_tailscale(tailscale).await?;
+            let service = user_api::user_router(user_api::UserApiState {
+                policy: policy.clone(),
+                directory,
+            })
+            .into_make_service_with_connect_info::<TailnetPeer>();
+            let serve = async move { axum::serve(listener, service).await };
+            (
+                Some(node),
+                Box::pin(serve)
+                    as std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>>>>,
+            )
+        }
+        None => (None, Box::pin(std::future::pending()) as _),
+    };
+
     let sweep = expire_overdue_requests(policy.clone(), notifications);
 
     tokio::select! {
@@ -491,12 +550,86 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
         result = dns.block_until_done() => result.map_err(Error::Server)?,
         result = serve_http => result.expect("serve task panicked").map_err(Error::Proxy)?,
         result = serve_api => result.expect("api task panicked").map_err(Error::Api)?,
+        result = serve_user_api => result.map_err(Error::Api)?,
         _ = tokio::signal::ctrl_c() => {
             info!("shutting down");
+            if let Some(node) = &node {
+                node.shutdown().await;
+            }
             dns.shutdown_gracefully().await.map_err(Error::Server)?;
         }
     }
     Ok(())
+}
+
+/// Joins the tailnet as ProxyBox's own node and opens the user API's port on it. The node
+/// is ephemeral, like every node ProxyBox makes, so nothing is left behind when it is gone
+/// for good; its keys in `key_dir` bring it back as the same device after a restart.
+async fn start_tailscale(
+    tailscale: Tailscale,
+) -> Result<
+    (
+        Arc<dyn Node>,
+        NodeListener,
+        Arc<dyn mondenkind_tailnet::Directory>,
+    ),
+    Error,
+> {
+    let config = tailscale.config;
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&config.key_dir)
+            .map_err(|source| Error::KeyDir {
+                path: config.key_dir.clone(),
+                source,
+            })?;
+    }
+    let api = Arc::new(
+        mondenkind_tailnet::Api::new(
+            &config.tailnet,
+            &config.oauth_client_id,
+            tailscale.client_secret,
+        )
+        .map_err(Error::TailscaleApi)?,
+    );
+    let node_config = NodeConfig {
+        hostname: config.hostname.clone(),
+        tags: vec![config.tag.clone()],
+        ephemeral: true,
+        key_file: config.key_dir.join(format!("{}.json", config.hostname)),
+        control_url: None,
+    };
+    let mint = async || {
+        api.create_auth_key(
+            std::slice::from_ref(&config.tag),
+            true,
+            &format!("mondenkind node {}", config.hostname),
+        )
+        .await
+    };
+    let node = join_or_mint(&TailscaleRs, node_config, mint)
+        .await
+        .map_err(Error::Join)?;
+    let (v4, v6) = node.addresses().await.map_err(Error::Node)?;
+    let listener = node
+        .listen(config.user_api_port)
+        .await
+        .map_err(Error::Node)?;
+    info!(
+        hostname = %config.hostname,
+        %v4,
+        %v6,
+        url = %format!("http://{}.{}:{}/", config.hostname, config.tailnet, config.user_api_port),
+        "on the tailnet; the user API is on the node"
+    );
+    Ok((
+        node,
+        NodeListener::new(config.hostname, listener),
+        api as Arc<dyn mondenkind_tailnet::Directory>,
+    ))
 }
 
 /// Builds the Slack channel around the policy: the notifier that posts requests, and the

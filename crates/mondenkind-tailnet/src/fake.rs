@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::{Listener, Node, NodeConfig, Peer, Stream, Tailnet, TailnetError, Target};
+use crate::{
+    ApiError, Device, Directory, Listener, Node, NodeConfig, Peer, Stream, Tailnet, TailnetError,
+    Target,
+};
 
 /// Joins nodes to a tailnet of its own making.
 #[derive(Default)]
@@ -25,6 +28,8 @@ struct Inner {
     accepted_keys: Vec<String>,
     joined: Vec<NodeConfig>,
     left: Vec<NodeConfig>,
+    /// Where each node's (hostname, port) listener is on the loopback interface.
+    listeners: HashMap<(String, u16), SocketAddr>,
     next_host: u8,
 }
 
@@ -71,6 +76,16 @@ impl FakeTailnet {
     pub fn left(&self) -> Vec<NodeConfig> {
         self.inner.lock().unwrap().left.clone()
     }
+
+    /// Where a test connects to reach `port` on the node named `hostname`.
+    pub fn local_address(&self, hostname: &str, port: u16) -> Option<SocketAddr> {
+        self.inner
+            .lock()
+            .unwrap()
+            .listeners
+            .get(&(hostname.to_owned(), port))
+            .copied()
+    }
 }
 
 #[async_trait::async_trait]
@@ -113,6 +128,50 @@ impl Tailnet for FakeTailnet {
     }
 }
 
+/// A directory of the devices a test lists.
+#[derive(Default)]
+pub struct FakeDirectory {
+    devices: Mutex<Vec<Device>>,
+}
+
+impl FakeDirectory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lists a person's device: `login` owns it, and it is reached at `address`.
+    pub fn add_personal(&self, hostname: &str, login: &str, address: IpAddr) -> Device {
+        self.add(hostname, login, address, &[])
+    }
+
+    /// Lists a device with `tags`; `login` is the user who added it, or empty.
+    pub fn add(&self, hostname: &str, login: &str, address: IpAddr, tags: &[&str]) -> Device {
+        let device = Device {
+            id: format!("id-{hostname}"),
+            name: format!("{hostname}.fake.ts.net"),
+            hostname: hostname.to_owned(),
+            addresses: vec![address],
+            user: login.to_owned(),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+        };
+        self.devices.lock().unwrap().push(device.clone());
+        device
+    }
+}
+
+#[async_trait::async_trait]
+impl Directory for FakeDirectory {
+    async fn device_at(&self, address: IpAddr) -> Result<Option<Device>, ApiError> {
+        Ok(self
+            .devices
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|device| device.addresses.contains(&address))
+            .cloned())
+    }
+}
+
 /// A node of the fake tailnet; its listeners are loopback listeners.
 pub struct FakeNode {
     hostname: String,
@@ -148,6 +207,11 @@ impl Node for FakeNode {
             .local_addr()
             .map_err(|e| TailnetError::Backend(e.to_string()))?;
         self.ports.lock().unwrap().insert(port, address);
+        self.tailnet
+            .lock()
+            .unwrap()
+            .listeners
+            .insert((self.hostname.clone(), port), address);
         Ok(Box::new(FakeListener { port, listener }))
     }
 

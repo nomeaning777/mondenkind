@@ -17,6 +17,8 @@ pub mod notify;
 pub mod resolve;
 pub mod secrets;
 pub mod state;
+pub mod tailnet;
+pub mod user_api;
 
 pub use net::is_public_address;
 pub use state::SharedPolicy;

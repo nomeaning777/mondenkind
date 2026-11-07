@@ -49,6 +49,21 @@ pub struct Device {
     pub tags: Vec<String>,
 }
 
+/// Who owns which device, as the coordination server lists it. [`Api`] is the real one;
+/// a fake stands in for tests.
+#[async_trait::async_trait]
+pub trait Directory: Send + Sync {
+    /// The device at a tailnet address, if the tailnet has one there.
+    async fn device_at(&self, address: IpAddr) -> Result<Option<Device>, ApiError>;
+}
+
+#[async_trait::async_trait]
+impl Directory for Api {
+    async fn device_at(&self, address: IpAddr) -> Result<Option<Device>, ApiError> {
+        Api::device_at(self, address).await
+    }
+}
+
 #[derive(Debug)]
 struct Token {
     value: String,

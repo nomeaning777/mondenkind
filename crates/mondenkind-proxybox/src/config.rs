@@ -23,6 +23,14 @@
 //! bot_token_file = "/etc/mondenkind/slack-bot-token"   # xoxb-…
 //! app_token_file = "/etc/mondenkind/slack-app-token"   # xapp-…, for Socket Mode
 //!
+//! [tailscale]                        # optional: ProxyBox on a tailnet
+//! tailnet = "tail1234.ts.net"
+//! oauth_client_id = "k0123456CNTRL"   # scopes auth_keys + devices:core:read, allowed `tag`
+//! oauth_client_secret_file = "/etc/mondenkind/tailscale-oauth-secret"
+//! tag = "tag:mondenkind"             # the nodes' tag; its ACL says who reaches them
+//! hostname = "mondenkind"            # ProxyBox's node: the user API at http://mondenkind.tail1234.ts.net/
+//! key_dir = "/var/lib/mondenkind/tailnet"
+//!
 //! [state]
 //! path = "/var/lib/mondenkind/proxybox.db"
 //!
@@ -77,6 +85,9 @@ pub struct Config {
     /// Approvals over Slack; omit to run without.
     #[serde(default)]
     pub slack: Option<SlackConfig>,
+    /// ProxyBox on a tailnet; omit to run without.
+    #[serde(default)]
+    pub tailscale: Option<TailscaleConfig>,
     #[serde(default)]
     pub state: StateConfig,
     #[serde(default)]
@@ -180,6 +191,38 @@ pub struct SlackConfig {
     /// Asks Slack to drop connections every few minutes, to exercise reconnection.
     #[serde(default)]
     pub debug_reconnects: bool,
+}
+
+/// ProxyBox's presence on a Tailscale network.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TailscaleConfig {
+    /// The tailnet's name, such as `tail1234.ts.net`, as the API knows it.
+    pub tailnet: String,
+    /// The OAuth client ProxyBox calls the API as. It needs the `auth_keys` and
+    /// `devices:core:read` scopes and must be allowed to use `tag`.
+    pub oauth_client_id: String,
+    /// File holding the OAuth client's secret (`tskey-client-…`).
+    pub oauth_client_secret_file: PathBuf,
+    /// The tag ProxyBox's nodes are registered with; the tailnet's ACL on it says who
+    /// reaches them.
+    pub tag: String,
+    /// ProxyBox's own node, where people reach the user API as `<hostname>.<tailnet>`.
+    #[serde(default = "default_node_hostname")]
+    pub hostname: String,
+    /// Where node keys are kept, one file per node, so that nodes come back as themselves.
+    pub key_dir: PathBuf,
+    /// The port of the user API on ProxyBox's node.
+    #[serde(default = "default_user_api_port")]
+    pub user_api_port: u16,
+}
+
+fn default_node_hostname() -> String {
+    "mondenkind".to_owned()
+}
+
+fn default_user_api_port() -> u16 {
+    80
 }
 
 /// Limits on permission requests.

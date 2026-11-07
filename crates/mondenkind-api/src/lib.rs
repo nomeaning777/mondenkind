@@ -136,6 +136,17 @@ pub struct Environment {
     pub requestable_sets: Vec<PermissionSet>,
 }
 
+/// Who a person is to ProxyBox, from `GET /v1/me` on the user API.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Me {
+    /// The user in the definitions.
+    pub user: String,
+    /// The tailnet login the device belongs to.
+    pub login: String,
+    /// The device the call came from.
+    pub device: String,
+}
+
 /// One relayed MCP server an environment may use, from `GET /v1/mcp`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServer {
@@ -237,6 +248,9 @@ pub enum ErrorCode {
     InvalidRequest,
     /// The caller's address belongs to no environment.
     UnknownEnvironment,
+    /// The caller's device belongs to no user: nobody's, tagged, or a login the definitions
+    /// do not name.
+    UnknownPerson,
     UnknownRequest,
     /// The environment may not request one of the named permission sets.
     NotRequestable,

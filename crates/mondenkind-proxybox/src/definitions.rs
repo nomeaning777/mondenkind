@@ -39,6 +39,7 @@
 //! permission_sets = ["nodejs"]
 //! requestable_permission_sets = ["prod", "github"]
 //! slack = "U0ALICE"                  # requests for alice's environments are sent here
+//! tailscale = "alice@example.com"    # who alice is when she comes over the tailnet
 //!
 //! [users.alice.secrets.github-token]
 //! kind = "github-token"              # opaque (the default), github-token or github-app
@@ -94,6 +95,8 @@ use crate::duration::{DurationError, span_to_duration};
 
 /// The channel name under which a user's Slack id is kept: the Slack channel's own name.
 pub const SLACK_CHANNEL: &str = mondenkind_slack::CHANNEL_NAME;
+/// The contact channel holding a user's Tailscale login.
+pub const TAILSCALE_CHANNEL: &str = "tailscale";
 
 #[derive(Debug, thiserror::Error)]
 pub enum DefinitionsError {
@@ -139,8 +142,9 @@ pub enum DefinitionsError {
         "environment {environment}: owner {owner:?} must be \"user:<name>\" or \"group:<name>\""
     )]
     Owner { environment: String, owner: String },
-    #[error("users {first} and {second} share the Slack id {id:?}")]
-    DuplicateSlackId {
+    #[error("users {first} and {second} share the {channel} contact {id:?}")]
+    DuplicateContact {
+        channel: String,
         id: String,
         first: String,
         second: String,
@@ -320,6 +324,10 @@ pub struct UserConfig {
     /// The user's Slack id (`U…`): who they are when they click, and where their requests go.
     #[serde(default)]
     pub slack: Option<String>,
+    /// The user's Tailscale login (`alice@example.com`): who they are when they reach
+    /// ProxyBox over the tailnet from a device of their own.
+    #[serde(default)]
+    pub tailscale: Option<String>,
     /// The user's secrets, by name.
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretConfig>,
@@ -409,17 +417,25 @@ impl DefinitionsFile {
         let mut attachments = BTreeMap::new();
         let mut contacts: BTreeMap<UserId, Contacts> = BTreeMap::new();
         let mut secrets: BTreeMap<Principal, Secrets> = BTreeMap::new();
-        let mut slack_owners: BTreeMap<String, String> = BTreeMap::new();
+        let mut contact_owners: BTreeMap<(&str, String), String> = BTreeMap::new();
         for (name, user) in self.users {
             let id = UserId::new(&name).map_err(|e| DefinitionsError::UserId(name.clone(), e))?;
             if !user.secrets.is_empty() {
                 let owner = Principal::User(id.clone());
                 secrets.insert(owner.clone(), secret_specs(&owner, user.secrets)?);
             }
-            if let Some(slack) = user.slack {
-                if let Some(first) = slack_owners.insert(slack.clone(), name.clone()) {
-                    return Err(DefinitionsError::DuplicateSlackId {
-                        id: slack,
+            for (channel, contact) in [
+                (SLACK_CHANNEL, user.slack),
+                (TAILSCALE_CHANNEL, user.tailscale),
+            ] {
+                let Some(contact) = contact else {
+                    continue;
+                };
+                if let Some(first) = contact_owners.insert((channel, contact.clone()), name.clone())
+                {
+                    return Err(DefinitionsError::DuplicateContact {
+                        channel: channel.to_owned(),
+                        id: contact,
                         first,
                         second: name,
                     });
@@ -427,7 +443,7 @@ impl DefinitionsFile {
                 contacts
                     .entry(id.clone())
                     .or_default()
-                    .insert(SLACK_CHANNEL.to_owned(), slack);
+                    .insert(channel.to_owned(), contact);
             }
             attachments.insert(
                 Principal::User(id),
@@ -901,7 +917,22 @@ addresses = ["10.1.0.0/16"]
             .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "users alice and bob share the Slack id \"U1\""
+            "users alice and bob share the slack contact \"U1\""
+        );
+        let defs = definitions(
+            "[users.alice]\ntailscale = \"alice@example.com\"\n[users.bob]\nslack = \"U1\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            defs.contacts[&UserId::new("alice").unwrap()],
+            Contacts::from([("tailscale".to_owned(), "alice@example.com".to_owned())])
+        );
+        let error =
+            definitions("[users.alice]\ntailscale = \"a@x\"\n[users.bob]\ntailscale = \"a@x\"\n")
+                .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "users alice and bob share the tailscale contact \"a@x\""
         );
         let error = DefinitionsFile::parse("[groups.infra]\nslack = \"U1\"\n").unwrap_err();
         assert!(error.to_string().contains("slack"), "{error}");

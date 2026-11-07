@@ -2104,6 +2104,7 @@ dependencies = [
  "mondenkind-http",
  "mondenkind-slack",
  "mondenkind-store",
+ "mondenkind-tailnet",
  "mondenkind-tls",
  "regex",
  "ring",
