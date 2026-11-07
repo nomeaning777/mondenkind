@@ -720,6 +720,7 @@ mod tests {
             contacts: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
+            nodes: BTreeMap::new(),
             secrets: BTreeMap::from([
                 (
                     alice,
@@ -845,6 +846,7 @@ mod tests {
             contacts: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
+            nodes: BTreeMap::new(),
             secrets: BTreeMap::from([(
                 alice,
                 Secrets::from([(

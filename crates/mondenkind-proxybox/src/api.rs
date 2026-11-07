@@ -27,6 +27,7 @@ use crate::notify::Notifications;
 use crate::secrets::{self, SecretError};
 use crate::state::{PersistentPolicy, SharedPolicy, WriteError};
 pub(crate) use crate::state::{read, write};
+use crate::tailnet::Nodes;
 
 /// What every handler works with.
 #[derive(Clone)]
@@ -42,6 +43,8 @@ pub struct ApiState {
     pub injector: std::sync::Arc<crate::http::PolicyRequestHandler>,
     /// Relays MCP servers.
     pub mcp: std::sync::Arc<crate::mcp::Relay>,
+    /// The environments' tailnet nodes, when ProxyBox is on a tailnet.
+    pub nodes: Option<std::sync::Arc<Nodes>>,
 }
 
 /// Routes for environments. Serve with `into_make_service_with_connect_info::<SocketAddr>()`.
@@ -231,20 +234,37 @@ pub(crate) fn identify(policy: &Policy, peer: IpAddr) -> Result<&IsolatedEnviron
 // ---- environment routes ----
 
 async fn environment(
-    State(ApiState { policy, .. }): State<ApiState>,
+    State(ApiState { policy, nodes, .. }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> ApiResult<api::Environment> {
     let policy = read(&policy);
     let environment = identify(&policy, peer.ip())?;
-    Ok(Json(environment_view(&policy, environment)))
+    Ok(Json(environment_view(
+        &policy,
+        nodes.as_deref(),
+        environment,
+    )))
 }
 
-/// An environment as it and its approvers see it: the grants it holds now and the sets it
-/// may ask for.
+/// An environment as it and its approvers see it: the grants it holds now, the sets it may
+/// ask for, and its tailnet node if its definition gives it one.
 pub(crate) fn environment_view(
-    policy: &Policy,
+    policy: &PersistentPolicy,
+    nodes: Option<&Nodes>,
     environment: &IsolatedEnvironment,
 ) -> api::Environment {
+    let tailnet = policy
+        .definitions()
+        .nodes
+        .get(&environment.id)
+        .map(|spec| api::TailnetNode {
+            hostname: spec.hostname.clone(),
+            addresses: nodes
+                .and_then(|nodes| nodes.status(&environment.id))
+                .filter(|status| status.hostname == spec.hostname)
+                .map(|status| status.addresses)
+                .unwrap_or_default(),
+        });
     let granted_sets = policy
         .effective_grants(environment, Timestamp::now())
         .filter_map(|grant| match grant.provenance {
@@ -268,6 +288,7 @@ pub(crate) fn environment_view(
             .requestable_sets(environment)
             .map(permission_set_view)
             .collect(),
+        tailnet,
     }
 }
 
@@ -564,9 +585,9 @@ async fn revoke(
 }
 
 /// Replaces every definition with the definitions file in the body (TOML, as written for
-/// `mondenkind-proxybox apply`).
+/// `mondenkind-proxybox apply`). The environments' tailnet nodes follow in the background.
 async fn put_definitions(
-    State(ApiState { policy, .. }): State<ApiState>,
+    State(ApiState { policy, nodes, .. }): State<ApiState>,
     body: String,
 ) -> ApiResult<api::DefinitionsSummary> {
     let definitions = DefinitionsFile::parse(&body)
@@ -591,6 +612,12 @@ async fn put_definitions(
         environments = definitions.environments.len(),
         "definitions replaced over the admin API"
     );
+    if let Some(nodes) = nodes {
+        let wanted = Nodes::wanted(definitions);
+        tokio::spawn(async move {
+            nodes.sync(wanted).await;
+        });
+    }
     Ok(Json(api::DefinitionsSummary {
         permission_sets: definitions.permission_sets.len(),
         users,
@@ -908,6 +935,7 @@ mod tests {
             contacts: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
+            nodes: BTreeMap::new(),
             secrets: BTreeMap::from([
                 (
                     alice,
@@ -957,7 +985,74 @@ mod tests {
             )),
             github,
             mcp: std::sync::Arc::new(crate::mcp::Relay::new().unwrap()),
+            nodes: None,
         }
+    }
+
+    #[tokio::test]
+    async fn environments_show_their_tailnet_node() {
+        use mondenkind_store::{Definitions, NodeSpec};
+        use mondenkind_tailnet::fake::FakeTailnet;
+
+        let core = (**read(&policy())).clone();
+        let mut definitions = Definitions::default();
+        definitions.nodes.insert(
+            EnvironmentId::new("dev").unwrap(),
+            NodeSpec {
+                hostname: "dev".into(),
+            },
+        );
+        let policy = crate::state::shared_in_memory_with(core, definitions);
+
+        // Without a tailnet the node is known by name only.
+        let router = environment_router(state(&policy));
+        let (_, json) = call(router, DEV_IP, "GET", "/v1/environment", None).await;
+        assert_eq!(json["tailnet"], json!({"hostname": "dev", "addresses": []}));
+
+        // Once the nodes are synced its addresses are there.
+        let tailnet = std::sync::Arc::new(FakeTailnet::new());
+        let nodes = std::sync::Arc::new(Nodes::new(
+            tailnet.clone(),
+            tailnet.clone(),
+            std::env::temp_dir().join("mondenkind-api-nodes-test"),
+            "tag:mondenkind-env".into(),
+            "mondenkind".into(),
+        ));
+        let wanted = Nodes::wanted(read(&policy).definitions());
+        nodes.sync(wanted).await;
+        let state = ApiState {
+            nodes: Some(nodes.clone()),
+            ..state(&policy)
+        };
+        let router = environment_router(state.clone());
+        let (_, json) = call(router, DEV_IP, "GET", "/v1/environment", None).await;
+        assert_eq!(json["tailnet"]["hostname"], "dev");
+        assert_eq!(json["tailnet"]["addresses"].as_array().unwrap().len(), 2);
+
+        // Replacing the definitions renames the node, in the background.
+        let request = Request::builder()
+            .method("PUT")
+            .uri("/v1/definitions")
+            .header(header::CONTENT_TYPE, "application/toml")
+            .body(Body::from(
+                "[users.alice]\n[environments.dev]\nowner = \"user:alice\"\n\
+                 addresses = [\"10.0.0.5/32\"]\ntailnet = { hostname = \"dev-2\" }\n",
+            ))
+            .unwrap();
+        let response = admin_router(state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let dev = EnvironmentId::new("dev").unwrap();
+        for _ in 0..100 {
+            if nodes
+                .status(&dev)
+                .is_some_and(|status| status.hostname == "dev-2")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(nodes.status(&dev).unwrap().hostname, "dev-2");
+        assert_eq!(tailnet.left().len(), 1);
     }
 
     #[tokio::test]

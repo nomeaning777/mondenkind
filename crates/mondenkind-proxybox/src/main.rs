@@ -24,7 +24,7 @@ use mondenkind_proxybox::dns::PolicyQueryHandler;
 use mondenkind_proxybox::http::PolicyConnectHandler;
 use mondenkind_proxybox::notify::{Notifications, Notifier};
 use mondenkind_proxybox::state::{self, LoadError, PersistentPolicy};
-use mondenkind_proxybox::tailnet::{JoinError, NodeListener, TailnetPeer, join_or_mint};
+use mondenkind_proxybox::tailnet::{JoinError, NodeListener, Nodes, TailnetPeer, join_or_mint};
 use mondenkind_proxybox::user_api;
 use mondenkind_slack::{CHANNEL_NAME, SlackChannel, SocketMode, Token, WebApi};
 use mondenkind_store::{Definitions, Store, StoreError};
@@ -476,6 +476,27 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
             (Notifications::none(), Box::pin(std::future::pending()) as _)
         }
     };
+    let tailscale = match servers.tailscale {
+        Some(tailscale) => Some(start_tailscale(tailscale).await?),
+        None => None,
+    };
+    let nodes = tailscale.as_ref().map(|up| up.nodes.clone());
+    match &nodes {
+        Some(nodes) => {
+            let wanted = Nodes::wanted(state::read(&policy).definitions());
+            nodes.sync(wanted).await;
+        }
+        None => {
+            let defined = state::read(&policy).definitions().nodes.len();
+            if defined > 0 {
+                warn!(
+                    environments = defined,
+                    "environments define tailnet nodes, but there is no [tailscale] section; they get none"
+                );
+            }
+        }
+    }
+
     let api_state = api::ApiState {
         policy: policy.clone(),
         notifications: notifications.clone(),
@@ -486,6 +507,7 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
         )),
         github,
         mcp: Arc::new(mondenkind_proxybox::mcp::Relay::new()?),
+        nodes: nodes.clone(),
     };
     let mut api_servers = tokio::task::JoinSet::new();
     for (addresses, router, what) in [
@@ -524,13 +546,18 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
             .expect("at least one listener")
     };
 
-    let (node, serve_user_api) = match servers.tailscale {
-        Some(tailscale) => {
-            let (node, listener, directory) = start_tailscale(tailscale).await?;
+    let (node, serve_user_api) = match tailscale {
+        Some(TailscaleUp {
+            node,
+            listener,
+            directory,
+            nodes,
+        }) => {
             let service = user_api::user_router(user_api::UserApiState {
                 policy: policy.clone(),
                 directory,
                 notifications: notifications.clone(),
+                nodes: Some(nodes),
             })
             .into_make_service_with_connect_info::<TailnetPeer>();
             let serve = async move { axum::serve(listener, service).await };
@@ -554,6 +581,9 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
         result = serve_user_api => result.map_err(Error::Api)?,
         _ = tokio::signal::ctrl_c() => {
             info!("shutting down");
+            if let Some(nodes) = &nodes {
+                nodes.shutdown().await;
+            }
             if let Some(node) = &node {
                 node.shutdown().await;
             }
@@ -563,19 +593,19 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
     Ok(())
 }
 
+/// ProxyBox on the tailnet: its own node with the user API's listener, the directory that
+/// says whose device a connection comes from, and the environments' nodes.
+struct TailscaleUp {
+    node: Arc<dyn Node>,
+    listener: NodeListener,
+    directory: Arc<dyn mondenkind_tailnet::Directory>,
+    nodes: Arc<Nodes>,
+}
+
 /// Joins the tailnet as ProxyBox's own node and opens the user API's port on it. The node
 /// is ephemeral, like every node ProxyBox makes, so nothing is left behind when it is gone
 /// for good; its keys in `key_dir` bring it back as the same device after a restart.
-async fn start_tailscale(
-    tailscale: Tailscale,
-) -> Result<
-    (
-        Arc<dyn Node>,
-        NodeListener,
-        Arc<dyn mondenkind_tailnet::Directory>,
-    ),
-    Error,
-> {
+async fn start_tailscale(tailscale: Tailscale) -> Result<TailscaleUp, Error> {
     let config = tailscale.config;
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -626,11 +656,19 @@ async fn start_tailscale(
         url = %format!("http://{}.{}:{}/", config.hostname, config.tailnet, config.user_api_port),
         "on the tailnet; the user API is on the node"
     );
-    Ok((
+    let nodes = Arc::new(Nodes::new(
+        Arc::new(TailscaleRs),
+        api.clone(),
+        config.key_dir,
+        config.environment_tag.unwrap_or_else(|| config.tag.clone()),
+        config.hostname.clone(),
+    ));
+    Ok(TailscaleUp {
         node,
-        NodeListener::new(config.hostname, listener),
-        api as Arc<dyn mondenkind_tailnet::Directory>,
-    ))
+        listener: NodeListener::new(config.hostname, listener),
+        directory: api,
+        nodes,
+    })
 }
 
 /// Builds the Slack channel around the policy: the notifier that posts requests, and the

@@ -30,7 +30,7 @@ use crate::definitions::TAILSCALE_CHANNEL;
 use crate::duration::span_to_duration;
 use crate::notify::Notifications;
 use crate::state::{SharedPolicy, read, write};
-use crate::tailnet::TailnetPeer;
+use crate::tailnet::{Nodes, TailnetPeer};
 
 /// What every handler works with.
 #[derive(Clone)]
@@ -40,6 +40,8 @@ pub struct UserApiState {
     pub directory: Arc<dyn Directory>,
     /// Told about decided requests.
     pub notifications: Notifications,
+    /// The environments' tailnet nodes.
+    pub nodes: Option<Arc<Nodes>>,
 }
 
 /// Routes for people. Serve with `into_make_service_with_connect_info::<TailnetPeer>()`.
@@ -154,7 +156,7 @@ async fn me(person: Person) -> ApiResult<api::Me> {
 
 /// The environments the person approves for.
 async fn environments(
-    State(UserApiState { policy, .. }): State<UserApiState>,
+    State(UserApiState { policy, nodes, .. }): State<UserApiState>,
     person: Person,
 ) -> ApiResult<Vec<api::Environment>> {
     let policy = read(&policy);
@@ -162,7 +164,7 @@ async fn environments(
         policy
             .environments()
             .filter(|environment| approves_for(&policy, &person.user, environment))
-            .map(|environment| environment_view(&policy, environment))
+            .map(|environment| environment_view(&policy, nodes.as_deref(), environment))
             .collect(),
     ))
 }
@@ -365,6 +367,7 @@ mod tests {
             policy: policy.clone(),
             directory: Arc::new(directory),
             notifications: Notifications::none(),
+            nodes: None,
         });
         (router, policy)
     }

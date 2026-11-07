@@ -48,6 +48,15 @@ pub struct Definitions {
     pub members: BTreeMap<GroupId, BTreeSet<UserId>>,
     /// The MCP servers ProxyBox relays, by name.
     pub mcp_servers: BTreeMap<McpServerId, McpServerSpec>,
+    /// The tailnet node each environment gets, if it gets one.
+    pub nodes: BTreeMap<EnvironmentId, NodeSpec>,
+}
+
+/// An environment's node on the tailnet: how the environment is reached from there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeSpec {
+    /// The device name; `<hostname>.<tailnet>` on MagicDNS.
+    pub hostname: String,
 }
 
 /// A remote MCP server ProxyBox relays: where it is. How ProxyBox authenticates to it is a
@@ -215,6 +224,7 @@ pub(crate) fn replace(
 ) -> Result<(), StoreError> {
     transaction.execute_batch(
         "DELETE FROM mcp_servers;
+         DELETE FROM environment_nodes;
          DELETE FROM group_members;
          DELETE FROM environment_groups;
          DELETE FROM environment_addresses;
@@ -358,6 +368,12 @@ pub(crate) fn replace(
                 params![environment.id.as_str(), group.as_str()],
             )?;
         }
+    }
+    for (environment, node) in &definitions.nodes {
+        transaction.execute(
+            "INSERT INTO environment_nodes (environment_id, hostname) VALUES (?1, ?2)",
+            params![environment.as_str(), node.hostname],
+        )?;
     }
     Ok(())
 }
@@ -626,6 +642,22 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
         definitions.environments = environments.into_values().collect();
     }
 
+    {
+        let mut statement = transaction.prepare(
+            "SELECT environment_id, hostname FROM environment_nodes ORDER BY environment_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (env_id, hostname) = row?;
+            definitions.nodes.insert(
+                id::<EnvironmentId>("environment_nodes", &env_id)?,
+                NodeSpec { hostname },
+            );
+        }
+    }
+
     transaction.commit()?;
     Ok(definitions)
 }
@@ -750,6 +782,12 @@ mod tests {
             permission_sets: vec![docs, prod, vault, web],
             attachments,
             environments: vec![dev],
+            nodes: BTreeMap::from([(
+                EnvironmentId::new("dev").unwrap(),
+                NodeSpec {
+                    hostname: "dev".into(),
+                },
+            )]),
             contacts: BTreeMap::from([(
                 user("alice"),
                 Contacts::from([("slack".to_owned(), "U0ALICE".to_owned())]),
@@ -804,6 +842,7 @@ mod tests {
         assert_eq!(read.secrets, written.secrets);
         assert_eq!(read.members, written.members);
         assert_eq!(read.mcp_servers, written.mcp_servers);
+        assert_eq!(read.nodes, written.nodes);
         assert_eq!(
             read.permission_sets[0].permissions[0].to_string(),
             "mcp context7 get-library-docs"

@@ -407,6 +407,7 @@ mod tests {
             contacts: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
+            nodes: BTreeMap::new(),
             secrets: BTreeMap::new(),
         };
         definitions.contacts.insert(

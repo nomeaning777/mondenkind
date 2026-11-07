@@ -28,6 +28,7 @@
 //! oauth_client_id = "k0123456CNTRL"   # scopes auth_keys + devices:core:read, allowed `tag`
 //! oauth_client_secret_file = "/etc/mondenkind/tailscale-oauth-secret"
 //! tag = "tag:mondenkind"             # the nodes' tag; its ACL says who reaches them
+//! environment_tag = "tag:mondenkind-env" # optional: the environments' nodes' tag, `tag` otherwise
 //! hostname = "mondenkind"            # ProxyBox's node: the user API at http://mondenkind.tail1234.ts.net/
 //! key_dir = "/var/lib/mondenkind/tailnet"
 //!
@@ -207,6 +208,10 @@ pub struct TailscaleConfig {
     /// The tag ProxyBox's nodes are registered with; the tailnet's ACL on it says who
     /// reaches them.
     pub tag: String,
+    /// The tag the environments' nodes are registered with instead, so that the ACL can
+    /// tell them from ProxyBox's own node.
+    #[serde(default)]
+    pub environment_tag: Option<String>,
     /// ProxyBox's own node, where people reach the user API as `<hostname>.<tailnet>`.
     #[serde(default = "default_node_hostname")]
     pub hostname: String,

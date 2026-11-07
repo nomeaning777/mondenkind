@@ -29,7 +29,7 @@ pub mod fake;
 mod logout;
 mod rs;
 
-pub use api::{Api, ApiError, Device, Directory};
+pub use api::{Api, ApiError, AuthKeys, Device, Directory};
 pub use rs::{TailscaleRs, ensure_crypto_provider};
 
 /// A tailnet connection, either way.

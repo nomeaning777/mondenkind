@@ -64,6 +64,31 @@ impl Directory for Api {
     }
 }
 
+/// Mints the auth keys nodes join with.
+#[async_trait::async_trait]
+pub trait AuthKeys: Send + Sync {
+    /// A single-use key for a node registered with `tags`, ephemeral or not, with
+    /// `description` shown in the admin console.
+    async fn create_auth_key(
+        &self,
+        tags: &[String],
+        ephemeral: bool,
+        description: &str,
+    ) -> Result<String, ApiError>;
+}
+
+#[async_trait::async_trait]
+impl AuthKeys for Api {
+    async fn create_auth_key(
+        &self,
+        tags: &[String],
+        ephemeral: bool,
+        description: &str,
+    ) -> Result<String, ApiError> {
+        Api::create_auth_key(self, tags, ephemeral, description).await
+    }
+}
+
 #[derive(Debug)]
 struct Token {
     value: String,

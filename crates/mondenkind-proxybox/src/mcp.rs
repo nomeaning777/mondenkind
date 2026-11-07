@@ -623,6 +623,7 @@ pub(crate) mod tests {
                 },
             )]),
             members: BTreeMap::new(),
+            nodes: BTreeMap::new(),
             secrets: BTreeMap::from([(
                 alice,
                 Secrets::from([(
@@ -652,6 +653,7 @@ pub(crate) mod tests {
             authority: None,
             github,
             mcp: Arc::new(Relay::new().unwrap()),
+            nodes: None,
         }
     }
 

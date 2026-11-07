@@ -700,6 +700,19 @@ fn render_status(environment: &api::Environment) -> String {
             environment.approvers.join(", ")
         ));
     }
+    if let Some(node) = &environment.tailnet {
+        let addresses = node
+            .addresses
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let state = if addresses.is_empty() {
+            "down".to_owned()
+        } else {
+            addresses.join(", ")
+        };
+        out.push_str(&format!("tailnet: {} ({state})\n", node.hostname));
+    }
     out.push_str("granted:\n");
     out.push_str(&render_sets(&environment.granted_sets));
     out.push_str("requestable:\n");
@@ -733,6 +746,7 @@ mod tests {
             id: "sandbox".into(),
             owner: "user:alice".into(),
             approvers: vec!["alice".into()],
+            tailnet: None,
             granted_sets: vec![api::PermissionSet {
                 id: "web".into(),
                 description: "example.com".into(),

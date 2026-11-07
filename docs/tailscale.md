@@ -13,6 +13,7 @@ tailnet = "tail1234.ts.net"
 oauth_client_id = "k0123456CNTRL"
 oauth_client_secret_file = "/etc/mondenkind/tailscale-oauth-secret"
 tag = "tag:mondenkind"
+environment_tag = "tag:mondenkind-env" # optional: the environments' nodes, `tag` otherwise
 hostname = "mondenkind" # the node: http://mondenkind.tail1234.ts.net/
 key_dir = "/var/lib/mondenkind/tailnet" # node keys live here; nodes come back as themselves
 ```
@@ -37,6 +38,28 @@ ProxyBox's node is ephemeral, like every node ProxyBox makes: nothing is left be
 is gone. Its keys in `key_dir` bring it back as the same device after a restart; after a
 long outage (the tailnet forgets an offline ephemeral device in about a quarter of an hour)
 it is a new device with the same name, which is all people and the ACL refer to.
+
+## Environment nodes
+
+An environment can have a node of its own, so that it has a name on the tailnet:
+
+```toml
+[environments.dev]
+owner = "user:alice"
+addresses = ["10.0.0.5/32"]
+tailnet = { hostname = "dev" } # dev.tail1234.ts.net
+```
+
+The hostname is a DNS label (`a-z`, `0-9`, `-`), unique among environments and not
+ProxyBox's own. The node is ephemeral and tagged `environment_tag` (or `tag`), and its keys
+live in `key_dir` like ProxyBox's own. Nodes follow the definitions: ProxyBox brings them up
+at start, and after `apply` or `PUT /v1/definitions` an environment that gained a node gets
+one, one that lost it or changed its hostname leaves the tailnet for good. An environment
+whose node fails to join is logged and goes without; the rest are not affected.
+
+The environment API, the user API and `mondenkind status` show the node under `tailnet`,
+with its addresses once it is up. Nothing listens on it yet; forwarding ports into the
+environment comes next.
 
 ## Who you are
 

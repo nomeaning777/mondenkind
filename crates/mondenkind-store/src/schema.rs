@@ -149,6 +149,11 @@ const MIGRATIONS: &[&str] = &[
          url TEXT NOT NULL,
          description TEXT NOT NULL
      );",
+    // 11: the tailnet node each environment gets
+    "CREATE TABLE environment_nodes (
+         environment_id TEXT PRIMARY KEY REFERENCES environments(id) ON DELETE CASCADE,
+         hostname TEXT NOT NULL UNIQUE
+     );",
 ];
 
 /// The schema version this build writes.

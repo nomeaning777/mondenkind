@@ -65,6 +65,7 @@
 //! owner = "user:alice"
 //! addresses = ["10.0.0.5/32"]
 //! additional_groups = ["infra"]
+//! tailnet = { hostname = "dev" }   # a node of its own on the tailnet (needs [tailscale])
 //! ```
 //!
 //! A domain is matched exactly, unless it starts with `*.`, which also matches every name below
@@ -86,8 +87,8 @@ use mondenkind_core::{
     UserId,
 };
 use mondenkind_store::{
-    Contacts, Definitions, KindError, McpServerSpec, ScopeProblem, SecretKind, SecretSource,
-    SecretSpec, Secrets, UnknownMcpServer,
+    Contacts, Definitions, KindError, McpServerSpec, NodeSpec, ScopeProblem, SecretKind,
+    SecretSource, SecretSpec, Secrets, UnknownMcpServer,
 };
 use serde::Deserialize;
 
@@ -142,6 +143,20 @@ pub enum DefinitionsError {
         "environment {environment}: owner {owner:?} must be \"user:<name>\" or \"group:<name>\""
     )]
     Owner { environment: String, owner: String },
+    #[error(
+        "environment {environment}: tailnet hostname {hostname:?} is not a DNS label \
+         (1 to 63 of a-z, 0-9 and -, not at the ends)"
+    )]
+    Hostname {
+        environment: String,
+        hostname: String,
+    },
+    #[error("environments {first} and {second} share the tailnet hostname {hostname:?}")]
+    DuplicateHostname {
+        hostname: String,
+        first: String,
+        second: String,
+    },
     #[error("users {first} and {second} share the {channel} contact {id:?}")]
     DuplicateContact {
         channel: String,
@@ -398,6 +413,17 @@ pub struct EnvironmentConfig {
     pub addresses: Vec<IpNet>,
     #[serde(default)]
     pub additional_groups: Vec<String>,
+    /// The environment's node on the tailnet, if it gets one.
+    #[serde(default)]
+    pub tailnet: Option<EnvironmentTailnet>,
+}
+
+/// An environment's presence on the tailnet.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentTailnet {
+    /// The device name: a DNS label, unique among environments.
+    pub hostname: String,
 }
 
 impl DefinitionsFile {
@@ -477,11 +503,25 @@ impl DefinitionsFile {
             );
         }
 
-        let environments = self
-            .environments
-            .into_iter()
-            .map(|(name, env)| environment(&name, env))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut environments = Vec::new();
+        let mut nodes = BTreeMap::new();
+        let mut hostnames: BTreeMap<String, String> = BTreeMap::new();
+        for (name, mut env) in self.environments {
+            let tailnet = env.tailnet.take();
+            let environment = environment(&name, env)?;
+            if let Some(tailnet) = tailnet {
+                let hostname = node_hostname(&name, tailnet.hostname)?;
+                if let Some(first) = hostnames.insert(hostname.clone(), name.clone()) {
+                    return Err(DefinitionsError::DuplicateHostname {
+                        hostname,
+                        first,
+                        second: name,
+                    });
+                }
+                nodes.insert(environment.id.clone(), NodeSpec { hostname });
+            }
+            environments.push(environment);
+        }
 
         let mut mcp_servers = BTreeMap::new();
         for (name, server) in self.mcp_servers {
@@ -509,6 +549,7 @@ impl DefinitionsFile {
             secrets,
             members,
             mcp_servers,
+            nodes,
         };
         definitions.policy()?;
         definitions.check_scopes()?;
@@ -752,6 +793,25 @@ fn environment(
         .map(|group| GroupId::new(&group).map_err(|e| DefinitionsError::GroupId(group, e)))
         .collect::<Result<_, _>>()?;
     Ok(environment)
+}
+
+/// A tailnet hostname: a DNS label, as Tailscale would keep it rather than rewrite it.
+fn node_hostname(environment: &str, hostname: String) -> Result<String, DefinitionsError> {
+    let label = !hostname.is_empty()
+        && hostname.len() <= 63
+        && hostname
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !hostname.starts_with('-')
+        && !hostname.ends_with('-');
+    if label {
+        Ok(hostname)
+    } else {
+        Err(DefinitionsError::Hostname {
+            environment: environment.to_owned(),
+            hostname,
+        })
+    }
 }
 
 /// Parses `user:<name>` or `group:<name>`, the form [`Principal`] displays as.
@@ -1401,6 +1461,62 @@ addresses = ["10.1.0.0/16"]
         let error =
             policy("[environments.dev]\nowner = \"user:alice\"\naddresses = [\"10.0.0.300/32\"]\n")
                 .unwrap_err();
+        assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
+    }
+
+    #[test]
+    fn environments_get_tailnet_nodes_by_hostname() {
+        let parsed = definitions(
+            "[users.alice]\n\
+             [environments.dev]\nowner = \"user:alice\"\ntailnet = { hostname = \"dev-1\" }\n\
+             [environments.other]\nowner = \"user:alice\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.nodes,
+            BTreeMap::from([(
+                EnvironmentId::new("dev").unwrap(),
+                NodeSpec {
+                    hostname: "dev-1".into()
+                }
+            )])
+        );
+
+        let long = "x".repeat(64);
+        for bad in [
+            "",
+            "Dev",
+            "-dev",
+            "dev-",
+            "dev.example",
+            "dev_1",
+            long.as_str(),
+        ] {
+            let error = definitions(&format!(
+                "[users.alice]\n[environments.dev]\nowner = \"user:alice\"\ntailnet = {{ hostname = \"{bad}\" }}\n"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(&error, DefinitionsError::Hostname { environment, hostname } if environment == "dev" && hostname == bad),
+                "{bad:?}: {error}"
+            );
+        }
+
+        let error = definitions(
+            "[users.alice]\n\
+             [environments.a]\nowner = \"user:alice\"\ntailnet = { hostname = \"same\" }\n\
+             [environments.b]\nowner = \"user:alice\"\ntailnet = { hostname = \"same\" }\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "environments a and b share the tailnet hostname \"same\""
+        );
+
+        let error = definitions(
+            "[users.alice]\n[environments.dev]\nowner = \"user:alice\"\ntailnet = { host = \"dev\" }\n",
+        )
+        .unwrap_err();
         assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
     }
 }

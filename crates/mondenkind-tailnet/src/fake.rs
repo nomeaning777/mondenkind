@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::{
-    ApiError, Device, Directory, Listener, Node, NodeConfig, Peer, Stream, Tailnet, TailnetError,
-    Target,
+    ApiError, AuthKeys, Device, Directory, Listener, Node, NodeConfig, Peer, Stream, Tailnet,
+    TailnetError, Target,
 };
 
 /// Joins nodes to a tailnet of its own making.
@@ -26,6 +26,8 @@ struct Inner {
     services: HashMap<(String, u16), SocketAddr>,
     /// Auth keys the tailnet accepts; empty accepts any key, or none at all.
     accepted_keys: Vec<String>,
+    /// The descriptions of the keys minted so far.
+    minted: Vec<String>,
     joined: Vec<NodeConfig>,
     left: Vec<NodeConfig>,
     /// Where each node's (hostname, port) listener is on the loopback interface.
@@ -73,6 +75,11 @@ impl FakeTailnet {
     }
 
     /// The configurations of the nodes that left, in order.
+    /// The descriptions of the auth keys minted so far, in order.
+    pub fn minted(&self) -> Vec<String> {
+        self.inner.lock().unwrap().minted.clone()
+    }
+
     pub fn left(&self) -> Vec<NodeConfig> {
         self.inner.lock().unwrap().left.clone()
     }
@@ -125,6 +132,25 @@ impl Tailnet for FakeTailnet {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(TailnetError::Backend(error.to_string())),
         }
+    }
+}
+
+/// The fake mints keys it accepts: the first required one, or any key when none is.
+#[async_trait::async_trait]
+impl AuthKeys for FakeTailnet {
+    async fn create_auth_key(
+        &self,
+        _tags: &[String],
+        _ephemeral: bool,
+        description: &str,
+    ) -> Result<String, ApiError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.minted.push(description.to_owned());
+        Ok(inner
+            .accepted_keys
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "tskey-fake".to_owned()))
     }
 }
 

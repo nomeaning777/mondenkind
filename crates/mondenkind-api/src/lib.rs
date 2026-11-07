@@ -134,6 +134,19 @@ pub struct Environment {
     pub granted_sets: Vec<PermissionSet>,
     /// Permission sets the environment may ask for.
     pub requestable_sets: Vec<PermissionSet>,
+    /// The environment's node on the tailnet, when its definition gives it one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet: Option<TailnetNode>,
+}
+
+/// An environment's node on the tailnet.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailnetNode {
+    /// The device name; `<hostname>.<tailnet>` on MagicDNS.
+    pub hostname: String,
+    /// The node's tailnet addresses; empty until the node is up.
+    #[serde(default)]
+    pub addresses: Vec<std::net::IpAddr>,
 }
 
 /// Who a person is to ProxyBox, from `GET /v1/me` on the user API.
