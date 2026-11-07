@@ -121,7 +121,7 @@ pub enum MintError {
 impl Minter {
     pub fn new() -> Result<Self, GithubError> {
         let https = HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
             .map_err(GithubError::RootCertificates)?
             .https_or_http()
             .enable_http1()

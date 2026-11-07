@@ -74,7 +74,7 @@ pub struct WebApi {
 impl WebApi {
     pub fn new(token: Token) -> Result<Self, WebApiError> {
         let https = HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
             .map_err(WebApiError::RootCertificates)?
             .https_or_http()
             .enable_http1()

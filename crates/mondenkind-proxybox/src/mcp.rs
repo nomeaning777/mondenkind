@@ -51,7 +51,7 @@ impl std::fmt::Debug for Relay {
 impl Relay {
     pub fn new() -> Result<Self, RelayError> {
         let https = HttpsConnectorBuilder::new()
-            .with_native_roots()
+            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
             .map_err(RelayError::RootCertificates)?
             .https_or_http()
             .enable_http1()

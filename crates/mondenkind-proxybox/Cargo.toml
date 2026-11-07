@@ -29,7 +29,7 @@ mondenkind-slack = { path = "../mondenkind-slack" }
 mondenkind-store = { path = "../mondenkind-store" }
 mondenkind-tls = { path = "../mondenkind-tls" }
 regex = { workspace = true }
-rustls = { workspace = true }
+rustls = { workspace = true, features = ["ring"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

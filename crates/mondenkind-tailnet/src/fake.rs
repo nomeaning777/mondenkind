@@ -1,0 +1,344 @@
+//! A tailnet that lives on the loopback interface, for tests of everything above the
+//! network: nodes listen on local ports, peers and services are what the test registers.
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::{Listener, Node, NodeConfig, Peer, Stream, Tailnet, TailnetError, Target};
+
+/// Joins nodes to a tailnet of its own making.
+#[derive(Default)]
+pub struct FakeTailnet {
+    inner: Arc<Mutex<Inner>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    /// Devices by name, as [`Node::resolve`] and [`Node::peer`] find them.
+    peers: Vec<Peer>,
+    /// Where connecting to (device name, port) lands.
+    services: HashMap<(String, u16), SocketAddr>,
+    /// Auth keys the tailnet accepts; empty accepts any key, or none at all.
+    accepted_keys: Vec<String>,
+    joined: Vec<NodeConfig>,
+    left: Vec<NodeConfig>,
+    next_host: u8,
+}
+
+impl FakeTailnet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a device the nodes can see and reach by name.
+    pub fn add_peer(&self, hostname: &str, tags: &[&str]) -> Peer {
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_host += 1;
+        let peer = Peer {
+            hostname: hostname.to_owned(),
+            fqdn: Some(format!("{hostname}.fake.ts.net")),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+            ipv4: Ipv4Addr::new(100, 64, 1, inner.next_host),
+            ipv6: Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, inner.next_host.into()),
+        };
+        inner.peers.push(peer.clone());
+        peer
+    }
+
+    /// Makes `(device, port)` reachable at a loopback address.
+    pub fn add_service(&self, hostname: &str, port: u16, at: SocketAddr) {
+        self.inner
+            .lock()
+            .unwrap()
+            .services
+            .insert((hostname.to_owned(), port), at);
+    }
+
+    /// Requires one of `keys` to join; without this, any key or none is accepted.
+    pub fn require_keys(&self, keys: &[&str]) {
+        self.inner.lock().unwrap().accepted_keys = keys.iter().map(|k| k.to_string()).collect();
+    }
+
+    /// The configurations of the nodes that joined, in order.
+    pub fn joined(&self) -> Vec<NodeConfig> {
+        self.inner.lock().unwrap().joined.clone()
+    }
+
+    /// The configurations of the nodes that left, in order.
+    pub fn left(&self) -> Vec<NodeConfig> {
+        self.inner.lock().unwrap().left.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl Tailnet for FakeTailnet {
+    async fn join(
+        &self,
+        config: NodeConfig,
+        auth_key: Option<String>,
+    ) -> Result<Arc<dyn Node>, TailnetError> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.accepted_keys.is_empty()
+            && !auth_key
+                .as_deref()
+                .is_some_and(|key| inner.accepted_keys.iter().any(|k| k == key))
+        {
+            return Err(TailnetError::NotAuthorized(
+                "https://login.fake.ts.net/a/0".to_owned(),
+            ));
+        }
+        inner.next_host += 1;
+        let host = inner.next_host;
+        inner.joined.push(config.clone());
+        Ok(Arc::new(FakeNode {
+            hostname: config.hostname,
+            ipv4: Ipv4Addr::new(100, 64, 0, host),
+            ipv6: Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 1, host.into()),
+            tailnet: self.inner.clone(),
+            ports: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// Records the leave and removes the key file, as the real tailnet does.
+    async fn leave(&self, config: &NodeConfig) -> Result<(), TailnetError> {
+        self.inner.lock().unwrap().left.push(config.clone());
+        match tokio::fs::remove_file(&config.key_file).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(TailnetError::Backend(error.to_string())),
+        }
+    }
+}
+
+/// A node of the fake tailnet; its listeners are loopback listeners.
+pub struct FakeNode {
+    hostname: String,
+    ipv4: Ipv4Addr,
+    ipv6: Ipv6Addr,
+    tailnet: Arc<Mutex<Inner>>,
+    /// Tailnet port to the loopback address a listener took.
+    ports: Mutex<HashMap<u16, SocketAddr>>,
+}
+
+impl FakeNode {
+    /// Where a test connects to reach the node's `port`.
+    pub fn local_address(&self, port: u16) -> Option<SocketAddr> {
+        self.ports.lock().unwrap().get(&port).copied()
+    }
+}
+
+#[async_trait::async_trait]
+impl Node for FakeNode {
+    fn hostname(&self) -> &str {
+        &self.hostname
+    }
+
+    async fn addresses(&self) -> Result<(Ipv4Addr, Ipv6Addr), TailnetError> {
+        Ok((self.ipv4, self.ipv6))
+    }
+
+    async fn listen(&self, port: u16) -> Result<Box<dyn Listener>, TailnetError> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .map_err(|e| TailnetError::Backend(e.to_string()))?;
+        let address = listener
+            .local_addr()
+            .map_err(|e| TailnetError::Backend(e.to_string()))?;
+        self.ports.lock().unwrap().insert(port, address);
+        Ok(Box::new(FakeListener { port, listener }))
+    }
+
+    async fn connect(&self, target: &Target, port: u16) -> Result<Stream, TailnetError> {
+        let name = match target {
+            Target::Name(name) => name.clone(),
+            Target::Address(address) => {
+                let tailnet = self.tailnet.lock().unwrap();
+                tailnet
+                    .peers
+                    .iter()
+                    .find(|p| IpAddr::from(p.ipv4) == *address || IpAddr::from(p.ipv6) == *address)
+                    .map(|p| p.hostname.clone())
+                    .ok_or_else(|| TailnetError::UnknownPeer(address.to_string()))?
+            }
+        };
+        let at = self
+            .tailnet
+            .lock()
+            .unwrap()
+            .services
+            .get(&(name.clone(), port))
+            .copied()
+            .ok_or_else(|| TailnetError::Backend(format!("{name}:{port} refused")))?;
+        let stream = TcpStream::connect(at)
+            .await
+            .map_err(|e| TailnetError::Backend(e.to_string()))?;
+        Ok(Box::pin(stream))
+    }
+
+    async fn peer(&self, address: IpAddr) -> Result<Option<Peer>, TailnetError> {
+        Ok(self
+            .tailnet
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .find(|p| IpAddr::from(p.ipv4) == address || IpAddr::from(p.ipv6) == address)
+            .cloned())
+    }
+
+    async fn resolve(&self, name: &str) -> Result<Option<Peer>, TailnetError> {
+        Ok(self
+            .tailnet
+            .lock()
+            .unwrap()
+            .peers
+            .iter()
+            .find(|p| p.hostname == name || p.fqdn.as_deref() == Some(name))
+            .cloned())
+    }
+
+    async fn shutdown(&self) {}
+}
+
+struct FakeListener {
+    port: u16,
+    listener: TcpListener,
+}
+
+#[async_trait::async_trait]
+impl Listener for FakeListener {
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    async fn accept(&self) -> Result<(Stream, SocketAddr), TailnetError> {
+        let (stream, from) = self
+            .listener
+            .accept()
+            .await
+            .map_err(|e| TailnetError::Backend(e.to_string()))?;
+        Ok((Box::pin(stream), from))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    fn config(hostname: &str) -> NodeConfig {
+        NodeConfig {
+            hostname: hostname.to_owned(),
+            tags: vec!["tag:mondenkind-env".to_owned()],
+            ephemeral: true,
+            key_file: std::path::PathBuf::from("/nonexistent"),
+            control_url: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn nodes_listen_connect_and_see_peers() {
+        let tailnet = FakeTailnet::new();
+        let laptop = tailnet.add_peer("laptop", &[]);
+        let node = tailnet.join(config("env-dev"), None).await.unwrap();
+        assert_eq!(node.hostname(), "env-dev");
+        let (v4, _) = node.addresses().await.unwrap();
+        assert_eq!(v4.octets()[..3], [100, 64, 0]);
+
+        // Listening on a tailnet port gives a loopback address a test can reach.
+        let listener = node.listen(22).await.unwrap();
+        assert_eq!(listener.port(), 22);
+        let fake: &FakeNode = unsafe_downcast(&*node);
+        let at = fake.local_address(22).unwrap();
+        let mut client = TcpStream::connect(at).await.unwrap();
+        client.write_all(b"hi").await.unwrap();
+        let (mut accepted, from) = listener.accept().await.unwrap();
+        assert_eq!(from.ip(), IpAddr::from(Ipv4Addr::LOCALHOST));
+        let mut buf = [0; 2];
+        accepted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+
+        // Connecting to a registered service lands where the test said.
+        let service = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        tailnet.add_service("db", 5432, service.local_addr().unwrap());
+        tailnet.add_peer("db", &["tag:db"]);
+        let mut stream = node
+            .connect(&Target::Name("db".to_owned()), 5432)
+            .await
+            .unwrap();
+        stream.write_all(b"yo").await.unwrap();
+        let (mut server_side, _) = service.accept().await.unwrap();
+        let mut buf = [0; 2];
+        server_side.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"yo");
+        assert!(matches!(
+            node.connect(&Target::Name("nope".to_owned()), 1).await,
+            Err(TailnetError::Backend(_))
+        ));
+
+        assert_eq!(
+            node.peer(laptop.ipv4.into()).await.unwrap(),
+            Some(laptop.clone())
+        );
+        assert_eq!(
+            node.resolve("laptop.fake.ts.net").await.unwrap(),
+            Some(laptop)
+        );
+        assert_eq!(node.resolve("ghost").await.unwrap(), None);
+        assert_eq!(tailnet.joined()[0].hostname, "env-dev");
+    }
+
+    #[tokio::test]
+    async fn leaving_is_recorded_and_removes_the_key_file() {
+        let tailnet = FakeTailnet::new();
+        let key_file = std::env::temp_dir().join(format!(
+            "mondenkind-tailnet-leave-{}.json",
+            std::process::id()
+        ));
+        tokio::fs::write(&key_file, "{}").await.unwrap();
+        let config = NodeConfig {
+            key_file: key_file.clone(),
+            ..config("env-dev")
+        };
+        let node = tailnet.join(config.clone(), None).await.unwrap();
+        node.shutdown().await;
+        tailnet.leave(&config).await.unwrap();
+        assert_eq!(tailnet.left(), vec![config.clone()]);
+        assert!(!key_file.exists());
+        // Leaving again, with no key file, is nothing to do.
+        tailnet.leave(&config).await.unwrap();
+        assert_eq!(tailnet.left().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn joining_needs_an_accepted_key_when_keys_are_required() {
+        let tailnet = FakeTailnet::new();
+        tailnet.require_keys(&["tskey-ok"]);
+        assert!(matches!(
+            tailnet.join(config("env-a"), None).await,
+            Err(TailnetError::NotAuthorized(_))
+        ));
+        assert!(matches!(
+            tailnet
+                .join(config("env-a"), Some("tskey-bad".into()))
+                .await,
+            Err(TailnetError::NotAuthorized(_))
+        ));
+        assert!(
+            tailnet
+                .join(config("env-a"), Some("tskey-ok".into()))
+                .await
+                .is_ok()
+        );
+    }
+
+    /// The fake node behind a `dyn Node` handed out by the fake tailnet.
+    fn unsafe_downcast(node: &dyn Node) -> &FakeNode {
+        // SAFETY: FakeTailnet::join only ever returns FakeNode.
+        unsafe { &*(node as *const dyn Node as *const FakeNode) }
+    }
+}
