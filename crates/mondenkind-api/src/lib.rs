@@ -240,6 +240,24 @@ pub struct RevokeRequest {
     pub by: String,
 }
 
+/// Body of `POST /v1/requests/{id}/approve` on the user API, where the deciding user is
+/// whoever the tailnet says is calling: a `by` in the body is rejected, not ignored.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    /// How long the grants last from now. Omit for grants that do not expire, where allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<Span>,
+}
+
+/// Body of `POST /v1/requests/{id}/deny` on the user API; see [`Approval`] about `by`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Denial {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Machine-readable reason of a failed call. Clients must tolerate codes they do not know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -51,3 +51,25 @@ curl http://mondenkind.tail1234.ts.net/v1/me
 
 A device nobody owns, a tagged device, or a login no user carries is answered with 403 and
 the code `unknown_person`.
+
+## Deciding requests
+
+The user API shows a person the environments they approve for (the ones they own, and
+those owned by a group they are a member of) and the requests made from them. Decisions
+are made as the person the tailnet says is calling; there is no `by` to fill in, and a body
+that carries one is rejected.
+
+```sh
+curl http://mondenkind.tail1234.ts.net/v1/environments
+curl 'http://mondenkind.tail1234.ts.net/v1/requests?state=pending'
+curl -X POST -H 'content-type: application/json' -d '{"expires_in": "1h"}' \
+  http://mondenkind.tail1234.ts.net/v1/requests/<id>/approve
+curl -X POST -H 'content-type: application/json' -d '{"reason": "not today"}' \
+  http://mondenkind.tail1234.ts.net/v1/requests/<id>/deny
+curl -X POST http://mondenkind.tail1234.ts.net/v1/requests/<id>/revoke
+```
+
+A request from anyone else's environment is answered with 404 `unknown_request`, as if it
+did not exist. The limits are the ones Slack and the operator API apply: an approval may
+not outlast the permission set's `max_request_duration`, and only pending requests are
+decided.

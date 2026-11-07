@@ -317,6 +317,11 @@ impl Policy {
         self.environments.get(id)
     }
 
+    /// Every environment, in id order.
+    pub fn environments(&self) -> impl Iterator<Item = &IsolatedEnvironment> + '_ {
+        self.environments.values()
+    }
+
     pub fn permission_set(&self, id: &PermissionSetId) -> Option<&PermissionSet> {
         self.permission_sets.get(id)
     }

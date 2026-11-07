@@ -236,6 +236,15 @@ async fn environment(
 ) -> ApiResult<api::Environment> {
     let policy = read(&policy);
     let environment = identify(&policy, peer.ip())?;
+    Ok(Json(environment_view(&policy, environment)))
+}
+
+/// An environment as it and its approvers see it: the grants it holds now and the sets it
+/// may ask for.
+pub(crate) fn environment_view(
+    policy: &Policy,
+    environment: &IsolatedEnvironment,
+) -> api::Environment {
     let granted_sets = policy
         .effective_grants(environment, Timestamp::now())
         .filter_map(|grant| match grant.provenance {
@@ -246,7 +255,7 @@ async fn environment(
         .into_iter()
         .filter_map(|id| policy.permission_set(&id).map(permission_set_view))
         .collect();
-    Ok(Json(api::Environment {
+    api::Environment {
         id: environment.id.to_string(),
         owner: environment.owner.to_string(),
         approvers: policy
@@ -259,7 +268,7 @@ async fn environment(
             .requestable_sets(environment)
             .map(permission_set_view)
             .collect(),
-    }))
+    }
 }
 
 /// The CA certificate, PEM encoded, for any caller that can reach the environment API.
@@ -456,9 +465,9 @@ async fn get_own_request(
 // ---- admin routes ----
 
 #[derive(Debug, Deserialize)]
-struct ListQuery {
+pub(crate) struct ListQuery {
     /// Only requests in this state, e.g. `pending`.
-    state: Option<String>,
+    pub(crate) state: Option<String>,
 }
 
 async fn list_all_requests(
@@ -600,7 +609,10 @@ fn user_id(value: &str) -> Result<UserId, ApiError> {
     UserId::new(value).map_err(|e| ApiError::invalid(format!("user {value:?}: {e}")))
 }
 
-fn find_request<'a>(policy: &'a Policy, id: &str) -> Result<&'a PermissionRequest, ApiError> {
+pub(crate) fn find_request<'a>(
+    policy: &'a Policy,
+    id: &str,
+) -> Result<&'a PermissionRequest, ApiError> {
     policy
         .request(&request_id(id)?)
         .ok_or_else(|| ApiError::unknown_request(id))
@@ -728,7 +740,7 @@ fn state_view(state: &RequestState) -> api::RequestState {
     }
 }
 
-fn state_name(state: &RequestState) -> &'static str {
+pub(crate) fn state_name(state: &RequestState) -> &'static str {
     match state {
         RequestState::Pending => "pending",
         RequestState::Approved { .. } => "approved",

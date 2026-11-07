@@ -530,6 +530,7 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
             let service = user_api::user_router(user_api::UserApiState {
                 policy: policy.clone(),
                 directory,
+                notifications: notifications.clone(),
             })
             .into_make_service_with_connect_info::<TailnetPeer>();
             let serve = async move { axum::serve(listener, service).await };
