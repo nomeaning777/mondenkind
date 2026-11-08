@@ -40,11 +40,14 @@ RUN apk add --no-cache iptables iproute2
 
 FROM debian:trixie-slim AS runtime
 
-# libcap2-bin provides setcap, so that the server can bind port 53 without running as root;
 # ca-certificates gives ProxyBox the roots it verifies origins with on intercepted hosts. The
 # user's ids are fixed so that a pod can name them (examples/kubevirt sets fsGroup to 10001).
+# The binary carries no file capability: port 53 is bound as an unprivileged port, which the
+# runtime allows with the sysctl net.ipv4.ip_unprivileged_port_start=0 (examples/compose and
+# examples/kubevirt set it). A file capability would make every container that runs the
+# binary with its capabilities dropped fail to exec it.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates libcap2-bin \
+  && apt-get install -y --no-install-recommends ca-certificates \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd --system --gid 10001 mondenkind \
   && useradd --system --uid 10001 --gid mondenkind --no-create-home --shell /usr/sbin/nologin mondenkind \
@@ -52,7 +55,6 @@ RUN apt-get update \
   && chown mondenkind:mondenkind /var/lib/mondenkind
 
 COPY --from=builder /app/target/release/mondenkind-proxybox /usr/local/bin/mondenkind-proxybox
-RUN setcap cap_net_bind_service=+ep /usr/local/bin/mondenkind-proxybox
 
 USER mondenkind
 # The configuration is expected at /etc/mondenkind/proxybox.toml; mount it there. The store

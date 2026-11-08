@@ -1,7 +1,7 @@
-# What ProxyBox enforces: one environment, the VM of environment.yaml, owned by alice.
-# Applied at start-up by `run --apply`; after a change, `kubectl apply -k` refreshes the file
-# in the pod and `kubectl exec deploy/proxybox -- mondenkind-proxybox apply
-# /etc/mondenkind/definitions.toml` puts it into effect.
+# What ProxyBox enforces, everything but the environments: those come from the VMs. The
+# `kubernetes` sidecar adds one for every VM labelled `mondenkind/environment` in the namespaces
+# claimed below and applies the result; it applies again whenever this file changes (`kubectl
+# apply -k` refreshes it in the pod within about a minute) or the VMs do.
 [permission_sets.web]
 description = "example.com, for a first try"
 domains = ["*.example.com"]
@@ -32,6 +32,7 @@ domains = ["api.anthropic.com", "platform.claude.com"]
 [users.alice]
 permission_sets = ["web", "claude-code", "github"]
 tailscale = "alice@example.com" # the login shown in the Tailscale admin console
+kubernetes_namespaces = ["dev-env"] # the VMs there are alice's environments
 # slack = "U0123ABCDE" # your Slack member ID, with [slack] in proxybox.toml
 
 # The App's private key comes from the Secret (`--from-file=github-app.pem=...`, docs/kubevirt.md).
@@ -48,10 +49,12 @@ installations = [
 ]
 default = "alice"
 
-# The environment is the VM's virt-launcher pod, which is where its traffic comes from:
-#   kubectl -n dev-env get vmi mondenkind-dev -o jsonpath='{.status.interfaces[0].ipAddress}'
-# The address changes when the VM is restarted or migrated; put the new one here and apply.
-[environments.dev]
-owner = "user:alice"
-addresses = ["10.42.2.200/32"]
-tailnet = { hostname = "dev", forward = [{ port = 22, to = "10.42.2.200:22" }] }
+# Environments come from the VMs (environment.yaml): one in dev-env labelled
+# `mondenkind/environment: <name>` is alice's environment <name>, at its launcher pod's
+# address, with a tailnet node when it carries `mondenkind/forward` or `mondenkind/hostname`.
+# Without the sidecar, write them here instead, and again whenever a VM's address changes:
+#
+# [environments.dev]
+# owner = "user:alice"
+# addresses = ["10.42.2.200/32"]
+# tailnet = { hostname = "dev", forward = [{ port = 22, to = "10.42.2.200:22" }] }

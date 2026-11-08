@@ -3,7 +3,10 @@
 `examples/kubevirt` runs ProxyBox as a Deployment and makes KubeVirt VMs its environments.
 The VMs stay on the pod network, as they are (masquerade binding); what keeps them in is a
 NetworkPolicy on their virt-launcher pods that lets them reach ProxyBox and nothing else, and
-lets nothing but ProxyBox reach them. Nothing in the cluster needs NET_ADMIN or root for this.
+lets nothing but ProxyBox reach them. A sidecar in ProxyBox's pod watches the VMs and keeps the
+environments in step with them. Nothing in the cluster needs a capability or root for this:
+both containers drop them all, and the pod's `net.ipv4.ip_unprivileged_port_start` sysctl is
+what lets ProxyBox bind port 53.
 
 ```
                dev-env                               mondenkind
@@ -65,11 +68,26 @@ credential, as the console is on a single host.
 
 ## Environments
 
-A VM is an environment when its virt-launcher pod carries the label
-`mondenkind/environment` (KubeVirt copies the VM template's labels onto the pod) and its
-address is in the definitions. `environment.yaml` has the NetworkPolicy for the namespace the
-VMs live in, `dev-env`, and a sample VM; an existing VM needs only the label and the cloud-init
-pieces. The pieces, all pointed at ProxyBox's Service address:
+A VM is an environment when it carries the label `mondenkind/environment` and lives in a
+namespace a user or group claims in `definitions.toml`:
+
+```toml
+[users.alice]
+kubernetes_namespaces = ["dev-env"]
+```
+
+The sidecar makes the environment: named by the label's value, owned by the namespace's
+principal (a VM cannot name its owner; the operator claims the namespace for it), at the
+address of the VM's virt-launcher pod, with a tailnet node when the VM asks for one through
+its annotations: `mondenkind/forward: "22"` opens the node's port 22 to the VM's (`"22,
+2222:8080"` opens two), and `mondenkind/hostname` names the node, which is otherwise named
+after the environment. The NetworkPolicy selects on the same label, which KubeVirt copies
+onto the virt-launcher pod.
+
+`environment.yaml` has, for the namespace the VMs live in, `dev-env`: the NetworkPolicy, a
+Role that lets the sidecar read the namespace's VMs and nothing else, and a sample VM. An
+existing VM needs only the label, the annotations and the cloud-init pieces. The pieces, all
+pointed at ProxyBox's Service address:
 
 - **Names.** `networkData` takes the address and route from KubeVirt's DHCP but not its name
   servers; ProxyBox is the only one the VM knows, and it answers only for names the policy
@@ -96,24 +114,33 @@ is secret.
 kubectl apply -f examples/kubevirt/environment.yaml
 ```
 
-### The environment's address
+### How the sidecar keeps up
 
-ProxyBox tells environments apart by address, and a VM's traffic comes from its virt-launcher
-pod. Put that address into `definitions.toml`, both as the environment's `addresses` and as
-the target of the forward, and apply:
+`mondenkind-proxybox kubernetes`, the second container of the pod, reads `definitions.toml`,
+lists the labelled VMs of every claimed namespace, adds an environment for each and applies
+the whole over the admin API on the pod's loopback. Then it watches the VMs: a VM that starts,
+stops or moves changes the definitions within a moment. It also re-reads the file every
+`resync` (a minute by default) and whenever the file changes, so changing permission sets or
+users is `kubectl apply -k examples/kubevirt` and waiting for the ConfigMap to refresh in the
+pod (up to about a minute); nobody runs `apply` by hand, and ProxyBox starts with `run` alone.
+
+A VM that cannot be an environment is left out and said so in the sidecar's log, while the
+others are applied: its name is one the file defines or another VM carries, its namespace is
+claimed by nobody, its node's name is taken, or its forward annotation is malformed. A VM
+without an address yet is simply not there until it has one. The file is the operator's: an
+environment written in it stays as written, and a VM of the same name is left out.
 
 ```sh
-kubectl -n dev-env get vmi mondenkind-dev -o jsonpath='{.status.interfaces[0].ipAddress}'
-# edit examples/kubevirt/definitions.toml
-kubectl apply -k examples/kubevirt      # refreshes the file in the pod, within about a minute
-kubectl -n mondenkind exec deploy/proxybox -- \
-  mondenkind-proxybox apply /etc/mondenkind/definitions.toml
+kubectl -n mondenkind logs deploy/proxybox -c kubernetes
+# the definitions the sidecar would apply right now, from a machine with a kubeconfig:
+mondenkind-proxybox --config proxybox.toml kubernetes --print
 ```
 
-The address changes when the VM is restarted or migrated, and then this is done again; a
-sidecar that follows the VMs and applies the definitions itself is the planned next step.
-(Changes to `proxybox.toml` need `kubectl -n mondenkind rollout restart deploy/proxybox`
-instead.)
+Without the sidecar, environments are written into `definitions.toml` by hand, with the
+virt-launcher pod's address (`kubectl -n dev-env get vmi <vm> -o
+jsonpath='{.status.interfaces[0].ipAddress}'`), and applied with `kubectl exec deploy/proxybox -- mondenkind-proxybox apply /etc/mondenkind/definitions.toml`; the address changes when the
+VM is restarted or migrated. Changes to `proxybox.toml` need `kubectl -n mondenkind rollout
+restart deploy/proxybox` either way.
 
 ## Checking
 

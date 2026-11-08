@@ -18,6 +18,11 @@ services:
       - state:/var/lib/mondenkind
     environment:
       RUST_LOG: ${RUST_LOG:-info}
+    # ProxyBox runs unprivileged and binds port 53 only because the container lets anyone
+    # bind low ports. Docker does so by default; it is spelled out here because Kubernetes
+    # does not (examples/kubevirt sets the same sysctl on the pod).
+    sysctls:
+      - net.ipv4.ip_unprivileged_port_start=0
     networks:
       isolated:
         ipv4_address: 10.90.0.2

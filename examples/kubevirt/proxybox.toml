@@ -28,6 +28,12 @@ environment_tag = "tag:mondenkind-env"
 hostname = "mondenkind"
 key_dir = "/var/lib/mondenkind/tailnet"
 
+# The `kubernetes` sidecar: environments come from the VMs of the namespaces the users and
+# groups claim in definitions.toml. It applies the definitions, so `run` takes no --apply.
+[kubernetes]
+definitions = "/etc/mondenkind/definitions.toml"
+resync = "1m"
+
 [requests]
 pending_timeout = "30m"
 default_max_duration = "2h"

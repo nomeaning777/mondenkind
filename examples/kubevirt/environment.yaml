@@ -1,6 +1,7 @@
 # The environment side, in the namespace the VMs live in (dev-env here): the NetworkPolicy,
-# which is the boundary, and a sample VM. An existing VM becomes an environment by carrying
-# the label and the cloud-init pieces below.
+# which is the boundary, the right for the sidecar to read the VMs, and a sample VM. An
+# existing VM becomes an environment by carrying the label, the annotations and the
+# cloud-init pieces below.
 #
 #   kubectl apply -f examples/kubevirt/environment.yaml
 apiVersion: networking.k8s.io/v1
@@ -37,6 +38,31 @@ spec:
         - { protocol: TCP, port: 3443 }
         - { protocol: TCP, port: 3128 }
         - { protocol: TCP, port: 8080 }
+---
+# The sidecar in the mondenkind namespace may read this namespace's VMs, and nothing more.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mondenkind-environments
+  namespace: dev-env
+rules:
+  - apiGroups: ["kubevirt.io"]
+    resources: ["virtualmachineinstances"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mondenkind-environments
+  namespace: dev-env
+subjects:
+  - kind: ServiceAccount
+    name: proxybox
+    namespace: mondenkind
+roleRef:
+  kind: Role
+  name: mondenkind-environments
+  apiGroup: rbac.authorization.k8s.io
 ---
 # KubeVirt caps inline cloud-init data at 2048 bytes, and the user data below is more than
 # that, so it is a Secret the VM refers to (key `userdata`). Nothing in it is secret; a
@@ -148,7 +174,10 @@ spec:
     metadata:
       labels:
         kubevirt.io/domain: mondenkind-dev
-        mondenkind/environment: dev # the policy above selects on this
+        mondenkind/environment: dev # the policy selects on this; the sidecar makes environment `dev` of the VM
+      annotations:
+        mondenkind/forward: "22" # the node's port 22 leads to the VM's; "22, 2222:8080" would add one
+        # mondenkind/hostname: dev # the node's name on the tailnet; the environment's name otherwise
     spec:
       domain:
         cpu: { cores: 2 }

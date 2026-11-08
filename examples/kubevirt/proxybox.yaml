@@ -1,10 +1,19 @@
 # ProxyBox as a Deployment: one replica (the store is SQLite and the tailnet nodes carry keys),
 # its state on a volume, its configuration from the ConfigMap that kustomization.yaml generates
-# and its secrets from a Secret created by hand. Nothing here needs NET_ADMIN or root.
+# and its secrets from a Secret created by hand. Next to it, the `kubernetes` sidecar, which
+# turns the labelled VMs of the claimed namespaces into environments and applies the
+# definitions. Nothing here needs NET_ADMIN or root.
 apiVersion: v1
 kind: Namespace
 metadata:
   name: mondenkind
+---
+# The sidecar reads the cluster as this account. Each environment namespace grants it the
+# right to read its VMs, and nothing more (environment.yaml).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: proxybox
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -55,16 +64,20 @@ spec:
       labels:
         app.kubernetes.io/name: proxybox
     spec:
+      serviceAccountName: proxybox
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001 # the image's `mondenkind` user
         runAsGroup: 10001
         fsGroup: 10001 # makes the state volume writable
+        # Lets ProxyBox bind port 53 without any capability (a safe sysctl, pod-local).
+        sysctls:
+          - { name: net.ipv4.ip_unprivileged_port_start, value: "0" }
       containers:
         - name: proxybox
           # Built from the repository's Dockerfile, target `runtime`, and pushed to your registry.
           image: harbor.hoge.cc/nomeaning/mondenkind:latest
-          args: ["run", "--apply", "/etc/mondenkind/definitions.toml"]
+          args: ["run"] # the sidecar applies the definitions; --apply here would undo its work at every start
           env:
             - { name: RUST_LOG, value: info }
           ports:
@@ -75,11 +88,9 @@ spec:
             - { name: proxy, containerPort: 3128 }
             - { name: api, containerPort: 8080 }
           securityContext:
-            # Port 53 is bound through the file capability on the binary, which needs
-            # NET_BIND_SERVICE in the bounding set; leave allowPrivilegeEscalation alone.
+            allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-              add: ["NET_BIND_SERVICE"]
           readinessProbe:
             httpGet: { path: /v1/ca, port: api }
           resources:
@@ -89,6 +100,24 @@ spec:
             - { name: config, mountPath: /etc/mondenkind, readOnly: true }
             - { name: secrets, mountPath: /etc/mondenkind/secrets, readOnly: true }
             - { name: state, mountPath: /var/lib/mondenkind }
+        # The sidecar: builds the definitions from definitions.toml plus the labelled VMs of the
+        # namespaces the users and groups claim, applies them over the admin API on this pod's
+        # loopback, and keeps them in step with the file and the cluster. It needs the
+        # configuration, not the secrets.
+        - name: kubernetes
+          image: harbor.hoge.cc/nomeaning/mondenkind:latest
+          args: ["kubernetes"]
+          env:
+            - { name: RUST_LOG, value: info }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          volumeMounts:
+            - { name: config, mountPath: /etc/mondenkind, readOnly: true }
       volumes:
         - name: config
           configMap:
