@@ -161,6 +161,12 @@ const MIGRATIONS: &[&str] = &[
          target TEXT NOT NULL,
          PRIMARY KEY (environment_id, port)
      );",
+    // 13: Kubernetes namespaces whose labelled workloads are a principal's environments
+    "CREATE TABLE kubernetes_namespaces (
+         namespace TEXT PRIMARY KEY,
+         principal_kind TEXT NOT NULL CHECK (principal_kind IN ('user', 'group')),
+         principal_id TEXT NOT NULL
+     );",
 ];
 
 /// The schema version this build writes.

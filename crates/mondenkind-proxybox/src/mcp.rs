@@ -624,6 +624,7 @@ pub(crate) mod tests {
             )]),
             members: BTreeMap::new(),
             nodes: BTreeMap::new(),
+            kubernetes_namespaces: BTreeMap::new(),
             secrets: BTreeMap::from([(
                 alice,
                 Secrets::from([(

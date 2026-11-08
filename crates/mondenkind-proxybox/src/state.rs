@@ -408,6 +408,7 @@ mod tests {
             mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
             nodes: BTreeMap::new(),
+            kubernetes_namespaces: BTreeMap::new(),
             secrets: BTreeMap::new(),
         };
         definitions.contacts.insert(

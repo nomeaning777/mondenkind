@@ -51,6 +51,9 @@ pub struct Definitions {
     pub mcp_servers: BTreeMap<McpServerId, McpServerSpec>,
     /// The tailnet node each environment gets, if it gets one.
     pub nodes: BTreeMap<EnvironmentId, NodeSpec>,
+    /// Kubernetes namespaces whose workloads labelled as environments belong to a principal;
+    /// the `kubernetes` subcommand makes environments of them.
+    pub kubernetes_namespaces: BTreeMap<String, Principal>,
 }
 
 /// An environment's node on the tailnet: how the environment is reached from there.
@@ -233,7 +236,8 @@ pub(crate) fn replace(
     definitions: &Definitions,
 ) -> Result<(), StoreError> {
     transaction.execute_batch(
-        "DELETE FROM mcp_servers;
+        "DELETE FROM kubernetes_namespaces;
+         DELETE FROM mcp_servers;
          DELETE FROM environment_forwards;
          DELETE FROM environment_nodes;
          DELETE FROM group_members;
@@ -391,6 +395,14 @@ pub(crate) fn replace(
                 params![environment.as_str(), forward.port, forward.to.to_string()],
             )?;
         }
+    }
+    for (namespace, principal) in &definitions.kubernetes_namespaces {
+        let (kind, id) = principal_row(principal);
+        transaction.execute(
+            "INSERT INTO kubernetes_namespaces (namespace, principal_kind, principal_id)
+             VALUES (?1, ?2, ?3)",
+            params![namespace, kind, id],
+        )?;
     }
     Ok(())
 }
@@ -701,6 +713,27 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
         }
     }
 
+    {
+        let mut statement = transaction.prepare(
+            "SELECT namespace, principal_kind, principal_id FROM kubernetes_namespaces
+             ORDER BY namespace",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (namespace, kind, id) = row?;
+            definitions.kubernetes_namespaces.insert(
+                namespace,
+                principal_from_row("kubernetes_namespaces", &kind, &id)?,
+            );
+        }
+    }
+
     transaction.commit()?;
     Ok(definitions)
 }
@@ -841,6 +874,13 @@ mod tests {
                     ],
                 },
             )]),
+            kubernetes_namespaces: BTreeMap::from([
+                ("dev-env".to_owned(), Principal::User(user("alice"))),
+                (
+                    "infra-env".to_owned(),
+                    Principal::Group(mondenkind_core::GroupId::new("infra").unwrap()),
+                ),
+            ]),
             contacts: BTreeMap::from([(
                 user("alice"),
                 Contacts::from([("slack".to_owned(), "U0ALICE".to_owned())]),
@@ -896,6 +936,7 @@ mod tests {
         assert_eq!(read.members, written.members);
         assert_eq!(read.mcp_servers, written.mcp_servers);
         assert_eq!(read.nodes, written.nodes);
+        assert_eq!(read.kubernetes_namespaces, written.kubernetes_namespaces);
         assert_eq!(
             read.permission_sets[0].permissions[0].to_string(),
             "mcp context7 get-library-docs"

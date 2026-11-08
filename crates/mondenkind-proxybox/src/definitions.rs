@@ -40,6 +40,7 @@
 //! requestable_permission_sets = ["prod", "github"]
 //! slack = "U0ALICE"                  # requests for alice's environments are sent here
 //! tailscale = "alice@example.com"    # who alice is when she comes over the tailnet
+//! kubernetes_namespaces = ["dev-env"]  # VMs labelled mondenkind/environment there are alice's
 //!
 //! [users.alice.secrets.github-token]
 //! kind = "github-token"              # opaque (the default), github-token or github-app
@@ -60,6 +61,7 @@
 //! [groups.infra]
 //! permission_sets = ["cloud"]
 //! members = ["alice", "bob"]       # any member approves requests from the group's environments
+//! kubernetes_namespaces = ["infra-env"]
 //!
 //! [environments.dev]
 //! owner = "user:alice"
@@ -176,6 +178,20 @@ pub enum DefinitionsError {
         environment: String,
         port: u16,
         to: SocketAddr,
+    },
+    #[error(
+        "{principal}: kubernetes namespace {namespace:?} is not a DNS label \
+         (1 to 63 of a-z, 0-9 and -, not at the ends)"
+    )]
+    Namespace {
+        principal: String,
+        namespace: String,
+    },
+    #[error("{first} and {second} both claim the kubernetes namespace {namespace:?}")]
+    DuplicateNamespace {
+        namespace: String,
+        first: String,
+        second: String,
     },
     #[error("users {first} and {second} share the {channel} contact {id:?}")]
     DuplicateContact {
@@ -363,6 +379,10 @@ pub struct UserConfig {
     /// ProxyBox over the tailnet from a device of their own.
     #[serde(default)]
     pub tailscale: Option<String>,
+    /// Kubernetes namespaces whose workloads labelled `mondenkind/environment` are the
+    /// user's environments, kept in step by the `kubernetes` subcommand.
+    #[serde(default)]
+    pub kubernetes_namespaces: Vec<String>,
     /// The user's secrets, by name.
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretConfig>,
@@ -375,6 +395,10 @@ pub struct GroupConfig {
     /// Declared users; any of them approves requests from the group's environments.
     #[serde(default)]
     pub members: Vec<String>,
+    /// Kubernetes namespaces whose workloads labelled `mondenkind/environment` are the
+    /// group's environments, kept in step by the `kubernetes` subcommand.
+    #[serde(default)]
+    pub kubernetes_namespaces: Vec<String>,
     /// Granted without asking.
     #[serde(default)]
     pub permission_sets: Vec<String>,
@@ -477,6 +501,7 @@ impl DefinitionsFile {
         let mut contacts: BTreeMap<UserId, Contacts> = BTreeMap::new();
         let mut secrets: BTreeMap<Principal, Secrets> = BTreeMap::new();
         let mut contact_owners: BTreeMap<(&str, String), String> = BTreeMap::new();
+        let mut kubernetes_namespaces: BTreeMap<String, Principal> = BTreeMap::new();
         for (name, user) in self.users {
             let id = UserId::new(&name).map_err(|e| DefinitionsError::UserId(name.clone(), e))?;
             if !user.secrets.is_empty() {
@@ -504,6 +529,11 @@ impl DefinitionsFile {
                     .or_default()
                     .insert(channel.to_owned(), contact);
             }
+            claim_namespaces(
+                &mut kubernetes_namespaces,
+                Principal::User(id.clone()),
+                user.kubernetes_namespaces,
+            )?;
             attachments.insert(
                 Principal::User(id),
                 attachment(user.permission_sets, user.requestable_permission_sets)?,
@@ -530,6 +560,11 @@ impl DefinitionsFile {
             if !group.secrets.is_empty() {
                 secrets.insert(owner.clone(), secret_specs(&owner, group.secrets)?);
             }
+            claim_namespaces(
+                &mut kubernetes_namespaces,
+                owner.clone(),
+                group.kubernetes_namespaces,
+            )?;
             attachments.insert(
                 owner,
                 attachment(group.permission_sets, group.requestable_permission_sets)?,
@@ -584,6 +619,7 @@ impl DefinitionsFile {
             members,
             mcp_servers,
             nodes,
+            kubernetes_namespaces,
         };
         definitions.policy()?;
         definitions.check_scopes()?;
@@ -829,16 +865,46 @@ fn environment(
     Ok(environment)
 }
 
-/// A tailnet hostname: a DNS label, as Tailscale would keep it rather than rewrite it.
-fn node_hostname(environment: &str, hostname: String) -> Result<String, DefinitionsError> {
-    let label = !hostname.is_empty()
-        && hostname.len() <= 63
-        && hostname
+/// A DNS label: 1 to 63 of a-z, 0-9 and -, not at the ends. Tailnet hostnames and Kubernetes
+/// namespaces are both one.
+fn dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && label
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        && !hostname.starts_with('-')
-        && !hostname.ends_with('-');
-    if label {
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+}
+
+/// Records `namespaces` as `principal`'s: each a DNS label, each claimed by no one else.
+fn claim_namespaces(
+    claimed: &mut BTreeMap<String, Principal>,
+    principal: Principal,
+    namespaces: Vec<String>,
+) -> Result<(), DefinitionsError> {
+    for namespace in namespaces {
+        if !dns_label(&namespace) {
+            return Err(DefinitionsError::Namespace {
+                principal: principal.to_string(),
+                namespace,
+            });
+        }
+        if let Some(first) = claimed.get(&namespace) {
+            return Err(DefinitionsError::DuplicateNamespace {
+                namespace,
+                first: first.to_string(),
+                second: principal.to_string(),
+            });
+        }
+        claimed.insert(namespace, principal.clone());
+    }
+    Ok(())
+}
+
+/// A tailnet hostname: a DNS label, as Tailscale would keep it rather than rewrite it.
+fn node_hostname(environment: &str, hostname: String) -> Result<String, DefinitionsError> {
+    if dns_label(&hostname) {
         Ok(hostname)
     } else {
         Err(DefinitionsError::Hostname {
@@ -1033,6 +1099,41 @@ addresses = ["10.1.0.0/16"]
         // The group environment does not get alice's set.
         assert!(allowed(&policy, "10.1.2.3", "s3.amazonaws.com").is_some());
         assert!(allowed(&policy, "10.1.2.3", "npmjs.org").is_none());
+    }
+
+    #[test]
+    fn kubernetes_namespaces_belong_to_one_principal_each() {
+        let parsed = definitions(
+            "[users.alice]\nkubernetes_namespaces = [\"dev-env\", \"lab\"]\n\
+             [groups.infra]\nkubernetes_namespaces = [\"infra-env\"]\n",
+        )
+        .unwrap();
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        assert_eq!(
+            parsed.kubernetes_namespaces,
+            BTreeMap::from([
+                ("dev-env".to_owned(), alice.clone()),
+                ("lab".to_owned(), alice),
+                (
+                    "infra-env".to_owned(),
+                    Principal::Group(GroupId::new("infra").unwrap())
+                ),
+            ])
+        );
+        let error = definitions("[users.alice]\nkubernetes_namespaces = [\"Dev\"]\n").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "user:alice: kubernetes namespace \"Dev\" is not a DNS label (1 to 63 of a-z, 0-9 and -, not at the ends)"
+        );
+        let error = definitions(
+            "[users.alice]\nkubernetes_namespaces = [\"dev-env\"]\n\
+             [groups.infra]\nkubernetes_namespaces = [\"dev-env\"]\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "user:alice and group:infra both claim the kubernetes namespace \"dev-env\""
+        );
     }
 
     #[test]
