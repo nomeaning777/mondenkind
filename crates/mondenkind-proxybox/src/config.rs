@@ -32,6 +32,8 @@
 //! environment_tag = "tag:mondenkind-env" # optional: the environments' nodes' tag, `tag` otherwise
 //! hostname = "mondenkind"            # ProxyBox's node: the user API at http://mondenkind.tail1234.ts.net/
 //! key_dir = "/var/lib/mondenkind/tailnet"
+//! udp_ports = "41700-41709"          # optional: one fixed UDP port per node, for direct connections
+//! advertise_hosts = ["203.0.113.5"]  # optional: addresses that lead to those ports from outside
 //!
 //! [kubernetes]                       # optional: environments from a cluster's workloads
 //! definitions = "/etc/mondenkind/definitions.toml"  # the file they are added to (`kubernetes` subcommand)
@@ -63,6 +65,8 @@ const DEFINITION_SECTIONS: [&str; 4] = ["permission_sets", "users", "groups", "e
 pub enum ConfigError {
     #[error("invalid TOML: {0}")]
     Toml(#[from] toml::de::Error),
+    #[error("[tailscale]: {0}")]
+    Tailscale(String),
     #[error(
         "[{section}] is a definition; definitions live in the store, apply them with `mondenkind-proxybox apply <file>`"
     )]
@@ -238,6 +242,74 @@ pub struct TailscaleConfig {
     /// The port of the user API on ProxyBox's node.
     #[serde(default = "default_user_api_port")]
     pub user_api_port: u16,
+    /// UDP ports for the nodes' own transports, one per node (ProxyBox's first), as
+    /// `first-last`, so that a pod's host ports can lead to them; peers are then told to reach
+    /// the nodes at `advertise_hosts` on their port. Omit for ephemeral ports, which from
+    /// inside a pod means every connection goes through a relay.
+    #[serde(default)]
+    pub udp_ports: Option<PortRange>,
+    /// Addresses that lead to the nodes' ports from outside: the pod's host, or a public
+    /// address a port mapping forwards. `run --advertise-host` adds to these.
+    #[serde(default)]
+    pub advertise_hosts: Vec<std::net::IpAddr>,
+}
+
+/// A range of ports, written `first-last` or as one port.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct PortRange {
+    pub first: u16,
+    pub last: u16,
+}
+
+impl PortRange {
+    pub fn contains(&self, port: u16) -> bool {
+        (self.first..=self.last).contains(&port)
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.last - self.first) + 1
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+impl std::fmt::Display for PortRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.first == self.last {
+            write!(f, "{}", self.first)
+        } else {
+            write!(f, "{}-{}", self.first, self.last)
+        }
+    }
+}
+
+impl std::str::FromStr for PortRange {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let bad = || format!("{text:?} is not a port range such as \"41700-41709\"");
+        let (first, last) = text
+            .trim()
+            .split_once('-')
+            .unwrap_or((text.trim(), text.trim()));
+        let first: u16 = first.trim().parse().map_err(|_| bad())?;
+        let last: u16 = last.trim().parse().map_err(|_| bad())?;
+        if first == 0 || last < first {
+            return Err(bad());
+        }
+        Ok(PortRange { first, last })
+    }
+}
+
+impl TryFrom<String> for PortRange {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
 }
 
 fn default_node_hostname() -> String {
@@ -345,6 +417,19 @@ impl Config {
     }
 
     /// The limits on requests, as durations.
+    /// The `[tailscale]` section's own consistency: advertised hosts need fixed ports.
+    pub fn check_tailscale(&self) -> Result<(), ConfigError> {
+        if let Some(tailscale) = &self.tailscale
+            && tailscale.udp_ports.is_none()
+            && !tailscale.advertise_hosts.is_empty()
+        {
+            return Err(ConfigError::Tailscale(
+                "advertise_hosts needs udp_ports: peers are told an address and a port".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn request_limits(&self) -> Result<RequestLimits, ConfigError> {
         Ok(RequestLimits {
             pending_timeout: duration("requests: pending_timeout", self.requests.pending_timeout)?,
@@ -516,5 +601,58 @@ ca_dir = "/tmp/ca"
             );
             assert!(error.to_string().contains("apply"), "{error}");
         }
+    }
+
+    #[test]
+    fn udp_ports_are_a_range_or_one_port() {
+        let range = |text: &str| text.parse::<PortRange>();
+        assert_eq!(
+            range("41700-41709").unwrap(),
+            PortRange {
+                first: 41700,
+                last: 41709
+            }
+        );
+        assert_eq!(
+            range(" 41700 ").unwrap(),
+            PortRange {
+                first: 41700,
+                last: 41700
+            }
+        );
+        assert_eq!(range("41700-41709").unwrap().len(), 10);
+        assert_eq!(range("41700-41709").unwrap().to_string(), "41700-41709");
+        for bad in ["0", "41709-41700", "a-b", "", "41700-"] {
+            assert!(range(bad).is_err(), "{bad:?}");
+        }
+        let config = Config::parse(
+            "[tailscale]\ntailnet = \"t.ts.net\"\noauth_client_id = \"k\"\noauth_client_secret_file = \"/s\"\n\
+             tag = \"tag:m\"\nkey_dir = \"/k\"\nudp_ports = \"41700-41709\"\nadvertise_hosts = [\"203.0.113.5\"]\n",
+        )
+        .unwrap();
+        let tailscale = config.tailscale.as_ref().unwrap();
+        assert_eq!(
+            tailscale.udp_ports,
+            Some(PortRange {
+                first: 41700,
+                last: 41709
+            })
+        );
+        assert_eq!(
+            tailscale.advertise_hosts,
+            ["203.0.113.5".parse::<std::net::IpAddr>().unwrap()]
+        );
+        config.check_tailscale().unwrap();
+        // Hosts without ports are a mistake: peers are told an address and a port.
+        let config = Config::parse(
+            "[tailscale]\ntailnet = \"t.ts.net\"\noauth_client_id = \"k\"\noauth_client_secret_file = \"/s\"\n\
+             tag = \"tag:m\"\nkey_dir = \"/k\"\nadvertise_hosts = [\"203.0.113.5\"]\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            config.check_tailscale(),
+            Err(ConfigError::Tailscale(_))
+        ));
+        assert!(Config::parse("[tailscale]\nudp_ports = \"x\"\n").is_err());
     }
 }

@@ -33,6 +33,11 @@ impl Tailnet for TailscaleRs {
             requested_hostname: Some(config.hostname.clone()),
             requested_tags: config.tags.clone(),
             ephemeral: config.ephemeral,
+            listen_port: config.udp_port,
+            static_endpoints: config.static_endpoints.clone(),
+            // A node with static endpoints is one whose own addresses peers cannot reach (a
+            // pod's); announcing them would only send peers down a path that does not work.
+            announce_local_endpoints: config.static_endpoints.is_empty(),
             ..Config::default()
         };
         if let Some(url) = &config.control_url {

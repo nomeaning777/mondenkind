@@ -2,7 +2,7 @@
 //! line with the definitions, leading approvers through them into their environments, and
 //! serving HTTP on them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -54,6 +54,25 @@ pub enum JoinError {
 /// with the definitions whenever they change. Every node is ephemeral and tagged alike.
 /// Each forward of a node is a listener that leads the environment's approvers, and nobody
 /// else, to an address inside the environment.
+/// How nodes are reached directly from outside: the UDP ports they may bind, one each, and
+/// the addresses peers are told lead to those ports (`[tailscale] udp_ports` and
+/// `advertise_hosts`, plus `run --advertise-host`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reachability {
+    pub ports: std::ops::RangeInclusive<u16>,
+    pub hosts: Vec<IpAddr>,
+}
+
+impl Reachability {
+    /// What peers are told about a node at `port`.
+    pub fn endpoints(&self, port: u16) -> Vec<SocketAddr> {
+        self.hosts
+            .iter()
+            .map(|host| SocketAddr::new(*host, port))
+            .collect()
+    }
+}
+
 pub struct Nodes {
     tailnet: Arc<dyn Tailnet>,
     keys: Arc<dyn AuthKeys>,
@@ -63,6 +82,9 @@ pub struct Nodes {
     reserved: String,
     /// Says who is behind a connection to a forward.
     identity: Arc<Identity>,
+    /// Fixed UDP ports and the addresses that lead to them, when nodes are to be reached
+    /// directly from outside; `None` leaves ports ephemeral.
+    reachability: Option<Reachability>,
     nodes: Mutex<BTreeMap<EnvironmentId, Managed>>,
     /// Syncs run one at a time, so that two quick changes of the definitions cannot race.
     syncing: tokio::sync::Mutex<()>,
@@ -110,7 +132,14 @@ impl Nodes {
             identity,
             nodes: Mutex::new(BTreeMap::new()),
             syncing: tokio::sync::Mutex::new(()),
+            reachability: None,
         }
+    }
+
+    /// Gives the environments' nodes fixed UDP ports and static endpoints.
+    pub fn with_reachability(mut self, reachability: Option<Reachability>) -> Self {
+        self.reachability = reachability;
+        self
     }
 
     /// The nodes the definitions ask for, by environment.
@@ -179,18 +208,44 @@ impl Nodes {
         };
         let mut failed = Vec::new();
         let mut joins = tokio::task::JoinSet::new();
+        // Ports bound by the nodes that stay, plus the ones handed out in this round.
+        let mut ports_in_use: BTreeSet<u16> = self
+            .nodes
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|managed| managed.config.udp_port)
+            .collect();
         for (environment, spec) in missing {
             if spec.hostname == self.reserved {
                 warn!(%environment, hostname = %spec.hostname, "environment node not started: the hostname is ProxyBox's own");
                 failed.push((environment, NodeError::Reserved(spec.hostname)));
                 continue;
             }
+            let (udp_port, static_endpoints) = match &self.reachability {
+                None => (None, Vec::new()),
+                Some(reach) => {
+                    let Some(port) = reach
+                        .ports
+                        .clone()
+                        .find(|port| !ports_in_use.contains(port))
+                    else {
+                        warn!(%environment, hostname = %spec.hostname, ports = %format!("{}-{}", reach.ports.start(), reach.ports.end()), "environment node not started: no free UDP port");
+                        failed.push((environment, NodeError::NoPort(reach.ports.clone())));
+                        continue;
+                    };
+                    ports_in_use.insert(port);
+                    (Some(port), reach.endpoints(port))
+                }
+            };
             let config = NodeConfig {
                 key_file: self.key_dir.join(format!("{}.json", spec.hostname)),
                 hostname: spec.hostname.clone(),
                 tags: vec![self.tag.clone()],
                 ephemeral: true,
                 control_url: None,
+                udp_port,
+                static_endpoints,
             };
             let tailnet = self.tailnet.clone();
             let keys = self.keys.clone();
@@ -218,6 +273,7 @@ impl Nodes {
                     };
                     info!(
                         %environment, hostname = %config.hostname, ?addresses,
+                        udp_port = config.udp_port, static_endpoints = ?config.static_endpoints,
                         forwards = spec.forwards.len(), "environment node on the tailnet"
                     );
                     let forwarders = self
@@ -392,6 +448,8 @@ async fn forward(mut stream: Stream, to: SocketAddr) -> std::io::Result<(u64, u6
 pub enum NodeError {
     #[error("hostname {0:?} is ProxyBox's own node")]
     Reserved(String),
+    #[error("no free UDP port in {}-{}; widen [tailscale] udp_ports", .0.start(), .0.end())]
+    NoPort(std::ops::RangeInclusive<u16>),
     #[error("{0}")]
     Join(#[source] JoinError),
 }
@@ -470,6 +528,8 @@ mod tests {
             ephemeral: false,
             key_file: "/nonexistent".into(),
             control_url: None,
+            udp_port: None,
+            static_endpoints: Vec::new(),
         }
     }
 
@@ -555,6 +615,71 @@ mod tests {
             hostname: hostname.to_owned(),
             forwards,
         }
+    }
+
+    #[tokio::test]
+    async fn environment_nodes_take_fixed_ports_and_announce_them() {
+        let tailnet = Arc::new(FakeTailnet::new());
+        let key_dir = std::env::temp_dir().join("mondenkind-nodes-ports-test");
+        let hosts: Vec<IpAddr> = vec!["203.0.113.5".parse().unwrap(), "10.0.0.7".parse().unwrap()];
+        let nodes = Nodes::new(
+            tailnet.clone(),
+            tailnet.clone(),
+            key_dir,
+            "tag:mondenkind-env".to_owned(),
+            "mondenkind".to_owned(),
+            identity().0,
+        )
+        .with_reachability(Some(Reachability {
+            ports: 41701..=41702,
+            hosts: hosts.clone(),
+        }));
+        let env = |name: &str| EnvironmentId::new(name).unwrap();
+
+        // Two ports for three environments: the third goes without; the others are told
+        // apart by port, and each announces the hosts at its own port.
+        let failed = nodes
+            .sync(BTreeMap::from([
+                (env("a"), spec("a", vec![])),
+                (env("b"), spec("b", vec![])),
+                (env("c"), spec("c", vec![])),
+            ]))
+            .await;
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(matches!(&failed[0].1, NodeError::NoPort(ports) if *ports == (41701..=41702)));
+        assert_eq!(
+            failed[0].1.to_string(),
+            "no free UDP port in 41701-41702; widen [tailscale] udp_ports"
+        );
+        let joined = tailnet.joined();
+        let mut ports: Vec<u16> = joined.iter().filter_map(|c| c.udp_port).collect();
+        ports.sort_unstable();
+        assert_eq!(ports, [41701, 41702]);
+        for config in &joined {
+            let port = config.udp_port.unwrap();
+            assert_eq!(
+                config.static_endpoints,
+                hosts
+                    .iter()
+                    .map(|host| SocketAddr::new(*host, port))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // When one leaves, its port is free for the one that waited.
+        let gone = joined[0].clone();
+        let stays = joined[1].hostname.clone();
+        let failed = nodes
+            .sync(BTreeMap::from([
+                (env(&stays), spec(&stays, vec![])),
+                (env("c"), spec("c", vec![])),
+            ]))
+            .await;
+        assert!(failed.is_empty(), "{failed:?}");
+        let last = tailnet.joined().last().cloned().unwrap();
+        assert_eq!(last.hostname, "c");
+        assert_eq!(last.udp_port, gone.udp_port);
+        nodes.shutdown().await;
     }
 
     #[tokio::test]

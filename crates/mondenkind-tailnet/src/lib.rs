@@ -52,6 +52,13 @@ pub struct NodeConfig {
     pub key_file: PathBuf,
     /// The coordination server; Tailscale's own when `None`.
     pub control_url: Option<url::Url>,
+    /// The UDP port the node's own transport binds, instead of an ephemeral one, so that
+    /// something outside (a host port, a port mapping) can lead to it; see `static_endpoints`.
+    pub udp_port: Option<u16>,
+    /// Addresses peers are told lead to this node's `udp_port`, for a node whose own addresses
+    /// are not reachable from outside, such as one in a pod. Peers try them for a direct
+    /// connection instead of going through a relay.
+    pub static_endpoints: Vec<std::net::SocketAddr>,
 }
 
 /// Another device on the tailnet, as the node sees it.

@@ -21,6 +21,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|_| "spike-keys.json".to_owned())
             .into(),
         control_url: None,
+        udp_port: None,
+        static_endpoints: Vec::new(),
     };
     TailscaleRs.leave(&config).await?;
     println!("left the tailnet; {} is gone", config.key_file.display());

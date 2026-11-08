@@ -25,7 +25,9 @@ use mondenkind_proxybox::identity::Identity;
 use mondenkind_proxybox::kubernetes;
 use mondenkind_proxybox::notify::{Notifications, Notifier};
 use mondenkind_proxybox::state::{self, LoadError, PersistentPolicy};
-use mondenkind_proxybox::tailnet::{JoinError, NodeListener, Nodes, TailnetPeer, join_or_mint};
+use mondenkind_proxybox::tailnet::{
+    JoinError, NodeListener, Nodes, Reachability, TailnetPeer, join_or_mint,
+};
 use mondenkind_proxybox::user_api;
 use mondenkind_slack::{CHANNEL_NAME, SlackChannel, SocketMode, Token, WebApi};
 use mondenkind_store::{Definitions, Store, StoreError};
@@ -60,6 +62,11 @@ enum Command {
         /// Apply this definitions file to the store before serving.
         #[arg(long, value_name = "FILE")]
         apply: Option<PathBuf>,
+        /// An address that leads to the tailnet nodes' UDP ports from outside, besides
+        /// `[tailscale] advertise_hosts`: a pod's host, `$(HOST_IP)` from the Downward API.
+        /// Repeatable.
+        #[arg(long = "advertise-host", value_name = "ADDRESS")]
+        advertise_hosts: Vec<std::net::IpAddr>,
     },
     /// Validate the configuration and exit.
     Check,
@@ -204,9 +211,12 @@ fn main() -> ExitCode {
         Command::Apply { file, offline } => tokio::runtime::Runtime::new()
             .expect("tokio runtime")
             .block_on(apply(&cli.config, &file, offline)),
-        Command::Run { apply } => tokio::runtime::Runtime::new()
+        Command::Run {
+            apply,
+            advertise_hosts,
+        } => tokio::runtime::Runtime::new()
             .expect("tokio runtime")
-            .block_on(run(&cli.config, apply.as_deref())),
+            .block_on(run(&cli.config, apply.as_deref(), advertise_hosts)),
         Command::Kubernetes { once, print } => tokio::runtime::Runtime::new()
             .expect("tokio runtime")
             .block_on(kubernetes_command(&cli.config, once, print)),
@@ -230,6 +240,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
         source: Box::new(source),
     };
     let config = Config::parse(&text).map_err(config_error)?;
+    config.check_tailscale().map_err(config_error)?;
     let limits = config.request_limits().map_err(config_error)?;
     let slack = config
         .slack
@@ -373,7 +384,11 @@ fn check(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
+async fn run(
+    path: &Path,
+    apply: Option<&Path>,
+    advertise_hosts: Vec<std::net::IpAddr>,
+) -> Result<(), Error> {
     let servers = load(path)?;
     if servers.dns.upstream.is_empty() {
         return Err(Error::NoUpstream);
@@ -492,7 +507,7 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
         }
     };
     let tailscale = match servers.tailscale {
-        Some(tailscale) => Some(start_tailscale(tailscale, policy.clone()).await?),
+        Some(tailscale) => Some(start_tailscale(tailscale, policy.clone(), advertise_hosts).await?),
         None => None,
     };
     let nodes = tailscale.as_ref().map(|up| up.nodes.clone());
@@ -632,8 +647,31 @@ struct TailscaleUp {
 /// Joins the tailnet as ProxyBox's own node and opens the user API's port on it. The node
 /// is ephemeral, like every node ProxyBox makes, so nothing is left behind when it is gone
 /// for good; its keys in `key_dir` bring it back as the same device after a restart.
-async fn start_tailscale(tailscale: Tailscale, policy: SharedPolicy) -> Result<TailscaleUp, Error> {
+async fn start_tailscale(
+    tailscale: Tailscale,
+    policy: SharedPolicy,
+    advertise_hosts: Vec<std::net::IpAddr>,
+) -> Result<TailscaleUp, Error> {
     let config = tailscale.config;
+    // Fixed UDP ports: ProxyBox's own node takes the first, the environments' nodes the rest,
+    // and every node tells peers to reach it at the advertised hosts on its port.
+    let mut hosts = config.advertise_hosts.clone();
+    hosts.extend(advertise_hosts);
+    hosts.dedup();
+    let reachability = config.udp_ports.as_ref().map(|ports| Reachability {
+        ports: ports.first..=ports.last,
+        hosts,
+    });
+    let (own_port, environments_reachability) = match &reachability {
+        Some(reach) => (
+            Some(reach.ports.start().to_owned()),
+            Some(Reachability {
+                ports: reach.ports.start() + 1..=*reach.ports.end(),
+                hosts: reach.hosts.clone(),
+            }),
+        ),
+        None => (None, None),
+    };
     {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
@@ -659,7 +697,15 @@ async fn start_tailscale(tailscale: Tailscale, policy: SharedPolicy) -> Result<T
         ephemeral: true,
         key_file: config.key_dir.join(format!("{}.json", config.hostname)),
         control_url: None,
+        udp_port: own_port,
+        static_endpoints: match (&reachability, own_port) {
+            (Some(reach), Some(port)) => reach.endpoints(port),
+            _ => Vec::new(),
+        },
     };
+    if let Some(port) = own_port {
+        info!(hostname = %config.hostname, udp_port = port, endpoints = ?node_config.static_endpoints, "the node binds a fixed UDP port");
+    }
     let mint = async || {
         api.create_auth_key(
             std::slice::from_ref(&config.tag),
@@ -684,14 +730,17 @@ async fn start_tailscale(tailscale: Tailscale, policy: SharedPolicy) -> Result<T
         "on the tailnet; the user API is on the node"
     );
     let identity = Arc::new(Identity::new(policy, api.clone()));
-    let nodes = Arc::new(Nodes::new(
-        Arc::new(TailscaleRs),
-        api,
-        config.key_dir,
-        config.environment_tag.unwrap_or_else(|| config.tag.clone()),
-        config.hostname.clone(),
-        identity.clone(),
-    ));
+    let nodes = Arc::new(
+        Nodes::new(
+            Arc::new(TailscaleRs),
+            api,
+            config.key_dir,
+            config.environment_tag.unwrap_or_else(|| config.tag.clone()),
+            config.hostname.clone(),
+            identity.clone(),
+        )
+        .with_reachability(environments_reachability),
+    );
     Ok(TailscaleUp {
         node,
         listener: NodeListener::new(config.hostname, listener),

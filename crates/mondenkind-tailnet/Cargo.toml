@@ -16,16 +16,16 @@ jiff = { workspace = true }
 rustls = { workspace = true, features = ["ring"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-tailscale = "0.6"
+tailscale = "0.7"
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "net", "rt", "sync", "time"] }
 tracing = { workspace = true }
 # tailscale-rs's own parts, for what its facade leaves out (logging out); keep them at the
 # version `tailscale` is at.
-ts_capabilityversion = "0.6.1"
-ts_control = "0.6.1"
-ts_control_serde = "0.6.1"
-ts_http_util = "0.6.1"
+ts_capabilityversion = "0.7.1"
+ts_control = "0.7.1"
+ts_control_serde = "0.7.1"
+ts_http_util = "0.7.1"
 url = { workspace = true }
 
 [dev-dependencies]

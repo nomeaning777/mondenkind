@@ -327,6 +327,8 @@ mod tests {
             ephemeral: true,
             key_file: std::path::PathBuf::from("/nonexistent"),
             control_url: None,
+            udp_port: None,
+            static_endpoints: Vec::new(),
         }
     }
 
