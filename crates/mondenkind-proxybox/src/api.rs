@@ -45,6 +45,8 @@ pub struct ApiState {
     pub mcp: std::sync::Arc<crate::mcp::Relay>,
     /// The environments' tailnet nodes, when ProxyBox is on a tailnet.
     pub nodes: Option<std::sync::Arc<Nodes>>,
+    /// Where the CLI binaries handed to environments are (`[api] dist_dir`).
+    pub dist_dir: std::path::PathBuf,
 }
 
 /// Routes for environments. Serve with `into_make_service_with_connect_info::<SocketAddr>()`.
@@ -58,6 +60,8 @@ pub fn environment_router(state: ApiState) -> Router {
         .route("/v1/ca", get(get_ca))
         .route("/v1/skills", get(crate::skills::list))
         .route("/v1/skills/{name}/{*path}", get(crate::skills::file))
+        .route("/v1/cli", get(crate::dist::list))
+        .route("/v1/cli/{os}/{arch}", get(crate::dist::binary))
         .route("/v1/mcp", get(list_mcp_servers))
         .route(
             "/v1/mcp/{server}",
@@ -997,6 +1001,7 @@ mod tests {
             github,
             mcp: std::sync::Arc::new(crate::mcp::Relay::new().unwrap()),
             nodes: None,
+            dist_dir: std::path::PathBuf::from("/nonexistent"),
         }
     }
 
@@ -1045,6 +1050,7 @@ mod tests {
         nodes.sync(wanted).await;
         let state = ApiState {
             nodes: Some(nodes.clone()),
+            dist_dir: std::path::PathBuf::from("/nonexistent"),
             ..state(&policy)
         };
         let router = environment_router(state.clone());

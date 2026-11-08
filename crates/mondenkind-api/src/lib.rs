@@ -139,6 +139,17 @@ pub struct Environment {
     pub tailnet: Option<TailnetNode>,
 }
 
+/// The CLI ProxyBox distributes: `GET /v1/cli` says which builds it has, and
+/// `GET /v1/cli/{os}/{arch}` (`linux/x86_64`, as `uname -s -m` would say in lower case) is the
+/// binary itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliDistribution {
+    /// ProxyBox's version, which the binaries share.
+    pub version: String,
+    /// The builds at hand, as `<os>/<arch>`.
+    pub targets: Vec<String>,
+}
+
 /// A skill ProxyBox hands out, in the Agent Skills format: a directory of files, `SKILL.md`
 /// among them. `GET /v1/skills` lists them; `GET /v1/skills/{name}/{file}` serves a file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,6 +332,8 @@ pub enum ErrorCode {
     UnknownSecret,
     /// No skill of that name, or no such file in it.
     UnknownSkill,
+    /// No CLI is distributed for that OS and architecture.
+    UnknownTarget,
     /// A bare secret name matches secrets of several principals; the message lists them.
     AmbiguousSecret,
     /// The secret is granted but its value could not be produced.

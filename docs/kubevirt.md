@@ -32,6 +32,7 @@ whose port 22 is forwarded to the VM.
 - A registry the cluster pulls from, for the ProxyBox image.
 - A Tailscale tag, OAuth client and ACL as in `docs/tailscale.md`, for the way in.
 - A VM image with cloud-init, curl, nftables and sshd; Ubuntu's cloud images have them.
+  The `mondenkind` CLI is not needed in the image: the VM fetches it from ProxyBox.
 
 ## ProxyBox
 
@@ -98,11 +99,14 @@ pointed at ProxyBox's Service address:
   drops everything that is not bound for ProxyBox. ProxyBox never trusts the address a
   connection was bound for; it resolves the server name (or the Host header) itself, which is
   why DNAT from another host works. Local destinations are left alone.
-- **The CA.** A small service fetches ProxyBox's CA at boot, retrying until ProxyBox
-  answers, and adds it to the system store; hosts allowed only in part, and hosts a secret is
-  injected into, are intercepted with certificates from it. `/etc/environment` names it for
-  tools with roots of their own (Node, Deno, Python requests) and sets `MONDENKIND_API`, since
-  the CLI cannot find ProxyBox as the default gateway here.
+- **The CLI, the CA and the skills.** A small service, retrying until ProxyBox answers,
+  downloads the `mondenkind` CLI from ProxyBox (`GET /v1/cli/linux/<arch>`: the build that
+  matches it, static, for any libc), has it install the CA into the system store (hosts
+  allowed only in part, and hosts a secret is injected into, are intercepted with
+  certificates from it) and the skills into the user's `~/.claude/skills` and
+  `~/.agents/skills` (`docs/agent-skill.md`). `/etc/environment` names the CA for tools
+  with roots of their own (Node, Deno, Python requests) and sets `MONDENKIND_API`, since the
+  CLI cannot find ProxyBox as the default gateway here.
 - **SSH.** `ssh_authorized_keys` is whoever may log in once the forward lets them through.
 
 Together these are more than the 2048 bytes KubeVirt accepts as inline user data, so the
@@ -186,7 +190,7 @@ curl http://mondenkind.tail1234.ts.net/v1/me
   address in the definitions is not the VM's.
 - **cloud-init.** Open the serial console with `virtctl -n dev-env console <vm>` and look
   at `cloud-init status --long`, `sudo cloud-init schema --system` (complaints about the user
-  data), `systemctl status mondenkind-redirect mondenkind-ca ssh`, and whose
+  data), `systemctl status mondenkind-redirect mondenkind-setup ssh`, and whose
   `authorized_keys` got the key (`ls /home/*/.ssh`). `/var/lib/cloud/instance/user-data.txt`
   is the user data the VM actually received.
 - **An unknown address in ProxyBox's log** that is a node's rather than a pod's (the `.1`

@@ -116,14 +116,16 @@ stringData:
 
           [Install]
           WantedBy=multi-user.target
-      # ProxyBox's CA, into the system store: hosts allowed only in part, and hosts a
-      # secret is injected into, are intercepted with certificates from it. A service
-      # rather than a command, so that it retries until ProxyBox answers without
-      # holding cloud-init up; `systemctl status mondenkind-ca` says where it stands.
-      - path: /etc/systemd/system/mondenkind-ca.service
+      # The CLI from ProxyBox itself (the build matching it), then, with the CLI, the CA
+      # into the system store (hosts allowed only in part, and hosts a secret is injected
+      # into, are intercepted with certificates from it) and the skills into the agents'
+      # directories. A service rather than commands, so that it retries until ProxyBox
+      # answers without holding cloud-init up; `systemctl status mondenkind-setup` says
+      # where it stands.
+      - path: /etc/systemd/system/mondenkind-setup.service
         content: |
           [Unit]
-          Description=Install mondenkind ProxyBox's CA into the system store
+          Description=Install mondenkind's CLI, CA and skills from ProxyBox
           After=network-online.target
           Wants=network-online.target
           StartLimitIntervalSec=0
@@ -133,22 +135,25 @@ stringData:
           RemainAfterExit=yes
           Restart=on-failure
           RestartSec=5
-          ExecStart=/usr/bin/curl -fsS http://10.43.0.53:8080/v1/ca -o /usr/local/share/ca-certificates/mondenkind.crt
-          ExecStart=/usr/sbin/update-ca-certificates
+          Environment=MONDENKIND_API=http://10.43.0.53:8080
+          ExecStart=/bin/sh -c 'curl -fsS "$MONDENKIND_API/v1/cli/linux/$(uname -m)" -o /usr/local/bin/mondenkind.new && chmod 755 /usr/local/bin/mondenkind.new && mv -f /usr/local/bin/mondenkind.new /usr/local/bin/mondenkind'
+          ExecStart=/usr/local/bin/mondenkind ca install --system
+          ExecStart=/bin/sh -c 'HOME=/home/ubuntu /usr/local/bin/mondenkind skill install && chown -R ubuntu:ubuntu /home/ubuntu/.claude /home/ubuntu/.agents'
 
           [Install]
           WantedBy=multi-user.target
       # Where the CLI finds ProxyBox (the default gateway is KubeVirt's here, so it
       # cannot guess), and the CA for tools that bring their own roots; curl, git,
-      # apt and the like use the system store, which gets the CA below. GH_TOKEN is the
+      # apt and the like use the system store, which `ca install --system` fills.
+      # /etc/mondenkind/ca.crt is where `ca install` puts the CA as root. GH_TOKEN is the
       # placeholder ProxyBox replaces with the App's token (definitions.toml); git never
       # gets to prompt for credentials, since it never has any to give.
       - path: /etc/environment
         append: true
         content: |
           MONDENKIND_API=http://10.43.0.53:8080
-          NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/mondenkind.crt
-          DENO_CERT=/usr/local/share/ca-certificates/mondenkind.crt
+          NODE_EXTRA_CA_CERTS=/etc/mondenkind/ca.crt
+          DENO_CERT=/etc/mondenkind/ca.crt
           REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
           GH_TOKEN=mondenkind-injected
           GIT_TERMINAL_PROMPT=0
@@ -161,7 +166,7 @@ stringData:
     runcmd:
       - systemctl daemon-reload
       # --no-block: cloud-init finishes whether or not ProxyBox is up yet.
-      - systemctl enable --now --no-block mondenkind-redirect.service mondenkind-ca.service
+      - systemctl enable --now --no-block mondenkind-redirect.service mondenkind-setup.service
 ---
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine

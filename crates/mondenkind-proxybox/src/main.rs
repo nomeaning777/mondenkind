@@ -523,6 +523,7 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
         github,
         mcp: Arc::new(mondenkind_proxybox::mcp::Relay::new()?),
         nodes: nodes.clone(),
+        dist_dir: servers.api.dist_dir.clone(),
     };
     let mut api_servers = tokio::task::JoinSet::new();
     for (addresses, router, what) in [

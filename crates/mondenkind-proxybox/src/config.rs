@@ -18,6 +18,7 @@
 //! [api]
 //! listen = ["0.0.0.0:8080"]          # for environments
 //! admin_listen = ["127.0.0.1:9090"]  # for approvers; no authentication yet
+//! dist_dir = "/usr/share/mondenkind/dist"  # CLI binaries served to environments, as <os>-<arch>/mondenkind
 //!
 //! [slack]                            # optional: approvals over Slack
 //! bot_token_file = "/etc/mondenkind/slack-bot-token"   # xoxb-…
@@ -170,6 +171,14 @@ pub struct ApiConfig {
     /// private. Empty disables it.
     #[serde(default = "default_admin_listen")]
     pub admin_listen: Vec<SocketAddr>,
+    /// Where the CLI binaries served to environments are, one per `<os>-<arch>/mondenkind`.
+    /// A directory that is missing, or has no build for the asked target, answers 404.
+    #[serde(default = "default_dist_dir")]
+    pub dist_dir: PathBuf,
+}
+
+fn default_dist_dir() -> PathBuf {
+    PathBuf::from("/usr/share/mondenkind/dist")
 }
 
 fn default_api_listen() -> Vec<SocketAddr> {
@@ -185,6 +194,7 @@ impl Default for ApiConfig {
         Self {
             listen: default_api_listen(),
             admin_listen: default_admin_listen(),
+            dist_dir: default_dist_dir(),
         }
     }
 }

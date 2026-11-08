@@ -655,6 +655,7 @@ pub(crate) mod tests {
             github,
             mcp: Arc::new(Relay::new().unwrap()),
             nodes: None,
+            dist_dir: std::path::PathBuf::from("/nonexistent"),
         }
     }
 

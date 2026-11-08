@@ -8,6 +8,7 @@ pub mod api;
 pub mod approval;
 pub mod config;
 pub mod definitions;
+pub mod dist;
 pub mod dns;
 pub mod duration;
 pub mod github;
