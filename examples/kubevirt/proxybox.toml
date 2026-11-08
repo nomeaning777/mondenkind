@@ -27,6 +27,15 @@ tag = "tag:mondenkind"
 environment_tag = "tag:mondenkind-env"
 hostname = "mondenkind"
 key_dir = "/var/lib/mondenkind/tailnet"
+# One fixed UDP port per node (ProxyBox's own first), matching the pod's host ports, so that
+# peers reach the nodes directly at the host's address (`run --advertise-host`); without
+# this a node inside a pod is only reachable through Tailscale's relays. Ten ports: ProxyBox
+# and nine environments. Not 41641: that is the host's own tailscaled, and a host port on it
+# would steal the host's traffic.
+udp_ports = "41700-41709"
+# The LAN address of the node the pod is pinned to (proxybox.yaml, nodeSelector); add the
+# public address too when a router forwards the ports to that node. Never a tailnet address.
+advertise_hosts = ["192.0.2.10"]
 
 # The `kubernetes` sidecar: environments come from the VMs of the namespaces the users and
 # groups claim in definitions.toml. It applies the definitions, so `run` takes no --apply.

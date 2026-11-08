@@ -64,6 +64,10 @@ spec:
       labels:
         app.kubernetes.io/name: proxybox
     spec:
+      # Pinned to one node: its LAN address is what the tailnet nodes announce (proxybox.toml,
+      # advertise_hosts), and the host ports below open on it.
+      nodeSelector:
+        kubernetes.io/hostname: node-1
       serviceAccountName: proxybox
       securityContext:
         runAsNonRoot: true
@@ -77,7 +81,12 @@ spec:
         - name: proxybox
           # Built from the repository's Dockerfile, target `runtime`, and pushed to your registry.
           image: harbor.hoge.cc/nomeaning/mondenkind:latest
-          args: ["run"] # the sidecar applies the definitions; --apply here would undo its work at every start
+          # No --apply: the sidecar applies the definitions. The address peers reach the tailnet
+          # nodes at is `advertise_hosts` in proxybox.toml, the LAN address of the node named
+          # in nodeSelector below. Not the Downward API's status.hostIP: that is the node's
+          # InternalIP, which on a cluster whose nodes talk over Tailscale is the node's tailnet
+          # address, and a tailnet address is no way to reach a node directly.
+          args: ["run"]
           env:
             - { name: RUST_LOG, value: info }
           ports:
@@ -87,6 +96,20 @@ spec:
             - { name: https, containerPort: 3443 }
             - { name: proxy, containerPort: 3128 }
             - { name: api, containerPort: 8080 }
+            # The tailnet nodes' fixed UDP ports (`[tailscale] udp_ports` in proxybox.toml), one
+            # per node, opened on the host so that peers connect directly instead of through a
+            # relay; a pod's own address is not reachable from outside. Widen both together,
+            # and keep clear of 41641, the host's own tailscaled.
+            - { name: ts-0, containerPort: 41700, hostPort: 41700, protocol: UDP }
+            - { name: ts-1, containerPort: 41701, hostPort: 41701, protocol: UDP }
+            - { name: ts-2, containerPort: 41702, hostPort: 41702, protocol: UDP }
+            - { name: ts-3, containerPort: 41703, hostPort: 41703, protocol: UDP }
+            - { name: ts-4, containerPort: 41704, hostPort: 41704, protocol: UDP }
+            - { name: ts-5, containerPort: 41705, hostPort: 41705, protocol: UDP }
+            - { name: ts-6, containerPort: 41706, hostPort: 41706, protocol: UDP }
+            - { name: ts-7, containerPort: 41707, hostPort: 41707, protocol: UDP }
+            - { name: ts-8, containerPort: 41708, hostPort: 41708, protocol: UDP }
+            - { name: ts-9, containerPort: 41709, hostPort: 41709, protocol: UDP }
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
