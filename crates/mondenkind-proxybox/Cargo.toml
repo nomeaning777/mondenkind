@@ -20,6 +20,8 @@ hyper-rustls = { workspace = true, features = ["ring"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
 ipnet = { workspace = true }
 jiff = { workspace = true }
+k8s-openapi = { workspace = true }
+kube = { workspace = true }
 mondenkind-api = { path = "../mondenkind-api" }
 mondenkind-approval = { path = "../mondenkind-approval" }
 mondenkind-core = { path = "../mondenkind-core" }

@@ -32,6 +32,10 @@
 //! hostname = "mondenkind"            # ProxyBox's node: the user API at http://mondenkind.tail1234.ts.net/
 //! key_dir = "/var/lib/mondenkind/tailnet"
 //!
+//! [kubernetes]                       # optional: environments from a cluster's workloads
+//! definitions = "/etc/mondenkind/definitions.toml"  # the file they are added to (`kubernetes` subcommand)
+//! resync = "1m"                      # how often the cluster is listed afresh
+//!
 //! [state]
 //! path = "/var/lib/mondenkind/proxybox.db"
 //!
@@ -89,6 +93,10 @@ pub struct Config {
     /// ProxyBox on a tailnet; omit to run without.
     #[serde(default)]
     pub tailscale: Option<TailscaleConfig>,
+    /// Environments from the workloads of a Kubernetes cluster, kept in step by the
+    /// `kubernetes` subcommand; omit to run without.
+    #[serde(default)]
+    pub kubernetes: Option<KubernetesConfig>,
     #[serde(default)]
     pub state: StateConfig,
     #[serde(default)]
@@ -228,6 +236,22 @@ fn default_node_hostname() -> String {
 
 fn default_user_api_port() -> u16 {
     80
+}
+
+/// The `kubernetes` subcommand: the definitions it builds on, and how often it looks again.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesConfig {
+    /// The definitions file the cluster's environments are added to: everything but them.
+    pub definitions: PathBuf,
+    /// How often the cluster is listed afresh and the file re-read, besides following changes
+    /// as they happen.
+    #[serde(default = "default_resync")]
+    pub resync: Span,
+}
+
+fn default_resync() -> Span {
+    Span::new().minutes(1)
 }
 
 /// Limits on permission requests.

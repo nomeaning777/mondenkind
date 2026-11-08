@@ -1,0 +1,858 @@
+//! Environments from a Kubernetes cluster: the `kubernetes` subcommand.
+//!
+//! The definitions file names everything but the environments that come and go with the
+//! cluster's workloads: permission sets, users and groups (each with the Kubernetes namespaces
+//! whose workloads are theirs), secrets, MCP servers, and any environment that stands still.
+//! This module adds an environment for every VirtualMachineInstance labelled
+//! `mondenkind/environment` in a claimed namespace, owned by the namespace's principal, at the
+//! addresses the VMI reports, with a tailnet node when the VMI asks for one, and applies the
+//! result over the admin API. Then it follows the cluster: a change is applied within a moment,
+//! and the whole picture is taken afresh every `resync` and whenever the file changes.
+//!
+//! The file is the operator's. A workload cannot claim an owner; a namespace is claimed for
+//! it, by the operator, in the file. A workload whose environment cannot be added (its name
+//! is the file's or another workload's, or the definitions would not validate with it) is left
+//! out and reported, and the rest are applied all the same.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use futures_util::StreamExt;
+use futures_util::stream::select_all;
+use kube::Client;
+use kube::api::{Api, ApiResource, DynamicObject, ListParams};
+use kube::runtime::watcher::{self, Event};
+use kube::runtime::{WatchStreamExt, watcher as watch};
+use mondenkind_core::Principal;
+use tracing::{debug, info, warn};
+
+use crate::admin::{AdminError, put_definitions};
+use crate::config::KubernetesConfig;
+use crate::definitions::{DefinitionsError, DefinitionsFile};
+use crate::duration::{DurationError, span_to_duration};
+
+/// The label that makes a workload an environment; its value is the environment's name.
+pub const ENVIRONMENT_LABEL: &str = "mondenkind/environment";
+/// The annotation naming the environment's tailnet node; the environment's name otherwise.
+pub const HOSTNAME_ANNOTATION: &str = "mondenkind/hostname";
+/// The annotation listing the node's forwards: `port` or `port:port` (node, workload), comma
+/// separated, such as `22, 2222:8080`.
+pub const FORWARD_ANNOTATION: &str = "mondenkind/forward";
+
+/// How long changes are left to settle before the definitions are applied.
+const SETTLE: Duration = Duration::from_millis(500);
+/// How often the definitions file is looked at for changes.
+const FILE_POLL: Duration = Duration::from_secs(2);
+/// How long to wait for ProxyBox when it does not answer yet.
+const RETRY: Duration = Duration::from_secs(2);
+
+/// A workload that is an environment: what its object says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Workload {
+    pub namespace: String,
+    pub name: String,
+    /// The environment's name, the label's value.
+    pub environment: String,
+    /// The addresses it is reached at; never empty.
+    pub addresses: Vec<IpAddr>,
+    /// The tailnet node's name, when the workload names one.
+    pub hostname: Option<String>,
+    /// Ports on the node and the ports in the workload they lead to.
+    pub forwards: Vec<(u16, u16)>,
+}
+
+impl fmt::Display for Workload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.namespace, self.name)
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WorkloadError {
+    #[error("no {ENVIRONMENT_LABEL} label")]
+    Unlabelled,
+    #[error("no address yet")]
+    NoAddress,
+    #[error("annotation {FORWARD_ANNOTATION}: {0:?} is not `port` or `port:port`, both non-zero")]
+    Forward(String),
+    #[error("annotation {FORWARD_ANNOTATION}: port {0} is forwarded twice")]
+    DuplicateForward(u16),
+    #[error("status.interfaces: {0:?} is not an address")]
+    Address(String),
+}
+
+impl Workload {
+    /// Reads a VirtualMachineInstance.
+    pub fn from_vmi(object: &DynamicObject) -> Result<Self, WorkloadError> {
+        let metadata = &object.metadata;
+        let environment = metadata
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get(ENVIRONMENT_LABEL))
+            .cloned()
+            .ok_or(WorkloadError::Unlabelled)?;
+        let annotation = |key: &str| {
+            metadata
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.get(key))
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let forwards = match annotation(FORWARD_ANNOTATION) {
+            Some(text) => parse_forwards(&text)?,
+            None => Vec::new(),
+        };
+        let addresses = reported_addresses(&object.data)?;
+        if addresses.is_empty() {
+            return Err(WorkloadError::NoAddress);
+        }
+        Ok(Workload {
+            namespace: metadata.namespace.clone().unwrap_or_default(),
+            name: metadata.name.clone().unwrap_or_default(),
+            environment,
+            addresses,
+            hostname: annotation(HOSTNAME_ANNOTATION),
+            forwards,
+        })
+    }
+
+    /// Whether the workload asks for a tailnet node.
+    fn wants_node(&self) -> bool {
+        self.hostname.is_some() || !self.forwards.is_empty()
+    }
+}
+
+/// `22, 2222:8080` -> `[(22, 22), (2222, 8080)]`.
+fn parse_forwards(text: &str) -> Result<Vec<(u16, u16)>, WorkloadError> {
+    let mut forwards: Vec<(u16, u16)> = Vec::new();
+    for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let bad = || WorkloadError::Forward(entry.to_owned());
+        let (node, workload) = entry.split_once(':').unwrap_or((entry, entry));
+        let port: u16 = node.trim().parse().map_err(|_| bad())?;
+        let to: u16 = workload.trim().parse().map_err(|_| bad())?;
+        if port == 0 || to == 0 {
+            return Err(bad());
+        }
+        if forwards.iter().any(|(p, _)| *p == port) {
+            return Err(WorkloadError::DuplicateForward(port));
+        }
+        forwards.push((port, to));
+    }
+    Ok(forwards)
+}
+
+/// The addresses `status.interfaces` reports, loopback and link-local ones left out.
+fn reported_addresses(data: &serde_json::Value) -> Result<Vec<IpAddr>, WorkloadError> {
+    let mut addresses: Vec<IpAddr> = Vec::new();
+    let interfaces = data["status"]["interfaces"].as_array();
+    for interface in interfaces.into_iter().flatten() {
+        let listed: Vec<&str> = match interface["ipAddresses"].as_array() {
+            Some(list) => list.iter().filter_map(|v| v.as_str()).collect(),
+            None => interface["ipAddress"].as_str().into_iter().collect(),
+        };
+        for text in listed {
+            let address: IpAddr = text
+                .parse()
+                .map_err(|_| WorkloadError::Address(text.to_owned()))?;
+            let local = match address {
+                IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local(),
+                IpAddr::V6(v6) => v6.is_loopback() || v6.is_unicast_link_local(),
+            };
+            if !local && !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+    }
+    Ok(addresses)
+}
+
+/// The `[environments.<name>]` table for `workload`, owned by `owner`.
+pub fn environment_table(workload: &Workload, owner: &Principal) -> toml::Table {
+    let mut table = toml::Table::new();
+    table.insert("owner".into(), toml::Value::String(owner.to_string()));
+    table.insert(
+        "addresses".into(),
+        toml::Value::Array(
+            workload
+                .addresses
+                .iter()
+                .map(|address| toml::Value::String(host_prefix(address)))
+                .collect(),
+        ),
+    );
+    if workload.wants_node() {
+        let mut tailnet = toml::Table::new();
+        let hostname = workload
+            .hostname
+            .clone()
+            .unwrap_or_else(|| workload.environment.clone());
+        tailnet.insert("hostname".into(), toml::Value::String(hostname));
+        if !workload.forwards.is_empty() {
+            let target = workload
+                .addresses
+                .iter()
+                .find(|a| a.is_ipv4())
+                .or(workload.addresses.first())
+                .expect("a workload has an address");
+            let forwards = workload
+                .forwards
+                .iter()
+                .map(|(port, to)| {
+                    let mut forward = toml::Table::new();
+                    forward.insert("port".into(), toml::Value::Integer(i64::from(*port)));
+                    forward.insert(
+                        "to".into(),
+                        toml::Value::String(SocketAddr::new(*target, *to).to_string()),
+                    );
+                    toml::Value::Table(forward)
+                })
+                .collect();
+            tailnet.insert("forward".into(), toml::Value::Array(forwards));
+        }
+        table.insert("tailnet".into(), toml::Value::Table(tailnet));
+    }
+    table
+}
+
+fn host_prefix(address: &IpAddr) -> String {
+    match address {
+        IpAddr::V4(v4) => format!("{v4}/32"),
+        IpAddr::V6(v6) => format!("{v6}/128"),
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MergeError {
+    #[error("the definitions file is not valid TOML: {0}")]
+    Toml(#[from] toml::de::Error),
+    #[error("the definitions file's `environments` is not a table")]
+    NotATable,
+    #[error("the merged definitions could not be written as TOML: {0}")]
+    Serialize(#[from] toml::ser::Error),
+}
+
+/// `base` with `[environments.<name>]` added for each of `environments`. A name the file
+/// already has is the file's: that one is left out and returned.
+pub fn merge(
+    base: &str,
+    environments: &[(String, toml::Table)],
+) -> Result<(String, Vec<String>), MergeError> {
+    let mut document: toml::Table = base.parse()?;
+    let mut taken = Vec::new();
+    let empty = {
+        let existing = match document
+            .entry("environments")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+        {
+            toml::Value::Table(table) => table,
+            _ => return Err(MergeError::NotATable),
+        };
+        for (name, table) in environments {
+            if existing.contains_key(name) {
+                taken.push(name.clone());
+                continue;
+            }
+            existing.insert(name.clone(), toml::Value::Table(table.clone()));
+        }
+        existing.is_empty()
+    };
+    if empty {
+        document.remove("environments");
+    }
+    Ok((toml::to_string(&document)?, taken))
+}
+
+/// What `compile` makes of the file and the cluster.
+#[derive(Debug)]
+pub struct Compiled {
+    /// The definitions to apply.
+    pub text: String,
+    /// The environments added, by name, and the workload each came from.
+    pub added: Vec<(String, String)>,
+    /// The workloads left out, and why.
+    pub skipped: Vec<(String, String)>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CompileError {
+    #[error("the definitions file: {0}")]
+    Definitions(#[from] DefinitionsError),
+    #[error(transparent)]
+    Merge(#[from] MergeError),
+}
+
+/// The definitions to apply: `base`, the operator's file, with an environment added for each
+/// workload whose namespace a principal claims and whose addition validates. The others are
+/// reported and left out; one workload never holds up the rest. Workloads are taken in the
+/// order of their environment's name, so that the first of two claiming one name wins.
+pub fn compile(base: &str, workloads: &[Workload]) -> Result<Compiled, CompileError> {
+    let owners = DefinitionsFile::parse(base)?
+        .into_definitions()?
+        .kubernetes_namespaces;
+    let mut sorted: Vec<&Workload> = workloads.iter().collect();
+    sorted.sort_by(|a, b| {
+        (&a.environment, &a.namespace, &a.name).cmp(&(&b.environment, &b.namespace, &b.name))
+    });
+    let mut accepted: Vec<(String, toml::Table)> = Vec::new();
+    let mut added = Vec::new();
+    let mut skipped = Vec::new();
+    let mut claimed: BTreeMap<&str, String> = BTreeMap::new();
+    for workload in sorted {
+        let id = workload.to_string();
+        let Some(owner) = owners.get(&workload.namespace) else {
+            skipped.push((
+                id,
+                format!(
+                    "namespace {} is claimed by no user or group",
+                    workload.namespace
+                ),
+            ));
+            continue;
+        };
+        if let Some(first) = claimed.get(workload.environment.as_str()) {
+            skipped.push((
+                id,
+                format!("environment {} is already {first}'s", workload.environment),
+            ));
+            continue;
+        }
+        let table = environment_table(workload, owner);
+        let mut candidate = accepted.clone();
+        candidate.push((workload.environment.clone(), table.clone()));
+        let (text, taken) = merge(base, &candidate)?;
+        if !taken.is_empty() {
+            skipped.push((
+                id,
+                format!(
+                    "environment {} is defined in the file",
+                    workload.environment
+                ),
+            ));
+            continue;
+        }
+        if let Err(error) =
+            DefinitionsFile::parse(&text).and_then(DefinitionsFile::into_definitions)
+        {
+            skipped.push((id, error.to_string()));
+            continue;
+        }
+        claimed.insert(&workload.environment, id.clone());
+        accepted.push((workload.environment.clone(), table));
+        added.push((workload.environment.clone(), id));
+    }
+    let (text, _) = merge(base, &accepted)?;
+    Ok(Compiled {
+        text,
+        added,
+        skipped,
+    })
+}
+
+// ---- the cluster ----
+
+fn vmi_resource() -> ApiResource {
+    ApiResource {
+        group: "kubevirt.io".into(),
+        version: "v1".into(),
+        api_version: "kubevirt.io/v1".into(),
+        kind: "VirtualMachineInstance".into(),
+        plural: "virtualmachineinstances".into(),
+    }
+}
+
+fn vmi_api(client: &Client, namespace: &str) -> Api<DynamicObject> {
+    Api::namespaced_with(client.clone(), namespace, &vmi_resource())
+}
+
+fn report_unusable(namespace: &str, name: &str, error: &WorkloadError) {
+    match error {
+        WorkloadError::NoAddress => debug!(namespace, name, "workload has no address yet"),
+        other => warn!(
+            namespace,
+            name, "workload is not usable as an environment: {other}"
+        ),
+    }
+}
+
+/// The workloads among `objects` that can be environments; the others are reported.
+fn workloads_of<'a>(objects: impl Iterator<Item = &'a DynamicObject>) -> Vec<Workload> {
+    objects
+        .filter_map(|object| match Workload::from_vmi(object) {
+            Ok(workload) => Some(workload),
+            Err(error) => {
+                report_unusable(
+                    object.metadata.namespace.as_deref().unwrap_or(""),
+                    object.metadata.name.as_deref().unwrap_or(""),
+                    &error,
+                );
+                None
+            }
+        })
+        .collect()
+}
+
+/// The labelled workloads of `namespaces`, as the cluster has them now.
+pub async fn list_workloads(
+    client: &Client,
+    namespaces: &[String],
+) -> Result<Vec<Workload>, kube::Error> {
+    let params = ListParams::default().labels(ENVIRONMENT_LABEL);
+    let mut objects = Vec::new();
+    for namespace in namespaces {
+        objects.extend(vmi_api(client, namespace).list(&params).await?);
+    }
+    Ok(workloads_of(objects.iter()))
+}
+
+/// How the subcommand runs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Apply once and return.
+    pub once: bool,
+    /// Print the definitions instead of applying them (and return).
+    pub print: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum KubernetesError {
+    #[error("reading {path}: {source}")]
+    Read {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(transparent)]
+    Compile(#[from] CompileError),
+    #[error("kubernetes: {0}")]
+    Kube(#[from] kube::Error),
+    #[error(transparent)]
+    Admin(#[from] AdminError),
+    #[error("kubernetes: resync: {0}")]
+    Resync(#[from] DurationError),
+}
+
+/// Keeps ProxyBox's definitions in step with the file and the cluster until it fails.
+pub async fn run(
+    config: &KubernetesConfig,
+    admin: SocketAddr,
+    options: Options,
+) -> Result<(), KubernetesError> {
+    mondenkind_tailnet::ensure_crypto_provider();
+    let resync = span_to_duration(config.resync)?.unsigned_abs();
+    let client = Client::try_default().await?;
+    loop {
+        let (base, modified) = read_base(&config.definitions)?;
+        let namespaces: Vec<String> = DefinitionsFile::parse(&base)
+            .and_then(DefinitionsFile::into_definitions)
+            .map_err(CompileError::from)?
+            .kubernetes_namespaces
+            .into_keys()
+            .collect();
+        if namespaces.is_empty() {
+            warn!("no user or group claims a kubernetes namespace; there is nothing to follow");
+        }
+        let workloads = list_workloads(&client, &namespaces).await?;
+        let compiled = compile(&base, &workloads)?;
+        report(&compiled);
+        if options.print {
+            print!("{}", compiled.text);
+            return Ok(());
+        }
+        if options.once {
+            apply(admin, &compiled).await?;
+            return Ok(());
+        }
+        apply_patiently(admin, &compiled).await?;
+        follow(
+            &client,
+            admin,
+            &config.definitions,
+            modified,
+            resync,
+            &base,
+            &namespaces,
+        )
+        .await?;
+    }
+}
+
+fn read_base(path: &Path) -> Result<(String, Option<SystemTime>), KubernetesError> {
+    let read = |source| KubernetesError::Read {
+        path: path.to_owned(),
+        source,
+    };
+    let text = std::fs::read_to_string(path).map_err(read)?;
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    Ok((text, modified))
+}
+
+fn report(compiled: &Compiled) {
+    for (workload, reason) in &compiled.skipped {
+        warn!(workload, "left out: {reason}");
+    }
+    debug!(
+        environments = ?compiled.added.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>(),
+        "definitions compiled"
+    );
+}
+
+async fn apply(admin: SocketAddr, compiled: &Compiled) -> Result<(), AdminError> {
+    let summary = put_definitions(admin, compiled.text.clone()).await?;
+    info!(
+        environments = summary.environments,
+        from_cluster = compiled.added.len(),
+        left_out = compiled.skipped.len(),
+        "definitions applied"
+    );
+    Ok(())
+}
+
+/// Applies, waiting for ProxyBox when it does not answer yet (it may still be starting).
+async fn apply_patiently(admin: SocketAddr, compiled: &Compiled) -> Result<(), AdminError> {
+    loop {
+        match apply(admin, compiled).await {
+            Err(error) if error.is_transport() => {
+                warn!(%error, "ProxyBox does not answer; trying again in {RETRY:?}");
+                tokio::time::sleep(RETRY).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Follows the cluster, applying changes as they settle, until the file changes or `resync`
+/// has passed; the caller then starts over from the file.
+async fn follow(
+    client: &Client,
+    admin: SocketAddr,
+    file: &Path,
+    modified: Option<SystemTime>,
+    resync: Duration,
+    base: &str,
+    namespaces: &[String],
+) -> Result<(), KubernetesError> {
+    let streams = namespaces.iter().map(|namespace| {
+        let stream = watch(
+            vmi_api(client, namespace),
+            watcher::Config::default().labels(ENVIRONMENT_LABEL),
+        )
+        .default_backoff();
+        let namespace = namespace.clone();
+        stream.map(move |event| (namespace.clone(), event)).boxed()
+    });
+    let mut events = select_all(streams);
+    let mut objects: BTreeMap<(String, String), DynamicObject> = BTreeMap::new();
+    let mut initial: BTreeMap<String, BTreeMap<(String, String), DynamicObject>> = BTreeMap::new();
+    let mut settled = false;
+    let mut dirty = false;
+    let key = |object: &DynamicObject| {
+        (
+            object.metadata.namespace.clone().unwrap_or_default(),
+            object.metadata.name.clone().unwrap_or_default(),
+        )
+    };
+    let resync_at = tokio::time::sleep(resync);
+    tokio::pin!(resync_at);
+    let mut file_poll = tokio::time::interval(FILE_POLL);
+    file_poll.tick().await;
+    loop {
+        let settle = tokio::time::sleep(SETTLE);
+        tokio::pin!(settle);
+        tokio::select! {
+            next = events.next() => {
+                let Some((namespace, event)) = next else {
+                    return Ok(());
+                };
+                match event {
+                    Ok(Event::Init) => {
+                        initial.insert(namespace, BTreeMap::new());
+                    }
+                    Ok(Event::InitApply(object)) => {
+                        initial.entry(namespace).or_default().insert(key(&object), object);
+                    }
+                    Ok(Event::InitDone) => {
+                        let fresh = initial.remove(&namespace).unwrap_or_default();
+                        objects.retain(|(ns, _), _| *ns != namespace);
+                        objects.extend(fresh);
+                        // The first listing is what `run` just applied; only changes count.
+                        dirty |= settled;
+                        settled = true;
+                    }
+                    Ok(Event::Apply(object)) => {
+                        objects.insert(key(&object), object);
+                        dirty = true;
+                    }
+                    Ok(Event::Delete(object)) => {
+                        objects.remove(&key(&object));
+                        dirty = true;
+                    }
+                    Err(error) => warn!(%namespace, %error, "watching the cluster failed; trying again"),
+                }
+            }
+            _ = &mut settle, if dirty => {
+                dirty = false;
+                let compiled = compile(base, &workloads_of(objects.values()))?;
+                report(&compiled);
+                if let Err(error) = apply(admin, &compiled).await {
+                    warn!(%error, "definitions not applied; keeping the previous ones");
+                }
+            }
+            _ = &mut resync_at => {
+                debug!("resync");
+                return Ok(());
+            }
+            _ = file_poll.tick() => {
+                let now = std::fs::metadata(file).and_then(|m| m.modified()).ok();
+                if now != modified {
+                    info!(file = %file.display(), "definitions file changed");
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mondenkind_core::{EnvironmentId, UserId};
+
+    fn vmi(
+        namespace: &str,
+        name: &str,
+        labels: &[(&str, &str)],
+        annotations: &[(&str, &str)],
+        addresses: &[&str],
+    ) -> DynamicObject {
+        let map = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), serde_json::Value::String((*v).to_owned())))
+                .collect::<serde_json::Map<_, _>>()
+        };
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "kubevirt.io/v1",
+            "kind": "VirtualMachineInstance",
+            "metadata": {
+                "namespace": namespace,
+                "name": name,
+                "labels": map(labels),
+                "annotations": map(annotations),
+            },
+            "status": {
+                "phase": "Running",
+                "interfaces": [{
+                    "name": "default",
+                    "ipAddress": addresses.first().copied().unwrap_or(""),
+                    "ipAddresses": addresses,
+                }],
+            },
+        }))
+        .unwrap()
+    }
+
+    const LABEL: (&str, &str) = (ENVIRONMENT_LABEL, "dev");
+
+    #[test]
+    fn a_vmi_is_read_from_its_label_annotations_and_addresses() {
+        let object = vmi(
+            "dev-env",
+            "vm-1",
+            &[LABEL],
+            &[(FORWARD_ANNOTATION, "22, 2222:8080")],
+            &["10.42.0.9", "fd7a::1", "fe80::1", "127.0.0.1"],
+        );
+        let workload = Workload::from_vmi(&object).unwrap();
+        assert_eq!(workload.to_string(), "dev-env/vm-1");
+        assert_eq!(workload.environment, "dev");
+        assert_eq!(
+            workload.addresses,
+            [
+                "10.42.0.9".parse::<IpAddr>().unwrap(),
+                "fd7a::1".parse().unwrap()
+            ]
+        );
+        assert_eq!(workload.hostname, None);
+        assert_eq!(workload.forwards, [(22, 22), (2222, 8080)]);
+
+        let named = vmi(
+            "dev-env",
+            "vm-1",
+            &[LABEL],
+            &[(HOSTNAME_ANNOTATION, " box ")],
+            &["10.0.0.1"],
+        );
+        let named = Workload::from_vmi(&named).unwrap();
+        assert_eq!(named.hostname.as_deref(), Some("box"));
+        assert!(named.forwards.is_empty());
+
+        let unlabelled = vmi("dev-env", "vm-1", &[], &[], &["10.0.0.1"]);
+        assert!(matches!(
+            Workload::from_vmi(&unlabelled),
+            Err(WorkloadError::Unlabelled)
+        ));
+        let unaddressed = vmi("dev-env", "vm-1", &[LABEL], &[], &[]);
+        assert!(matches!(
+            Workload::from_vmi(&unaddressed),
+            Err(WorkloadError::NoAddress)
+        ));
+        let bad = vmi(
+            "dev-env",
+            "vm-1",
+            &[LABEL],
+            &[(FORWARD_ANNOTATION, "ssh")],
+            &["10.0.0.1"],
+        );
+        assert!(matches!(Workload::from_vmi(&bad), Err(WorkloadError::Forward(e)) if e == "ssh"));
+        let zero = vmi(
+            "dev-env",
+            "vm-1",
+            &[LABEL],
+            &[(FORWARD_ANNOTATION, "0:22")],
+            &["10.0.0.1"],
+        );
+        assert!(matches!(
+            Workload::from_vmi(&zero),
+            Err(WorkloadError::Forward(_))
+        ));
+        let twice = vmi(
+            "dev-env",
+            "vm-1",
+            &[LABEL],
+            &[(FORWARD_ANNOTATION, "22,22:2222")],
+            &["10.0.0.1"],
+        );
+        assert!(matches!(
+            Workload::from_vmi(&twice),
+            Err(WorkloadError::DuplicateForward(22))
+        ));
+    }
+
+    const BASE: &str = "[users.alice]\nkubernetes_namespaces = [\"dev-env\"]\n\n\
+                        [environments.fixed]\nowner = \"user:alice\"\naddresses = [\"10.0.0.9/32\"]\n\
+                        tailnet = { hostname = \"fixed\" }\n";
+
+    fn workload_at(namespace: &str, name: &str, environment: &str, addresses: &[&str]) -> Workload {
+        Workload {
+            namespace: namespace.into(),
+            name: name.into(),
+            environment: environment.into(),
+            addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
+            hostname: None,
+            forwards: vec![(22, 22), (2222, 8080)],
+        }
+    }
+
+    fn workload(namespace: &str, name: &str, environment: &str) -> Workload {
+        workload_at(namespace, name, environment, &["10.42.0.9", "fd7a::1"])
+    }
+
+    #[test]
+    fn environments_are_written_as_the_file_would_have_them() {
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        let table = environment_table(&workload("dev-env", "vm-1", "dev"), &alice);
+        let (text, taken) = merge(BASE, &[("dev".to_owned(), table)]).unwrap();
+        assert!(taken.is_empty());
+        let definitions = DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let dev = definitions
+            .environments
+            .iter()
+            .find(|e| e.id.as_str() == "dev")
+            .unwrap();
+        assert_eq!(dev.owner, alice);
+        assert_eq!(
+            dev.addresses
+                .iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>(),
+            ["10.42.0.9/32", "fd7a::1/128"]
+        );
+        let node = &definitions.nodes[&EnvironmentId::new("dev").unwrap()];
+        assert_eq!(node.hostname, "dev");
+        assert_eq!(
+            node.forwards
+                .iter()
+                .map(|f| (f.port, f.to.to_string()))
+                .collect::<Vec<_>>(),
+            [
+                (22, "10.42.0.9:22".to_owned()),
+                (2222, "10.42.0.9:8080".to_owned())
+            ]
+        );
+        // The file's environments stay the file's.
+        let fixed = environment_table(&workload("dev-env", "vm-2", "fixed"), &alice);
+        let (text, taken) = merge(BASE, &[("fixed".to_owned(), fixed)]).unwrap();
+        assert_eq!(taken, ["fixed"]);
+        let definitions = DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        assert_eq!(definitions.environments.len(), 1);
+        // No environments at all leaves the document as it was.
+        let (text, _) = merge("[users.alice]\n", &[]).unwrap();
+        assert!(!text.contains("environments"), "{text}");
+    }
+
+    #[test]
+    fn compile_leaves_out_what_cannot_be_added_and_keeps_the_rest() {
+        // Every workload at an address of its own: two environments never share one.
+        let mut collides = workload_at("dev-env", "vm-3", "other", &["10.42.2.3"]);
+        collides.hostname = Some("fixed".into());
+        let workloads = [
+            workload_at("dev-env", "vm-1", "dev", &["10.42.2.1"]),
+            workload_at("elsewhere", "vm-x", "stranger", &["10.42.3.1"]),
+            workload_at("dev-env", "vm-2", "fixed", &["10.42.2.2"]),
+            collides,
+            workload_at("dev-env", "vm-b", "dup", &["10.42.2.11"]),
+            workload_at("dev-env", "vm-a", "dup", &["10.42.2.10"]),
+        ];
+        let compiled = compile(BASE, &workloads).unwrap();
+        assert_eq!(
+            compiled.added,
+            [
+                ("dev".to_owned(), "dev-env/vm-1".to_owned()),
+                ("dup".to_owned(), "dev-env/vm-a".to_owned()),
+            ]
+        );
+        let reasons: Vec<(&str, &str)> = compiled
+            .skipped
+            .iter()
+            .map(|(w, r)| (w.as_str(), r.as_str()))
+            .collect();
+        assert_eq!(reasons.len(), 4, "{reasons:?}");
+        assert!(reasons.contains(&("dev-env/vm-b", "environment dup is already dev-env/vm-a's")));
+        assert!(reasons.contains(&("dev-env/vm-2", "environment fixed is defined in the file")));
+        assert!(
+            reasons
+                .iter()
+                .any(|(w, r)| *w == "elsewhere/vm-x" && r.contains("claimed by no user or group"))
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|(w, r)| *w == "dev-env/vm-3" && r.contains("hostname")),
+            "{reasons:?}"
+        );
+        let definitions = DefinitionsFile::parse(&compiled.text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let mut names: Vec<&str> = definitions
+            .environments
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["dev", "dup", "fixed"]);
+        // A file that does not validate is the operator's problem, not a workload's.
+        let error = compile("[users.alice]\nkubernetes_namespaces = [\"Dev\"]\n", &[]).unwrap_err();
+        assert!(matches!(error, CompileError::Definitions(_)), "{error}");
+    }
+}

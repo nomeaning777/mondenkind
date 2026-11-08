@@ -8,12 +8,11 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
-use http_body_util::{BodyExt, Full};
-use mondenkind_api as apitypes;
 use mondenkind_approval::MessageRef;
 use mondenkind_dns::{HickoryResolver, HickoryServer, ServerOptions};
 use mondenkind_http::{HttpProxy, TransparentProxy};
 use mondenkind_proxybox::SharedPolicy;
+use mondenkind_proxybox::admin;
 use mondenkind_proxybox::api;
 use mondenkind_proxybox::approval::PolicyDecisionHandler;
 use mondenkind_proxybox::config::{
@@ -23,6 +22,7 @@ use mondenkind_proxybox::definitions::{DefinitionsError, DefinitionsFile};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
 use mondenkind_proxybox::http::PolicyConnectHandler;
 use mondenkind_proxybox::identity::Identity;
+use mondenkind_proxybox::kubernetes;
 use mondenkind_proxybox::notify::{Notifications, Notifier};
 use mondenkind_proxybox::state::{self, LoadError, PersistentPolicy};
 use mondenkind_proxybox::tailnet::{JoinError, NodeListener, Nodes, TailnetPeer, join_or_mint};
@@ -73,6 +73,21 @@ enum Command {
         /// Write the store directly instead of talking to the running ProxyBox.
         #[arg(long)]
         offline: bool,
+    },
+    /// Keep the environments in step with the workloads of a Kubernetes cluster.
+    ///
+    /// Reads the definitions file named by [kubernetes], adds an environment for every
+    /// VirtualMachineInstance labelled mondenkind/environment in the namespaces the users and
+    /// groups claim, applies the result over the admin API, and then follows the cluster and
+    /// the file. Meant to run next to ProxyBox, as a sidecar.
+    Kubernetes {
+        /// Apply once and exit.
+        #[arg(long)]
+        once: bool,
+        /// Print the definitions that would be applied instead of applying them; implies
+        /// --once.
+        #[arg(long)]
+        print: bool,
     },
 }
 
@@ -134,16 +149,14 @@ enum Error {
     Load(#[from] LoadError),
     #[error("api.admin_listen is empty; there is no admin API to apply to (use --offline)")]
     NoAdminApi,
-    #[error(
-        "cannot reach the admin API at {address}: {source}; is ProxyBox running? (use --offline otherwise)"
-    )]
-    AdminApi {
-        address: SocketAddr,
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync>,
-    },
-    #[error("the admin API refused the definitions: {0}")]
-    Refused(String),
+    #[error(transparent)]
+    Admin(#[from] admin::AdminError),
+    #[error(transparent)]
+    Kubernetes(#[from] kubernetes::KubernetesError),
+    #[error("there is no [kubernetes] section in the configuration")]
+    NoKubernetes,
+    #[error("installing the signal handlers: {0}")]
+    Signals(#[source] std::io::Error),
     #[error("certificate authority: {0}")]
     Tls(#[from] mondenkind_tls::TlsError),
     #[error("TLS to origins: {0}")]
@@ -194,6 +207,9 @@ fn main() -> ExitCode {
         Command::Run { apply } => tokio::runtime::Runtime::new()
             .expect("tokio runtime")
             .block_on(run(&cli.config, apply.as_deref())),
+        Command::Kubernetes { once, print } => tokio::runtime::Runtime::new()
+            .expect("tokio runtime")
+            .block_on(kubernetes_command(&cli.config, once, print)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -282,33 +298,7 @@ fn apply_offline(store: &Store, file: &Path) -> Result<(), Error> {
 /// Sends a definitions file to the running ProxyBox's admin API.
 async fn apply_online(address: SocketAddr, file: &Path) -> Result<(), Error> {
     let (text, _) = read_definitions(file)?;
-    let admin_error =
-        |source: Box<dyn std::error::Error + Send + Sync>| Error::AdminApi { address, source };
-    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-        .build_http::<Full<bytes::Bytes>>();
-    let request = http::Request::put(format!("http://{address}/v1/definitions"))
-        .header(http::header::CONTENT_TYPE, "application/toml")
-        .body(Full::new(bytes::Bytes::from(text)))
-        .map_err(|e| admin_error(Box::new(e)))?;
-    let response = client
-        .request(request)
-        .await
-        .map_err(|e| admin_error(Box::new(e)))?;
-    let status = response.status();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(|e| admin_error(Box::new(e)))?
-        .to_bytes();
-    if !status.is_success() {
-        let message = serde_json::from_slice::<apitypes::Error>(&body)
-            .map(|e| e.message)
-            .unwrap_or_else(|_| format!("HTTP {status}"));
-        return Err(Error::Refused(message));
-    }
-    let summary: apitypes::DefinitionsSummary =
-        serde_json::from_slice(&body).map_err(|e| admin_error(Box::new(e)))?;
+    let summary = admin::put_definitions(address, text).await?;
     info!(
         file = %file.display(),
         permission_sets = summary.permission_sets,
@@ -317,6 +307,30 @@ async fn apply_online(address: SocketAddr, file: &Path) -> Result<(), Error> {
         environments = summary.environments,
         "definitions applied"
     );
+    Ok(())
+}
+
+/// The `kubernetes` subcommand: the sidecar that follows the cluster.
+async fn kubernetes_command(config: &Path, once: bool, print: bool) -> Result<(), Error> {
+    let text = std::fs::read_to_string(config).map_err(|source| Error::Read {
+        path: config.to_owned(),
+        source,
+    })?;
+    let config = Config::parse(&text).map_err(|source| Error::Config {
+        path: config.to_owned(),
+        source: Box::new(source),
+    })?;
+    let kubernetes = config.kubernetes.ok_or(Error::NoKubernetes)?;
+    let admin = *config.api.admin_listen.first().ok_or(Error::NoAdminApi)?;
+    kubernetes::run(
+        &kubernetes,
+        admin,
+        kubernetes::Options {
+            once: once || print,
+            print,
+        },
+    )
+    .await?;
     Ok(())
 }
 
@@ -572,6 +586,8 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
     };
 
     let sweep = expire_overdue_requests(policy.clone(), notifications);
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(Error::Signals)?;
 
     tokio::select! {
         _ = sweep => unreachable!("the sweep never ends"),
@@ -580,7 +596,7 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
         result = serve_http => result.expect("serve task panicked").map_err(Error::Proxy)?,
         result = serve_api => result.expect("api task panicked").map_err(Error::Api)?,
         result = serve_user_api => result.map_err(Error::Api)?,
-        _ = tokio::signal::ctrl_c() => {
+        _ = shutdown_signal(&mut terminate) => {
             info!("shutting down");
             if let Some(nodes) = &nodes {
                 nodes.shutdown().await;
@@ -592,6 +608,15 @@ async fn run(path: &Path, apply: Option<&Path>) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// Resolves on SIGINT (ctrl-c at a terminal) or SIGTERM (what a container runtime sends to
+/// stop a pod; as PID 1 the process would otherwise ignore it and be killed at the deadline).
+async fn shutdown_signal(terminate: &mut tokio::signal::unix::Signal) {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate.recv() => {}
+    }
 }
 
 /// ProxyBox on the tailnet: its own node with the user API's listener, who is behind a
