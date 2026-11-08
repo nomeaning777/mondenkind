@@ -1,0 +1,20 @@
+# ProxyBox on Kubernetes, for environments that are KubeVirt VMs. See docs/kubevirt.md.
+#
+#   kubectl apply -k examples/kubevirt
+#
+# The two configuration files next to this one become the ConfigMap the Deployment mounts.
+# The secrets are created by hand (see the docs), so that none of them sits in the repository.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: mondenkind
+resources:
+  - proxybox.yaml
+configMapGenerator:
+  - name: proxybox-config
+    files:
+      - proxybox.toml
+      - definitions.toml
+generatorOptions:
+  # Keep the name stable: changed files refresh inside the running pod, and `apply` then picks
+  # up the definitions without a restart.
+  disableNameSuffixHash: true

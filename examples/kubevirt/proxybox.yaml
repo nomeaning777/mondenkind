@@ -1,0 +1,102 @@
+# ProxyBox as a Deployment: one replica (the store is SQLite and the tailnet nodes carry keys),
+# its state on a volume, its configuration from the ConfigMap that kustomization.yaml generates
+# and its secrets from a Secret created by hand. Nothing here needs NET_ADMIN or root.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mondenkind
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: proxybox-state
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+# The one address the VMs know: their name server, the transparent proxy their ports 80 and
+# 443 are led to, the forward proxy and the environment API. The address is fixed so that
+# cloud-init can name it before any name resolution works. Pick a free one in your service
+# CIDR; k3s uses 10.43.0.0/16 and keeps its first 256 addresses for fixed assignments.
+apiVersion: v1
+kind: Service
+metadata:
+  name: proxybox
+spec:
+  type: ClusterIP
+  clusterIP: 10.43.0.53
+  selector:
+    app.kubernetes.io/name: proxybox
+  ports:
+    - { name: dns-udp, protocol: UDP, port: 53, targetPort: dns-udp }
+    - { name: dns-tcp, protocol: TCP, port: 53, targetPort: dns-tcp }
+    - { name: http, protocol: TCP, port: 3080, targetPort: http }
+    - { name: https, protocol: TCP, port: 3443, targetPort: https }
+    - { name: proxy, protocol: TCP, port: 3128, targetPort: proxy }
+    - { name: api, protocol: TCP, port: 8080, targetPort: api }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: proxybox
+  labels:
+    app.kubernetes.io/name: proxybox
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # never two ProxyBoxes on one store and one set of node keys
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: proxybox
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: proxybox
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001 # the image's `mondenkind` user
+        runAsGroup: 10001
+        fsGroup: 10001 # makes the state volume writable
+      containers:
+        - name: proxybox
+          # Built from the repository's Dockerfile, target `runtime`, and pushed to your registry.
+          image: harbor.hoge.cc/nomeaning/mondenkind:latest
+          args: ["run", "--apply", "/etc/mondenkind/definitions.toml"]
+          env:
+            - { name: RUST_LOG, value: info }
+          ports:
+            - { name: dns-udp, containerPort: 53, protocol: UDP }
+            - { name: dns-tcp, containerPort: 53, protocol: TCP }
+            - { name: http, containerPort: 3080 }
+            - { name: https, containerPort: 3443 }
+            - { name: proxy, containerPort: 3128 }
+            - { name: api, containerPort: 8080 }
+          securityContext:
+            # Port 53 is bound through the file capability on the binary, which needs
+            # NET_BIND_SERVICE in the bounding set; leave allowPrivilegeEscalation alone.
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_BIND_SERVICE"]
+          readinessProbe:
+            httpGet: { path: /v1/ca, port: api }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 512Mi }
+          volumeMounts:
+            - { name: config, mountPath: /etc/mondenkind, readOnly: true }
+            - { name: secrets, mountPath: /etc/mondenkind/secrets, readOnly: true }
+            - { name: state, mountPath: /var/lib/mondenkind }
+      volumes:
+        - name: config
+          configMap:
+            name: proxybox-config
+        - name: secrets
+          secret:
+            secretName: proxybox-secrets # kubectl -n mondenkind create secret generic ..., see the docs
+            defaultMode: 0400
+        - name: state
+          persistentVolumeClaim:
+            claimName: proxybox-state

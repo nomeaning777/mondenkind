@@ -41,12 +41,13 @@ RUN apk add --no-cache iptables iproute2
 FROM debian:trixie-slim AS runtime
 
 # libcap2-bin provides setcap, so that the server can bind port 53 without running as root;
-# ca-certificates gives ProxyBox the roots it verifies origins with on intercepted hosts.
+# ca-certificates gives ProxyBox the roots it verifies origins with on intercepted hosts. The
+# user's ids are fixed so that a pod can name them (examples/kubevirt sets fsGroup to 10001).
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates libcap2-bin \
   && rm -rf /var/lib/apt/lists/* \
-  && groupadd --system mondenkind \
-  && useradd --system --gid mondenkind --no-create-home --shell /usr/sbin/nologin mondenkind \
+  && groupadd --system --gid 10001 mondenkind \
+  && useradd --system --uid 10001 --gid mondenkind --no-create-home --shell /usr/sbin/nologin mondenkind \
   && mkdir -p /etc/mondenkind /var/lib/mondenkind \
   && chown mondenkind:mondenkind /var/lib/mondenkind
 

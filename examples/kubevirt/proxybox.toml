@@ -1,0 +1,36 @@
+# How ProxyBox runs on Kubernetes. What it enforces is in definitions.toml. Both files are
+# mounted from the ConfigMap; secrets are files under /etc/mondenkind/secrets, from the Secret.
+
+[dns]
+listen = ["0.0.0.0:53"]
+upstream = ["1.1.1.1:53", "1.0.0.1:53"] # not the cluster's DNS: environments resolve public names only
+
+[http]
+listen = ["0.0.0.0:3128"] # forward proxy, for clients that set HTTP_PROXY
+transparent_tls_listen = ["0.0.0.0:3443"] # port 443, led here by the VMs' own nat rules
+transparent_http_listen = ["0.0.0.0:3080"] # port 80, likewise
+
+[api]
+listen = ["0.0.0.0:8080"]
+admin_listen = ["127.0.0.1:9090"] # loopback only: `kubectl exec` is the operator's credential
+
+# [slack]
+# bot_token_file = "/etc/mondenkind/secrets/slack-bot-token"
+# app_token_file = "/etc/mondenkind/secrets/slack-app-token"
+
+# The way in: ProxyBox and every environment get a node on your tailnet (docs/tailscale.md).
+[tailscale]
+tailnet = "tail1234.ts.net"
+oauth_client_id = "k0123456CNTRL"
+oauth_client_secret_file = "/etc/mondenkind/secrets/tailscale-oauth-secret"
+tag = "tag:mondenkind"
+environment_tag = "tag:mondenkind-env"
+hostname = "mondenkind"
+key_dir = "/var/lib/mondenkind/tailnet"
+
+[requests]
+pending_timeout = "30m"
+default_max_duration = "2h"
+
+[state]
+path = "/var/lib/mondenkind/proxybox.db"

@@ -1,0 +1,57 @@
+# What ProxyBox enforces: one environment, the VM of environment.yaml, owned by alice.
+# Applied at start-up by `run --apply`; after a change, `kubectl apply -k` refreshes the file
+# in the pod and `kubectl exec deploy/proxybox -- mondenkind-proxybox apply
+# /etc/mondenkind/definitions.toml` puts it into effect.
+[permission_sets.web]
+description = "example.com, for a first try"
+domains = ["*.example.com"]
+
+# GitHub, with a GitHub App's tokens put into the requests by ProxyBox, so that the VM never
+# holds one. Reading works everywhere, since any installation's token reads public
+# repositories; writing only where the App is installed, which GitHub enforces. `gh` is given
+# GH_TOKEN=mondenkind-injected (environment.yaml), which ProxyBox replaces. These hosts are
+# intercepted, so the VM trusts ProxyBox's CA.
+[permission_sets.github]
+description = "GitHub over HTTPS, as the App"
+domains = ["github.com", "api.github.com", "uploads.github.com", "codeload.github.com", "*.githubusercontent.com"]
+secrets = ["github-app"]
+inject = [
+  { secret = "github-app", domain = "api.github.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "github-app", domain = "uploads.github.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "github-app", domain = "raw.githubusercontent.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "github-app", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}" },
+]
+
+# Claude Code signed in with a Claude subscription: the API, and the host the sign-in's code
+# is exchanged at (the browser part of the sign-in runs on your own device, not in the VM).
+# Verified to be all it needs; its telemetry hosts stay refused without harm.
+[permission_sets.claude-code]
+description = "Claude Code with a Claude subscription"
+domains = ["api.anthropic.com", "platform.claude.com"]
+
+[users.alice]
+permission_sets = ["web", "claude-code", "github"]
+tailscale = "alice@example.com" # the login shown in the Tailscale admin console
+# slack = "U0123ABCDE" # your Slack member ID, with [slack] in proxybox.toml
+
+# The App's private key comes from the Secret (`--from-file=github-app.pem=...`, docs/kubevirt.md).
+# One installation, in alice's own GitHub account, for all of its repositories; `default`
+# makes it serve requests that name no account, and reads of other accounts' public ones.
+[users.alice.secrets.github-app]
+kind = "github-app"
+file = "/etc/mondenkind/secrets/github-app.pem"
+app_id = 123456
+installations = [
+  { id = 987654321, repositories = [
+    "alice/*",
+  ], permissions = { contents = "write", pull_requests = "write", issues = "write" } },
+]
+default = "alice"
+
+# The environment is the VM's virt-launcher pod, which is where its traffic comes from:
+#   kubectl -n dev-env get vmi mondenkind-dev -o jsonpath='{.status.interfaces[0].ipAddress}'
+# The address changes when the VM is restarted or migrated; put the new one here and apply.
+[environments.dev]
+owner = "user:alice"
+addresses = ["10.42.2.200/32"]
+tailnet = { hostname = "dev", forward = [{ port = 22, to = "10.42.2.200:22" }] }

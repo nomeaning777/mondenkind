@@ -25,14 +25,26 @@ tailscale = "alice@example.com" # the login shown in the Tailscale admin console
 
 ## Setting up Tailscale
 
-1. **Tag.** Declare the tag in the ACL's `tagOwners`, for example
-   `"tag:mondenkind": ["autogroup:admin"]`. Every node ProxyBox creates carries it.
+1. **Tags.** Declare the tags in the ACL's `tagOwners`. With a separate `environment_tag`,
+   make `tag` one of its owners, so that a credential for `tag` may mint keys for it too:
+
+   ```jsonc
+   "tagOwners": {
+     "tag:mondenkind":     ["autogroup:admin"],
+     "tag:mondenkind-env": ["autogroup:admin", "tag:mondenkind"],
+   },
+   ```
+
 2. **OAuth client.** In the admin console, create an OAuth client with the scopes
    `auth_keys` (to mint the keys nodes join with) and `devices:core:read` (to see whose
-   device a connection comes from), and allow it the tag. Put the secret in
-   `oauth_client_secret_file`, mode 0600. ProxyBox never prints it.
-3. **Access.** Let people reach the node: an ACL rule such as
-   `{"action": "accept", "src": ["autogroup:member"], "dst": ["tag:mondenkind:80"]}`.
+   device a connection comes from), and give it exactly `tag`, nothing more. A key must
+   carry the credential's tags exactly, or tags those own: a credential holding both tags
+   can mint for neither alone, and Tailscale answers 400 "requested tags are invalid or not
+   permitted". Put the secret in `oauth_client_secret_file`, mode 0600. ProxyBox never
+   prints it.
+3. **Access.** Let people reach the nodes: rules such as
+   `{"action": "accept", "src": ["autogroup:member"], "dst": ["tag:mondenkind:80"]}` for
+   the user API and `["tag:mondenkind-env:22"]` for the environments' SSH.
 
 ProxyBox's node is ephemeral, like every node ProxyBox makes: nothing is left behind once it
 is gone. Its keys in `key_dir` bring it back as the same device after a restart; after a

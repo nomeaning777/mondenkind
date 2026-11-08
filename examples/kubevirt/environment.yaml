@@ -1,0 +1,187 @@
+# The environment side, in the namespace the VMs live in (dev-env here): the NetworkPolicy,
+# which is the boundary, and a sample VM. An existing VM becomes an environment by carrying
+# the label and the cloud-init pieces below.
+#
+#   kubectl apply -f examples/kubevirt/environment.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mondenkind-environments
+  namespace: dev-env
+spec:
+  # Every virt-launcher pod whose VM carries the label; KubeVirt copies the VM template's
+  # labels onto the pod. Other VMs in the namespace are not touched.
+  podSelector:
+    matchExpressions:
+      - { key: mondenkind/environment, operator: Exists }
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    # Only ProxyBox gets in: the forwards from the environment's tailnet node.
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: mondenkind }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: proxybox }
+  egress:
+    # Only ProxyBox is reached, on its listeners. The Service address the VMs use is
+    # translated to the pod before the policy applies, so the pod is what is named here.
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: mondenkind }
+          podSelector:
+            matchLabels: { app.kubernetes.io/name: proxybox }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+        - { protocol: TCP, port: 3080 }
+        - { protocol: TCP, port: 3443 }
+        - { protocol: TCP, port: 3128 }
+        - { protocol: TCP, port: 8080 }
+---
+# KubeVirt caps inline cloud-init data at 2048 bytes, and the user data below is more than
+# that, so it is a Secret the VM refers to (key `userdata`). Nothing in it is secret; a
+# Secret is just where KubeVirt reads larger cloud-init data from.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: mondenkind-dev-cloud-init
+  namespace: dev-env
+stringData:
+  userdata: |
+    #cloud-config
+    # 10.43.0.53 is ProxyBox's Service address (proxybox.yaml).
+    # The keys go to the image's default user (`ubuntu` on Ubuntu's cloud images); an image
+    # with another user takes them in its `users:` entry instead.
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleEx alice@laptop
+    write_files:
+      # Ports 80 and 443 are led to ProxyBox's transparent proxy, from the VM itself
+      # and from containers inside it. Convenience, not the boundary: a root who
+      # removes this reaches nothing, the NetworkPolicy sees to that. ProxyBox never
+      # trusts the destination address; it resolves the server name itself. Local
+      # destinations are left alone.
+      - path: /etc/mondenkind/redirect.nft
+        content: |
+          table ip mondenkind {
+            chain output {
+              type nat hook output priority dstnat; policy accept;
+              fib daddr type local return
+              tcp dport 443 dnat to 10.43.0.53:3443
+              tcp dport 80 dnat to 10.43.0.53:3080
+            }
+            chain prerouting {
+              type nat hook prerouting priority dstnat; policy accept;
+              fib daddr type local return
+              tcp dport 443 dnat to 10.43.0.53:3443
+              tcp dport 80 dnat to 10.43.0.53:3080
+            }
+          }
+      - path: /etc/systemd/system/mondenkind-redirect.service
+        content: |
+          [Unit]
+          Description=Lead ports 80 and 443 to mondenkind ProxyBox
+          Before=network-online.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/sbin/nft -f /etc/mondenkind/redirect.nft
+          ExecStop=/usr/sbin/nft delete table ip mondenkind
+
+          [Install]
+          WantedBy=multi-user.target
+      # ProxyBox's CA, into the system store: hosts allowed only in part, and hosts a
+      # secret is injected into, are intercepted with certificates from it. A service
+      # rather than a command, so that it retries until ProxyBox answers without
+      # holding cloud-init up; `systemctl status mondenkind-ca` says where it stands.
+      - path: /etc/systemd/system/mondenkind-ca.service
+        content: |
+          [Unit]
+          Description=Install mondenkind ProxyBox's CA into the system store
+          After=network-online.target
+          Wants=network-online.target
+          StartLimitIntervalSec=0
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          Restart=on-failure
+          RestartSec=5
+          ExecStart=/usr/bin/curl -fsS http://10.43.0.53:8080/v1/ca -o /usr/local/share/ca-certificates/mondenkind.crt
+          ExecStart=/usr/sbin/update-ca-certificates
+
+          [Install]
+          WantedBy=multi-user.target
+      # Where the CLI finds ProxyBox (the default gateway is KubeVirt's here, so it
+      # cannot guess), and the CA for tools that bring their own roots; curl, git,
+      # apt and the like use the system store, which gets the CA below. GH_TOKEN is the
+      # placeholder ProxyBox replaces with the App's token (definitions.toml); git never
+      # gets to prompt for credentials, since it never has any to give.
+      - path: /etc/environment
+        append: true
+        content: |
+          MONDENKIND_API=http://10.43.0.53:8080
+          NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/mondenkind.crt
+          DENO_CERT=/usr/local/share/ca-certificates/mondenkind.crt
+          REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+          GH_TOKEN=mondenkind-injected
+          GIT_TERMINAL_PROMPT=0
+      # Only HTTPS passes through ProxyBox: SSH remotes are rewritten to it.
+      - path: /etc/gitconfig
+        content: |
+          [url "https://github.com/"]
+            insteadOf = git@github.com:
+            insteadOf = ssh://git@github.com/
+    runcmd:
+      - systemctl daemon-reload
+      # --no-block: cloud-init finishes whether or not ProxyBox is up yet.
+      - systemctl enable --now --no-block mondenkind-redirect.service mondenkind-ca.service
+---
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: mondenkind-dev
+  namespace: dev-env
+spec:
+  running: true
+  template:
+    metadata:
+      labels:
+        kubevirt.io/domain: mondenkind-dev
+        mondenkind/environment: dev # the policy above selects on this
+    spec:
+      domain:
+        cpu: { cores: 2 }
+        memory: { guest: 4Gi }
+        devices:
+          disks:
+            - name: rootdisk
+              disk: { bus: virtio }
+            - name: cloudinitdisk
+              disk: { bus: virtio }
+          interfaces:
+            - name: default
+              masquerade: {} # the VM is reached at its virt-launcher pod's address, every port
+      networks:
+        - name: default
+          pod: {}
+      volumes:
+        - name: rootdisk
+          containerDisk:
+            # Your Ubuntu 24.04 image (or a DataVolume): it needs curl, nftables and sshd,
+            # which the cloud images have.
+            image: registry.example.com/images/ubuntu-24.04:latest
+        - name: cloudinitdisk
+          cloudInitNoCloud:
+            # The user data is the Secret above. DHCP from KubeVirt for the address and route,
+            # ProxyBox for names: it is the only name server the VM knows.
+            networkData: |
+              version: 2
+              ethernets:
+                primary:
+                  match: { name: "en*" }
+                  dhcp4: true
+                  dhcp4-overrides: { use-dns: false, use-domains: false }
+                  nameservers: { addresses: [10.43.0.53] }
+            secretRef:
+              name: mondenkind-dev-cloud-init
