@@ -14,7 +14,7 @@ use mondenkind_http::{
     ConnectHandler, Connection, Interception, Rejection, RequestHandler, StatusCode, Target,
     TargetKind,
 };
-use mondenkind_store::github::{GithubApp, Installation};
+use mondenkind_store::github::Installation;
 use mondenkind_store::{SecretKind, SecretSource, SecretSpec};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
@@ -268,6 +268,7 @@ impl PolicyRequestHandler {
         request: &mut http::request::Parts,
     ) -> Result<Vec<SecretRef>, Rejection> {
         // Decided under the lock, without IO; the lock is not held while GitHub is asked.
+        let mut unserved: Vec<String> = Vec::new();
         let chosen: Vec<(Injected, Plan, Vec<String>)> = {
             let policy = self
                 .policy
@@ -299,9 +300,11 @@ impl PolicyRequestHandler {
                             .get(injected.injection.header())
                             .and_then(|v| v.to_str().ok())
                             .and_then(crate::github::placeholder_account);
-                        let Some(installation) = installation_for(app, name.as_str(), path, hint)
+                        let Some(installation) =
+                            app.installation_for_request(name.as_str(), path, hint)
                         else {
                             debug!(%environment, %name, path, secret = %injected.secret, "no installation for this request; nothing injected");
+                            unserved.push(injected.injection.header().to_owned());
                             continue;
                         };
                         Plan::App {
@@ -379,23 +382,20 @@ impl PolicyRequestHandler {
             }
             used.push(injected.secret.clone());
         }
+        // A placeholder left in a header no secret filled would reach the origin as a bad
+        // credential; without it the request at least goes as an anonymous one.
+        for header in unserved {
+            let placeholder = request
+                .headers
+                .get(header.as_str())
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.contains(mondenkind_api::INJECTED_PLACEHOLDER));
+            if placeholder && request.headers.remove(header.as_str()).is_some() {
+                debug!(%environment, %name, header, "removed the placeholder; the request goes without credentials");
+            }
+        }
         Ok(used)
     }
-}
-
-/// The installation a request to `host` for `path` uses: the account the path names, else
-/// the one a placeholder `hint` names, else the App's default. An account the App is not
-/// installed in gets nothing, whichever way it was named.
-fn installation_for<'a>(
-    app: &'a GithubApp,
-    host: &str,
-    path: &str,
-    hint: Option<&str>,
-) -> Option<&'a Installation> {
-    let owner = mondenkind_store::github::owner_in_path(host, path)
-        .or(hint)
-        .or(app.default.as_deref())?;
-    app.installation_for_owner(owner)
 }
 
 /// One injection per header: the environment owner's secret when one is offered, else the
@@ -804,9 +804,9 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// alice's App (installed for nomeaning777/* and acme/tot, no default) injected into
-    /// api.github.com, which `gh` allows whole.
-    fn app_policy(key: &std::path::Path) -> SharedPolicy {
+    /// alice's App (installed for nomeaning777/* and acme/tot, `default` as given) injected
+    /// into api.github.com, which `gh` allows whole.
+    fn app_policy(key: &std::path::Path, default: Option<&str>) -> SharedPolicy {
         use mondenkind_core::{
             Attachment, Injection, IsolatedEnvironment, Permission, PermissionSet, PermissionSetId,
             SecretName, SecretParameter, UserId,
@@ -828,9 +828,12 @@ mod tests {
         let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
         dev.addresses
             .insert(format!("{DEV_IP}/32").parse().unwrap());
+        let default = default.map_or(String::new(), |d| format!(r#","default":"{d}""#));
         let kind = SecretKind::from_parts(
             "github-app",
-            r#"{"app_id":42,"installations":[{"id":1,"repositories":["nomeaning777/*"],"permissions":{"contents":"write"}},{"id":2,"repositories":["acme/tot"],"permissions":{"contents":"read"}}]}"#,
+            &format!(
+                r#"{{"app_id":42,"installations":[{{"id":1,"repositories":["nomeaning777/*"],"permissions":{{"contents":"write"}}}},{{"id":2,"repositories":["acme/tot"],"permissions":{{"contents":"read"}}}}]{default}}}"#
+            ),
         )
         .unwrap();
         let definitions = Definitions {
@@ -871,7 +874,7 @@ mod tests {
             std::env::temp_dir().join(format!("mondenkind-http-gh-{}.pem", std::process::id()));
         std::fs::write(&key, crate::github::tests::KEY).unwrap();
         let handler = PolicyRequestHandler {
-            policy: app_policy(&key),
+            policy: app_policy(&key, None),
             github: Arc::new(Minter::new().unwrap().with_api_base(base)),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
@@ -923,8 +926,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(authorization(&request), None);
-        // An account the App is not installed in gets nothing either.
+        // An account the App is not installed in gets nothing either, without a default.
         let mut request = parts("GET", "/repos/stranger/x");
+        handler
+            .inspect(peer, "api.github.com", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(authorization(&request), None);
+        // A placeholder nothing fills is removed rather than sent on as a bad credential.
+        let mut request = parts("GET", "/repos/stranger/x");
+        request.headers.insert(
+            "authorization",
+            "token mondenkind-injected".parse().unwrap(),
+        );
         handler
             .inspect(peer, "api.github.com", &mut request)
             .await
@@ -934,6 +948,76 @@ mod tests {
         let calls = seen.calls.lock().unwrap();
         let installations: Vec<u64> = calls.iter().map(|c| c.0).collect();
         assert_eq!(installations, [2, 1]);
+        std::fs::remove_file(key).unwrap();
+    }
+
+    #[tokio::test]
+    async fn other_accounts_fall_back_to_the_default_installation() {
+        let (seen, base) = crate::github::tests::fake_github().await;
+        let key = std::env::temp_dir().join(format!(
+            "mondenkind-http-gh-default-{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&key, crate::github::tests::KEY).unwrap();
+        let handler = PolicyRequestHandler {
+            policy: app_policy(&key, Some("nomeaning777")),
+            github: Arc::new(Minter::new().unwrap().with_api_base(base)),
+        };
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let authorization = |request: &http::request::Parts| {
+            request
+                .headers
+                .get("authorization")
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+
+        // stranger's repository is read with the default's token; GitHub decides what it
+        // may see. The placeholder `gh` sent is replaced like any client header.
+        let mut request = parts("GET", "/repos/stranger/x");
+        request.headers.insert(
+            "authorization",
+            "token mondenkind-injected".parse().unwrap(),
+        );
+        handler
+            .inspect(peer, "api.github.com", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            authorization(&request).as_deref(),
+            Some("Bearer ghs_test_1")
+        );
+        // A hint for an account the App is in still beats the default...
+        let mut request = parts("POST", "/graphql");
+        request.headers.insert(
+            "authorization",
+            "Bearer mondenkind-injected:acme".parse().unwrap(),
+        );
+        handler
+            .inspect(peer, "api.github.com", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            authorization(&request).as_deref(),
+            Some("Bearer ghs_test_2")
+        );
+        // ...and one for an account it is not in falls back to the default too.
+        let mut request = parts("POST", "/graphql");
+        request.headers.insert(
+            "authorization",
+            "Bearer mondenkind-injected:stranger".parse().unwrap(),
+        );
+        handler
+            .inspect(peer, "api.github.com", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            authorization(&request).as_deref(),
+            Some("Bearer ghs_test_1")
+        );
+
+        let calls = seen.calls.lock().unwrap();
+        let installations: Vec<u64> = calls.iter().map(|c| c.0).collect();
+        assert_eq!(installations, [1, 2]);
         std::fs::remove_file(key).unwrap();
     }
 

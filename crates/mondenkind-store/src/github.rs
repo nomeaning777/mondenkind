@@ -267,16 +267,21 @@ impl GithubApp {
         self.installations.iter().find(|i| i.owner() == owner)
     }
 
-    /// The installation a request to `host` for `path` needs: the one of the account the
-    /// path names, else the default.
-    pub fn installation_for_request(&self, host: &str, path: &str) -> Option<&Installation> {
-        match owner_in_path(host, path) {
-            Some(owner) => self.installation_for_owner(owner),
-            None => self
-                .default
-                .as_deref()
-                .and_then(|owner| self.installation_for_owner(owner)),
-        }
+    /// The installation a request to `host` for `path` uses: the one of the account the path
+    /// names, else the one a placeholder `hint` names, else the default; an account the App is
+    /// not installed in falls through to the next. The fall-through opens nothing: any
+    /// installation's token reads the public resources of other accounts and GitHub refuses
+    /// it the rest, so public repositories stay readable, with an authenticated rate limit.
+    pub fn installation_for_request(
+        &self,
+        host: &str,
+        path: &str,
+        hint: Option<&str>,
+    ) -> Option<&Installation> {
+        [owner_in_path(host, path), hint, self.default.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|owner| self.installation_for_owner(owner))
     }
 
     /// Checks `scope` against the definition and says what it narrows a grant to.
@@ -463,7 +468,7 @@ mod tests {
     #[test]
     fn the_installation_follows_the_account_in_the_path() {
         let app = app();
-        let pick = |host, path| app.installation_for_request(host, path).map(|i| i.id);
+        let pick = |host, path| app.installation_for_request(host, path, None).map(|i| i.id);
         assert_eq!(pick("api.github.com", "/repos/acme/tot/pulls"), Some(2));
         assert_eq!(pick("api.github.com", "/orgs/acme/members"), Some(2));
         assert_eq!(pick("api.github.com", "/users/nomeaning777/repos"), Some(1));
@@ -480,16 +485,34 @@ mod tests {
         assert_eq!(pick("api.github.com", "/graphql"), Some(1));
         assert_eq!(pick("api.github.com", "/rate_limit"), Some(1));
         assert_eq!(pick("github.com", "/login"), Some(1));
-        // An account without an installation gets nothing, not the default.
-        assert_eq!(pick("api.github.com", "/repos/stranger/x"), None);
+        // An account without an installation falls back to the default.
+        assert_eq!(pick("api.github.com", "/repos/stranger/x"), Some(1));
+        // A placeholder's hint serves requests that name no account, or an account the App
+        // is not in; a hint for an account it is not in falls back to the default too.
+        let hinted = |path, hint| {
+            app.installation_for_request("api.github.com", path, Some(hint))
+                .map(|i| i.id)
+        };
+        assert_eq!(hinted("/graphql", "acme"), Some(2));
+        assert_eq!(hinted("/repos/stranger/x", "acme"), Some(2));
+        assert_eq!(hinted("/repos/acme/tot", "nomeaning777"), Some(2));
+        assert_eq!(hinted("/graphql", "stranger"), Some(1));
+        // Without a default, there is nothing to fall back to.
         let mut without_default = app.clone();
         without_default.default = None;
-        assert_eq!(
-            without_default
-                .installation_for_request("api.github.com", "/graphql")
-                .map(|i| i.id),
-            None
-        );
+        for (path, hint) in [
+            ("/graphql", None),
+            ("/repos/stranger/x", None),
+            ("/graphql", Some("stranger")),
+        ] {
+            assert_eq!(
+                without_default
+                    .installation_for_request("api.github.com", path, hint)
+                    .map(|i| i.id),
+                None,
+                "{path} {hint:?}"
+            );
+        }
     }
 
     #[test]

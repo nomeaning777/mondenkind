@@ -112,9 +112,12 @@ Which installation a token is for:
 - When injected, the account the request names decides: `/repos/{owner}/…`,
   `/orgs/{org}/…` and `/users/{user}/…` on `api.github.com` and `uploads.github.com`,
   `/{owner}/{repo}…` on `github.com`, `raw.githubusercontent.com` and
-  `codeload.github.com`. A request that names no account (GraphQL, `/rate_limit`) uses the
-  account a placeholder names (below), else `default`, else gets no token at all. An
-  account the App is not installed in gets none either.
+  `codeload.github.com`. A request that names no account (GraphQL, `/rate_limit`), or one
+  that names an account the App is not installed in, falls back to the account a
+  placeholder names (below), else to `default`, else gets no token at all. The fallback
+  opens nothing: any installation's token reads the public resources of any account, and
+  GitHub refuses it the rest. So public repositories stay readable, with an authenticated
+  rate limit, while writes reach only where the App is installed.
 - When handed out with `secret get`, the grant's scope must name repositories of one
   account, or the App must have a `default`; otherwise the request is refused with a
   message asking for `--scope repositories=…`.
@@ -123,7 +126,9 @@ The environment never needs the key, and with injection it never sees a token. T
 insist on having one, `gh` among them, get a placeholder: `mondenkind secret env` exports
 `GITHUB_TOKEN='mondenkind-injected'` for an injected secret, and ProxyBox replaces it in the
 request. To steer requests that name no account, append the account:
-`GH_TOKEN=mondenkind-injected:acme`.
+`GH_TOKEN=mondenkind-injected:acme`. When no token applies, the placeholder is removed and
+the request goes on without credentials, rather than carrying `mondenkind-injected` to
+GitHub as a bad one.
 
 ## Injecting them into requests
 
