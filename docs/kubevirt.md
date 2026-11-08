@@ -23,6 +23,12 @@ the VM's only name server, where its ports 80 and 443 are led, the forward proxy
 environment API. People get in through the environment's tailnet node (`docs/tailscale.md`),
 whose port 22 is forwarded to the VM.
 
+The tailnet nodes bind fixed UDP ports that the pod opens on its host (`hostPort`) and
+announce the host's LAN address (`advertise_hosts`, with the pod pinned to that node by
+`nodeSelector`), so that people's devices connect to them directly rather than through
+Tailscale's relays; see "Direct connections" in `docs/tailscale.md`. The example opens ten
+ports: ProxyBox's node and nine environments.
+
 ## What you need
 
 - A cluster with a NetworkPolicy controller. k3s has one unless it was started with

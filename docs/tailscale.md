@@ -51,6 +51,52 @@ is gone. Its keys in `key_dir` bring it back as the same device after a restart;
 long outage (the tailnet forgets an offline ephemeral device in about a quarter of an hour)
 it is a new device with the same name, which is all people and the ACL refer to.
 
+## Direct connections
+
+Peers connect to a Tailscale node directly when they can reach one of the endpoints it
+announces, and through a relay (DERP) otherwise. A node inside a pod announces only the pod's
+own addresses, which nothing outside the cluster can reach, and the pod's outbound NAT gives
+every connection a different source port, so the usual hole punching fails too: every
+connection to it is relayed, and `scp` to an environment crawls.
+
+The fix is the one tailscaled has in `TS_DEBUG_PRETENDPOINT`: bind a fixed UDP port and tell
+peers an address that leads to it. ProxyBox's tailscale-rs is patched for this (a fork,
+`nomeaning777/tailscale-rs`, 0.7.1 plus two commits), and the configuration names the ports
+and the addresses:
+
+```toml
+[tailscale]
+udp_ports = "41700-41709" # one per node; ProxyBox's own node takes the first
+advertise_hosts = [
+  "203.0.113.5",
+] # optional: a public address a port mapping forwards
+```
+
+`mondenkind-proxybox run --advertise-host <address>` adds an address at run time, for a
+deployment that knows the host's address only then. Each node announces every advertised
+host at its own port. The deployment must lead those ports to the pod: `hostPort` entries for
+the whole range in Kubernetes (`examples/kubevirt`), a port mapping on the router for a
+public address. Pick ports the host does not use itself: a host port on 41641, tailscaled's
+own default, would steal the host's Tailscale traffic. The range bounds the number of nodes:
+an environment that finds no free port gets none and is logged. Without `udp_ports` nothing
+changes: ephemeral ports, relayed connections.
+
+Announce only addresses peers can really reach from outside: the host's LAN address, a public
+address with its port mapping. Never a tailnet address: on a cluster whose nodes talk to each
+other over Tailscale, Kubernetes knows the nodes by their tailnet addresses (the Downward
+API's `status.hostIP` is one), and announcing one sends peers down their own tunnel to the
+host and back into the pod, a path that misleads their path selection rather than helping it.
+
+A node with static endpoints stops announcing its own interface addresses: in a pod those
+are pod addresses, which peers that accept the cluster's subnet routes could reach by a
+roundabout path through the host's own tunnel, a path that misleads their path selection
+more than it helps. The fork also answers disco pings that arrive over a relay, which
+tailscale-rs (0.7.1 included) did not; without that, a peer with no direct path could never confirm the
+node was there, and `tailscale ping` from it timed out even though relayed traffic flowed.
+
+Check with `tailscale ping <node>` from your device: `pong from … via DERP` is relayed, a
+direct endpoint means it worked.
+
 ## Environment nodes
 
 An environment can have a node of its own, so that it has a name on the tailnet:
