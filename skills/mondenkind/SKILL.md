@@ -1,0 +1,92 @@
+---
+name: mondenkind
+description: Network access from inside a mondenkind environment. Use when a host does not resolve, a request gets 403 or CONNECT fails, a token or MCP server is needed, or a tool rejects the certificate issuer. Explains how to see what is granted, ask the owner for more with `mondenkind request`, use secrets and MCP servers through ProxyBox, and trust its CA.
+---
+
+# Network access in a mondenkind environment
+
+You are working in an environment whose network goes through a gateway called ProxyBox. Only
+the hosts your environment has been granted are reachable. Everything else fails like this:
+
+- DNS: the name does not resolve (`SERVFAIL`, `REFUSED`, `ENOTFOUND`, `Could not resolve host`).
+- HTTPS through the proxy: `CONNECT tunnel failed, response 403`, or a `403 Forbidden`
+  from a request that never reached the site (npm reports `E403`).
+- Connecting to an IP address directly: never works. Always use host names.
+
+When that happens, do not retry blindly and do not look for a way around the proxy. Ask for
+access with the `mondenkind` command:
+
+1. See what you have and what you may ask for:
+
+   ```sh
+   mondenkind status
+   ```
+
+   `granted` lists permission sets you already hold. `requestable` lists sets you may ask
+   for, with a description and the longest approval allowed.
+
+2. Ask for the smallest thing that unblocks you, say why, and wait for the decision:
+
+   ```sh
+   mondenkind request --set nodejs --reason "npm install for the build" --for 2h --wait
+   ```
+
+   Use `--set NAME` for a requestable set. If no set covers the host, ask for the host
+   itself: `--domain api.example.com` for one host, `--domain '*.example.com'` for a host
+   and everything below it. Several `--set` and `--domain` may be combined in one request.
+   Pick a duration (`--for`) that covers the task; the owner may shorten it.
+
+   The reason is read by a person. Say what you are doing and why the access is needed.
+
+3. Act on the exit status of `mondenkind request --wait`:
+
+   | exit | meaning                                | what to do                                                                                            |
+   | ---- | -------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+   | 0    | approved                               | retry the command that failed                                                                         |
+   | 3    | denied or revoked                      | read the reason in the output, do not ask again for the same thing; find another way or tell the user |
+   | 4    | expired undecided                      | nobody answered in time; tell the user                                                                |
+   | 5    | still pending when `--timeout` ran out | the request is still open; check later with `mondenkind requests`                                     |
+   | 1    | error                                  | read the message; `not_requestable` means that set is not available to this environment               |
+
+   `mondenkind requests` lists your requests; `mondenkind requests <id>` shows one.
+
+Credentials work the same way. Never ask the user to paste a token; check what the
+environment already holds and ask for the rest:
+
+```sh
+mondenkind secret list                    # what you may use, with its variable name
+eval "$(mondenkind secret env)"           # export GITHUB_TOKEN='...' and the like
+mondenkind secret get github-token        # one value, for tools that take it on the command line
+```
+
+MCP servers may be available through ProxyBox as well; `mondenkind mcp list` names them,
+the tools you may call on each, and the URL to register (`claude mcp add --transport http
+<name> "$(mondenkind mcp url <name>)"`). A tool that is not allowed answers with a JSON-RPC
+error; ask for it with `mondenkind request --mcp <name>:<tool>` if you need it.
+
+A secret that ProxyBox puts into your requests itself is exported as the placeholder
+`mondenkind-injected`; keep it, tools work with it. If a GitHub request that names no
+repository (GraphQL) must go to a particular account, set
+`GH_TOKEN=mondenkind-injected:<account>` for that command.
+
+A set you request may carry secrets (the listing names them); you can also ask for one
+directly with `--secret NAME`, where a bare name means the environment owner's. When two
+groups provide a secret of the same name, use the full name shown by `secret list`, such as
+`group:infra/aws-key`. Treat values as secrets: do not print them, write them to files,
+or put them in commands that end up in logs.
+
+Keep requests specific: one task's worth of access, not everything you might ever need.
+Approvals expire; if a host stops working after a while, check `mondenkind requests` and ask
+again if needed.
+
+Some hosts are allowed only in part (certain methods and paths), and some get a credential
+that ProxyBox adds to your requests itself. Those connections carry a certificate from
+ProxyBox's own CA. If a tool reports an unknown certificate issuer, run
+`mondenkind ca install` and `eval "$(mondenkind ca env)"`. A `403` from such a host names the
+method and path that are not allowed; it is not a reason to try another way in. Chromium
+trusts the CA once `ca install` has run with `certutil` available; Firefox-based browsers
+(Camoufox included) need `{"policies": {"Certificates": {"Install": ["<path of ca.crt>"]}}}`
+as `distribution/policies.json` next to their binary.
+
+If `mondenkind` cannot find ProxyBox, run `eval "$(mondenkind env --host <proxybox>)"` with
+the gateway's name or address, or set `MONDENKIND_API`.

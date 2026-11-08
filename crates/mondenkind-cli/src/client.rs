@@ -82,8 +82,23 @@ impl Client {
 
     /// The CA certificate, PEM encoded.
     pub async fn ca(&self) -> Result<String, ClientError> {
+        self.get_text("/ca").await
+    }
+
+    /// The skills ProxyBox hands out.
+    pub async fn skills(&self) -> Result<Vec<api::Skill>, ClientError> {
+        self.call(Method::GET, "/skills", None::<&()>).await
+    }
+
+    /// One file of a skill, as text.
+    pub async fn skill_file(&self, name: &str, path: &str) -> Result<String, ClientError> {
+        self.get_text(&format!("/skills/{name}/{path}")).await
+    }
+
+    /// A text resource under the API prefix, as it is.
+    async fn get_text(&self, path: &str) -> Result<String, ClientError> {
         let uri = format!(
-            "{}{}/ca",
+            "{}{}{path}",
             self.endpoint.to_string().trim_end_matches('/'),
             api::VERSION_PREFIX
         );

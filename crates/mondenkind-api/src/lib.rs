@@ -139,6 +139,18 @@ pub struct Environment {
     pub tailnet: Option<TailnetNode>,
 }
 
+/// A skill ProxyBox hands out, in the Agent Skills format: a directory of files, `SKILL.md`
+/// among them. `GET /v1/skills` lists them; `GET /v1/skills/{name}/{file}` serves a file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Skill {
+    /// The directory's name.
+    pub name: String,
+    /// What `SKILL.md` says the skill is for.
+    pub description: String,
+    /// The files, as paths within the skill's directory, `SKILL.md` first.
+    pub files: Vec<String>,
+}
+
 /// An environment's node on the tailnet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TailnetNode {
@@ -307,6 +319,8 @@ pub enum ErrorCode {
     ApprovalTooLong,
     /// No active grant covers the named secret.
     UnknownSecret,
+    /// No skill of that name, or no such file in it.
+    UnknownSkill,
     /// A bare secret name matches secrets of several principals; the message lists them.
     AmbiguousSecret,
     /// The secret is granted but its value could not be produced.

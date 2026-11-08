@@ -19,6 +19,7 @@ mod net;
 pub mod notify;
 pub mod resolve;
 pub mod secrets;
+pub mod skills;
 pub mod state;
 pub mod tailnet;
 pub mod user_api;

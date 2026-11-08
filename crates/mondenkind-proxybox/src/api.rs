@@ -56,6 +56,8 @@ pub fn environment_router(state: ApiState) -> Router {
         .route("/v1/secrets", get(list_secrets))
         .route("/v1/secrets/{name}", get(get_secret))
         .route("/v1/ca", get(get_ca))
+        .route("/v1/skills", get(crate::skills::list))
+        .route("/v1/skills/{name}/{*path}", get(crate::skills::file))
         .route("/v1/mcp", get(list_mcp_servers))
         .route(
             "/v1/mcp/{server}",

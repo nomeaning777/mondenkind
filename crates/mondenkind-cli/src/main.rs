@@ -13,6 +13,7 @@ use mondenkind_api as api;
 mod ca;
 mod client;
 mod endpoint;
+mod skill;
 
 use client::{Client, ClientError};
 
@@ -50,6 +51,9 @@ enum Command {
     /// MCP servers ProxyBox relays to this environment.
     #[command(subcommand)]
     Mcp(McpCommand),
+    /// Skills ProxyBox hands out to agents (Agent Skills format), and their installation.
+    #[command(subcommand)]
+    Skill(SkillCommand),
     /// ProxyBox's CA certificate, which tools must trust for intercepted hosts. Prints it
     /// (PEM) without a subcommand.
     Ca {
@@ -124,6 +128,26 @@ enum McpCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum SkillCommand {
+    /// List the skills ProxyBox offers.
+    List,
+    /// Install skills, all or the named ones, into each agent's skill directory. An older
+    /// copy of a skill is replaced; other skills there are left alone.
+    Install {
+        /// Skills to install, by name; all of them when none is named.
+        names: Vec<String>,
+        /// Whose directory to install into: `claude` (~/.claude/skills, Claude Code's own) or
+        /// `agents` (~/.agents/skills, the shared Agent Skills location); repeatable. Both,
+        /// unless --into or --dir says otherwise.
+        #[arg(long, value_enum, value_name = "AGENT")]
+        into: Vec<skill::Agent>,
+        /// A directory to install into, such as a project's `.claude/skills`; repeatable.
+        #[arg(long, value_name = "DIR")]
+        dir: Vec<std::path::PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum CaCommand {
     /// Fetch the CA and write it where tools can find it: `ca.crt`, and `ca-bundle.crt` with
     /// the system roots added, in /etc/mondenkind as root or ~/.config/mondenkind otherwise;
@@ -176,6 +200,8 @@ enum Error {
     Timeout(Span),
     #[error(transparent)]
     Ca(#[from] ca::CaError),
+    #[error(transparent)]
+    Skill(#[from] skill::SkillError),
     #[error("the CA is not installed; run `mondenkind ca install` first")]
     CaNotInstalled,
     #[error("no MCP server named {0:?} is relayed to this environment; see `mondenkind mcp list`")]
@@ -229,6 +255,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Request(args) => return request(&client, *args, cli.json).await,
         Command::Secret(command) => return secret(&client, command, cli.json).await,
         Command::Mcp(command) => return mcp(&client, command, cli.json).await,
+        Command::Skill(command) => return skill_command(&client, command, cli.json).await,
         Command::Ca { command: None } => {
             print!("{}", client.ca().await?);
             return Ok(ExitCode::SUCCESS);
@@ -307,6 +334,48 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             } else {
                 for request in &requests {
                     println!("{}", render_request_line(request));
+                }
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn skill_command(
+    client: &Client,
+    command: SkillCommand,
+    json: bool,
+) -> Result<ExitCode, Error> {
+    match command {
+        SkillCommand::List => {
+            let skills = client.skills().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&skills)?);
+            } else {
+                for skill in &skills {
+                    println!("{}: {}", skill.name, skill.description);
+                    println!("  files: {}", skill.files.join(", "));
+                }
+            }
+        }
+        SkillCommand::Install { names, into, dir } => {
+            let targets = skill::targets(&into, &dir)?;
+            let offered = client.skills().await?;
+            let mut installed = Vec::new();
+            for chosen in skill::choose(&offered, &names)? {
+                let mut files = Vec::new();
+                for file in &chosen.files {
+                    files.push((file.clone(), client.skill_file(&chosen.name, file).await?));
+                }
+                for target in &targets {
+                    installed.push(skill::write(target, &chosen.name, &files)?);
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&installed)?);
+            } else {
+                for dir in &installed {
+                    println!("installed {}", dir.display());
                 }
             }
         }
