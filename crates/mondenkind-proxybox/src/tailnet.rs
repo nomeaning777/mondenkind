@@ -4,7 +4,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,7 +75,6 @@ impl Reachability {
 pub struct Nodes {
     tailnet: Arc<dyn Tailnet>,
     keys: Arc<dyn AuthKeys>,
-    key_dir: PathBuf,
     tag: String,
     /// ProxyBox's own hostname, which no environment may take.
     reserved: String,
@@ -118,7 +116,6 @@ impl Nodes {
     pub fn new(
         tailnet: Arc<dyn Tailnet>,
         keys: Arc<dyn AuthKeys>,
-        key_dir: PathBuf,
         tag: String,
         reserved: String,
         identity: Arc<Identity>,
@@ -126,7 +123,6 @@ impl Nodes {
         Self {
             tailnet,
             keys,
-            key_dir,
             tag,
             reserved,
             identity,
@@ -239,7 +235,6 @@ impl Nodes {
                 }
             };
             let config = NodeConfig {
-                key_file: self.key_dir.join(format!("{}.json", spec.hostname)),
                 hostname: spec.hostname.clone(),
                 tags: vec![self.tag.clone()],
                 ephemeral: true,
@@ -526,7 +521,6 @@ mod tests {
             hostname: hostname.to_owned(),
             tags: vec!["tag:mondenkind".to_owned()],
             ephemeral: false,
-            key_file: "/nonexistent".into(),
             control_url: None,
             udp_port: None,
             static_endpoints: Vec::new(),
@@ -620,12 +614,10 @@ mod tests {
     #[tokio::test]
     async fn environment_nodes_take_fixed_ports_and_announce_them() {
         let tailnet = Arc::new(FakeTailnet::new());
-        let key_dir = std::env::temp_dir().join("mondenkind-nodes-ports-test");
         let hosts: Vec<IpAddr> = vec!["203.0.113.5".parse().unwrap(), "10.0.0.7".parse().unwrap()];
         let nodes = Nodes::new(
             tailnet.clone(),
             tailnet.clone(),
-            key_dir,
             "tag:mondenkind-env".to_owned(),
             "mondenkind".to_owned(),
             identity().0,
@@ -686,11 +678,9 @@ mod tests {
     async fn environment_nodes_follow_the_definitions() {
         let tailnet = Arc::new(FakeTailnet::new());
         tailnet.require_keys(&["tskey-env"]);
-        let key_dir = std::env::temp_dir().join("mondenkind-nodes-test");
         let nodes = Nodes::new(
             tailnet.clone(),
             tailnet.clone(),
-            key_dir.clone(),
             "tag:mondenkind-env".to_owned(),
             "mondenkind".to_owned(),
             identity().0,
@@ -721,10 +711,6 @@ mod tests {
         for config in &joined {
             assert!(config.ephemeral);
             assert_eq!(config.tags, ["tag:mondenkind-env"]);
-            assert_eq!(
-                config.key_file,
-                key_dir.join(format!("{}.json", config.hostname))
-            );
         }
         let mut minted = tailnet.minted();
         minted.sort();
@@ -785,7 +771,6 @@ mod tests {
         let nodes = Nodes::new(
             tailnet.clone(),
             tailnet.clone(),
-            std::env::temp_dir().join("mondenkind-forwards-test"),
             "tag:mondenkind-env".to_owned(),
             "mondenkind".to_owned(),
             identity().0,

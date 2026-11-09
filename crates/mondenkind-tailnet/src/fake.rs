@@ -20,10 +20,12 @@ pub struct FakeTailnet {
 
 #[derive(Default)]
 struct Inner {
-    /// Devices by name, as [`Node::resolve`] and [`Node::peer`] find them.
+    /// Devices by name, as [`Node::peer`] finds them and [`Node::connect`] reaches them.
     peers: Vec<Peer>,
     /// Where connecting to (device name, port) lands.
     services: HashMap<(String, u16), SocketAddr>,
+    /// What the nodes report as the tailnet's split DNS suffixes.
+    dns_suffixes: Vec<String>,
     /// Auth keys the tailnet accepts; empty accepts any key, or none at all.
     accepted_keys: Vec<String>,
     /// The descriptions of the keys minted so far.
@@ -40,8 +42,17 @@ impl FakeTailnet {
         Self::default()
     }
 
-    /// Adds a device the nodes can see and reach by name.
+    /// Adds a device the nodes can see and reach by name; nobody's in particular.
     pub fn add_peer(&self, hostname: &str, tags: &[&str]) -> Peer {
+        self.add_device(hostname, tags, None)
+    }
+
+    /// Adds a person's device.
+    pub fn add_person(&self, hostname: &str, login: &str) -> Peer {
+        self.add_device(hostname, &[], Some(login))
+    }
+
+    fn add_device(&self, hostname: &str, tags: &[&str], login: Option<&str>) -> Peer {
         let mut inner = self.inner.lock().unwrap();
         inner.next_host += 1;
         let peer = Peer {
@@ -50,6 +61,7 @@ impl FakeTailnet {
             tags: tags.iter().map(|t| t.to_string()).collect(),
             ipv4: Ipv4Addr::new(100, 64, 1, inner.next_host),
             ipv6: Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, inner.next_host.into()),
+            login: login.map(str::to_owned),
         };
         inner.peers.push(peer.clone());
         peer
@@ -62,6 +74,11 @@ impl FakeTailnet {
             .unwrap()
             .services
             .insert((hostname.to_owned(), port), at);
+    }
+
+    /// What the nodes report as the tailnet's split DNS suffixes.
+    pub fn set_dns_suffixes(&self, suffixes: &[&str]) {
+        self.inner.lock().unwrap().dns_suffixes = suffixes.iter().map(|s| s.to_string()).collect();
     }
 
     /// Requires one of `keys` to join; without this, any key or none is accepted.
@@ -124,14 +141,10 @@ impl Tailnet for FakeTailnet {
         }))
     }
 
-    /// Records the leave and removes the key file, as the real tailnet does.
+    /// Records the leave.
     async fn leave(&self, config: &NodeConfig) -> Result<(), TailnetError> {
         self.inner.lock().unwrap().left.push(config.clone());
-        match tokio::fs::remove_file(&config.key_file).await {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(TailnetError::Backend(error.to_string())),
-        }
+        Ok(())
     }
 }
 
@@ -279,15 +292,8 @@ impl Node for FakeNode {
             .cloned())
     }
 
-    async fn resolve(&self, name: &str) -> Result<Option<Peer>, TailnetError> {
-        Ok(self
-            .tailnet
-            .lock()
-            .unwrap()
-            .peers
-            .iter()
-            .find(|p| p.hostname == name || p.fqdn.as_deref() == Some(name))
-            .cloned())
+    async fn dns_suffixes(&self) -> Result<Vec<String>, TailnetError> {
+        Ok(self.tailnet.lock().unwrap().dns_suffixes.clone())
     }
 
     async fn shutdown(&self) {}
@@ -325,7 +331,6 @@ mod tests {
             hostname: hostname.to_owned(),
             tags: vec!["tag:mondenkind-env".to_owned()],
             ephemeral: true,
-            key_file: std::path::PathBuf::from("/nonexistent"),
             control_url: None,
             udp_port: None,
             static_endpoints: Vec::new(),
@@ -376,32 +381,32 @@ mod tests {
             node.peer(laptop.ipv4.into()).await.unwrap(),
             Some(laptop.clone())
         );
+        assert_eq!(node.peer([100, 64, 9, 9].into()).await.unwrap(), None);
+        let alice = tailnet.add_person("phone", "alice@example.com");
         assert_eq!(
-            node.resolve("laptop.fake.ts.net").await.unwrap(),
-            Some(laptop)
+            node.peer(alice.ipv4.into())
+                .await
+                .unwrap()
+                .unwrap()
+                .login
+                .as_deref(),
+            Some("alice@example.com")
         );
-        assert_eq!(node.resolve("ghost").await.unwrap(), None);
+        assert_eq!(node.dns_suffixes().await.unwrap(), Vec::<String>::new());
+        tailnet.set_dns_suffixes(&["internal"]);
+        assert_eq!(node.dns_suffixes().await.unwrap(), ["internal"]);
         assert_eq!(tailnet.joined()[0].hostname, "env-dev");
     }
 
     #[tokio::test]
-    async fn leaving_is_recorded_and_removes_the_key_file() {
+    async fn leaving_is_recorded() {
         let tailnet = FakeTailnet::new();
-        let key_file = std::env::temp_dir().join(format!(
-            "mondenkind-tailnet-leave-{}.json",
-            std::process::id()
-        ));
-        tokio::fs::write(&key_file, "{}").await.unwrap();
-        let config = NodeConfig {
-            key_file: key_file.clone(),
-            ..config("env-dev")
-        };
+        let config = config("env-dev");
         let node = tailnet.join(config.clone(), None).await.unwrap();
         node.shutdown().await;
         tailnet.leave(&config).await.unwrap();
         assert_eq!(tailnet.left(), vec![config.clone()]);
-        assert!(!key_file.exists());
-        // Leaving again, with no key file, is nothing to do.
+        // Leaving again is nothing to do.
         tailnet.leave(&config).await.unwrap();
         assert_eq!(tailnet.left().len(), 2);
     }

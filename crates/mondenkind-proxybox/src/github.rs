@@ -4,17 +4,18 @@
 //! JWT.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use base64::Engine;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use jiff::{SignedDuration, Timestamp};
 use mondenkind_core::{Scope, SecretRef};
+use mondenkind_http::{
+    OriginClient, OriginDialer, error_chain, origin_client, upstream_tls_config,
+};
 use mondenkind_store::github::{GithubApp, Installation};
 use rustls::SignatureScheme;
 use rustls::crypto::ring::sign::any_supported_type;
@@ -27,6 +28,10 @@ use crate::secrets::Secret;
 
 /// How long the App JWT is good for; GitHub allows ten minutes at most.
 const JWT_LIFETIME: SignedDuration = SignedDuration::from_mins(9);
+/// How long GitHub has to answer a token request. Past it the mint fails, and so does the
+/// request waiting for the token, rather than both hanging on a connection that is going
+/// nowhere.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How far back the JWT's issue time is set, for clocks that run ahead.
 const JWT_SKEW: SignedDuration = SignedDuration::from_secs(60);
 /// A cached token is replaced when less than this remains.
@@ -34,8 +39,8 @@ const RENEW_MARGIN: SignedDuration = SignedDuration::from_mins(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum GithubError {
-    #[error("system root certificates: {0}")]
-    RootCertificates(std::io::Error),
+    #[error("TLS configuration for GitHub: {0}")]
+    Tls(rustls::Error),
     #[error("the private key is not a PEM private key: {0}")]
     KeyPem(rustls::pki_types::pem::Error),
     #[error("the private key cannot be used for RS256: {0}")]
@@ -83,7 +88,7 @@ struct Wanted {
 
 /// Talks to the GitHubs' APIs, and keeps the tokens it got.
 pub struct Minter {
-    client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
+    client: OriginClient<Arc<dyn OriginDialer>, Full<Bytes>>,
     /// Where to talk instead of each App's own GitHub; for tests.
     api_base_override: Option<String>,
     cache: Mutex<HashMap<Wanted, IssuedToken>>,
@@ -119,15 +124,12 @@ pub enum MintError {
 }
 
 impl Minter {
-    pub fn new() -> Result<Self, GithubError> {
-        let https = HttpsConnectorBuilder::new()
-            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
-            .map_err(GithubError::RootCertificates)?
-            .https_or_http()
-            .enable_http1()
-            .build();
+    /// Talks to the GitHubs through `origins`: the same roads ProxyBox's proxies take, so
+    /// that a GitHub Enterprise Server that lives on the tailnet is reached from the node.
+    pub fn new(origins: Arc<dyn OriginDialer>) -> Result<Self, GithubError> {
+        let tls = upstream_tls_config().map_err(GithubError::Tls)?;
         Ok(Self {
-            client: Client::builder(TokioExecutor::new()).build(https),
+            client: origin_client(origins, tls),
             api_base_override: None,
             cache: Mutex::new(HashMap::new()),
         })
@@ -279,18 +281,29 @@ impl Minter {
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body)))
         .expect("static request parts");
-        let response = self
-            .client
-            .request(request)
+        let exchange = async {
+            let response = self
+                .client
+                .request(request)
+                .await
+                .map_err(|e| GithubError::Transport(error_chain(&e)))?;
+            let status = response.status();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .map_err(|e| GithubError::Transport(error_chain(&e)))?
+                .to_bytes();
+            Ok::<_, GithubError>((status, bytes))
+        };
+        let (status, bytes) = tokio::time::timeout(REQUEST_TIMEOUT, exchange)
             .await
-            .map_err(|e| GithubError::Transport(e.to_string()))?;
-        let status = response.status();
-        let bytes = response
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| GithubError::Transport(e.to_string()))?
-            .to_bytes();
+            .map_err(|_| {
+                GithubError::Transport(format!(
+                    "no answer within {} seconds",
+                    REQUEST_TIMEOUT.as_secs()
+                ))
+            })??;
         if !status.is_success() {
             let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
                 .ok()
@@ -368,6 +381,31 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) const KEY: &str = include_str!("../tests/fixtures/github-app-test.pem");
+
+    /// Reaches origins plainly, by the system's resolver: the fake GitHub is on loopback.
+    struct TcpOrigins;
+
+    impl OriginDialer for TcpOrigins {
+        fn dial<'a>(&'a self, host: &'a str, port: u16) -> mondenkind_http::DialFuture<'a> {
+            Box::pin(async move {
+                let stream =
+                    tokio::net::TcpStream::connect((host, port))
+                        .await
+                        .map_err(|error| {
+                            mondenkind_http::Rejection::new(
+                                mondenkind_http::StatusCode::BAD_GATEWAY,
+                                error.to_string(),
+                            )
+                        })?;
+                Ok(mondenkind_http::upstream_stream(stream))
+            })
+        }
+    }
+
+    /// A minter for tests, reaching origins plainly.
+    pub(crate) fn test_minter() -> Minter {
+        Minter::new(Arc::new(TcpOrigins)).unwrap()
+    }
     const PUBLIC_KEY: &[u8] = include_bytes!("../tests/fixtures/github-app-test.pub.der");
 
     /// What the fake GitHub saw: one entry per token request.
@@ -479,10 +517,65 @@ pub(crate) mod tests {
             .collect()
     }
 
+    /// A GitHub Enterprise Server that lives on the tailnet is reached through the node,
+    /// never through the host's network, where its name means nothing.
+    #[tokio::test]
+    async fn a_github_on_the_tailnet_is_reached_through_the_node() {
+        use mondenkind_tailnet::fake::FakeTailnet;
+        use mondenkind_tailnet::{NodeConfig, Tailnet};
+
+        use crate::http::Origins;
+        use crate::private_names::PrivateNames;
+        use crate::resolve::tests::FakeResolver;
+
+        let (_seen, base) = fake_github().await;
+        let port: u16 = base.rsplit(':').next().unwrap().parse().unwrap();
+        let tailnet = FakeTailnet::new();
+        tailnet.set_dns_suffixes(&["internal"]);
+        tailnet.add_service(
+            "ghes.internal",
+            port,
+            format!("127.0.0.1:{port}").parse().unwrap(),
+        );
+        let node = tailnet
+            .join(
+                NodeConfig {
+                    hostname: "proxybox".into(),
+                    tags: vec![],
+                    ephemeral: true,
+                    control_url: None,
+                    udp_port: None,
+                    static_endpoints: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        // The host's resolver answers nothing for the name; only the node knows it.
+        let origins = Arc::new(
+            Origins::new(FakeResolver::new([])).with_private(Arc::new(PrivateNames::new(node))),
+        );
+        let minter = Minter::new(origins)
+            .unwrap()
+            .with_api_base(format!("http://ghes.internal:{port}"));
+        let key = key_file("tailnet");
+        let issued = minter
+            .token_for(
+                &"user:alice/app".parse::<SecretRef>().unwrap(),
+                &app(),
+                &key,
+                &scope(&[("repositories", "acme/tot")]),
+            )
+            .await
+            .unwrap();
+        // Minted by the fake GitHub, so the request reached it through the node.
+        assert_eq!(issued.token.expose(), "ghs_test_1");
+    }
+
     #[tokio::test]
     async fn tokens_are_minted_for_the_scope_and_cached() {
         let (seen, base) = fake_github().await;
-        let minter = Minter::new().unwrap().with_api_base(base);
+        let minter = test_minter().with_api_base(base);
         let secret: SecretRef = "user:alice/app".parse().unwrap();
         let key = key_file("minted");
 
@@ -569,7 +662,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_request_s_installation_must_be_within_the_scope() {
         let (seen, base) = fake_github().await;
-        let minter = Minter::new().unwrap().with_api_base(base);
+        let minter = test_minter().with_api_base(base);
         let secret: SecretRef = "user:alice/app".parse().unwrap();
         let key = key_file("installation");
         let app = app();
@@ -600,7 +693,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_unscoped_token_needs_one_account_or_a_default() {
         let (seen, base) = fake_github().await;
-        let minter = Minter::new().unwrap().with_api_base(base);
+        let minter = test_minter().with_api_base(base);
         let secret: SecretRef = "user:alice/app".parse().unwrap();
         let key = key_file("unscoped");
         let error = minter
@@ -631,7 +724,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn refusals_and_bad_keys_are_reported() {
         let (seen, base) = fake_github().await;
-        let minter = Minter::new().unwrap().with_api_base(base);
+        let minter = test_minter().with_api_base(base);
         let secret: SecretRef = "user:alice/app".parse().unwrap();
         let key = key_file("refusals");
         *seen.refuse.lock().unwrap() = Some(401);

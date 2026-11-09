@@ -49,6 +49,14 @@ pub async fn resolve_public<R: Resolver>(
     resolver: &R,
     name: &DomainName,
 ) -> Result<Vec<IpAddr>, ResolveError> {
+    resolve(resolver, name, true).await
+}
+
+async fn resolve<R: Resolver>(
+    resolver: &R,
+    name: &DomainName,
+    public_only: bool,
+) -> Result<Vec<IpAddr>, ResolveError> {
     // Fully qualified, so that no resolver applies search domains to it.
     let mut owner =
         Name::from_ascii(name.as_str()).map_err(|e| ResolveError::Upstream(Box::new(e)))?;
@@ -59,7 +67,7 @@ pub async fn resolve_public<R: Resolver>(
             .resolve(&Query::query(owner.clone(), record_type))
             .await
             .map_err(|e| ResolveError::Upstream(Box::new(e)))?;
-        if let Some(bad) = find_non_public_address(&response) {
+        if public_only && let Some(bad) = find_non_public_address(&response) {
             return Err(ResolveError::NonPublic {
                 name: bad.name,
                 address: bad.address,

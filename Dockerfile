@@ -52,6 +52,19 @@ FROM alpine:3.21 AS netfilter
 
 RUN apk add --no-cache iptables iproute2
 
+# The Tailscale side of ProxyBox: a Go daemon on tsnet that ProxyBox runs as its child
+# (docs/tailscale.md). Static, so that it needs nothing of the runtime image.
+FROM golang:1.27.3-trixie AS gobuilder
+WORKDIR /app
+
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" \
+      -o /out/mondenkind-tailnetd ./cmd/mondenkind-tailnetd
+
 FROM debian:trixie-slim AS runtime
 
 # ca-certificates gives ProxyBox the roots it verifies origins with on intercepted hosts. The
@@ -65,10 +78,11 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd --system --gid 10001 mondenkind \
   && useradd --system --uid 10001 --gid mondenkind --no-create-home --shell /usr/sbin/nologin mondenkind \
-  && mkdir -p /etc/mondenkind /var/lib/mondenkind \
-  && chown mondenkind:mondenkind /var/lib/mondenkind
+  && mkdir -p /etc/mondenkind /var/lib/mondenkind /run/mondenkind \
+  && chown mondenkind:mondenkind /var/lib/mondenkind /run/mondenkind
 
 COPY --from=builder /app/target/release/mondenkind-proxybox /usr/local/bin/mondenkind-proxybox
+COPY --from=gobuilder /out/mondenkind-tailnetd /usr/local/bin/mondenkind-tailnetd
 # The CLI builds ProxyBox hands to environments ([api] dist_dir).
 COPY --from=builder /app/dist /usr/share/mondenkind/dist
 

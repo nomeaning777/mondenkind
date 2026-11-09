@@ -10,13 +10,16 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 pub use http::StatusCode;
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 
 mod intercept;
 mod server;
 mod transparent;
 
-pub use intercept::upstream_tls_config;
+pub use intercept::{
+    DialFuture, OriginClient, OriginConnection, OriginConnector, OriginDialer, origin_client,
+    upstream_tls_config,
+};
 pub use server::HttpProxy;
 pub use transparent::{TransparentProxy, original_destination};
 
@@ -85,11 +88,41 @@ impl std::fmt::Debug for Interception {
     }
 }
 
+/// What a connection to an upstream can do, whatever carries it: the kernel's TCP, a
+/// tailnet's, or a test's.
+pub trait AsyncStream: AsyncRead + AsyncWrite + Send {}
+impl<T: AsyncRead + AsyncWrite + Send + ?Sized> AsyncStream for T {}
+
+/// A connection to an upstream, as the handler opened it.
+pub type UpstreamStream = std::pin::Pin<Box<dyn AsyncStream>>;
+
+/// Boxes a stream as an [`UpstreamStream`].
+pub fn upstream_stream<S: AsyncStream + 'static>(stream: S) -> UpstreamStream {
+    Box::pin(stream)
+}
+
+/// An error followed by its causes, outermost first: `client error (SendRequest):
+/// connection closed before message completed`. For errors that say little themselves and
+/// leave the reason to their source, hyper's clients' among them.
+pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        let message = next.to_string();
+        // An error that already quotes its cause is not made to say it twice.
+        if !text.contains(&message) {
+            text.push_str(": ");
+            text.push_str(&message);
+        }
+        cause = next.source();
+    }
+    text
+}
+
 /// How a connection to a target is to be served.
-#[derive(Debug)]
 pub enum Connection {
     /// Move bytes between the client and `upstream` without looking at them.
-    Tunnel(TcpStream),
+    Tunnel(UpstreamStream),
     /// Terminate the client's TLS, check each request, and send the allowed ones on over the
     /// proxy's own pooled connections to the host, opened through
     /// [`ConnectHandler::dial`].
@@ -98,10 +131,22 @@ pub enum Connection {
 
 impl Connection {
     /// The stream of a tunnel; nothing for an interception.
-    pub fn tunnel(self) -> Option<TcpStream> {
+    pub fn tunnel(self) -> Option<UpstreamStream> {
         match self {
             Connection::Tunnel(stream) => Some(stream),
             Connection::Intercept { .. } => None,
+        }
+    }
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Connection::Tunnel(_) => f.write_str("Tunnel"),
+            Connection::Intercept { interception } => f
+                .debug_struct("Intercept")
+                .field("interception", interception)
+                .finish(),
         }
     }
 }
@@ -122,5 +167,5 @@ pub trait ConnectHandler: Send + Sync + 'static {
         &self,
         host: &str,
         port: u16,
-    ) -> impl Future<Output = Result<TcpStream, Rejection>> + Send;
+    ) -> impl Future<Output = Result<UpstreamStream, Rejection>> + Send;
 }

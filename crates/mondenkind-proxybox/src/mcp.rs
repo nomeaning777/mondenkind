@@ -643,7 +643,7 @@ pub(crate) mod tests {
     }
 
     fn state(policy: SharedPolicy) -> ApiState {
-        let github = Arc::new(crate::github::Minter::new().unwrap());
+        let github = Arc::new(crate::github::tests::test_minter());
         ApiState {
             injector: Arc::new(crate::http::PolicyRequestHandler::new(
                 policy.clone(),

@@ -11,8 +11,8 @@ use jiff::Timestamp;
 use mondenkind_core::{DomainName, EnvironmentId, Injected, Principal, SecretRef};
 use mondenkind_dns::Resolver;
 use mondenkind_http::{
-    ConnectHandler, Connection, Interception, Rejection, RequestHandler, StatusCode, Target,
-    TargetKind,
+    ConnectHandler, Connection, DialFuture, Interception, OriginDialer, Rejection, RequestHandler,
+    StatusCode, Target, TargetKind, UpstreamStream, upstream_stream,
 };
 use mondenkind_store::github::Installation;
 use mondenkind_store::{SecretKind, SecretSource, SecretSpec};
@@ -25,6 +25,7 @@ use crate::access::{
 };
 use crate::addresses::{self, SharedAddressBook};
 use crate::github::Minter;
+use crate::private_names::PrivateNames;
 use crate::resolve::resolve_public;
 use crate::secrets;
 
@@ -79,8 +80,8 @@ impl Dial for TcpDial {
 /// A [`ConnectHandler`] that consults the policy and resolves names before connecting.
 pub struct PolicyConnectHandler<R, D = TcpDial> {
     policy: SharedPolicy,
-    resolver: R,
-    dial: D,
+    /// How origins are reached once the policy allows them.
+    origins: Arc<Origins<R, D>>,
     /// How hosts with limited access are looked into. Without it they cannot be reached.
     interception: Option<Interception>,
     /// The addresses the DNS hands out for names granted over raw TCP: a connection to one
@@ -88,9 +89,55 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     tcp_addresses: Option<SharedAddressBook>,
 }
 
+/// How ProxyBox reaches origins by name: the safeguarded resolver and the host's network for
+/// public names, its tailnet node for the names that live there. Shared by the connect
+/// handlers and by whatever else talks to an origin on ProxyBox's behalf (the GitHub token
+/// minter), so that all of them take the same roads.
+pub struct Origins<R, D = TcpDial> {
+    resolver: R,
+    dial: D,
+    /// Names that live on the tailnet: connected to from ProxyBox's node, which resolves
+    /// them there, rather than from the host's network.
+    private: Option<Arc<PrivateNames>>,
+}
+
+impl<R: Resolver> Origins<R> {
+    pub fn new(resolver: R) -> Self {
+        Self::with_dial(resolver, TcpDial::default())
+    }
+}
+
+impl<R: Resolver, D: Dial> Origins<R, D> {
+    pub fn with_dial(resolver: R, dial: D) -> Self {
+        Self {
+            resolver,
+            dial,
+            private: None,
+        }
+    }
+
+    /// Reaches the names that live on the tailnet from its node.
+    pub fn with_private(mut self, names: Arc<PrivateNames>) -> Self {
+        self.private = Some(names);
+        self
+    }
+}
+
+impl<R: Resolver, D: Dial> OriginDialer for Origins<R, D> {
+    fn dial<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a> {
+        Box::pin(async move {
+            let name = DomainName::parse(host).map_err(|error| {
+                warn!(%host, %error, "rejected: malformed name");
+                bad_gateway("malformed name")
+            })?;
+            self.dial_name(&name, port).await
+        })
+    }
+}
+
 impl<R: Resolver> PolicyConnectHandler<R> {
     pub fn new(policy: SharedPolicy, resolver: R) -> Self {
-        Self::with_dial(policy, resolver, TcpDial::default())
+        Self::with_origins(policy, Arc::new(Origins::new(resolver)))
     }
 }
 
@@ -102,13 +149,28 @@ struct Authorized {
 
 impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     pub fn with_dial(policy: SharedPolicy, resolver: R, dial: D) -> Self {
+        Self::with_origins(policy, Arc::new(Origins::with_dial(resolver, dial)))
+    }
+
+    /// A handler that reaches origins through `origins`, shared with whoever else does.
+    pub fn with_origins(policy: SharedPolicy, origins: Arc<Origins<R, D>>) -> Self {
         Self {
             policy,
-            resolver,
-            dial,
+            origins,
             interception: None,
             tcp_addresses: None,
         }
+    }
+
+    /// Reaches the names that live on the tailnet from its node; for tests, where the
+    /// origins are the handler's alone.
+    #[cfg(test)]
+    fn with_private(mut self, names: Arc<PrivateNames>) -> Self {
+        let origins = Arc::try_unwrap(self.origins)
+            .ok()
+            .expect("the origins are the handler's alone");
+        self.origins = Arc::new(origins.with_private(names));
+        self
     }
 
     /// Takes connections to addresses from `book` as connections to the names they stand for.
@@ -266,10 +328,19 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     }
 }
 
-impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
+impl<R: Resolver, D: Dial> Origins<R, D> {
     /// Resolves `name` through the safeguarded resolver and connects to the first address
     /// that answers.
-    async fn dial_name(&self, name: &DomainName, port: u16) -> Result<TcpStream, Rejection> {
+    pub async fn dial_name(
+        &self,
+        name: &DomainName,
+        port: u16,
+    ) -> Result<UpstreamStream, Rejection> {
+        if let Some(names) = &self.private
+            && names.covers(name).await
+        {
+            return self.dial_private(names, name, port).await;
+        }
         let addresses = resolve_public(&self.resolver, name)
             .await
             .map_err(|error| {
@@ -281,7 +352,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             match self.dial.dial(SocketAddr::new(address, port)).await {
                 Ok(stream) => {
                     debug!(%name, %address, port, "connected");
-                    return Ok(stream);
+                    return Ok(upstream_stream(stream));
                 }
                 Err(error) => {
                     debug!(%name, %address, %error, "connection attempt failed");
@@ -291,6 +362,32 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         }
         warn!(%name, error = ?last_error, "rejected: could not connect");
         Err(bad_gateway("could not connect"))
+    }
+
+    /// A name on the tailnet: connected to from ProxyBox's node, which resolves it there;
+    /// the addresses are private and stay with the node.
+    async fn dial_private(
+        &self,
+        names: &PrivateNames,
+        name: &DomainName,
+        port: u16,
+    ) -> Result<UpstreamStream, Rejection> {
+        let target = mondenkind_tailnet::Target::Name(name.to_string());
+        let attempt = names.node().connect(&target, port);
+        match tokio::time::timeout(DEFAULT_DIAL_TIMEOUT, attempt).await {
+            Ok(Ok(stream)) => {
+                debug!(%name, port, "connected over the tailnet");
+                Ok(upstream_stream(stream))
+            }
+            Ok(Err(error)) => {
+                warn!(%name, port, %error, "rejected: could not connect over the tailnet");
+                Err(bad_gateway("could not connect"))
+            }
+            Err(_elapsed) => {
+                warn!(%name, port, "rejected: connection over the tailnet timed out");
+                Err(bad_gateway("could not connect"))
+            }
+        }
     }
 }
 
@@ -304,19 +401,19 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             // The proxy connects to intercepted hosts itself, as requests come, from its pool.
             Some(interception) => Ok(Connection::Intercept { interception }),
             None => {
-                let stream = self.dial_name(&access.name, target.port).await?;
+                let stream = self.origins.dial_name(&access.name, target.port).await?;
                 debug!(environment = %access.environment, name = %access.name, "tunnel connected");
                 Ok(Connection::Tunnel(stream))
             }
         }
     }
 
-    async fn dial(&self, host: &str, port: u16) -> Result<TcpStream, Rejection> {
+    async fn dial(&self, host: &str, port: u16) -> Result<UpstreamStream, Rejection> {
         let name = DomainName::parse(host).map_err(|error| {
             warn!(%host, %error, "rejected: malformed name");
             bad_gateway("malformed name")
         })?;
-        self.dial_name(&name, port).await
+        self.origins.dial_name(&name, port).await
     }
 }
 
@@ -834,7 +931,7 @@ mod tests {
     }
 
     fn minter() -> Arc<Minter> {
-        Arc::new(Minter::new().unwrap())
+        Arc::new(crate::github::tests::test_minter())
     }
 
     #[tokio::test]
@@ -967,7 +1064,7 @@ mod tests {
         std::fs::write(&key, crate::github::tests::KEY).unwrap();
         let handler = PolicyRequestHandler {
             policy: app_policy(&key, None),
-            github: Arc::new(Minter::new().unwrap().with_api_base(base)),
+            github: Arc::new(crate::github::tests::test_minter().with_api_base(base)),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -1053,7 +1150,7 @@ mod tests {
         std::fs::write(&key, crate::github::tests::KEY).unwrap();
         let handler = PolicyRequestHandler {
             policy: app_policy(&key, Some("nomeaning777")),
-            github: Arc::new(Minter::new().unwrap().with_api_base(base)),
+            github: Arc::new(crate::github::tests::test_minter().with_api_base(base)),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -1172,7 +1269,7 @@ mod tests {
             *f.dialed.lock().unwrap(),
             vec![SocketAddr::from((PUBLIC, 443))]
         );
-        let seen = f.handler.resolver.seen.lock().unwrap();
+        let seen = f.handler.origins.resolver.seen.lock().unwrap();
         assert!(seen.iter().all(|q| q.name.to_ascii() == "www.example.com."));
     }
 
@@ -1255,7 +1352,10 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{host}");
-            assert!(f.handler.resolver.seen.lock().unwrap().is_empty(), "{host}");
+            assert!(
+                f.handler.origins.resolver.seen.lock().unwrap().is_empty(),
+                "{host}"
+            );
         }
     }
 
@@ -1347,7 +1447,7 @@ mod tests {
             "{connection:?}"
         );
         assert_eq!(f.dialed.lock().unwrap()[0].port(), 5432);
-        let seen = handler.resolver.seen.lock().unwrap().clone();
+        let seen = handler.origins.resolver.seen.lock().unwrap().clone();
         assert!(!seen.is_empty());
         assert!(
             seen.iter()
@@ -1387,6 +1487,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn names_on_the_tailnet_are_connected_to_from_the_node() {
+        use mondenkind_tailnet::fake::FakeTailnet;
+        use mondenkind_tailnet::{NodeConfig, Tailnet};
+
+        // The tailnet: split DNS covers example.net, and `db.example.net:5432` is reached
+        // from the node (a loopback listener here).
+        let tailnet = FakeTailnet::new();
+        tailnet.set_dns_suffixes(&["example.net"]);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        tailnet.add_service("db.example.net", 5432, listener.local_addr().unwrap());
+        let node = tailnet
+            .join(
+                NodeConfig {
+                    hostname: "proxybox".into(),
+                    tags: vec!["tag:mondenkind".into()],
+                    ephemeral: true,
+                    control_url: None,
+                    udp_port: None,
+                    static_endpoints: Vec::new(),
+                },
+                Some("tskey-test".into()),
+            )
+            .await
+            .unwrap();
+        let names = Arc::new(crate::private_names::PrivateNames::new(node));
+        // The host's resolver would answer, but it is never asked: the node resolves.
+        let f = fixture(Ok(answer(vec![a("db.example.net.", PUBLIC)])), vec![]).await;
+        let handler = f.handler.with_private(names);
+
+        let connection = handler
+            .connect(target(DEV_IP, "db.example.net", 5432))
+            .await
+            .unwrap();
+        let mut stream = connection.tunnel().unwrap();
+        let (mut accepted, _) = listener.accept().await.unwrap();
+        stream.write_all(b"select 1").await.unwrap();
+        let mut buf = [0; 8];
+        accepted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"select 1");
+        // Nothing went through the host's network, and the host's resolver was not asked.
+        assert!(f.dialed.lock().unwrap().is_empty());
+        assert!(handler.origins.resolver.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn other_ports_and_ip_literals_are_forbidden() {
         let mut cases = vec![
             target(DEV_IP, "www.example.com", 22),
@@ -1411,7 +1556,7 @@ mod tests {
             let rejection = f.handler.connect(case.clone()).await.unwrap_err();
             assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{case:?}");
             assert!(
-                f.handler.resolver.seen.lock().unwrap().is_empty(),
+                f.handler.origins.resolver.seen.lock().unwrap().is_empty(),
                 "{case:?}"
             );
         }

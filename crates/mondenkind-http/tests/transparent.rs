@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use mondenkind_http::{
     ConnectHandler, Connection, Rejection, StatusCode, Target, TargetKind, TransparentProxy,
+    UpstreamStream, upstream_stream,
 };
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
@@ -27,14 +28,15 @@ impl ConnectHandler for Recording {
         let upstream = self.upstream.clone()?;
         TcpStream::connect(upstream)
             .await
-            .map(Connection::Tunnel)
+            .map(|s| Connection::Tunnel(upstream_stream(s)))
             .map_err(|e| Rejection::new(StatusCode::BAD_GATEWAY, e.to_string()))
     }
 
-    async fn dial(&self, _host: &str, _port: u16) -> Result<TcpStream, Rejection> {
+    async fn dial(&self, _host: &str, _port: u16) -> Result<UpstreamStream, Rejection> {
         let upstream = self.upstream.clone()?;
         TcpStream::connect(upstream)
             .await
+            .map(upstream_stream)
             .map_err(|e| Rejection::new(StatusCode::BAD_GATEWAY, e.to_string()))
     }
 }

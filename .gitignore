@@ -1,2 +1,5 @@
 # Rust
 /target
+
+# Go: the daemon built in place with `go build ./cmd/...`
+/mondenkind-tailnetd

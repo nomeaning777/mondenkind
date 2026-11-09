@@ -19,6 +19,7 @@ pub mod kubernetes;
 pub mod mcp;
 mod net;
 pub mod notify;
+pub mod private_names;
 pub mod resolve;
 pub mod secrets;
 pub mod skills;

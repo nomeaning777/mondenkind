@@ -1,0 +1,848 @@
+//! The tsnet backend: nodes live in `mondenkind-tailnetd`, a Go process built on Tailscale's
+//! own tsnet, which ProxyBox starts as its child and talks to over Unix sockets:
+//!
+//! - `control.sock`: HTTP/1.1 with JSON bodies, for joining and leaving nodes, listening on
+//!   ports, and asking who is at an address or which names the tailnet's DNS takes care of.
+//! - `dial.sock`: one connection per dial, headed by a line of JSON, then the bytes.
+//! - `inbound.sock`, ProxyBox's own: the daemon connects once per connection a node
+//!   accepted, says in a line of JSON which node and port it is for and whom it is from,
+//!   and relays the bytes once ProxyBox has taken it.
+//!
+//! The daemon is supervised here: when it exits it is started again, the nodes are joined
+//! again (their keys are in its state directory, so they come back as themselves) and the
+//! ports are listened on again. While it is down the tailnet is simply out of reach; the
+//! rest of ProxyBox goes on. The other side is `cmd/mondenkind-tailnetd` and
+//! `internal/tailnetd` at the root of the repository.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use http::{Method, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::process::{Child, ChildStderr, Command};
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+use crate::{Listener, Node, NodeConfig, Peer, Stream, Tailnet, TailnetError, Target};
+
+/// How the daemon is started.
+#[derive(Clone, Debug)]
+pub struct Launch {
+    /// The daemon's binary; a bare name is looked up on PATH.
+    pub binary: PathBuf,
+    /// Where the sockets live. Short: a Unix socket path is at most 108 bytes.
+    pub socket_dir: PathBuf,
+    /// Where the nodes keep their keys, one directory per node.
+    pub state_dir: PathBuf,
+    /// Whether what tsnet itself logs is forwarded, at debug level.
+    pub verbose: bool,
+    /// The nodes' tunnel MTU; tsnet's default, 1280, when `None`. Packets on the wire are
+    /// 60 bytes larger, and a network on the way that carries less drops them.
+    pub mtu: Option<u16>,
+}
+
+/// How long the daemon has to answer `/health` after it was started.
+const HEALTH_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a control call may take; a join waits for the node to be running.
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the other side has to send its header line.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a dial may take before it is given up: a little more than the daemon's own.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(75);
+/// Longest header line accepted.
+const MAX_HEADER: usize = 4096;
+/// Seconds between restarts, growing while the daemon keeps failing.
+const RESTART_BACKOFF: [u64; 5] = [1, 2, 5, 10, 30];
+/// Connections a listener may have waiting before the daemon is made to wait.
+const LISTEN_QUEUE: usize = 64;
+
+/// ProxyBox's side of the daemon: a handle, cheap to clone.
+#[derive(Clone)]
+pub struct Daemon {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    control: PathBuf,
+    dial: PathBuf,
+    inbound: PathBuf,
+    state: Mutex<State>,
+}
+
+/// What is re-established after the daemon restarts.
+#[derive(Default)]
+struct State {
+    /// Nodes joined, by hostname, with what they were joined with (never the auth key).
+    nodes: BTreeMap<String, JoinRequest>,
+    /// Where connections to (node, port) are handed.
+    listeners: HashMap<(String, u16), mpsc::Sender<Accepted>>,
+}
+
+type Accepted = (Stream, SocketAddr);
+
+// The wire, as internal/tailnetd defines it.
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct JoinRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth_key: Option<String>,
+    ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    udp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    static_endpoints: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeStatus {
+    state: String,
+    #[serde(default)]
+    ipv4: Option<String>,
+    #[serde(default)]
+    ipv6: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ErrorResponse {
+    error: String,
+    message: String,
+    #[serde(default)]
+    auth_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PeerInfo {
+    node: PeerNode,
+    #[serde(default)]
+    user: Option<PeerUser>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PeerNode {
+    hostname: String,
+    #[serde(default)]
+    fqdn: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    ipv4: Option<String>,
+    #[serde(default)]
+    ipv6: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PeerUser {
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Suffixes {
+    suffixes: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DialHeader<'a> {
+    node: &'a str,
+    target: &'a str,
+}
+
+#[derive(Debug, Deserialize)]
+struct InboundHeader {
+    node: String,
+    port: u16,
+    peer: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct StreamReply {
+    ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+impl StreamReply {
+    fn ok() -> Self {
+        Self {
+            ok: true,
+            ..Self::default()
+        }
+    }
+
+    fn refused(code: &str, message: String) -> Self {
+        Self {
+            ok: false,
+            error: Some(code.to_owned()),
+            message: Some(message),
+        }
+    }
+}
+
+fn backend(error: impl std::fmt::Display) -> TailnetError {
+    TailnetError::Backend(format!("tailnet daemon: {error}"))
+}
+
+impl Daemon {
+    /// Starts the daemon and keeps it running. Returns once it answers.
+    pub async fn spawn(launch: Launch) -> Result<Self, TailnetError> {
+        make_private_dir(&launch.socket_dir)?;
+        make_private_dir(&launch.state_dir)?;
+        let daemon = Self::at(&launch.socket_dir);
+        let listener = daemon.bind_inbound()?;
+        tokio::spawn(serve_inbound(daemon.inner.clone(), listener));
+        let child = start_child(&launch)?;
+        daemon.wait_healthy().await?;
+        tokio::spawn(supervise(daemon.clone(), launch, child));
+        Ok(daemon)
+    }
+
+    /// Uses a daemon somebody else runs (a sidecar container, a systemd unit), whose
+    /// sockets are in `socket_dir` and whose `--inbound-socket` is `inbound.sock` there.
+    pub async fn connect(socket_dir: &Path) -> Result<Self, TailnetError> {
+        make_private_dir(socket_dir)?;
+        let daemon = Self::at(socket_dir);
+        let listener = daemon.bind_inbound()?;
+        tokio::spawn(serve_inbound(daemon.inner.clone(), listener));
+        daemon.wait_healthy().await?;
+        Ok(daemon)
+    }
+
+    fn at(socket_dir: &Path) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                control: socket_dir.join("control.sock"),
+                dial: socket_dir.join("dial.sock"),
+                inbound: socket_dir.join("inbound.sock"),
+                state: Mutex::new(State::default()),
+            }),
+        }
+    }
+
+    /// The daemon's sockets, for the record.
+    pub fn socket_dir(&self) -> &Path {
+        self.inner.control.parent().unwrap_or(Path::new("."))
+    }
+
+    fn bind_inbound(&self) -> Result<UnixListener, TailnetError> {
+        let path = &self.inner.inbound;
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(backend(format!(
+                    "removing stale {}: {error}",
+                    path.display()
+                )));
+            }
+        }
+        let listener = UnixListener::bind(path)
+            .map_err(|error| backend(format!("listening on {}: {error}", path.display())))?;
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(|error| backend(format!("chmod {}: {error}", path.display())))?;
+        Ok(listener)
+    }
+
+    async fn wait_healthy(&self) -> Result<(), TailnetError> {
+        let deadline = Instant::now() + HEALTH_TIMEOUT;
+        loop {
+            if let Ok((status, _)) = self.call::<()>(Method::GET, "/health", None).await
+                && status.is_success()
+            {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                return Err(backend("did not answer in time"));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// One control call: the status and the body.
+    async fn call<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<(StatusCode, Bytes), TailnetError> {
+        let call = async {
+            let stream = UnixStream::connect(&self.inner.control)
+                .await
+                .map_err(backend)?;
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                    .await
+                    .map_err(backend)?;
+            tokio::spawn(async move {
+                if let Err(error) = connection.await {
+                    debug!(%error, "control connection ended");
+                }
+            });
+            let body = match body {
+                Some(body) => Bytes::from(serde_json::to_vec(body).map_err(backend)?),
+                None => Bytes::new(),
+            };
+            let request = http::Request::builder()
+                .method(method)
+                .uri(path)
+                .header(http::header::HOST, "tailnetd")
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Full::new(body))
+                .map_err(backend)?;
+            let response = sender.send_request(request).await.map_err(backend)?;
+            let status = response.status();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .map_err(backend)?
+                .to_bytes();
+            Ok::<_, TailnetError>((status, bytes))
+        };
+        tokio::time::timeout(CALL_TIMEOUT, call)
+            .await
+            .map_err(|_elapsed| backend(format!("{path}: no answer in time")))?
+    }
+
+    /// A control call whose success is a JSON body.
+    async fn call_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+        context: &str,
+    ) -> Result<T, TailnetError> {
+        let (status, bytes) = self.call(method, path, body).await?;
+        if !status.is_success() {
+            return Err(error_from(status, &bytes, context));
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|error| backend(format!("{context}: malformed answer: {error}")))
+    }
+
+    async fn put_node(
+        &self,
+        hostname: &str,
+        request: &JoinRequest,
+    ) -> Result<NodeStatus, TailnetError> {
+        self.call_json(
+            Method::PUT,
+            &format!("/nodes/{hostname}"),
+            Some(request),
+            &format!("joining {hostname}"),
+        )
+        .await
+    }
+
+    async fn put_listen(&self, hostname: &str, port: u16) -> Result<(), TailnetError> {
+        let (status, bytes) = self
+            .call::<()>(
+                Method::PUT,
+                &format!("/nodes/{hostname}/listen/{port}"),
+                None,
+            )
+            .await?;
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(error_from(
+                status,
+                &bytes,
+                &format!("listening on {hostname}:{port}"),
+            ))
+        }
+    }
+
+    /// Stops listening on the port; the listener's channel is gone already.
+    fn unlisten_later(&self, hostname: String, port: u16) {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .listeners
+            .remove(&(hostname.clone(), port));
+        let daemon = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let path = format!("/nodes/{hostname}/listen/{port}");
+                if let Err(error) = daemon.call::<()>(Method::DELETE, &path, None).await {
+                    debug!(%hostname, port, %error, "could not stop listening");
+                }
+            });
+        }
+    }
+
+    /// Joins the nodes and listens on the ports again, after the daemon came back.
+    async fn rejoin(&self) {
+        let (nodes, listeners) = {
+            let state = self.inner.state.lock().unwrap();
+            (
+                state.nodes.clone(),
+                state.listeners.keys().cloned().collect::<Vec<_>>(),
+            )
+        };
+        for (hostname, request) in nodes {
+            match self.put_node(&hostname, &request).await {
+                Ok(status) => info!(%hostname, state = %status.state, "node is back"),
+                Err(error) => warn!(
+                    %hostname, %error,
+                    "the node did not come back; applying the definitions or restarting ProxyBox joins it again"
+                ),
+            }
+        }
+        for (hostname, port) in listeners {
+            if let Err(error) = self.put_listen(&hostname, port).await {
+                warn!(%hostname, port, %error, "the node does not listen again");
+            }
+        }
+    }
+
+    /// Opens a connection from `node` to `target` (host:port).
+    async fn dial(&self, node: &str, target: &str) -> Result<Stream, TailnetError> {
+        let stream = UnixStream::connect(&self.inner.dial)
+            .await
+            .map_err(backend)?;
+        let mut stream = BufReader::with_capacity(MAX_HEADER, stream);
+        write_line(stream.get_mut(), &DialHeader { node, target }).await?;
+        let reply: StreamReply = read_line(&mut stream, DIAL_TIMEOUT).await?;
+        if reply.ok {
+            return Ok(Box::pin(stream));
+        }
+        let message = reply.message.unwrap_or_default();
+        Err(match reply.error.as_deref() {
+            Some("unknown_node") => TailnetError::UnknownPeer(node.to_owned()),
+            _ => TailnetError::Backend(format!("dialing {target} from {node}: {message}")),
+        })
+    }
+}
+
+fn make_private_dir(path: &Path) -> Result<(), TailnetError> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|error| backend(format!("creating {}: {error}", path.display())))
+}
+
+fn error_from(status: StatusCode, body: &[u8], context: &str) -> TailnetError {
+    match serde_json::from_slice::<ErrorResponse>(body) {
+        Ok(error) => match error.error.as_str() {
+            "not_authorized" => TailnetError::NotAuthorized(
+                error
+                    .auth_url
+                    .unwrap_or_else(|| "(no URL: the login flow did not start)".to_owned()),
+            ),
+            "unknown_node" | "unknown_peer" => TailnetError::UnknownPeer(error.message),
+            code => TailnetError::Backend(format!("{context}: {} ({code})", error.message)),
+        },
+        Err(_) => TailnetError::Backend(format!("{context}: the tailnet daemon answered {status}")),
+    }
+}
+
+fn start_child(launch: &Launch) -> Result<Child, TailnetError> {
+    let mut command = Command::new(&launch.binary);
+    command
+        .arg("--socket-dir")
+        .arg(&launch.socket_dir)
+        .arg("--state-dir")
+        .arg(&launch.state_dir)
+        .arg("--inbound-socket")
+        .arg(launch.socket_dir.join("inbound.sock"))
+        .arg("--parent-pid")
+        .arg(std::process::id().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(mtu) = launch.mtu {
+        command.arg("--mtu").arg(mtu.to_string());
+    }
+    if launch.verbose {
+        command.arg("--verbose");
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| backend(format!("starting {}: {error}", launch.binary.display())))?;
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(forward_logs(stderr));
+    }
+    info!(pid = child.id(), binary = %launch.binary.display(), "tailnet daemon started");
+    Ok(child)
+}
+
+/// Starts the daemon again whenever it exits, and puts the nodes back.
+async fn supervise(daemon: Daemon, launch: Launch, mut child: Child) {
+    let mut failures = 0usize;
+    loop {
+        let status = child.wait().await;
+        warn!(?status, "the tailnet daemon exited; starting it again");
+        let delay = RESTART_BACKOFF[failures.min(RESTART_BACKOFF.len() - 1)];
+        failures += 1;
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        child = match start_child(&launch) {
+            Ok(child) => child,
+            Err(error) => {
+                warn!(%error, "the tailnet daemon could not be started");
+                // Nothing to wait for; around again after the next delay.
+                continue;
+            }
+        };
+        if let Err(error) = daemon.wait_healthy().await {
+            warn!(%error, "the tailnet daemon did not come up");
+            let _ = child.kill().await;
+            continue;
+        }
+        daemon.rejoin().await;
+        failures = 0;
+    }
+}
+
+/// The daemon's log lines (JSON, from slog) become events here.
+async fn forward_logs(stderr: ChildStderr) {
+    let mut lines = BufReader::new(stderr).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(serde_json::Value::Object(record)) =
+            serde_json::from_str::<serde_json::Value>(&line)
+        else {
+            info!(target: "tailnetd", "{line}");
+            continue;
+        };
+        let level = record
+            .get("level")
+            .and_then(|v| v.as_str())
+            .unwrap_or("INFO");
+        let msg = record.get("msg").and_then(|v| v.as_str()).unwrap_or("");
+        let fields = record
+            .iter()
+            .filter(|(key, _)| !matches!(key.as_str(), "time" | "level" | "msg"))
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        match level {
+            "DEBUG" => debug!(target: "tailnetd", "{msg} {fields}"),
+            "WARN" => warn!(target: "tailnetd", "{msg} {fields}"),
+            "ERROR" => tracing::error!(target: "tailnetd", "{msg} {fields}"),
+            _ => info!(target: "tailnetd", "{msg} {fields}"),
+        }
+    }
+}
+
+/// Takes the connections the daemon hands over.
+async fn serve_inbound(inner: Arc<Inner>, listener: UnixListener) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                tokio::spawn(hand_in(inner.clone(), stream));
+            }
+            Err(error) => {
+                warn!(%error, "accepting on the inbound socket failed");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+/// One connection handed over: read where it is for, give it to that listener.
+async fn hand_in(inner: Arc<Inner>, stream: UnixStream) {
+    let mut stream = BufReader::with_capacity(MAX_HEADER, stream);
+    let header: InboundHeader = match read_line(&mut stream, HEADER_TIMEOUT).await {
+        Ok(header) => header,
+        Err(error) => {
+            debug!(%error, "a connection was handed over without a header");
+            return;
+        }
+    };
+    let Ok(peer) = header.peer.parse::<SocketAddr>() else {
+        let _ = write_line(
+            stream.get_mut(),
+            &StreamReply::refused(
+                "bad_request",
+                format!("peer {:?} is not an address", header.peer),
+            ),
+        )
+        .await;
+        return;
+    };
+    let key = (header.node.clone(), header.port);
+    let sender = inner.state.lock().unwrap().listeners.get(&key).cloned();
+    let Some(sender) = sender else {
+        let _ = write_line(
+            stream.get_mut(),
+            &StreamReply::refused(
+                "unknown_listener",
+                format!("nothing listens on {}:{}", header.node, header.port),
+            ),
+        )
+        .await;
+        return;
+    };
+    let Ok(permit) = sender.reserve().await else {
+        inner.state.lock().unwrap().listeners.remove(&key);
+        let _ = write_line(
+            stream.get_mut(),
+            &StreamReply::refused(
+                "unknown_listener",
+                format!("{}:{} stopped listening", header.node, header.port),
+            ),
+        )
+        .await;
+        return;
+    };
+    if write_line(stream.get_mut(), &StreamReply::ok())
+        .await
+        .is_err()
+    {
+        return;
+    }
+    permit.send((Box::pin(stream), peer));
+}
+
+/// Writes one line of JSON.
+async fn write_line<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<(), TailnetError> {
+    let mut line = serde_json::to_vec(value).map_err(backend)?;
+    line.push(b'\n');
+    stream.write_all(&line).await.map_err(backend)
+}
+
+/// Reads one line of JSON; what the reader buffered past it stays with the reader.
+async fn read_line<T: DeserializeOwned, R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    timeout: Duration,
+) -> Result<T, TailnetError> {
+    let mut line = Vec::new();
+    let read = tokio::time::timeout(
+        timeout,
+        reader
+            .take(MAX_HEADER as u64 + 1)
+            .read_until(b'\n', &mut line),
+    )
+    .await
+    .map_err(|_elapsed| backend("no header in time"))?
+    .map_err(backend)?;
+    if read == 0 || line.last() != Some(&b'\n') {
+        return Err(backend(if line.len() > MAX_HEADER {
+            "header too long"
+        } else {
+            "connection closed before a header"
+        }));
+    }
+    serde_json::from_slice(&line).map_err(|error| backend(format!("malformed header: {error}")))
+}
+
+#[async_trait::async_trait]
+impl Tailnet for Daemon {
+    async fn join(
+        &self,
+        config: NodeConfig,
+        auth_key: Option<String>,
+    ) -> Result<Arc<dyn Node>, TailnetError> {
+        let request = JoinRequest {
+            auth_key,
+            ephemeral: config.ephemeral,
+            control_url: config.control_url.as_ref().map(ToString::to_string),
+            udp_port: config.udp_port,
+            static_endpoints: config
+                .static_endpoints
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+        };
+        let status = self.put_node(&config.hostname, &request).await?;
+        self.inner.state.lock().unwrap().nodes.insert(
+            config.hostname.clone(),
+            JoinRequest {
+                auth_key: None,
+                ..request
+            },
+        );
+        debug!(hostname = %config.hostname, state = %status.state, ipv4 = ?status.ipv4, "joined");
+        Ok(Arc::new(DaemonNode {
+            daemon: self.clone(),
+            hostname: config.hostname,
+        }))
+    }
+
+    async fn leave(&self, config: &NodeConfig) -> Result<(), TailnetError> {
+        let (status, bytes) = self
+            .call::<()>(Method::DELETE, &format!("/nodes/{}", config.hostname), None)
+            .await?;
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            state.nodes.remove(&config.hostname);
+            state
+                .listeners
+                .retain(|(hostname, _), _| hostname != &config.hostname);
+        }
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(error_from(
+                status,
+                &bytes,
+                &format!("leaving {}", config.hostname),
+            ))
+        }
+    }
+}
+
+/// A node the daemon runs.
+struct DaemonNode {
+    daemon: Daemon,
+    hostname: String,
+}
+
+fn parse_v4(address: Option<&str>) -> Option<Ipv4Addr> {
+    address?.parse().ok()
+}
+
+fn parse_v6(address: Option<&str>) -> Option<Ipv6Addr> {
+    address?.parse().ok()
+}
+
+#[async_trait::async_trait]
+impl Node for DaemonNode {
+    fn hostname(&self) -> &str {
+        &self.hostname
+    }
+
+    async fn addresses(&self) -> Result<(Ipv4Addr, Ipv6Addr), TailnetError> {
+        let status: NodeStatus = self
+            .daemon
+            .call_json::<(), _>(
+                Method::GET,
+                &format!("/nodes/{}", self.hostname),
+                None,
+                &format!("status of {}", self.hostname),
+            )
+            .await?;
+        match (
+            parse_v4(status.ipv4.as_deref()),
+            parse_v6(status.ipv6.as_deref()),
+        ) {
+            (Some(v4), Some(v6)) => Ok((v4, v6)),
+            _ => Err(TailnetError::Backend(format!(
+                "node {} has no addresses yet (state {})",
+                self.hostname, status.state
+            ))),
+        }
+    }
+
+    async fn listen(&self, port: u16) -> Result<Box<dyn Listener>, TailnetError> {
+        let (sender, receiver) = mpsc::channel(LISTEN_QUEUE);
+        let key = (self.hostname.clone(), port);
+        self.daemon
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .listeners
+            .insert(key.clone(), sender);
+        if let Err(error) = self.daemon.put_listen(&self.hostname, port).await {
+            self.daemon
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .listeners
+                .remove(&key);
+            return Err(error);
+        }
+        Ok(Box::new(DaemonListener {
+            daemon: self.daemon.clone(),
+            hostname: self.hostname.clone(),
+            port,
+            receiver: tokio::sync::Mutex::new(receiver),
+        }))
+    }
+
+    async fn connect(&self, target: &Target, port: u16) -> Result<Stream, TailnetError> {
+        let target = match target {
+            Target::Name(name) => format!("{name}:{port}"),
+            Target::Address(address) => SocketAddr::new(*address, port).to_string(),
+        };
+        self.daemon.dial(&self.hostname, &target).await
+    }
+
+    async fn peer(&self, address: IpAddr) -> Result<Option<Peer>, TailnetError> {
+        let path = format!("/nodes/{}/whois?addr={address}", self.hostname);
+        let (status, bytes) = self.daemon.call::<()>(Method::GET, &path, None).await?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(error_from(status, &bytes, &format!("whois {address}")));
+        }
+        let info: PeerInfo = serde_json::from_slice(&bytes)
+            .map_err(|error| backend(format!("whois: malformed answer: {error}")))?;
+        Ok(Some(Peer {
+            hostname: info.node.hostname,
+            fqdn: info.node.fqdn,
+            tags: info.node.tags,
+            ipv4: parse_v4(info.node.ipv4.as_deref()).unwrap_or(Ipv4Addr::UNSPECIFIED),
+            ipv6: parse_v6(info.node.ipv6.as_deref()).unwrap_or(Ipv6Addr::UNSPECIFIED),
+            login: info.user.map(|user| user.login),
+        }))
+    }
+
+    async fn dns_suffixes(&self) -> Result<Vec<String>, TailnetError> {
+        let suffixes: Suffixes = self
+            .daemon
+            .call_json::<(), _>(
+                Method::GET,
+                &format!("/nodes/{}/dns", self.hostname),
+                None,
+                "dns suffixes",
+            )
+            .await?;
+        Ok(suffixes.suffixes)
+    }
+
+    /// The daemon keeps the node up; `leave` is what takes it down. ProxyBox's exit takes
+    /// the daemon, and the nodes, with it.
+    async fn shutdown(&self) {
+        debug!(hostname = %self.hostname, "the node stays with the daemon");
+    }
+}
+
+/// Connections to one port of a node, as the daemon hands them over.
+struct DaemonListener {
+    daemon: Daemon,
+    hostname: String,
+    port: u16,
+    receiver: tokio::sync::Mutex<mpsc::Receiver<Accepted>>,
+}
+
+#[async_trait::async_trait]
+impl Listener for DaemonListener {
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    async fn accept(&self) -> Result<(Stream, SocketAddr), TailnetError> {
+        self.receiver
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or(TailnetError::Closed)
+    }
+}
+
+impl Drop for DaemonListener {
+    fn drop(&mut self) {
+        self.daemon.unlisten_later(self.hostname.clone(), self.port);
+    }
+}

@@ -1,5 +1,6 @@
 [tools]
 dprint = "0.50.1"
+go = "1.27.3"
 pre-commit = "4.5.1"
 rust = "1.99.1"
 
@@ -20,4 +21,18 @@ for image in "$@"; do
   [ "$image" = "$1" ] || docker tag "$1" "$image"
   docker push "$image"
 done
+"""
+
+# `mise run go-check`: what the pre-commit hooks run for the Go side (cmd/, internal/).
+[tasks.go-check]
+description = "Format check, vet and test the Go daemon"
+run = """
+set -eu
+unformatted=$(gofmt -l cmd internal)
+if [ -n "$unformatted" ]; then
+  echo "gofmt: $unformatted" >&2
+  exit 1
+fi
+go vet ./...
+go test ./...
 """

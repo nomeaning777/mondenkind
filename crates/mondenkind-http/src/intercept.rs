@@ -20,12 +20,11 @@ use hyper_util::client::legacy::connect::{Connected, Connection as ClientConnect
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, info, warn};
 
 use crate::server::{Body, bad_request, reply, strip_hop_by_hop};
-use crate::{ConnectHandler, Interception, Rejection, Target};
+use crate::{ConnectHandler, Interception, Rejection, Target, UpstreamStream};
 
 /// How long an idle pooled connection to an origin is kept.
 const POOL_IDLE: Duration = Duration::from_secs(90);
@@ -34,7 +33,7 @@ const POOL_MAX_IDLE_PER_HOST: usize = 8;
 
 /// The proxy's pooled HTTP/1.1 client for intercepted hosts: connections are opened through
 /// the handler and kept for later requests, from any client.
-pub(crate) type UpstreamClient<H> = Client<Connector<H>, Incoming>;
+pub(crate) type UpstreamClient<H> = Client<OriginConnector<HandlerDialer<H>>, Incoming>;
 
 pub(crate) fn upstream_client<H: ConnectHandler>(
     handler: Arc<H>,
@@ -45,20 +44,77 @@ pub(crate) fn upstream_client<H: ConnectHandler>(
         .http1_title_case_headers(true)
         .pool_idle_timeout(POOL_IDLE)
         .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
-        .build(Connector { handler, tls })
+        .build(OriginConnector::new(HandlerDialer(handler), tls))
 }
 
-/// Opens TLS connections to origins for the pooled client: the handler dials, the proxy's
-/// TLS configuration verifies the origin.
-pub(crate) struct Connector<H> {
-    handler: Arc<H>,
+/// A connection to an origin, on its way.
+pub type DialFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<UpstreamStream, Rejection>> + Send + 'a>>;
+
+/// Opens connections to origins by name, the proxy's way: its resolver, its safeguards, its
+/// routes to names that live elsewhere than the host's network. For whatever talks to an
+/// origin on the proxy's behalf: the pooled client of intercepted hosts, and anything else
+/// that needs an origin's API.
+pub trait OriginDialer: Send + Sync + 'static {
+    fn dial<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a>;
+}
+
+impl<T: OriginDialer + ?Sized> OriginDialer for Arc<T> {
+    fn dial<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a> {
+        (**self).dial(host, port)
+    }
+}
+
+/// A connect handler as an origin dialer.
+pub(crate) struct HandlerDialer<H>(Arc<H>);
+
+impl<H> Clone for HandlerDialer<H> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<H: ConnectHandler> OriginDialer for HandlerDialer<H> {
+    fn dial<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a> {
+        Box::pin(self.0.dial(host, port))
+    }
+}
+
+/// An HTTP/1.1 client whose connections to origins are opened by an [`OriginDialer`]: over
+/// TLS verified with `tls` for `https` URIs, in the clear for `http` ones.
+pub type OriginClient<D, B> = Client<OriginConnector<D>, B>;
+
+/// Builds an [`OriginClient`]. Its connections are not kept once the response is in: the
+/// client is for the odd call to an origin's API, where a kept connection is more likely to
+/// be found closed by the origin than to be used again.
+pub fn origin_client<D, B>(dialer: D, tls: Arc<rustls::ClientConfig>) -> OriginClient<D, B>
+where
+    D: OriginDialer + Clone,
+    B: hyper::body::Body + Send,
+    B::Data: Send,
+{
+    Client::builder(TokioExecutor::new())
+        .pool_max_idle_per_host(0)
+        .build(OriginConnector::new(dialer, tls))
+}
+
+/// Opens connections to origins for a client: the dialer dials, the TLS configuration
+/// verifies the origin.
+pub struct OriginConnector<D> {
+    dialer: D,
     tls: Arc<rustls::ClientConfig>,
 }
 
-impl<H> Clone for Connector<H> {
+impl<D> OriginConnector<D> {
+    pub fn new(dialer: D, tls: Arc<rustls::ClientConfig>) -> Self {
+        Self { dialer, tls }
+    }
+}
+
+impl<D: Clone> Clone for OriginConnector<D> {
     fn clone(&self) -> Self {
         Self {
-            handler: self.handler.clone(),
+            dialer: self.dialer.clone(),
             tls: self.tls.clone(),
         }
     }
@@ -76,25 +132,30 @@ impl std::fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
-impl<H: ConnectHandler> tower_service::Service<Uri> for Connector<H> {
-    type Response = Upstream;
+impl<D: OriginDialer + Clone> tower_service::Service<Uri> for OriginConnector<D> {
+    type Response = OriginConnection;
     type Error = Box<dyn std::error::Error + Send + Sync>;
-    type Future = Pin<Box<dyn Future<Output = Result<Upstream, Self::Error>> + Send>>;
+    type Future = Pin<Box<dyn Future<Output = Result<OriginConnection, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
     }
 
     fn call(&mut self, uri: Uri) -> Self::Future {
-        let handler = self.handler.clone();
+        let dialer = self.dialer.clone();
         let tls = self.tls.clone();
         Box::pin(async move {
             let host = uri
                 .host()
                 .ok_or("the upstream URI names no host")?
                 .to_owned();
-            let port = uri.port_u16().unwrap_or(443);
-            let stream = handler.dial(&host, port).await.map_err(ConnectError)?;
+            let plain = uri.scheme_str() == Some("http");
+            let port = uri.port_u16().unwrap_or(if plain { 80 } else { 443 });
+            let stream = dialer.dial(&host, port).await.map_err(ConnectError)?;
+            if plain {
+                debug!(%host, port, "connected to the origin, in the clear");
+                return Ok(OriginConnection(TokioIo::new(OriginIo::Plain(stream))));
+            }
             let server_name = ServerName::try_from(host.clone())
                 .map_err(|_| format!("{host} is not a valid server name"))?;
             let stream = TlsConnector::from(tls)
@@ -105,15 +166,63 @@ impl<H: ConnectHandler> tower_service::Service<Uri> for Connector<H> {
                     format!("TLS to {host} failed: {error}")
                 })?;
             debug!(%host, port, "connected to the origin");
-            Ok(Upstream(TokioIo::new(stream)))
+            Ok(OriginConnection(TokioIo::new(OriginIo::Tls(Box::new(
+                stream,
+            )))))
         })
     }
 }
 
-/// A pooled connection to an origin.
-pub(crate) struct Upstream(TokioIo<tokio_rustls::client::TlsStream<TcpStream>>);
+/// A connection to an origin, as a client uses it.
+pub struct OriginConnection(TokioIo<OriginIo>);
 
-impl hyper::rt::Read for Upstream {
+/// The bytes of a connection to an origin: over TLS, or in the clear.
+enum OriginIo {
+    Tls(Box<tokio_rustls::client::TlsStream<UpstreamStream>>),
+    Plain(UpstreamStream),
+}
+
+impl AsyncRead for OriginIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            OriginIo::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+            OriginIo::Plain(stream) => stream.as_mut().poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for OriginIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            OriginIo::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+            OriginIo::Plain(stream) => stream.as_mut().poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            OriginIo::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+            OriginIo::Plain(stream) => stream.as_mut().poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            OriginIo::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+            OriginIo::Plain(stream) => stream.as_mut().poll_shutdown(cx),
+        }
+    }
+}
+
+impl hyper::rt::Read for OriginConnection {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -123,7 +232,7 @@ impl hyper::rt::Read for Upstream {
     }
 }
 
-impl hyper::rt::Write for Upstream {
+impl hyper::rt::Write for OriginConnection {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -141,7 +250,7 @@ impl hyper::rt::Write for Upstream {
     }
 }
 
-impl ClientConnection for Upstream {
+impl ClientConnection for OriginConnection {
     fn connected(&self) -> Connected {
         Connected::new()
     }
@@ -159,7 +268,7 @@ fn client_rejection(error: hyper_util::client::legacy::Error, host: &str) -> Rej
     }
     Rejection::new(
         http::StatusCode::BAD_GATEWAY,
-        format!("request to {host} failed: {error}"),
+        format!("request to {host} failed: {}", crate::error_chain(&error)),
     )
 }
 

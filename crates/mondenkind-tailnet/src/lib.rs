@@ -6,8 +6,9 @@
 //! node as the one identity for both. The environment itself never touches the tailnet.
 //!
 //! The network side is behind the [`Tailnet`] and [`Node`] traits, so that the backend can
-//! be replaced and the rest of ProxyBox tested without a tailnet. The backend today is
-//! [tailscale-rs](https://github.com/tailscale/tailscale-rs); see [`TailscaleRs`].
+//! be replaced and the rest of ProxyBox tested without a tailnet. The backend is
+//! [`Daemon`]: Tailscale's own tsnet, in a Go process ProxyBox runs and talks to over Unix
+//! sockets (see [`daemon`]).
 //!
 //! Who is behind a connection is not something a node knows; the tailnet's coordination
 //! server does. [`Api`] asks it, through Tailscale's REST API, and also mints the auth keys
@@ -18,19 +19,27 @@
 //! the device off the tailnet for good.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
 mod api;
+pub mod daemon;
 pub mod fake;
-mod logout;
-mod rs;
 
 pub use api::{Api, ApiError, AuthKeys, Device, Directory};
-pub use rs::{TailscaleRs, ensure_crypto_provider};
+pub use daemon::{Daemon, Launch};
+
+/// rustls needs one crypto provider chosen for the process. hyper-rustls defaults to
+/// `aws-lc-rs`, so a process that also enables `ring` (as this workspace does) must choose
+/// one before the first connection or rustls panics. Choosing twice is harmless: the second
+/// attempt fails and is ignored.
+pub fn ensure_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
 
 /// A tailnet connection, either way.
 pub type Stream = Pin<Box<dyn AsyncStream>>;
@@ -48,8 +57,6 @@ pub struct NodeConfig {
     pub tags: Vec<String>,
     /// Whether the device disappears from the tailnet once it has been offline a while.
     pub ephemeral: bool,
-    /// Where the node's keys are kept, so that it comes back as the same device.
-    pub key_file: PathBuf,
     /// The coordination server; Tailscale's own when `None`.
     pub control_url: Option<url::Url>,
     /// The UDP port the node's own transport binds, instead of an ephemeral one, so that
@@ -70,6 +77,9 @@ pub struct Peer {
     pub tags: Vec<String>,
     pub ipv4: Ipv4Addr,
     pub ipv6: Ipv6Addr,
+    /// The login of the person whose device it is, as the tailnet reports it. A tagged
+    /// device's is the tag owner's, or the pseudo user `tagged-devices`; `tags` says.
+    pub login: Option<String>,
 }
 
 /// Whom a connection is to: a device by name or by tailnet address.
@@ -105,12 +115,11 @@ pub trait Tailnet: Send + Sync + 'static {
         auth_key: Option<String>,
     ) -> Result<Arc<dyn Node>, TailnetError>;
 
-    /// Takes a node off the tailnet for good, after it has been shut down: its key is
-    /// expired at the coordination server, which deletes an ephemeral device at once rather
-    /// than when its grace period ends, and its key file is removed, since the keys are no
-    /// longer good for anything. A node that never joined (no key file) is left trivially.
-    /// Failing is not fatal: an ephemeral device goes away on its own once it has been
-    /// offline a while.
+    /// Takes a node off the tailnet for good: its key is expired at the coordination
+    /// server, which deletes an ephemeral device at once rather than when its grace period
+    /// ends, and its keys are removed, since they are no longer good for anything. A node
+    /// that never joined is left trivially. Failing is not fatal: an ephemeral device goes
+    /// away on its own once it has been offline a while.
     async fn leave(&self, config: &NodeConfig) -> Result<(), TailnetError>;
 }
 
@@ -122,14 +131,16 @@ pub trait Node: Send + Sync {
     async fn addresses(&self) -> Result<(Ipv4Addr, Ipv6Addr), TailnetError>;
     /// Accepts connections to `port` on the node, from anyone the tailnet lets through.
     async fn listen(&self, port: u16) -> Result<Box<dyn Listener>, TailnetError>;
-    /// Opens a connection from the node to `target`'s `port`.
+    /// Opens a connection from the node to `target`'s `port`. A name is resolved by the
+    /// tailnet: a MagicDNS name, or one under a suffix of [`Node::dns_suffixes`].
     async fn connect(&self, target: &Target, port: u16) -> Result<Stream, TailnetError>;
     /// The device at a tailnet address, if the node can see it.
     async fn peer(&self, address: IpAddr) -> Result<Option<Peer>, TailnetError>;
-    /// The device with a name (bare hostname or MagicDNS name), if the node can see it.
-    async fn resolve(&self, name: &str) -> Result<Option<Peer>, TailnetError>;
-    /// Stops the node. The device stays registered, so that joining again with the same
-    /// key file brings it back as itself; [`Tailnet::leave`] is how it goes away.
+    /// The name suffixes the tailnet's split DNS resolves with servers of its own, so that
+    /// names under them live on the tailnet and are not in the public DNS.
+    async fn dns_suffixes(&self) -> Result<Vec<String>, TailnetError>;
+    /// Stops the node, as far as the backend has it to stop. The device stays registered, so
+    /// that joining again brings it back as itself; [`Tailnet::leave`] is how it goes away.
     async fn shutdown(&self);
 }
 

@@ -1,5 +1,7 @@
 //! DNS access control: answers only the names the policy allows an environment to reach.
 
+use std::sync::Arc;
+
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{RData, Record, RecordType};
 use mondenkind_dns::{QueryHandler, QueryRequest, QueryResponse, Resolver, ResponseCode};
@@ -7,6 +9,7 @@ use tracing::{debug, info, warn};
 
 use crate::access::{Access, AccessDenied, SharedPolicy, authorize, tcp_covers};
 use crate::addresses::{self, SharedAddressBook};
+use crate::private_names::PrivateNames;
 use crate::resolve::find_non_public_address;
 
 /// How long an answer from the address book may be cached. The mapping never changes, so
@@ -25,6 +28,9 @@ pub struct PolicyQueryHandler<R> {
     /// Names granted over raw TCP are answered from here, not from upstream: raw TCP carries
     /// no name, so the address has to.
     tcp_addresses: Option<SharedAddressBook>,
+    /// Names that live on the tailnet, whose real addresses are private and stay with
+    /// ProxyBox: answered from the address book too.
+    private_names: Option<Arc<PrivateNames>>,
 }
 
 impl<R: Resolver> PolicyQueryHandler<R> {
@@ -33,7 +39,15 @@ impl<R: Resolver> PolicyQueryHandler<R> {
             policy,
             resolver,
             tcp_addresses: None,
+            private_names: None,
         }
+    }
+
+    /// Answers names that live on the tailnet from the address book, so that the
+    /// environment never learns the private addresses behind them.
+    pub fn with_private_names(mut self, names: Arc<PrivateNames>) -> Self {
+        self.private_names = Some(names);
+        self
     }
 
     /// Answers names granted over raw TCP with addresses from `book`.
@@ -42,15 +56,23 @@ impl<R: Resolver> PolicyQueryHandler<R> {
         self
     }
 
-    /// The answer for a name granted over raw TCP: its address from the book for `A`, no
-    /// address at all for `AAAA` (the book holds IPv4), nothing for any other type, which
-    /// goes upstream as usual.
-    fn answer_from_book(&self, request: &QueryRequest, access: &Access) -> Option<QueryResponse> {
+    /// The answer for a name granted over raw TCP, or resolved over the tailnet: its address
+    /// from the book for `A`, no address at all for `AAAA` (the book holds IPv4), nothing for
+    /// any other type, which goes upstream as usual.
+    async fn answer_from_book(
+        &self,
+        request: &QueryRequest,
+        access: &Access,
+    ) -> Option<QueryResponse> {
         let book = self.tcp_addresses.as_ref()?;
         if !matches!(request.query.query_type, RecordType::A | RecordType::AAAA) {
             return None;
         }
-        if !tcp_covers(&self.policy, &access.environment, &access.name) {
+        let private = match &self.private_names {
+            Some(names) => names.covers(&access.name).await,
+            None => false,
+        };
+        if !private && !tcp_covers(&self.policy, &access.environment, &access.name) {
             return None;
         }
         let mut answers = Vec::new();
@@ -113,7 +135,7 @@ impl<R: Resolver> QueryHandler for PolicyQueryHandler<R> {
         let Ok(access) = self.authorize(&request) else {
             return refused();
         };
-        if let Some(response) = self.answer_from_book(&request, &access) {
+        if let Some(response) = self.answer_from_book(&request, &access).await {
             return response;
         }
         let environment = &access.environment;
@@ -240,6 +262,53 @@ mod tests {
             .handle(request(DEV_IP, "www.example.com.", RecordType::A))
             .await;
         assert_eq!(response, upstream);
+    }
+
+    #[tokio::test]
+    async fn names_resolved_over_the_tailnet_are_answered_from_the_book() {
+        use mondenkind_tailnet::fake::FakeTailnet;
+        use mondenkind_tailnet::{NodeConfig, Tailnet};
+
+        let tailnet = FakeTailnet::new();
+        tailnet.set_dns_suffixes(&["com"]);
+        let node = tailnet
+            .join(
+                NodeConfig {
+                    hostname: "proxybox".into(),
+                    tags: vec!["tag:mondenkind".into()],
+                    ephemeral: true,
+                    control_url: None,
+                    udp_port: None,
+                    static_endpoints: Vec::new(),
+                },
+                Some("tskey-test".into()),
+            )
+            .await
+            .unwrap();
+        let split = Arc::new(crate::private_names::PrivateNames::new(node));
+        let book = Arc::new(std::sync::Mutex::new(
+            crate::addresses::AddressBook::in_memory("198.18.0.0/16".parse().unwrap()),
+        ));
+        let handler = handler(Ok(answer(vec![a("www.example.com.", PUBLIC)])))
+            .with_tcp_addresses(book)
+            .with_private_names(split);
+
+        // Granted (the web set) and private: the book answers, upstream is never asked, and
+        // the name is not resolved either; that happens when ProxyBox connects.
+        let response = handler
+            .handle(request(DEV_IP, "www.example.com.", RecordType::A))
+            .await;
+        assert_eq!(response.rcode, ResponseCode::NoError);
+        assert_eq!(
+            response.answers[0].data,
+            RData::A(A(Ipv4Addr::new(198, 18, 0, 1)))
+        );
+        assert!(handler.resolver.seen.lock().unwrap().is_empty());
+        // Not granted: refused, private or not.
+        let response = handler
+            .handle(request(DEV_IP, "other.com.", RecordType::A))
+            .await;
+        assert_eq!(response, refused());
     }
 
     #[tokio::test]

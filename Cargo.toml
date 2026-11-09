@@ -66,15 +66,3 @@ tracing-subscriber = "0.3.23"
 url = "2.5.8"
 uuid = { version = "1.29.0", features = ["v4"] }
 x509-parser = "0.18.1"
-
-# tailscale-rs with a fixed direct UDP port, static endpoints and pongs for pings that
-# arrive over DERP: tailscale/tailscale-rs at 0.7.1 plus two commits, so that a node inside a
-# pod can be reached directly through a host port and is seen at all by peers that have no
-# direct path (docs/tailscale.md, "Direct connections"). Every crate of it comes from the
-# same source, so that there is one copy of each type.
-[patch.crates-io]
-tailscale = { git = "https://github.com/nomeaning777/tailscale-rs", branch = "mondenkind/static-endpoints-0.7.1" }
-ts_capabilityversion = { git = "https://github.com/nomeaning777/tailscale-rs", branch = "mondenkind/static-endpoints-0.7.1" }
-ts_control = { git = "https://github.com/nomeaning777/tailscale-rs", branch = "mondenkind/static-endpoints-0.7.1" }
-ts_control_serde = { git = "https://github.com/nomeaning777/tailscale-rs", branch = "mondenkind/static-endpoints-0.7.1" }
-ts_http_util = { git = "https://github.com/nomeaning777/tailscale-rs", branch = "mondenkind/static-endpoints-0.7.1" }

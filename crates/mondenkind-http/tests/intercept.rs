@@ -12,7 +12,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use mondenkind_http::{
     ConnectHandler, Connection, HttpProxy, Interception, Rejection, RequestHandler, StatusCode,
-    Target, TransparentProxy,
+    Target, TransparentProxy, UpstreamStream, upstream_stream,
 };
 use mondenkind_tls::Authority;
 use rustls::pki_types::pem::PemObject;
@@ -67,10 +67,11 @@ impl ConnectHandler for Intercepting {
         })
     }
 
-    async fn dial(&self, _host: &str, _port: u16) -> Result<TcpStream, Rejection> {
+    async fn dial(&self, _host: &str, _port: u16) -> Result<UpstreamStream, Rejection> {
         self.dials.fetch_add(1, Ordering::SeqCst);
         TcpStream::connect(self.origin)
             .await
+            .map(upstream_stream)
             .map_err(|e| Rejection::new(StatusCode::BAD_GATEWAY, e.to_string()))
     }
 }

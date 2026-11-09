@@ -12,3 +12,14 @@ repos:
         language: system
         files: (\.rs|(^|/)Cargo\.(toml|lock))$
         pass_filenames: false
+      - id: gofmt
+        name: gofmt
+        entry: "sh -c 'unformatted=$(gofmt -l \"$@\"); [ -z \"$unformatted\" ] || { echo \"$unformatted\"; exit 1; }' --"
+        language: system
+        files: \.go$
+      - id: go-vet
+        name: go vet
+        entry: go vet ./...
+        language: system
+        files: (\.go|(^|/)go\.(mod|sum))$
+        pass_filenames: false

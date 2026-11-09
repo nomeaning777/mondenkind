@@ -31,7 +31,8 @@
 //! tag = "tag:mondenkind"             # the nodes' tag; its ACL says who reaches them
 //! environment_tag = "tag:mondenkind-env" # optional: the environments' nodes' tag, `tag` otherwise
 //! hostname = "mondenkind"            # ProxyBox's node: the user API at http://mondenkind.tail1234.ts.net/
-//! key_dir = "/var/lib/mondenkind/tailnet"
+//! key_dir = "/var/lib/mondenkind/tailnet"  # the nodes' keys, one directory each
+//! socket_dir = "/run/mondenkind/tailnet"  # where the tailnet daemon's sockets are (default)
 //! udp_ports = "41700-41709"          # optional: one fixed UDP port per node, for direct connections
 //! advertise_hosts = ["203.0.113.5"]  # optional: addresses that lead to those ports from outside
 //!
@@ -278,8 +279,24 @@ pub struct TailscaleConfig {
     /// ProxyBox's own node, where people reach the user API as `<hostname>.<tailnet>`.
     #[serde(default = "default_node_hostname")]
     pub hostname: String,
-    /// Where node keys are kept, one file per node, so that nodes come back as themselves.
+    /// Where the nodes keep their keys, one directory per node, so that they come back as
+    /// themselves. The tailnet daemon's state directory.
     pub key_dir: PathBuf,
+    /// The tailnet daemon ProxyBox runs: `mondenkind-tailnetd`, Tailscale's tsnet in a
+    /// process of its own (`docs/tailscale.md`). A bare name is looked up on PATH.
+    #[serde(default = "default_daemon")]
+    pub daemon: PathBuf,
+    /// Where ProxyBox and the daemon meet: three Unix sockets. Short, since a socket path is
+    /// at most 108 bytes.
+    #[serde(default = "default_socket_dir")]
+    pub socket_dir: PathBuf,
+    /// Whether what tsnet itself logs is forwarded to ProxyBox's log, at debug level.
+    #[serde(default)]
+    pub daemon_verbose: bool,
+    /// The nodes' tunnel MTU; Tailscale's default, 1280, when unset. Lower it where the
+    /// network to the peers drops packets of 1340 bytes (the MTU plus 60 bytes of headers):
+    /// the sign is that small requests pass and large ones never arrive (`docs/tailscale.md`).
+    pub mtu: Option<u16>,
     /// The port of the user API on ProxyBox's node.
     #[serde(default = "default_user_api_port")]
     pub user_api_port: u16,
@@ -293,6 +310,14 @@ pub struct TailscaleConfig {
     /// address a port mapping forwards. `run --advertise-host` adds to these.
     #[serde(default)]
     pub advertise_hosts: Vec<std::net::IpAddr>,
+}
+
+fn default_daemon() -> PathBuf {
+    PathBuf::from("mondenkind-tailnetd")
+}
+
+fn default_socket_dir() -> PathBuf {
+    PathBuf::from("/run/mondenkind/tailnet")
 }
 
 /// A range of ports, written `first-last` or as one port.
@@ -458,15 +483,29 @@ impl Config {
     }
 
     /// The limits on requests, as durations.
-    /// The `[tailscale]` section's own consistency: advertised hosts need fixed ports.
+    /// The `[tailscale]` section's own consistency: advertised hosts need fixed ports, and
+    /// split DNS routes need a name and a server.
     pub fn check_tailscale(&self) -> Result<(), ConfigError> {
-        if let Some(tailscale) = &self.tailscale
-            && tailscale.udp_ports.is_none()
-            && !tailscale.advertise_hosts.is_empty()
-        {
+        let Some(tailscale) = &self.tailscale else {
+            return Ok(());
+        };
+        if tailscale.udp_ports.is_none() && !tailscale.advertise_hosts.is_empty() {
             return Err(ConfigError::Tailscale(
                 "advertise_hosts needs udp_ports: peers are told an address and a port".to_owned(),
             ));
+        }
+        if tailscale.socket_dir.as_os_str().len() > 90 {
+            return Err(ConfigError::Tailscale(format!(
+                "socket_dir {} is too long for a Unix socket path",
+                tailscale.socket_dir.display()
+            )));
+        }
+        if let Some(mtu) = tailscale.mtu
+            && !(576..=1280).contains(&mtu)
+        {
+            return Err(ConfigError::Tailscale(format!(
+                "mtu {mtu} is out of range; 576 to 1280 (Tailscale's default and largest)"
+            )));
         }
         Ok(())
     }

@@ -998,7 +998,7 @@ mod tests {
     }
 
     fn state(policy: &SharedPolicy) -> ApiState {
-        let github = std::sync::Arc::new(crate::github::Minter::new().unwrap());
+        let github = std::sync::Arc::new(crate::github::tests::test_minter());
         ApiState {
             policy: policy.clone(),
             notifications: Notifications::none(),
@@ -1050,7 +1050,6 @@ mod tests {
         let nodes = std::sync::Arc::new(Nodes::new(
             tailnet.clone(),
             tailnet.clone(),
-            std::env::temp_dir().join("mondenkind-api-nodes-test"),
             "tag:mondenkind-env".into(),
             "mondenkind".into(),
             identity,

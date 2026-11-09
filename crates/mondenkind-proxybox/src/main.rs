@@ -21,10 +21,11 @@ use mondenkind_proxybox::config::{
 };
 use mondenkind_proxybox::definitions::{DefinitionsError, DefinitionsFile};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
-use mondenkind_proxybox::http::PolicyConnectHandler;
+use mondenkind_proxybox::http::{Origins, PolicyConnectHandler};
 use mondenkind_proxybox::identity::Identity;
 use mondenkind_proxybox::kubernetes;
 use mondenkind_proxybox::notify::{Notifications, Notifier};
+use mondenkind_proxybox::private_names::PrivateNames;
 use mondenkind_proxybox::state::{self, LoadError, PersistentPolicy};
 use mondenkind_proxybox::tailnet::{
     JoinError, NodeListener, Nodes, Reachability, TailnetPeer, join_or_mint,
@@ -32,7 +33,7 @@ use mondenkind_proxybox::tailnet::{
 use mondenkind_proxybox::user_api;
 use mondenkind_slack::{CHANNEL_NAME, SlackChannel, SocketMode, Token, WebApi};
 use mondenkind_store::{Definitions, Store, StoreError};
-use mondenkind_tailnet::{Node, NodeConfig, TailscaleRs};
+use mondenkind_tailnet::{Daemon, Launch, Node, NodeConfig};
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -133,12 +134,8 @@ enum Error {
     EmptyToken { path: PathBuf },
     #[error("cannot set up the Slack client: {0}")]
     Slack(#[source] mondenkind_slack::WebApiError),
-    #[error("cannot create {path}: {source}")]
-    KeyDir {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
+    #[error("the tailnet daemon: {0}")]
+    TailnetDaemon(#[source] mondenkind_tailnet::TailnetError),
     #[error("Tailscale API: {0}")]
     TailscaleApi(#[source] mondenkind_tailnet::ApiError),
     #[error("joining the tailnet: {0}")]
@@ -421,6 +418,20 @@ async fn run(
     )?));
     let policy: SharedPolicy = state::share(PersistentPolicy::load(store, servers.limits)?);
     let authority = Arc::new(mondenkind_tls::Authority::load_or_create(&servers.ca_dir)?);
+    // The tailnet first: names under its split DNS suffixes live there and are reached from
+    // its node.
+    let tailscale = match servers.tailscale {
+        Some(tailscale) => Some(start_tailscale(tailscale, policy.clone(), advertise_hosts).await?),
+        None => None,
+    };
+    let private_names = match &tailscale {
+        Some(up) => {
+            let names = Arc::new(PrivateNames::new(up.node.clone()));
+            info!(suffixes = ?names.suffixes().await, "names under these suffixes live on the tailnet and are reached from the node");
+            Some(names)
+        }
+        None => None,
+    };
     let resolver = HickoryResolver::from_name_servers(
         servers
             .dns
@@ -432,11 +443,12 @@ async fn run(
     )
     .map_err(Error::Resolver)?;
 
-    let mut dns = HickoryServer::new(
-        PolicyQueryHandler::new(policy.clone(), resolver.clone())
-            .with_tcp_addresses(tcp_addresses.clone()),
-        ServerOptions::default(),
-    );
+    let mut query_handler = PolicyQueryHandler::new(policy.clone(), resolver.clone())
+        .with_tcp_addresses(tcp_addresses.clone());
+    if let Some(names) = &private_names {
+        query_handler = query_handler.with_private_names(names.clone());
+    }
+    let mut dns = HickoryServer::new(query_handler, ServerOptions::default());
     for address in &servers.dns.listen {
         let bind = |source| Error::Bind {
             address: *address,
@@ -450,19 +462,21 @@ async fn run(
 
     let upstream_tls = mondenkind_http::upstream_tls_config()?;
     let tls = authority.server_config()?;
-    let github = Arc::new(mondenkind_proxybox::github::Minter::new()?);
-    let http = HttpProxy::new(
-        PolicyConnectHandler::new(policy.clone(), resolver.clone())
-            .with_tls(tls.clone(), github.clone())
-            .with_tcp_addresses(tcp_addresses.clone()),
-        upstream_tls.clone(),
-    );
-    let transparent = TransparentProxy::new(
-        PolicyConnectHandler::new(policy.clone(), resolver)
+    // Every connection to an origin, the proxies' and the token minter's, takes the same
+    // roads: the host's network for public names, the node for the tailnet's.
+    let mut origins = Origins::new(resolver);
+    if let Some(names) = &private_names {
+        origins = origins.with_private(names.clone());
+    }
+    let origins = Arc::new(origins);
+    let github = Arc::new(mondenkind_proxybox::github::Minter::new(origins.clone())?);
+    let connect_handler = |tls| {
+        PolicyConnectHandler::with_origins(policy.clone(), origins.clone())
             .with_tls(tls, github.clone())
-            .with_tcp_addresses(tcp_addresses),
-        upstream_tls,
-    );
+            .with_tcp_addresses(tcp_addresses.clone())
+    };
+    let http = HttpProxy::new(connect_handler(tls.clone()), upstream_tls.clone());
+    let transparent = TransparentProxy::new(connect_handler(tls), upstream_tls);
     let bind = |address: &SocketAddr, what: &'static str| {
         let address = *address;
         async move {
@@ -522,10 +536,6 @@ async fn run(
             info!("no approval channel configured; requests are decided over the admin API");
             (Notifications::none(), Box::pin(std::future::pending()) as _)
         }
-    };
-    let tailscale = match servers.tailscale {
-        Some(tailscale) => Some(start_tailscale(tailscale, policy.clone(), advertise_hosts).await?),
-        None => None,
     };
     let nodes = tailscale.as_ref().map(|up| up.nodes.clone());
     match &nodes {
@@ -661,9 +671,10 @@ struct TailscaleUp {
     nodes: Arc<Nodes>,
 }
 
-/// Joins the tailnet as ProxyBox's own node and opens the user API's port on it. The node
-/// is ephemeral, like every node ProxyBox makes, so nothing is left behind when it is gone
-/// for good; its keys in `key_dir` bring it back as the same device after a restart.
+/// Starts the tailnet daemon, joins the tailnet as ProxyBox's own node and opens the user
+/// API's port on it. The node is ephemeral, like every node ProxyBox makes, so nothing is
+/// left behind when it is gone for good; its keys in `key_dir` bring it back as the same
+/// device after a restart.
 async fn start_tailscale(
     tailscale: Tailscale,
     policy: SharedPolicy,
@@ -689,17 +700,16 @@ async fn start_tailscale(
         ),
         None => (None, None),
     };
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&config.key_dir)
-            .map_err(|source| Error::KeyDir {
-                path: config.key_dir.clone(),
-                source,
-            })?;
-    }
+    let daemon = Daemon::spawn(Launch {
+        binary: config.daemon.clone(),
+        socket_dir: config.socket_dir.clone(),
+        state_dir: config.key_dir.clone(),
+        verbose: config.daemon_verbose,
+        mtu: config.mtu,
+    })
+    .await
+    .map_err(Error::TailnetDaemon)?;
+    info!(sockets = %daemon.socket_dir().display(), state = %config.key_dir.display(), "the tailnet daemon is up");
     let api = Arc::new(
         mondenkind_tailnet::Api::new(
             &config.tailnet,
@@ -712,7 +722,6 @@ async fn start_tailscale(
         hostname: config.hostname.clone(),
         tags: vec![config.tag.clone()],
         ephemeral: true,
-        key_file: config.key_dir.join(format!("{}.json", config.hostname)),
         control_url: None,
         udp_port: own_port,
         static_endpoints: match (&reachability, own_port) {
@@ -731,7 +740,7 @@ async fn start_tailscale(
         )
         .await
     };
-    let node = join_or_mint(&TailscaleRs, node_config, mint)
+    let node = join_or_mint(&daemon, node_config, mint)
         .await
         .map_err(Error::Join)?;
     let (v4, v6) = node.addresses().await.map_err(Error::Node)?;
@@ -749,9 +758,8 @@ async fn start_tailscale(
     let identity = Arc::new(Identity::new(policy, api.clone()));
     let nodes = Arc::new(
         Nodes::new(
-            Arc::new(TailscaleRs),
+            Arc::new(daemon),
             api,
-            config.key_dir,
             config.environment_tag.unwrap_or_else(|| config.tag.clone()),
             config.hostname.clone(),
             identity.clone(),

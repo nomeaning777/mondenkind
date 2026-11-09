@@ -18,6 +18,24 @@ hostname = "mondenkind" # the node: http://mondenkind.tail1234.ts.net/
 key_dir = "/var/lib/mondenkind/tailnet" # node keys live here; nodes come back as themselves
 ```
 
+## The tailnet daemon
+
+The nodes are run by Tailscale's own code: `mondenkind-tailnetd`, a Go program on
+[tsnet](https://pkg.go.dev/tailscale.com/tsnet) that ProxyBox starts as its child and talks
+to over three Unix sockets in `socket_dir` (`/run/mondenkind/tailnet` by default): the
+control socket (HTTP with JSON: join and leave nodes, listen, who is at an address, which
+names the tailnet's DNS owns), the dial socket (one connection per outgoing connection) and
+ProxyBox's inbound socket (one connection per connection a node accepted). The policy stays
+in ProxyBox: it mints the auth keys, assigns the ports and decides who may connect; the
+daemon only has to be Tailscale.
+
+If the daemon exits, ProxyBox starts it again, joins the nodes again (their keys are in
+`key_dir`, one directory per node, so they come back as the same devices) and listens again.
+Meanwhile the tailnet is out of reach and connections through it break; everything else
+goes on. The daemon exits with ProxyBox. `daemon = "/path/to/mondenkind-tailnetd"` names
+the binary when it is not on PATH, and `daemon_verbose = true` forwards tsnet's own logging
+at debug level.
+
 ```toml
 [users.alice]
 tailscale = "alice@example.com" # the login shown in the Tailscale admin console
@@ -59,10 +77,8 @@ own addresses, which nothing outside the cluster can reach, and the pod's outbou
 every connection a different source port, so the usual hole punching fails too: every
 connection to it is relayed, and `scp` to an environment crawls.
 
-The fix is the one tailscaled has in `TS_DEBUG_PRETENDPOINT`: bind a fixed UDP port and tell
-peers an address that leads to it. ProxyBox's tailscale-rs is patched for this (a fork,
-`nomeaning777/tailscale-rs`, 0.7.1 plus two commits), and the configuration names the ports
-and the addresses:
+The fix is to bind a fixed UDP port per node and tell peers an address that leads to it
+(tsnet's static endpoints); the configuration names the ports and the addresses:
 
 ```toml
 [tailscale]
@@ -86,16 +102,44 @@ address with its port mapping. Never a tailnet address: on a cluster whose nodes
 other over Tailscale, Kubernetes knows the nodes by their tailnet addresses (the Downward
 API's `status.hostIP` is one), and announcing one sends peers down their own tunnel to the
 host and back into the pod, a path that misleads their path selection rather than helping it.
-
-A node with static endpoints stops announcing its own interface addresses: in a pod those
-are pod addresses, which peers that accept the cluster's subnet routes could reach by a
-roundabout path through the host's own tunnel, a path that misleads their path selection
-more than it helps. The fork also answers disco pings that arrive over a relay, which
-tailscale-rs (0.7.1 included) did not; without that, a peer with no direct path could never confirm the
-node was there, and `tailscale ping` from it timed out even though relayed traffic flowed.
+The nodes announce their own interface addresses too, as every Tailscale node does; in a pod
+those are pod addresses, which peers try and give up on.
 
 Check with `tailscale ping <node>` from your device: `pong from … via DERP` is relayed, a
 direct endpoint means it worked.
+
+### Packet size
+
+A node sends packets of up to 1340 bytes: its tunnel's MTU of 1280, plus 60 bytes of
+WireGuard, UDP and IP headers. A link on the way that carries less (a tunnel the host's uplink
+goes through, say) drops them, and only direct connections suffer: relayed ones travel over
+TCP, which is sized for the path. The sign is a connection that works until something large is
+sent. The TLS handshake completes and a small request is answered, but a request of more than
+about a kilobyte (a GitHub token request with its JWT) never arrives, and the other end closes
+after a while: `connection closed before message completed` from the proxy, and in the log a
+`dial ended` with bytes sent and nothing beyond the handshake received. Lower `mtu` until it
+works:
+
+```toml
+[tailscale]
+mtu = 1100 # the tunnel's MTU; Tailscale's default, 1280, when unset
+```
+
+## Names on the tailnet
+
+Hosts that live only on the tailnet, behind a subnet router say, are not in the public DNS,
+and ProxyBox's upstream cannot resolve them. The tailnet's split DNS can (admin console, DNS,
+"Add nameserver" with "Restrict to domain"), and ProxyBox's node has those settings as every
+node does: names under a split DNS suffix are ProxyBox's private names. The environment is
+answered for them from `[tcp] addresses` (see `docs/tcp.md`), never with the real, private
+address, and ProxyBox connects on the environment's behalf from its own node, which resolves
+the name over the tailnet and reaches the host through the subnet router, HTTP(S) and raw
+TCP alike. Nothing is configured here; the suffixes are read from the tailnet and refreshed
+every half minute, and the startup log lists them.
+
+The policy applies as always: a name nobody granted is refused before anything is resolved.
+The tailnet's ACL must let ProxyBox's tag reach both the DNS servers (UDP 53) and the hosts
+they name, and the subnet router's routes must be approved.
 
 ## Environment nodes
 
