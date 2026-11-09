@@ -28,7 +28,7 @@ mod api;
 pub mod daemon;
 pub mod fake;
 
-pub use api::{Api, ApiError, AuthKeys, Device, Directory};
+pub use api::{Api, ApiError, AuthKeys};
 pub use daemon::{Daemon, Launch};
 
 /// rustls needs one crypto provider chosen for the process. hyper-rustls defaults to

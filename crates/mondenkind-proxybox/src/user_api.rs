@@ -75,7 +75,7 @@ impl FromRequestParts<UserApiState> for Person {
 impl From<Refusal> for ApiError {
     fn from(refusal: Refusal) -> Self {
         match refusal {
-            Refusal::Directory(_) => ApiError::new(
+            Refusal::Tailnet(_) => ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 api::ErrorCode::Internal,
                 refusal.to_string(),
@@ -251,7 +251,8 @@ mod tests {
         PermissionSetId, Principal, RequestId, RequestedItem,
     };
     use mondenkind_store::{Contacts, Definitions};
-    use mondenkind_tailnet::fake::FakeDirectory;
+    use mondenkind_tailnet::fake::FakeTailnet;
+    use mondenkind_tailnet::{NodeConfig, Tailnet};
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -268,7 +269,7 @@ mod tests {
     /// carol, a member of `ops`, which owns `shared`; bob owns `other`. All three may
     /// request `prod` (1h at most). On the tailnet: alice's laptop, a tagged server she
     /// added, a device of a login no user carries, and bob's laptop.
-    fn router() -> (Router, SharedPolicy) {
+    async fn router() -> (Router, SharedPolicy) {
         let user = |name: &str| Principal::User(UserId::new(name).unwrap());
         let ops = GroupId::new("ops").unwrap();
         let mut prod = PermissionSet::new(
@@ -312,20 +313,37 @@ mod tests {
                 Contacts::from([(TAILSCALE_CHANNEL.to_owned(), login.to_owned())]),
             );
         }
-        let directory = FakeDirectory::new();
-        directory.add_personal("laptop", "alice@example.com", LAPTOP.into());
-        directory.add(
+        let tailnet = FakeTailnet::new();
+        let person = |hostname: &str, login: &str, address: Ipv4Addr| {
+            tailnet.add_device_at(hostname, &[], Some(login), Some(address.into()));
+        };
+        person("laptop", "alice@example.com", LAPTOP);
+        tailnet.add_device_at(
             "server",
-            "alice@example.com",
-            SERVER.into(),
             &["tag:servers"],
+            Some("alice@example.com"),
+            Some(SERVER.into()),
         );
-        directory.add_personal("phone", "mallory@example.com", UNMAPPED.into());
-        directory.add_personal("bobs-laptop", "bob@example.com", BOBS_LAPTOP.into());
+        person("phone", "mallory@example.com", UNMAPPED);
+        person("bobs-laptop", "bob@example.com", BOBS_LAPTOP);
+        let node = tailnet
+            .join(
+                NodeConfig {
+                    hostname: "mondenkind".to_owned(),
+                    tags: vec!["tag:mondenkind".to_owned()],
+                    ephemeral: true,
+                    control_url: None,
+                    udp_port: None,
+                    static_endpoints: vec![],
+                },
+                None,
+            )
+            .await
+            .unwrap();
         let policy = crate::state::shared_in_memory_with(policy, definitions);
         let router = user_router(UserApiState {
             policy: policy.clone(),
-            identity: Arc::new(Identity::new(policy.clone(), Arc::new(directory))),
+            identity: Arc::new(Identity::new(policy.clone(), node)),
             notifications: Notifications::none(),
             nodes: None,
         });
@@ -388,7 +406,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_person_is_their_own_device_and_nothing_else() {
-        let (router, _) = router();
+        let (router, _) = router().await;
         let (status, body) = get(&router, LAPTOP, "/v1/me").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
@@ -416,7 +434,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_person_sees_the_environments_they_approve_for_and_their_requests() {
-        let (router, policy) = router();
+        let (router, policy) = router().await;
         let from_dev = submit(&policy, "dev");
         let from_shared = submit(&policy, "shared");
         let from_other = submit(&policy, "other");
@@ -471,7 +489,7 @@ mod tests {
 
     #[tokio::test]
     async fn decisions_are_made_as_the_person_the_tailnet_says() {
-        let (router, policy) = router();
+        let (router, policy) = router().await;
         let from_dev = submit(&policy, "dev");
         let from_shared = submit(&policy, "shared");
 

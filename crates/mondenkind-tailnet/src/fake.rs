@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::{
-    ApiError, AuthKeys, Device, Directory, Listener, Node, NodeConfig, Peer, Stream, Tailnet,
-    TailnetError, Target,
+    ApiError, AuthKeys, Listener, Node, NodeConfig, Peer, Stream, Tailnet, TailnetError, Target,
 };
 
 /// Joins nodes to a tailnet of its own making.
@@ -53,14 +52,37 @@ impl FakeTailnet {
     }
 
     fn add_device(&self, hostname: &str, tags: &[&str], login: Option<&str>) -> Peer {
+        self.add_device_at(hostname, tags, login, None)
+    }
+
+    /// Adds a device at an address of the test's choosing (the address its connections
+    /// come from, say), tagged or a person's; `None` picks one. Both families are answered
+    /// to: an IPv4 address given here also decides the device's IPv6 address, and the other
+    /// way round.
+    pub fn add_device_at(
+        &self,
+        hostname: &str,
+        tags: &[&str],
+        login: Option<&str>,
+        address: Option<IpAddr>,
+    ) -> Peer {
         let mut inner = self.inner.lock().unwrap();
         inner.next_host += 1;
+        let host = inner.next_host;
+        let (ipv4, ipv6) = match address {
+            Some(IpAddr::V4(ipv4)) => (ipv4, Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, host.into())),
+            Some(IpAddr::V6(ipv6)) => (Ipv4Addr::new(100, 64, 1, host), ipv6),
+            None => (
+                Ipv4Addr::new(100, 64, 1, host),
+                Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, host.into()),
+            ),
+        };
         let peer = Peer {
             hostname: hostname.to_owned(),
             fqdn: Some(format!("{hostname}.fake.ts.net")),
             tags: tags.iter().map(|t| t.to_string()).collect(),
-            ipv4: Ipv4Addr::new(100, 64, 1, inner.next_host),
-            ipv6: Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 0, inner.next_host.into()),
+            ipv4,
+            ipv6,
             login: login.map(str::to_owned),
         };
         inner.peers.push(peer.clone());
@@ -164,50 +186,6 @@ impl AuthKeys for FakeTailnet {
             .first()
             .cloned()
             .unwrap_or_else(|| "tskey-fake".to_owned()))
-    }
-}
-
-/// A directory of the devices a test lists.
-#[derive(Default)]
-pub struct FakeDirectory {
-    devices: Mutex<Vec<Device>>,
-}
-
-impl FakeDirectory {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Lists a person's device: `login` owns it, and it is reached at `address`.
-    pub fn add_personal(&self, hostname: &str, login: &str, address: IpAddr) -> Device {
-        self.add(hostname, login, address, &[])
-    }
-
-    /// Lists a device with `tags`; `login` is the user who added it, or empty.
-    pub fn add(&self, hostname: &str, login: &str, address: IpAddr, tags: &[&str]) -> Device {
-        let device = Device {
-            id: format!("id-{hostname}"),
-            name: format!("{hostname}.fake.ts.net"),
-            hostname: hostname.to_owned(),
-            addresses: vec![address],
-            user: login.to_owned(),
-            tags: tags.iter().map(|t| t.to_string()).collect(),
-        };
-        self.devices.lock().unwrap().push(device.clone());
-        device
-    }
-}
-
-#[async_trait::async_trait]
-impl Directory for FakeDirectory {
-    async fn device_at(&self, address: IpAddr) -> Result<Option<Device>, ApiError> {
-        Ok(self
-            .devices
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|device| device.addresses.contains(&address))
-            .cloned())
     }
 }
 

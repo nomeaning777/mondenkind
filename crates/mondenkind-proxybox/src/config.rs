@@ -26,7 +26,7 @@
 //!
 //! [tailscale]                        # optional: ProxyBox on a tailnet
 //! tailnet = "tail1234.ts.net"
-//! oauth_client_id = "k0123456CNTRL"   # scopes auth_keys + devices:core:read, allowed `tag`
+//! oauth_client_id = "k0123456CNTRL"   # scope auth_keys, allowed `tag`
 //! oauth_client_secret_file = "/etc/mondenkind/tailscale-oauth-secret"
 //! tag = "tag:mondenkind"             # the nodes' tag; its ACL says who reaches them
 //! environment_tag = "tag:mondenkind-env" # optional: the environments' nodes' tag, `tag` otherwise
@@ -264,8 +264,8 @@ pub struct SlackConfig {
 pub struct TailscaleConfig {
     /// The tailnet's name, such as `tail1234.ts.net`, as the API knows it.
     pub tailnet: String,
-    /// The OAuth client ProxyBox calls the API as. It needs the `auth_keys` and
-    /// `devices:core:read` scopes and must be allowed to use `tag`.
+    /// The OAuth client ProxyBox calls the API as. It needs the `auth_keys` scope and must
+    /// be allowed to use `tag`.
     pub oauth_client_id: String,
     /// File holding the OAuth client's secret (`tskey-client-…`).
     pub oauth_client_secret_file: PathBuf,

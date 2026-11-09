@@ -1043,16 +1043,12 @@ mod tests {
 
         // Once the nodes are synced its addresses are there.
         let tailnet = std::sync::Arc::new(FakeTailnet::new());
-        let identity = std::sync::Arc::new(crate::identity::Identity::new(
-            policy.clone(),
-            std::sync::Arc::new(mondenkind_tailnet::fake::FakeDirectory::new()),
-        ));
         let nodes = std::sync::Arc::new(Nodes::new(
             tailnet.clone(),
             tailnet.clone(),
             "tag:mondenkind-env".into(),
             "mondenkind".into(),
-            identity,
+            policy.clone(),
         ));
         let wanted = Nodes::wanted(read(&policy).definitions());
         nodes.sync(wanted).await;

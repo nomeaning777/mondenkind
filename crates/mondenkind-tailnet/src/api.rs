@@ -1,8 +1,6 @@
 //! Tailscale's REST API, as an OAuth client: mints the auth keys nodes join with, and says
 //! who owns the device behind a tailnet address.
 
-use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -18,8 +16,6 @@ use tracing::{debug, warn};
 
 /// Where Tailscale's API is.
 pub const DEFAULT_API_BASE: &str = "https://api.tailscale.com";
-/// How long a device listing is trusted before it is fetched again.
-const DEVICES_TTL: SignedDuration = SignedDuration::from_secs(60);
 /// How long an auth key may be used after it is minted: long enough for one join.
 const AUTH_KEY_LIFETIME: Duration = Duration::from_secs(600);
 
@@ -33,35 +29,6 @@ pub enum ApiError {
     Refused { status: u16, detail: String },
     #[error("Tailscale's API answer could not be read: {0}")]
     Answer(String),
-}
-
-/// A device on the tailnet, as the API lists it.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct Device {
-    pub id: String,
-    /// The MagicDNS name, such as `laptop.tail1234.ts.net`.
-    pub name: String,
-    pub hostname: String,
-    pub addresses: Vec<IpAddr>,
-    /// The login of the user who owns the device, or the tag owner's for tagged devices.
-    pub user: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-}
-
-/// Who owns which device, as the coordination server lists it. [`Api`] is the real one;
-/// a fake stands in for tests.
-#[async_trait::async_trait]
-pub trait Directory: Send + Sync {
-    /// The device at a tailnet address, if the tailnet has one there.
-    async fn device_at(&self, address: IpAddr) -> Result<Option<Device>, ApiError>;
-}
-
-#[async_trait::async_trait]
-impl Directory for Api {
-    async fn device_at(&self, address: IpAddr) -> Result<Option<Device>, ApiError> {
-        Api::device_at(self, address).await
-    }
 }
 
 /// Mints the auth keys nodes join with.
@@ -95,12 +62,6 @@ struct Token {
     expires_at: Timestamp,
 }
 
-#[derive(Debug)]
-struct Devices {
-    list: Vec<Device>,
-    fetched_at: Timestamp,
-}
-
 /// An OAuth client of one tailnet. The secret is never printed.
 pub struct Api {
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
@@ -109,7 +70,6 @@ pub struct Api {
     client_id: String,
     client_secret: String,
     token: Mutex<Option<Token>>,
-    devices: Mutex<Option<Arc<Devices>>>,
 }
 
 impl std::fmt::Debug for Api {
@@ -143,7 +103,6 @@ impl Api {
             client_id: client_id.into(),
             client_secret: client_secret.into(),
             token: Mutex::new(None),
-            devices: Mutex::new(None),
         })
     }
 
@@ -187,45 +146,6 @@ impl Api {
             .await?;
         debug!(?tags, ephemeral, "auth key minted");
         Ok(answer.key)
-    }
-
-    /// Every device of the tailnet, fetched at most once a minute.
-    pub async fn devices(&self) -> Result<Vec<Device>, ApiError> {
-        let now = Timestamp::now();
-        let mut cache = self.devices.lock().await;
-        if let Some(devices) = cache.as_ref()
-            && now.duration_since(devices.fetched_at) < DEVICES_TTL
-        {
-            return Ok(devices.list.clone());
-        }
-        #[derive(Deserialize)]
-        struct Answer {
-            devices: Vec<Device>,
-        }
-        let answer: Answer = self
-            .call(
-                http::Method::GET,
-                &format!("/api/v2/tailnet/{}/devices", self.tailnet),
-                None,
-            )
-            .await?;
-        debug!(devices = answer.devices.len(), "device list fetched");
-        *cache = Some(Arc::new(Devices {
-            list: answer.devices.clone(),
-            fetched_at: now,
-        }));
-        Ok(answer.devices)
-    }
-
-    /// The device at `address`, fetching the list afresh when a cached one does not know it.
-    pub async fn device_at(&self, address: IpAddr) -> Result<Option<Device>, ApiError> {
-        let find =
-            |devices: Vec<Device>| devices.into_iter().find(|d| d.addresses.contains(&address));
-        if let Some(device) = find(self.devices().await?) {
-            return Ok(Some(device));
-        }
-        self.devices.lock().await.take();
-        Ok(find(self.devices().await?))
     }
 
     async fn token(&self) -> Result<String, ApiError> {
@@ -321,20 +241,20 @@ impl Api {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::Mutex as StdMutex;
 
     use axum::Router;
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
     use axum::response::IntoResponse;
-    use axum::routing::{get, post};
+    use axum::routing::post;
 
     use super::*;
 
     #[derive(Default)]
     struct Seen {
         tokens: StdMutex<usize>,
-        devices_calls: StdMutex<usize>,
         keys: StdMutex<Vec<serde_json::Value>>,
     }
 
@@ -350,23 +270,6 @@ mod tests {
         headers
             .get("authorization")
             .is_some_and(|v| v == "Bearer tok")
-    }
-
-    async fn devices(State(seen): State<Arc<Seen>>, headers: HeaderMap) -> impl IntoResponse {
-        if !authorized(&headers) {
-            return (
-                StatusCode::UNAUTHORIZED,
-                axum::Json(serde_json::json!({"message": "no"})),
-            );
-        }
-        *seen.devices_calls.lock().unwrap() += 1;
-        (
-            StatusCode::OK,
-            axum::Json(serde_json::json!({"devices": [
-                {"id": "1", "name": "laptop.tail1.ts.net", "hostname": "laptop", "addresses": ["100.64.0.1", "fd7a::1"], "user": "alice@github", "tags": []},
-                {"id": "2", "name": "env-dev.tail1.ts.net", "hostname": "env-dev", "addresses": ["100.64.0.2"], "user": "tagged-devices", "tags": ["tag:mondenkind-env"]},
-            ]})),
-        )
     }
 
     async fn keys(
@@ -391,7 +294,6 @@ mod tests {
         let seen = Arc::new(Seen::default());
         let router = Router::new()
             .route("/api/v2/oauth/token", post(token))
-            .route("/api/v2/tailnet/example.com/devices", get(devices))
             .route("/api/v2/tailnet/example.com/keys", post(keys))
             .with_state(seen.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -401,38 +303,6 @@ mod tests {
             .unwrap()
             .with_base(format!("http://{address}"));
         (seen, api)
-    }
-
-    #[tokio::test]
-    async fn devices_are_looked_up_by_address_with_a_cache() {
-        let (seen, api) = fake().await;
-        let laptop = api
-            .device_at("100.64.0.1".parse().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(laptop.user, "alice@github");
-        assert_eq!(laptop.hostname, "laptop");
-        let env = api
-            .device_at("100.64.0.2".parse().unwrap())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(env.tags, ["tag:mondenkind-env"]);
-        assert_eq!(
-            *seen.devices_calls.lock().unwrap(),
-            1,
-            "served from the cache"
-        );
-        // An unknown address makes the list be fetched again, once.
-        assert!(
-            api.device_at("100.64.0.9".parse().unwrap())
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(*seen.devices_calls.lock().unwrap(), 2);
-        assert_eq!(*seen.tokens.lock().unwrap(), 1, "one token for every call");
     }
 
     #[tokio::test]

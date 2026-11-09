@@ -755,14 +755,14 @@ async fn start_tailscale(
         url = %format!("http://{}.{}:{}/", config.hostname, config.tailnet, config.user_api_port),
         "on the tailnet; the user API is on the node"
     );
-    let identity = Arc::new(Identity::new(policy, api.clone()));
+    let identity = Arc::new(Identity::new(policy.clone(), node.clone()));
     let nodes = Arc::new(
         Nodes::new(
             Arc::new(daemon),
             api,
             config.environment_tag.unwrap_or_else(|| config.tag.clone()),
             config.hostname.clone(),
-            identity.clone(),
+            policy,
         )
         .with_reachability(environments_reachability),
     );

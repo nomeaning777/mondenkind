@@ -4,8 +4,8 @@ With a `[tailscale]` section, ProxyBox joins your Tailscale network as a device 
 and serves the **user API** there: the API for people, as opposed to the environment API
 (for sandboxes, identified by address) and the admin API (for the operator, on loopback).
 Who is calling is never claimed; it is read off the tailnet: the connection's source
-address names a device, the coordination server says whose device it is, and the
-definitions map that login to a user.
+address names a device, the node that took the connection asks its tailnet whose device it
+is, and the definitions map that login to a user.
 
 ```toml
 [tailscale]
@@ -53,9 +53,8 @@ tailscale = "alice@example.com" # the login shown in the Tailscale admin console
    },
    ```
 
-2. **OAuth client.** In the admin console, create an OAuth client with the scopes
-   `auth_keys` (to mint the keys nodes join with) and `devices:core:read` (to see whose
-   device a connection comes from), and give it exactly `tag`, nothing more. A key must
+2. **OAuth client.** In the admin console, create an OAuth client with the scope
+   `auth_keys` (to mint the keys nodes join with), and give it exactly `tag`, nothing more. A key must
    carry the credential's tags exactly, or tags those own: a credential holding both tags
    can mint for neither alone, and Tailscale answers 400 "requested tags are invalid or not
    permitted". Put the secret in `oauth_client_secret_file`, mode 0600. ProxyBox never
@@ -180,7 +179,9 @@ members reach port 22 of every environment node; ProxyBox then narrows it to the
 
 Only a person's own device counts. Tagged devices (servers, CI runners, agent hosts) are
 nobody to Tailscale and to ProxyBox, so a sandbox or an agent on a tagged machine cannot
-act as its owner. Ask the node who it thinks you are:
+act as its owner. The node that took the connection answers from what the coordination
+server told it about its peers (Tailscale's `whois`), so no API call is made and a device
+the ACL hides from that node is nobody to it. Ask the node who it thinks you are:
 
 ```sh
 curl http://mondenkind.tail1234.ts.net/v1/me

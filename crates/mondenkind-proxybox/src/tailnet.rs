@@ -18,7 +18,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::identity::{Identity, Person, Refusal};
-use crate::state::read;
+use crate::state::{SharedPolicy, read};
 
 /// Brings a node up. When the tailnet does not know it (first time, or forgotten), an auth
 /// key is minted through `mint` and the node joins with it.
@@ -78,8 +78,8 @@ pub struct Nodes {
     tag: String,
     /// ProxyBox's own hostname, which no environment may take.
     reserved: String,
-    /// Says who is behind a connection to a forward.
-    identity: Arc<Identity>,
+    /// Says who may be let through a forward; who is behind a connection, the node asks.
+    policy: SharedPolicy,
     /// Fixed UDP ports and the addresses that lead to them, when nodes are to be reached
     /// directly from outside; `None` leaves ports ephemeral.
     reachability: Option<Reachability>,
@@ -118,14 +118,14 @@ impl Nodes {
         keys: Arc<dyn AuthKeys>,
         tag: String,
         reserved: String,
-        identity: Arc<Identity>,
+        policy: SharedPolicy,
     ) -> Self {
         Self {
             tailnet,
             keys,
             tag,
             reserved,
-            identity,
+            policy,
             nodes: Mutex::new(BTreeMap::new()),
             syncing: tokio::sync::Mutex::new(()),
             reachability: None,
@@ -332,6 +332,8 @@ impl Nodes {
         forwards: &[Forward],
     ) -> Vec<JoinHandle<()>> {
         let mut forwarders = Vec::new();
+        // The node that takes the connections says who makes them.
+        let identity = Arc::new(Identity::new(self.policy.clone(), node.clone()));
         for forward in forwards {
             match node.listen(forward.port).await {
                 Ok(listener) => {
@@ -341,7 +343,7 @@ impl Nodes {
                         node.hostname().to_owned(),
                         listener,
                         forward.to,
-                        self.identity.clone(),
+                        identity.clone(),
                     )));
                 }
                 Err(error) => {
@@ -557,14 +559,12 @@ mod tests {
         );
     }
 
-    /// alice (`alice@example.com`, laptop at 127.0.0.1) owns `dev` (127.0.0.1/32); bob owns
-    /// `other`.
-    fn identity() -> (Arc<Identity>, crate::state::SharedPolicy) {
+    /// alice (`alice@example.com`) owns `dev` (127.0.0.1/32); bob owns `other`.
+    fn policy() -> SharedPolicy {
         use std::collections::BTreeMap;
 
         use mondenkind_core::{Attachment, IsolatedEnvironment, Policy, Principal};
         use mondenkind_store::{Contacts, Definitions};
-        use mondenkind_tailnet::fake::FakeDirectory;
 
         let alice = UserId::new("alice").unwrap();
         let bob = UserId::new("bob").unwrap();
@@ -595,13 +595,17 @@ mod tests {
                 "alice@example.com".to_owned(),
             )]),
         );
-        let directory = FakeDirectory::new();
-        directory.add_personal("laptop", "alice@example.com", [127, 0, 0, 1].into());
-        let policy = crate::state::shared_in_memory_with(policy, definitions);
-        (
-            Arc::new(Identity::new(policy.clone(), Arc::new(directory))),
-            policy,
-        )
+        crate::state::shared_in_memory_with(policy, definitions)
+    }
+
+    /// alice's laptop: where every connection on the fake tailnet comes from.
+    fn alice_connects_from_loopback(tailnet: &FakeTailnet) {
+        tailnet.add_device_at(
+            "laptop",
+            &[],
+            Some("alice@example.com"),
+            Some([127, 0, 0, 1].into()),
+        );
     }
 
     fn spec(hostname: &str, forwards: Vec<Forward>) -> NodeSpec {
@@ -620,7 +624,7 @@ mod tests {
             tailnet.clone(),
             "tag:mondenkind-env".to_owned(),
             "mondenkind".to_owned(),
-            identity().0,
+            policy(),
         )
         .with_reachability(Some(Reachability {
             ports: 41701..=41702,
@@ -683,7 +687,7 @@ mod tests {
             tailnet.clone(),
             "tag:mondenkind-env".to_owned(),
             "mondenkind".to_owned(),
-            identity().0,
+            policy(),
         );
         let env = |name: &str| EnvironmentId::new(name).unwrap();
         let hostnames = |configs: Vec<NodeConfig>| {
@@ -768,12 +772,13 @@ mod tests {
         });
 
         let tailnet = Arc::new(FakeTailnet::new());
+        alice_connects_from_loopback(&tailnet);
         let nodes = Nodes::new(
             tailnet.clone(),
             tailnet.clone(),
             "tag:mondenkind-env".to_owned(),
             "mondenkind".to_owned(),
-            identity().0,
+            policy(),
         );
         let env = |name: &str| EnvironmentId::new(name).unwrap();
         let forward = vec![Forward {
