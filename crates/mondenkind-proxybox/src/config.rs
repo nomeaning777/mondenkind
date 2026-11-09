@@ -49,6 +49,7 @@
 //! Durations use units of hours and smaller, days and weeks (`"30m"`, `"1h 30m"`, `"7d"`,
 //! `"2w"`); a day is always 24 hours. Months and years are not accepted.
 
+use ipnet::Ipv4Net;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -67,6 +68,8 @@ pub enum ConfigError {
     Toml(#[from] toml::de::Error),
     #[error("[tailscale]: {0}")]
     Tailscale(String),
+    #[error("[tcp]: {0}")]
+    Tcp(String),
     #[error(
         "[{section}] is a definition; definitions live in the store, apply them with `mondenkind-proxybox apply <file>`"
     )]
@@ -90,6 +93,9 @@ pub struct Config {
     pub http: HttpConfig,
     #[serde(default)]
     pub requests: RequestsConfig,
+    /// Raw TCP to hosts granted with `tcp`.
+    #[serde(default)]
+    pub tcp: TcpConfig,
     #[serde(default)]
     pub api: ApiConfig,
     /// Approvals over Slack; omit to run without.
@@ -160,6 +166,41 @@ impl Default for HttpConfig {
             listen: default_http_listen(),
             transparent_tls_listen: Vec::new(),
             transparent_http_listen: Vec::new(),
+        }
+    }
+}
+
+/// Raw TCP to hosts granted with `tcp`, which carries no name: the DNS answers such names
+/// with addresses from a range of ProxyBox's own, and the environment's network leads
+/// connections to that range back to ProxyBox, which knows which name each address stands
+/// for.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TcpConfig {
+    /// The range the names are answered from. Nothing real may live there in the
+    /// environments' networks; 198.18.0.0/16 (RFC 2544's benchmarking range) is reserved
+    /// for that kind of use. Addresses once handed out are kept across restarts.
+    #[serde(default = "default_tcp_addresses")]
+    pub addresses: Ipv4Net,
+    /// Addresses receiving connections the network redirected to ProxyBox from the range,
+    /// when ProxyBox is the environments' gateway (the compose example): the original
+    /// destination, read from the socket, names the host and port. Empty, the default,
+    /// disables it; an environment that cannot route through ProxyBox runs
+    /// `mondenkind relay` instead, which sends the same connections through the forward
+    /// proxy.
+    #[serde(default)]
+    pub transparent_listen: Vec<SocketAddr>,
+}
+
+fn default_tcp_addresses() -> Ipv4Net {
+    "198.18.0.0/16".parse().expect("a valid range")
+}
+
+impl Default for TcpConfig {
+    fn default() -> Self {
+        Self {
+            addresses: default_tcp_addresses(),
+            transparent_listen: Vec::new(),
         }
     }
 }
@@ -430,6 +471,29 @@ impl Config {
         Ok(())
     }
 
+    /// The `[tcp]` section's own consistency: the range must hold a few addresses, and must
+    /// not be one the environments could really reach.
+    pub fn check_tcp(&self) -> Result<(), ConfigError> {
+        let range = self.tcp.addresses;
+        if range.prefix_len() > 28 {
+            return Err(ConfigError::Tcp(format!(
+                "addresses {range} holds too few addresses; use a /28 or larger (198.18.0.0/16 by default)"
+            )));
+        }
+        let network = range.network();
+        if network.is_loopback()
+            || network.is_multicast()
+            || network.is_link_local()
+            || network.is_broadcast()
+            || range.prefix_len() < 8
+        {
+            return Err(ConfigError::Tcp(format!(
+                "addresses {range} is not a range to hand out; use 198.18.0.0/16 or a private range nothing lives in"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn request_limits(&self) -> Result<RequestLimits, ConfigError> {
         Ok(RequestLimits {
             pending_timeout: duration("requests: pending_timeout", self.requests.pending_timeout)?,
@@ -600,6 +664,26 @@ ca_dir = "/tmp/ca"
                 "{error}"
             );
             assert!(error.to_string().contains("apply"), "{error}");
+        }
+    }
+
+    #[test]
+    fn tcp_addresses_default_to_the_benchmarking_range_and_are_checked() {
+        let config = Config::parse("").unwrap();
+        assert_eq!(config.tcp.addresses.to_string(), "198.18.0.0/16");
+        assert!(config.tcp.transparent_listen.is_empty());
+        config.check_tcp().unwrap();
+
+        let config = Config::parse(
+            "[tcp]\naddresses = \"10.200.0.0/24\"\ntransparent_listen = [\"0.0.0.0:3940\"]\n",
+        )
+        .unwrap();
+        config.check_tcp().unwrap();
+        assert_eq!(config.tcp.transparent_listen.len(), 1);
+
+        for range in ["198.18.0.0/30", "127.0.0.0/16", "224.0.0.0/16", "0.0.0.0/0"] {
+            let config = Config::parse(&format!("[tcp]\naddresses = \"{range}\"\n")).unwrap();
+            assert!(config.check_tcp().is_err(), "{range}");
         }
     }
 

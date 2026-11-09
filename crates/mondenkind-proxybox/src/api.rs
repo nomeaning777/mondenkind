@@ -729,6 +729,11 @@ fn requested_item(
             }
             RequestedItem::Permission(Permission::Mcp(access))
         }
+        api::RequestedItem::Permission(api::Permission::Tcp { domain, ports }) => {
+            let access = mondenkind_core::TcpAccess::from_parts(domain, ports)
+                .map_err(|e| ApiError::invalid(format!("tcp {domain:?}: {e}")))?;
+            RequestedItem::Permission(Permission::Tcp(access))
+        }
     })
 }
 
@@ -750,6 +755,10 @@ fn item_view(item: &RequestedItem) -> api::RequestedItem {
         RequestedItem::Permission(Permission::Mcp(access)) => {
             let (server, tools) = access.parts();
             api::RequestedItem::Permission(api::Permission::Mcp { server, tools })
+        }
+        RequestedItem::Permission(Permission::Tcp(access)) => {
+            let (domain, ports) = access.parts();
+            api::RequestedItem::Permission(api::Permission::Tcp { domain, ports })
         }
         RequestedItem::Permission(Permission::Secret { secret, scope, .. }) => {
             api::RequestedItem::Permission(api::Permission::Secret {

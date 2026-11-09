@@ -84,6 +84,40 @@ pub fn authorize_connection(
     }
 }
 
+/// Whether some `tcp` grant of `environment` names `name`, on any port.
+pub fn tcp_covers(policy: &SharedPolicy, environment: &EnvironmentId, name: &DomainName) -> bool {
+    policy
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .tcp_covers(environment, name, Timestamp::now())
+}
+
+/// Decides whether the environment at `peer` may open a raw TCP connection to `name` on
+/// `port`: a `tcp` grant must cover both. HTTP(S) grants do not count here.
+pub fn authorize_tcp(
+    policy: &SharedPolicy,
+    peer: IpAddr,
+    name: &str,
+    port: u16,
+) -> Result<Access, AccessDenied> {
+    let name = DomainName::parse(name).map_err(AccessDenied::MalformedName)?;
+    let policy = policy
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let environment = policy
+        .identify(peer)
+        .ok_or(AccessDenied::UnknownEnvironment)?;
+    match policy.tcp_decision(&environment.id, &name, port, Timestamp::now()) {
+        Decision::Allow(grant) => Ok(Access {
+            environment: environment.id.clone(),
+            name,
+            grant,
+        }),
+        Decision::Deny(DenyReason::UnknownEnvironment) => Err(AccessDenied::UnknownEnvironment),
+        Decision::Deny(DenyReason::NoMatchingGrant) => Err(AccessDenied::NoMatchingGrant),
+    }
+}
+
 /// Decides whether the environment at `peer` may send a `method` request for `path` to `name`,
 /// a host it was allowed to connect to.
 pub fn authorize_request(
@@ -148,17 +182,29 @@ pub(crate) mod tests {
                 .unwrap(),
             )],
         );
+        // Raw TCP: the database's port, and 443 of a host no HTTP grant covers.
+        let db = PermissionSet::new(
+            PermissionSetId::new("db").unwrap(),
+            vec![Permission::Tcp(
+                mondenkind_core::TcpAccess::from_parts(
+                    "db.example.net",
+                    &["5432".to_owned(), "443".to_owned()],
+                )
+                .unwrap(),
+            )],
+        );
         let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
         dev.addresses
             .insert(format!("{DEV_IP}/32").parse().unwrap());
         let policy = Policy::new(
-            vec![web, api],
+            vec![web, api, db],
             BTreeMap::from([(
                 alice,
                 Attachment {
                     granted: vec![
                         PermissionSetId::new("web").unwrap(),
                         PermissionSetId::new("api").unwrap(),
+                        PermissionSetId::new("db").unwrap(),
                     ],
                     requestable: Vec::new(),
                 },
@@ -167,6 +213,32 @@ pub(crate) mod tests {
         )
         .unwrap();
         shared_in_memory(policy)
+    }
+
+    #[test]
+    fn raw_tcp_takes_a_grant_for_the_host_and_the_port() {
+        let policy = policy();
+        let allowed = authorize_tcp(&policy, DEV_IP.into(), "DB.example.net", 5432).unwrap();
+        assert_eq!(allowed.name.to_string(), "db.example.net");
+        assert!(matches!(
+            allowed.grant.provenance,
+            Provenance::Static { ref permission_set, .. } if permission_set.as_str() == "db"
+        ));
+        assert_eq!(
+            authorize_tcp(&policy, DEV_IP.into(), "db.example.net", 22).err(),
+            Some(AccessDenied::NoMatchingGrant)
+        );
+        // HTTP grants are not TCP grants: www.example.com is reachable over HTTP(S) only.
+        assert_eq!(
+            authorize_tcp(&policy, DEV_IP.into(), "www.example.com", 5432).err(),
+            Some(AccessDenied::NoMatchingGrant)
+        );
+        assert_eq!(
+            authorize_tcp(&policy, STRANGER_IP.into(), "db.example.net", 5432).err(),
+            Some(AccessDenied::UnknownEnvironment)
+        );
+        // A TCP grant resolves its names, like any grant that reaches a host.
+        assert!(authorize(&policy, DEV_IP.into(), "db.example.net").is_ok());
     }
 
     #[test]

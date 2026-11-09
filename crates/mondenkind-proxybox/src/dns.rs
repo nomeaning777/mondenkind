@@ -1,10 +1,17 @@
 //! DNS access control: answers only the names the policy allows an environment to reach.
 
+use hickory_proto::rr::rdata::A;
+use hickory_proto::rr::{RData, Record, RecordType};
 use mondenkind_dns::{QueryHandler, QueryRequest, QueryResponse, Resolver, ResponseCode};
 use tracing::{debug, info, warn};
 
-use crate::access::{Access, AccessDenied, SharedPolicy, authorize};
+use crate::access::{Access, AccessDenied, SharedPolicy, authorize, tcp_covers};
+use crate::addresses::{self, SharedAddressBook};
 use crate::resolve::find_non_public_address;
+
+/// How long an answer from the address book may be cached. The mapping never changes, so
+/// this only bounds how long a client keeps asking the wrong thing after a change of range.
+const TCP_ADDRESS_TTL: u32 = 300;
 
 /// A [`QueryHandler`] that consults the policy before forwarding a query upstream.
 ///
@@ -15,11 +22,66 @@ use crate::resolve::find_non_public_address;
 pub struct PolicyQueryHandler<R> {
     policy: SharedPolicy,
     resolver: R,
+    /// Names granted over raw TCP are answered from here, not from upstream: raw TCP carries
+    /// no name, so the address has to.
+    tcp_addresses: Option<SharedAddressBook>,
 }
 
 impl<R: Resolver> PolicyQueryHandler<R> {
     pub fn new(policy: SharedPolicy, resolver: R) -> Self {
-        Self { policy, resolver }
+        Self {
+            policy,
+            resolver,
+            tcp_addresses: None,
+        }
+    }
+
+    /// Answers names granted over raw TCP with addresses from `book`.
+    pub fn with_tcp_addresses(mut self, book: SharedAddressBook) -> Self {
+        self.tcp_addresses = Some(book);
+        self
+    }
+
+    /// The answer for a name granted over raw TCP: its address from the book for `A`, no
+    /// address at all for `AAAA` (the book holds IPv4), nothing for any other type, which
+    /// goes upstream as usual.
+    fn answer_from_book(&self, request: &QueryRequest, access: &Access) -> Option<QueryResponse> {
+        let book = self.tcp_addresses.as_ref()?;
+        if !matches!(request.query.query_type, RecordType::A | RecordType::AAAA) {
+            return None;
+        }
+        if !tcp_covers(&self.policy, &access.environment, &access.name) {
+            return None;
+        }
+        let mut answers = Vec::new();
+        if request.query.query_type == RecordType::A {
+            match addresses::lock(book).address_for(&access.name) {
+                Ok(address) => answers.push(Record::from_rdata(
+                    request.query.name.clone(),
+                    TCP_ADDRESS_TTL,
+                    RData::A(A(address)),
+                )),
+                Err(error) => {
+                    warn!(environment = %access.environment, name = %access.name, %error, "no address for a name granted over raw tcp");
+                    return Some(QueryResponse {
+                        rcode: ResponseCode::ServFail,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        debug!(
+            environment = %access.environment,
+            name = %access.name,
+            query_type = %request.query.query_type,
+            answers = answers.len(),
+            "answered from the tcp address book"
+        );
+        Some(QueryResponse {
+            rcode: ResponseCode::NoError,
+            answers,
+            authority: Vec::new(),
+        })
     }
 
     fn authorize(&self, request: &QueryRequest) -> Result<Access, AccessDenied> {
@@ -51,6 +113,9 @@ impl<R: Resolver> QueryHandler for PolicyQueryHandler<R> {
         let Ok(access) = self.authorize(&request) else {
             return refused();
         };
+        if let Some(response) = self.answer_from_book(&request, &access) {
+            return response;
+        }
         let environment = &access.environment;
 
         match self.resolver.resolve(&request.query).await {
@@ -124,6 +189,57 @@ mod tests {
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].name, Name::from_ascii("WWW.example.com.").unwrap());
         assert_eq!(seen[0].query_type, RecordType::A);
+    }
+
+    #[tokio::test]
+    async fn names_granted_over_tcp_are_answered_from_the_book() {
+        let book = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::addresses::AddressBook::in_memory("198.18.0.0/16".parse().unwrap()),
+        ));
+        let handler = handler(Ok(answer(vec![a("db.example.net.", PUBLIC)])))
+            .with_tcp_addresses(book.clone());
+
+        let response = handler
+            .handle(request(DEV_IP, "DB.example.net.", RecordType::A))
+            .await;
+        assert_eq!(response.rcode, ResponseCode::NoError);
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(response.answers[0].name.to_ascii(), "DB.example.net.");
+        assert_eq!(response.answers[0].ttl, TCP_ADDRESS_TTL);
+        assert_eq!(
+            response.answers[0].data,
+            RData::A(A(Ipv4Addr::new(198, 18, 0, 1)))
+        );
+        // The same address every time, and nothing for IPv6; upstream is never asked.
+        let again = handler
+            .handle(request(DEV_IP, "db.example.net.", RecordType::A))
+            .await;
+        assert_eq!(again.answers[0].data, response.answers[0].data);
+        let v6 = handler
+            .handle(request(DEV_IP, "db.example.net.", RecordType::AAAA))
+            .await;
+        assert_eq!(v6.rcode, ResponseCode::NoError);
+        assert!(v6.answers.is_empty());
+        assert!(handler.resolver.seen.lock().unwrap().is_empty());
+        assert_eq!(
+            book.lock()
+                .unwrap()
+                .name_of(Ipv4Addr::new(198, 18, 0, 1))
+                .map(ToString::to_string),
+            Some("db.example.net".to_owned())
+        );
+
+        // Names reached over HTTP(S) only keep their real addresses.
+        let handler = handler.with_tcp_addresses(book);
+        let upstream = answer(vec![a("www.example.com.", PUBLIC)]);
+        let handler = PolicyQueryHandler {
+            resolver: FakeResolver::new([(RecordType::A, Ok(upstream.clone()))]),
+            ..handler
+        };
+        let response = handler
+            .handle(request(DEV_IP, "www.example.com.", RecordType::A))
+            .await;
+        assert_eq!(response, upstream);
     }
 
     #[tokio::test]

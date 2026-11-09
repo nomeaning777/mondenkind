@@ -3,7 +3,8 @@
 `examples/compose` runs ProxyBox next to one isolated environment, the sandbox, on a
 Docker network with no way out. ProxyBox is the sandbox's default gateway and its only
 name server; connections to ports 80 and 443 are redirected into ProxyBox's transparent
-proxy, which lets through only what the policy allows, and nothing else is forwarded.
+proxy, which lets through only what the policy allows, connections to hosts granted over
+raw TCP into its raw TCP listener (`docs/tcp.md`), and nothing else is forwarded.
 
 ```
 host ──(admin sidecar, loopback)──┐
@@ -13,6 +14,7 @@ sandbox 10.90.0.10 ─────────────►│ proxybox │─
   default route, dns, API        └─────────┘
                          tcp/443 ─► :3443 (TLS, by server name)
                          tcp/80  ─► :3080 (HTTP, by Host)
+                         198.18.0.0/16 ─► :3940 (raw TCP, by address)
 ```
 
 Two one-shot services set this up with `NET_ADMIN` so that the images that keep running
@@ -101,6 +103,22 @@ Browsers keep their own roots:
 
 Both were checked in this sandbox with headless Chromium, Camoufox and Firefox ESR against
 intercepted, refused, tunnelled and injected hosts.
+
+### Raw TCP
+
+`github-ssh` grants port 22 of `github.com`, which is not HTTP: once requested and approved
+(below), the name resolves to an address of ProxyBox's own, the netfilter rule leads the
+connection to ProxyBox, and ProxyBox checks the port and passes the bytes through
+(`docs/tcp.md`):
+
+```sh
+dig +short github.com            # 198.18.0.1
+ssh -T git@github.com            # Hi ...! You've successfully authenticated ... (with a key)
+git ls-remote git://github.com/octocat/Hello-World.git
+                                 # fails: port 9418 is not granted; ProxyBox's log says so
+```
+
+Port 443 of the same name is HTTP(S) still, decided by the `github` set rather than this one.
 
 ## Ask for more
 

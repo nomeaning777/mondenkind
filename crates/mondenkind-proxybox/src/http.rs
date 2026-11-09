@@ -21,7 +21,9 @@ use tracing::{debug, info, warn};
 
 use crate::access::{
     Access, AccessDenied, ConnectionMode, SharedPolicy, authorize_connection, authorize_request,
+    authorize_tcp,
 };
+use crate::addresses::{self, SharedAddressBook};
 use crate::github::Minter;
 use crate::resolve::resolve_public;
 use crate::secrets;
@@ -81,6 +83,9 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     dial: D,
     /// How hosts with limited access are looked into. Without it they cannot be reached.
     interception: Option<Interception>,
+    /// The addresses the DNS hands out for names granted over raw TCP: a connection to one
+    /// is a connection to its name.
+    tcp_addresses: Option<SharedAddressBook>,
 }
 
 impl<R: Resolver> PolicyConnectHandler<R> {
@@ -102,7 +107,39 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             resolver,
             dial,
             interception: None,
+            tcp_addresses: None,
         }
+    }
+
+    /// Takes connections to addresses from `book` as connections to the names they stand for.
+    pub fn with_tcp_addresses(mut self, book: SharedAddressBook) -> Self {
+        self.tcp_addresses = Some(book);
+        self
+    }
+
+    /// The name `host` stands for when it is an address from the book; `host` itself when
+    /// it is a name; nothing for any other address, which no grant can cover.
+    fn host_name(&self, peer: SocketAddr, host: &str) -> Result<String, Rejection> {
+        let Ok(address) = host.trim_matches(['[', ']']).parse::<IpAddr>() else {
+            return Ok(host.to_owned());
+        };
+        if let IpAddr::V4(address) = address
+            && let Some(book) = &self.tcp_addresses
+        {
+            let book = addresses::lock(book);
+            if let Some(name) = book.name_of(address) {
+                debug!(%peer, %address, %name, "address stands for a name");
+                return Ok(name.to_string());
+            }
+            if book.is_in_range(address) {
+                info!(%peer, %host, "rejected: address not handed out for any name");
+                return Err(forbidden(
+                    "this address stands for no name; connect by name, or resolve the name first",
+                ));
+            }
+        }
+        info!(%peer, %host, "rejected: IP literal");
+        Err(forbidden("connect by name, not by address"))
     }
 
     /// Intercepts connections to hosts with limited access, presenting certificates from `tls`
@@ -121,18 +158,23 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
 
     fn authorize(&self, target: &Target) -> Result<Authorized, Rejection> {
         let peer = target.peer;
-        let host = &target.host;
-        let allowed_port = match target.kind {
-            TargetKind::Tunnel => HTTPS_PORT,
-            TargetKind::Http => HTTP_PORT,
-        };
-        if target.port != allowed_port {
-            info!(%peer, %host, port = target.port, kind = ?target.kind, "rejected: port is not {allowed_port}");
-            return Err(forbidden(format!("only port {allowed_port} is allowed")));
-        }
-        if host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
-            info!(%peer, %host, "rejected: IP literal");
-            return Err(forbidden("connect by name, not by address"));
+        let host = &self.host_name(peer, &target.host)?;
+        // Whether the client came with an address rather than the name: it then cannot be
+        // served certificates for the name, so nothing may be looked into.
+        let by_address = *host != target.host;
+        match target.kind {
+            // A plain request the proxy forwards: HTTP on its port, nothing else.
+            TargetKind::Http if target.port != HTTP_PORT => {
+                info!(%peer, %host, port = target.port, "rejected: plain HTTP only on port {HTTP_PORT}");
+                return Err(forbidden(format!("only port {HTTP_PORT} is allowed")));
+            }
+            TargetKind::Http => {}
+            // A tunnel to 443 is HTTPS and gets the HTTP(S) rules; any other port, or 443
+            // that no HTTP grant covers, is raw TCP and takes a `tcp` grant.
+            TargetKind::Tunnel if target.port != HTTPS_PORT => {
+                return self.authorize_tcp(target, host);
+            }
+            TargetKind::Tunnel => {}
         }
         match authorize_connection(&self.policy, peer.ip(), host) {
             Ok(ConnectionMode::Tunnel(access)) => {
@@ -149,6 +191,13 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 })
             }
             // Limited grants need the requests to be checked, which takes interception.
+            Ok(ConnectionMode::Intercept(access)) if by_address => {
+                info!(environment = %access.environment, %peer, name = %access.name, address = %target.host, "rejected: limited access is looked into, which takes the name");
+                Err(forbidden(format!(
+                    "access to {} is limited and looked into; connect to it by name",
+                    access.name
+                )))
+            }
             Ok(ConnectionMode::Intercept(access)) => match &self.interception {
                 Some(interception) => {
                     debug!(environment = %access.environment, %peer, name = %access.name, "allowed with limits; intercepting");
@@ -168,8 +217,49 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 warn!(%peer, %host, "rejected: {denied}");
                 Err(forbidden(denied.to_string()))
             }
+            // No HTTP grant: a tunnel to 443 may still be granted as raw TCP.
+            Err(AccessDenied::NoMatchingGrant) if target.kind == TargetKind::Tunnel => {
+                self.authorize_tcp(target, host)
+            }
             Err(denied) => {
                 info!(%peer, %host, "rejected: {denied}");
+                Err(forbidden(denied.to_string()))
+            }
+        }
+    }
+
+    /// A raw TCP tunnel: allowed when a `tcp` grant covers the host and the port, and never
+    /// intercepted, since there is nothing inside to look at.
+    fn authorize_tcp(&self, target: &Target, host: &str) -> Result<Authorized, Rejection> {
+        let peer = target.peer;
+        match authorize_tcp(&self.policy, peer.ip(), host, target.port) {
+            Ok(access) => {
+                debug!(
+                    environment = %access.environment,
+                    %peer,
+                    name = %access.name,
+                    port = target.port,
+                    provenance = ?access.grant.provenance,
+                    "allowed: raw tcp"
+                );
+                Ok(Authorized {
+                    access,
+                    interception: None,
+                })
+            }
+            Err(denied @ AccessDenied::UnknownEnvironment) => {
+                warn!(%peer, %host, port = target.port, "rejected: {denied}");
+                Err(forbidden(denied.to_string()))
+            }
+            Err(AccessDenied::NoMatchingGrant) => {
+                info!(%peer, %host, port = target.port, "rejected: port is not granted");
+                Err(forbidden(format!(
+                    "port {} of {host} is not granted; raw TCP takes a tcp grant for the host and port",
+                    target.port
+                )))
+            }
+            Err(denied) => {
+                info!(%peer, %host, port = target.port, "rejected: {denied}");
                 Err(forbidden(denied.to_string()))
             }
         }
@@ -1184,6 +1274,116 @@ mod tests {
             *f.dialed.lock().unwrap(),
             vec![SocketAddr::from((PUBLIC, 80))]
         );
+    }
+
+    #[tokio::test]
+    async fn raw_tcp_is_tunnelled_to_granted_ports_only() {
+        // The grant: db.example.net on 5432 and 443; the resolver answers for it.
+        let f = fixture(Ok(answer(vec![a("db.example.net.", PUBLIC)])), vec![]).await;
+        let connection = f
+            .handler
+            .connect(target(DEV_IP, "db.example.net", 5432))
+            .await
+            .unwrap();
+        assert!(
+            matches!(connection, Connection::Tunnel(_)),
+            "{connection:?}"
+        );
+        let dialed = f.dialed.lock().unwrap().clone();
+        assert_eq!(dialed.len(), 1);
+        assert_eq!(dialed[0].port(), 5432, "dialled with the tunnel's port");
+        // 443 with no HTTP grant falls through to the TCP grant: a plain tunnel, not intercepted.
+        let connection = f
+            .handler
+            .connect(target(DEV_IP, "db.example.net", 443))
+            .await
+            .unwrap();
+        assert!(
+            matches!(connection, Connection::Tunnel(_)),
+            "{connection:?}"
+        );
+        // A port the grant does not name, and a host only HTTP grants cover.
+        for (host, port) in [("db.example.net", 22), ("www.example.com", 5432)] {
+            let rejection = f
+                .handler
+                .connect(target(DEV_IP, host, port))
+                .await
+                .unwrap_err();
+            assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{host}:{port}");
+            assert!(
+                rejection.reason.contains("not granted"),
+                "{host}:{port}: {}",
+                rejection.reason
+            );
+        }
+        assert_eq!(f.dialed.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn addresses_from_the_book_stand_for_their_names() {
+        let book = Arc::new(Mutex::new(crate::addresses::AddressBook::in_memory(
+            "198.18.0.0/16".parse().unwrap(),
+        )));
+        let db = book
+            .lock()
+            .unwrap()
+            .address_for(&DomainName::parse("db.example.net").unwrap())
+            .unwrap();
+        let api = book
+            .lock()
+            .unwrap()
+            .address_for(&DomainName::parse("api.example.org").unwrap())
+            .unwrap();
+        let f = fixture(Ok(answer(vec![a("db.example.net.", PUBLIC)])), vec![]).await;
+        let handler = f.handler.with_tcp_addresses(book);
+
+        // The address is the name: the policy and the resolver see db.example.net.
+        let connection = handler
+            .connect(target(DEV_IP, &db.to_string(), 5432))
+            .await
+            .unwrap();
+        assert!(
+            matches!(connection, Connection::Tunnel(_)),
+            "{connection:?}"
+        );
+        assert_eq!(f.dialed.lock().unwrap()[0].port(), 5432);
+        let seen = handler.resolver.seen.lock().unwrap().clone();
+        assert!(!seen.is_empty());
+        assert!(
+            seen.iter()
+                .all(|query| query.name.to_ascii() == "db.example.net."),
+            "{seen:?}"
+        );
+
+        // Addresses nobody was given, and addresses from elsewhere, are refused.
+        let rejection = handler
+            .connect(target(DEV_IP, "198.18.0.200", 5432))
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        assert!(
+            rejection.reason.contains("stands for no name"),
+            "{}",
+            rejection.reason
+        );
+        let rejection = handler
+            .connect(target(DEV_IP, "93.184.216.34", 443))
+            .await
+            .unwrap_err();
+        assert!(
+            rejection.reason.contains("connect by name"),
+            "{}",
+            rejection.reason
+        );
+
+        // Limited access is looked into, which the address cannot carry certificates for.
+        let rejection = handler
+            .connect(target(DEV_IP, &api.to_string(), 443))
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        assert!(rejection.reason.contains("by name"), "{}", rejection.reason);
+        assert_eq!(f.dialed.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

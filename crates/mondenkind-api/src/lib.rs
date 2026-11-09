@@ -46,6 +46,10 @@ pub enum Permission {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tools: Option<Vec<String>>,
     },
+    /// Raw TCP to a domain on the listed ports, each `"22"` or a range `"6000-6010"`; the
+    /// bytes pass through unchecked. On 80 and 443 the HTTP(S) rules come first wherever a
+    /// `domain` or `http` grant covers the host.
+    Tcp { domain: String, ports: Vec<String> },
 }
 
 /// One thing a request asks for.

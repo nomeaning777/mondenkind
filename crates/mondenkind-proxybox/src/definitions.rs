@@ -34,6 +34,8 @@
 //!   { secret = "github-token", domain = "api.github.com", header = "Authorization", format = "Bearer {value}" },
 //!   { secret = "github-token", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}" },
 //! ]
+//! # raw TCP to a host on given ports, nothing inside checked; a port or a "first-last" range
+//! tcp = [{ domain = "db.example.com", ports = [5432, "6000-6010"] }]
 //!
 //! [users.alice]
 //! permission_sets = ["nodejs"]
@@ -136,6 +138,13 @@ pub enum DefinitionsError {
         domain: String,
         #[source]
         source: mondenkind_core::HttpAccessError,
+    },
+    #[error("permission set {set}: tcp {domain:?}: {source}")]
+    Tcp {
+        set: String,
+        domain: String,
+        #[source]
+        source: mondenkind_core::TcpError,
     },
     #[error("{field}: {source}")]
     Duration {
@@ -298,6 +307,9 @@ pub struct PermissionSetConfig {
     /// Relayed MCP servers, each limited to tools (omitted: every tool).
     #[serde(default)]
     pub mcp: Vec<McpRuleConfig>,
+    /// Hosts reachable over raw TCP on the given ports; nothing inside is checked.
+    #[serde(default)]
+    pub tcp: Vec<TcpRuleConfig>,
     /// Secrets of the principal the set is bound to, by name, with an optional scope.
     #[serde(default)]
     pub secrets: Vec<SecretEntry>,
@@ -323,6 +335,32 @@ pub struct McpRuleConfig {
     pub server: String,
     #[serde(default)]
     pub tools: Option<Vec<String>>,
+}
+
+/// Raw TCP to the hosts `domain` matches, on `ports`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TcpRuleConfig {
+    pub domain: String,
+    /// Each a port (`5432`) or a range (`"6000-6010"`).
+    pub ports: Vec<PortSpec>,
+}
+
+/// A port as written in a `tcp` rule: a number, or a string that may be a range.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum PortSpec {
+    Number(u16),
+    Text(String),
+}
+
+impl PortSpec {
+    fn text(&self) -> String {
+        match self {
+            PortSpec::Number(port) => port.to_string(),
+            PortSpec::Text(text) => text.clone(),
+        }
+    }
 }
 
 /// One secret of the set goes into one header of requests to the hosts `domain` matches.
@@ -753,6 +791,18 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
             })?;
         permissions.push(Permission::Mcp(access));
     }
+    for rule in &set.tcp {
+        let ports: Vec<String> = rule.ports.iter().map(PortSpec::text).collect();
+        let access =
+            mondenkind_core::TcpAccess::from_parts(&rule.domain, &ports).map_err(|source| {
+                DefinitionsError::Tcp {
+                    set: name.to_owned(),
+                    domain: rule.domain.clone(),
+                    source,
+                }
+            })?;
+        permissions.push(Permission::Tcp(access));
+    }
     let mut permission_set = PermissionSet::new(id, permissions);
     permission_set.description = set.description;
     permission_set.secrets = set
@@ -1099,6 +1149,33 @@ addresses = ["10.1.0.0/16"]
         // The group environment does not get alice's set.
         assert!(allowed(&policy, "10.1.2.3", "s3.amazonaws.com").is_some());
         assert!(allowed(&policy, "10.1.2.3", "npmjs.org").is_none());
+    }
+
+    #[test]
+    fn tcp_rules_name_their_hosts_and_ports() {
+        let parsed = definitions(
+            "[permission_sets.db]\ntcp = [{ domain = \"db.example.com\", ports = [5432, \"6000-6010\"] }]\n",
+        )
+        .unwrap();
+        let set = &parsed.permission_sets[0];
+        assert_eq!(set.permissions.len(), 1);
+        assert_eq!(
+            set.permissions[0].to_string(),
+            "tcp db.example.com:5432,6000-6010"
+        );
+        let error = definitions(
+            "[permission_sets.db]\ntcp = [{ domain = \"db.example.com\", ports = [\"ssh\"] }]\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "permission set db: tcp \"db.example.com\": port \"ssh\" is not a port or a range such as \"6000-6010\""
+        );
+        let error = definitions(
+            "[permission_sets.db]\ntcp = [{ domain = \"db.example.com\", ports = [] }]\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().ends_with("no ports"), "{error}");
     }
 
     #[test]

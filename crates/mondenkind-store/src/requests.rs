@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{
     StoreError, corrupt, http_from_value, http_value, mcp_from_value, mcp_value, secret_from_value,
-    secret_value,
+    secret_value, tcp_from_value, tcp_value,
 };
 
 /// One entry of a request's history: the state it entered, and when that was recorded.
@@ -40,6 +40,7 @@ const ITEM_DOMAIN: &str = "domain";
 const ITEM_HTTP: &str = "http";
 const ITEM_SECRET: &str = "secret";
 const ITEM_MCP: &str = "mcp";
+const ITEM_TCP: &str = "tcp";
 
 /// The row of a state: name, decider, time, expiry, denial reason.
 fn state_row(
@@ -145,6 +146,7 @@ fn item_row(item: &RequestedItem) -> (&'static str, String) {
             (ITEM_SECRET, secret_value(secret, scope))
         }
         RequestedItem::Permission(Permission::Mcp(access)) => (ITEM_MCP, mcp_value(access)),
+        RequestedItem::Permission(Permission::Tcp(access)) => (ITEM_TCP, tcp_value(access)),
     }
 }
 
@@ -161,6 +163,7 @@ fn item_from_row(kind: &str, value: &str) -> Result<RequestedItem, StoreError> {
         ITEM_HTTP => http_from_value("request_items", value).map(RequestedItem::Permission),
         ITEM_SECRET => secret_from_value("request_items", value).map(RequestedItem::Permission),
         ITEM_MCP => mcp_from_value("request_items", value).map(RequestedItem::Permission),
+        ITEM_TCP => tcp_from_value("request_items", value).map(RequestedItem::Permission),
         other => Err(corrupt(
             "request_items",
             format!("unknown item kind {other:?}"),

@@ -86,6 +86,10 @@ stringData:
       # removes this reaches nothing, the NetworkPolicy sees to that. ProxyBox never
       # trusts the destination address; it resolves the server name itself. Local
       # destinations are left alone.
+      #
+      # Hosts granted over raw TCP (`tcp` in a permission set) resolve to addresses in
+      # 198.18.0.0/16 (`[tcp] addresses` in proxybox.toml); any other port there goes to
+      # the relay below, which asks ProxyBox for the connection by address and port.
       - path: /etc/mondenkind/redirect.nft
         content: |
           table ip mondenkind {
@@ -94,18 +98,20 @@ stringData:
               fib daddr type local return
               tcp dport 443 dnat to 10.43.0.53:3443
               tcp dport 80 dnat to 10.43.0.53:3080
+              ip daddr 198.18.0.0/16 redirect to :3940
             }
             chain prerouting {
               type nat hook prerouting priority dstnat; policy accept;
               fib daddr type local return
               tcp dport 443 dnat to 10.43.0.53:3443
               tcp dport 80 dnat to 10.43.0.53:3080
+              ip daddr 198.18.0.0/16 redirect to :3940
             }
           }
       - path: /etc/systemd/system/mondenkind-redirect.service
         content: |
           [Unit]
-          Description=Lead ports 80 and 443 to mondenkind ProxyBox
+          Description=Lead ports 80 and 443, and raw TCP to granted hosts, to mondenkind ProxyBox
           Before=network-online.target
 
           [Service]
@@ -113,6 +119,27 @@ stringData:
           RemainAfterExit=yes
           ExecStart=/usr/sbin/nft -f /etc/mondenkind/redirect.nft
           ExecStop=/usr/sbin/nft delete table ip mondenkind
+
+          [Install]
+          WantedBy=multi-user.target
+      # Raw TCP: the redirected connections arrive here, and go on to ProxyBox's forward
+      # proxy as CONNECT requests, which the policy decides. Needs the CLI, so it starts
+      # once mondenkind-setup has installed it. Unprivileged: port 3940 needs no root.
+      - path: /etc/systemd/system/mondenkind-relay.service
+        content: |
+          [Unit]
+          Description=Relay raw TCP to granted hosts through mondenkind ProxyBox
+          After=mondenkind-setup.service
+          Wants=mondenkind-setup.service
+          StartLimitIntervalSec=0
+
+          [Service]
+          Environment=MONDENKIND_API=http://10.43.0.53:8080
+          ExecStart=/usr/local/bin/mondenkind relay
+          DynamicUser=yes
+          # Also what waits for the CLI to be installed, when it is not yet.
+          Restart=always
+          RestartSec=2
 
           [Install]
           WantedBy=multi-user.target
@@ -166,7 +193,7 @@ stringData:
     runcmd:
       - systemctl daemon-reload
       # --no-block: cloud-init finishes whether or not ProxyBox is up yet.
-      - systemctl enable --now --no-block mondenkind-redirect.service mondenkind-setup.service
+      - systemctl enable --now --no-block mondenkind-redirect.service mondenkind-setup.service mondenkind-relay.service
 ---
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine

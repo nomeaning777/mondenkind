@@ -18,7 +18,7 @@ mod transparent;
 
 pub use intercept::upstream_tls_config;
 pub use server::HttpProxy;
-pub use transparent::TransparentProxy;
+pub use transparent::{TransparentProxy, original_destination};
 
 /// What the client wants to do with the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

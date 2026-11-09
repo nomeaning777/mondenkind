@@ -15,6 +15,7 @@ mod policy;
 mod principal;
 mod request;
 mod secret;
+mod tcp;
 
 pub use domain::{
     DomainError, DomainMatcher, DomainMatcherError, DomainName, DomainRegex, MAX_DOMAIN_LEN,
@@ -40,3 +41,4 @@ pub use secret::{
     FormatError, Injection, InjectionError, Scope, SecretParameter, SecretRef, SecretRefError,
     display_scope,
 };
+pub use tcp::{Ports, TcpAccess, TcpError};

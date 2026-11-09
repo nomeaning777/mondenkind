@@ -13,6 +13,7 @@ what lets ProxyBox bind port 53.
 ┌───────────────────────────────┐        ┌──────────────────────────────┐
 │ VM ── virt-launcher pod       │ policy │ proxybox pod   ─────────────────► Internet
 │  dns, 80/443 → 10.43.0.53  ───┼───────►│  :53 :3080 :3443 :3128 :8080 │
+│  raw tcp → relay :3940 → 3128 │        │                              │
 │  ssh :22                    ◄─┼────────┼─ forward from the env node   │
 └───────────────────────────────┘        │  tailnet: mondenkind, dev     ◄── you
                                          └──────────────────────────────┘
@@ -105,6 +106,11 @@ pointed at ProxyBox's Service address:
   drops everything that is not bound for ProxyBox. ProxyBox never trusts the address a
   connection was bound for; it resolves the server name (or the Host header) itself, which is
   why DNAT from another host works. Local destinations are left alone.
+- **Raw TCP.** Hosts granted with `tcp` resolve to addresses in `198.18.0.0/16`, which
+  the same nftables table redirects to port 3940 of the VM, where `mondenkind relay`
+  (a service of the CLI, so it starts after the setup below) reads each connection's
+  original destination and asks ProxyBox's forward proxy for it; ProxyBox knows the name the
+  address stands for and decides on it and the port. `docs/tcp.md` has the whole picture.
 - **The CLI, the CA and the skills.** A small service, retrying until ProxyBox answers,
   downloads the `mondenkind` CLI from ProxyBox (`GET /v1/cli/linux/<arch>`: the build that
   matches it, static, for any libc), has it install the CA into the system store (hosts
@@ -196,7 +202,7 @@ curl http://mondenkind.tail1234.ts.net/v1/me
   address in the definitions is not the VM's.
 - **cloud-init.** Open the serial console with `virtctl -n dev-env console <vm>` and look
   at `cloud-init status --long`, `sudo cloud-init schema --system` (complaints about the user
-  data), `systemctl status mondenkind-redirect mondenkind-setup ssh`, and whose
+  data), `systemctl status mondenkind-redirect mondenkind-setup mondenkind-relay ssh`, and whose
   `authorized_keys` got the key (`ls /home/*/.ssh`). `/var/lib/cloud/instance/user-data.txt`
   is the user data the VM actually received.
 - **An unknown address in ProxyBox's log** that is a node's rather than a pod's (the `.1`

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use clap::{Parser, Subcommand};
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
@@ -12,11 +12,12 @@ use mondenkind_approval::MessageRef;
 use mondenkind_dns::{HickoryResolver, HickoryServer, ServerOptions};
 use mondenkind_http::{HttpProxy, TransparentProxy};
 use mondenkind_proxybox::SharedPolicy;
+use mondenkind_proxybox::addresses::{AddressBook, SharedAddressBook};
 use mondenkind_proxybox::admin;
 use mondenkind_proxybox::api;
 use mondenkind_proxybox::approval::PolicyDecisionHandler;
 use mondenkind_proxybox::config::{
-    ApiConfig, Config, ConfigError, DnsConfig, HttpConfig, TailscaleConfig,
+    ApiConfig, Config, ConfigError, DnsConfig, HttpConfig, TailscaleConfig, TcpConfig,
 };
 use mondenkind_proxybox::definitions::{DefinitionsError, DefinitionsFile};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
@@ -178,6 +179,7 @@ enum Error {
 struct Servers {
     dns: DnsConfig,
     http: HttpConfig,
+    tcp: TcpConfig,
     api: ApiConfig,
     slack: Option<Slack>,
     tailscale: Option<Tailscale>,
@@ -241,6 +243,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
     };
     let config = Config::parse(&text).map_err(config_error)?;
     config.check_tailscale().map_err(config_error)?;
+    config.check_tcp().map_err(config_error)?;
     let limits = config.request_limits().map_err(config_error)?;
     let slack = config
         .slack
@@ -266,6 +269,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
     Ok(Servers {
         dns: config.dns,
         http: config.http,
+        tcp: config.tcp,
         api: config.api,
         slack,
         tailscale,
@@ -411,6 +415,10 @@ async fn run(
         })
         .filter(|(_, messages)| !messages.is_empty())
         .collect();
+    let tcp_addresses: SharedAddressBook = Arc::new(Mutex::new(AddressBook::load(
+        store.clone(),
+        servers.tcp.addresses,
+    )?));
     let policy: SharedPolicy = state::share(PersistentPolicy::load(store, servers.limits)?);
     let authority = Arc::new(mondenkind_tls::Authority::load_or_create(&servers.ca_dir)?);
     let resolver = HickoryResolver::from_name_servers(
@@ -425,7 +433,8 @@ async fn run(
     .map_err(Error::Resolver)?;
 
     let mut dns = HickoryServer::new(
-        PolicyQueryHandler::new(policy.clone(), resolver.clone()),
+        PolicyQueryHandler::new(policy.clone(), resolver.clone())
+            .with_tcp_addresses(tcp_addresses.clone()),
         ServerOptions::default(),
     );
     for address in &servers.dns.listen {
@@ -444,11 +453,14 @@ async fn run(
     let github = Arc::new(mondenkind_proxybox::github::Minter::new()?);
     let http = HttpProxy::new(
         PolicyConnectHandler::new(policy.clone(), resolver.clone())
-            .with_tls(tls.clone(), github.clone()),
+            .with_tls(tls.clone(), github.clone())
+            .with_tcp_addresses(tcp_addresses.clone()),
         upstream_tls.clone(),
     );
     let transparent = TransparentProxy::new(
-        PolicyConnectHandler::new(policy.clone(), resolver).with_tls(tls, github.clone()),
+        PolicyConnectHandler::new(policy.clone(), resolver)
+            .with_tls(tls, github.clone())
+            .with_tcp_addresses(tcp_addresses),
         upstream_tls,
     );
     let bind = |address: &SocketAddr, what: &'static str| {
@@ -471,6 +483,11 @@ async fn run(
         let listener = bind(address, "redirected TLS connections").await?;
         let transparent = transparent.clone();
         proxy_tasks.spawn(async move { transparent.serve_tls(listener).await });
+    }
+    for address in &servers.tcp.transparent_listen {
+        let listener = bind(address, "redirected TCP connections").await?;
+        let transparent = transparent.clone();
+        proxy_tasks.spawn(async move { transparent.serve_tcp(listener).await });
     }
     for address in &servers.http.transparent_http_listen {
         let listener = bind(address, "redirected HTTP connections").await?;

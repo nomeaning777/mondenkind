@@ -1,0 +1,194 @@
+//! Raw TCP access: which ports of which hosts an environment may connect to, the bytes passed
+//! through as they are. Raw TCP carries no name and no request to check, so the port is part
+//! of what is granted. HTTP(S) on 80 and 443 keeps its own rules, which take precedence
+//! wherever a `domain` or `http` grant covers the host.
+
+use std::fmt;
+use std::ops::RangeInclusive;
+
+use crate::{DomainMatcher, DomainMatcherError, DomainName};
+
+/// Why written parts do not make a TCP access.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum TcpError {
+    #[error("domain: {0}")]
+    Domain(#[from] DomainMatcherError),
+    #[error("port {0:?} is not a port or a range such as \"6000-6010\"")]
+    Port(String),
+    #[error("port 0 cannot be granted")]
+    Zero,
+    #[error("no ports")]
+    NoPorts,
+}
+
+/// The ports granted: ranges, sorted and merged, never empty, never 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ports(Vec<RangeInclusive<u16>>);
+
+impl Ports {
+    /// From the parts as written: `"22"`, or `"6000-6010"` for a range.
+    pub fn parse(parts: &[String]) -> Result<Self, TcpError> {
+        if parts.is_empty() {
+            return Err(TcpError::NoPorts);
+        }
+        let mut ranges = Vec::with_capacity(parts.len());
+        for part in parts {
+            let text = part.trim();
+            let bad = || TcpError::Port(part.clone());
+            let (first, last) = match text.split_once('-') {
+                Some((first, last)) => (
+                    first.trim().parse::<u16>().map_err(|_| bad())?,
+                    last.trim().parse::<u16>().map_err(|_| bad())?,
+                ),
+                None => {
+                    let port = text.parse::<u16>().map_err(|_| bad())?;
+                    (port, port)
+                }
+            };
+            if first == 0 || last == 0 {
+                return Err(TcpError::Zero);
+            }
+            if last < first {
+                return Err(bad());
+            }
+            ranges.push(first..=last);
+        }
+        ranges.sort_by_key(|range| (*range.start(), *range.end()));
+        let mut merged: Vec<RangeInclusive<u16>> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last) if u32::from(*range.start()) <= u32::from(*last.end()) + 1 => {
+                    if range.end() > last.end() {
+                        *last = *last.start()..=*range.end();
+                    }
+                }
+                _ => merged.push(range),
+            }
+        }
+        Ok(Self(merged))
+    }
+
+    pub fn contains(&self, port: u16) -> bool {
+        self.0.iter().any(|range| range.contains(&port))
+    }
+
+    /// The parts as written back: `"22"`, `"6000-6010"`, one per range.
+    pub fn parts(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|range| {
+                if range.start() == range.end() {
+                    range.start().to_string()
+                } else {
+                    format!("{}-{}", range.start(), range.end())
+                }
+            })
+            .collect()
+    }
+}
+
+impl fmt::Display for Ports {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.parts().join(","))
+    }
+}
+
+/// Raw TCP to the hosts `domain` matches, on `ports`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TcpAccess {
+    pub domain: DomainMatcher,
+    pub ports: Ports,
+}
+
+impl TcpAccess {
+    /// From the parts as written: the domain matcher and the ports.
+    pub fn from_parts(domain: &str, ports: &[String]) -> Result<Self, TcpError> {
+        Ok(Self {
+            domain: domain.parse()?,
+            ports: Ports::parse(ports)?,
+        })
+    }
+
+    /// The parts as written: the domain matcher and the ports.
+    pub fn parts(&self) -> (String, Vec<String>) {
+        (self.domain.to_string(), self.ports.parts())
+    }
+
+    /// Whether `name` is one of the hosts.
+    pub fn covers_host(&self, name: &DomainName) -> bool {
+        self.domain.matches(name)
+    }
+
+    /// Whether a connection to `name` on `port` is allowed.
+    pub fn allows(&self, name: &DomainName, port: u16) -> bool {
+        self.covers_host(name) && self.ports.contains(port)
+    }
+}
+
+impl fmt::Display for TcpAccess {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "tcp {}:{}", self.domain, self.ports)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(text: &str) -> DomainName {
+        DomainName::parse(text).unwrap()
+    }
+
+    fn strings(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| (*p).to_owned()).collect()
+    }
+
+    #[test]
+    fn ports_are_parsed_merged_and_written_back() {
+        let ports = Ports::parse(&strings(&["6005-6010", " 22 ", "6000-6006", "23"])).unwrap();
+        assert_eq!(ports.parts(), ["22-23", "6000-6010"]);
+        assert_eq!(ports.to_string(), "22-23,6000-6010");
+        for port in [22, 23, 6000, 6007, 6010] {
+            assert!(ports.contains(port), "{port}");
+        }
+        for port in [21, 24, 5999, 6011, 443] {
+            assert!(!ports.contains(port), "{port}");
+        }
+        assert_eq!(Ports::parse(&strings(&["443"])).unwrap().to_string(), "443");
+        assert_eq!(Ports::parse(&[]), Err(TcpError::NoPorts));
+        assert_eq!(Ports::parse(&strings(&["0"])), Err(TcpError::Zero));
+        assert_eq!(Ports::parse(&strings(&["10-0"])), Err(TcpError::Zero));
+        assert_eq!(
+            Ports::parse(&strings(&["6010-6000"])),
+            Err(TcpError::Port("6010-6000".into()))
+        );
+        assert_eq!(
+            Ports::parse(&strings(&["ssh"])),
+            Err(TcpError::Port("ssh".into()))
+        );
+        assert_eq!(
+            Ports::parse(&strings(&["70000"])),
+            Err(TcpError::Port("70000".into()))
+        );
+    }
+
+    #[test]
+    fn an_access_covers_its_hosts_on_its_ports() {
+        let access =
+            TcpAccess::from_parts("*.example.net", &strings(&["22", "6000-6010"])).unwrap();
+        assert_eq!(access.to_string(), "tcp *.example.net:22,6000-6010");
+        assert_eq!(
+            access.parts(),
+            ("*.example.net".to_owned(), strings(&["22", "6000-6010"]))
+        );
+        assert!(access.covers_host(&name("db.example.net")));
+        assert!(access.allows(&name("db.example.net"), 22));
+        assert!(access.allows(&name("example.net"), 6003));
+        assert!(!access.allows(&name("db.example.net"), 443));
+        assert!(!access.allows(&name("db.example.org"), 22));
+        assert!(matches!(
+            TcpAccess::from_parts("not a domain", &strings(&["22"])),
+            Err(TcpError::Domain(_))
+        ));
+    }
+}

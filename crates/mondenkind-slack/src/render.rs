@@ -214,6 +214,9 @@ fn item(item: &RequestedItem) -> String {
             Some(tools) => format!("• mcp `{server}` `{}`", tools.join("`, `")),
             None => format!("• mcp `{server}` (every tool)"),
         },
+        RequestedItem::Permission(Permission::Tcp { domain, ports }) => {
+            format!("• tcp `{domain}` ports `{}`", ports.join("`, `"))
+        }
     }
 }
 

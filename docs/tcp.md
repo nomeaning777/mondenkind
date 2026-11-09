@@ -1,0 +1,89 @@
+# Raw TCP
+
+HTTP(S) carries the name of the host it is for, and ProxyBox decides on that name: in the
+DNS, at the proxy, and inside the connection where a grant is limited. Anything else over
+TCP, such as SSH, a database or a message queue, carries no name and nothing ProxyBox can
+read. The `tcp` permission kind grants such connections by host _and port_, and passes the
+bytes through untouched.
+
+## Granting it
+
+```toml
+[permission_sets.database]
+description = "the staging database"
+tcp = [{ domain = "db.example.net", ports = [5432, "6000-6010"] }]
+```
+
+- `domain` takes the same forms as elsewhere: exact, `*.suffix`, `regex:...`.
+- `ports` are numbers or `"first-last"` ranges; 0 is refused. The CLI writes them as
+  `--tcp db.example.net:5432` or `--tcp host:22,6000-6010`, which may be requested like any
+  other permission and shows up as `tcp db.example.net:5432,6000-6010`.
+
+Ports 80 and 443 are not special in a `tcp` rule, but HTTP(S) grants come first there: a
+connection to 443 is decided by the `domains`/`http` grants wherever one covers the host
+(intercepted or tunnelled as they say), and only a host no such grant covers falls back to a
+`tcp` grant for 443, as a plain tunnel. Plain HTTP on port 80 is forwarded by the proxy and
+takes an HTTP grant.
+
+A `tcp` grant also lets the DNS answer the name: a connection cannot be made without that.
+
+## Reaching the host
+
+A `tcp` grant is used in one of two ways, and ProxyBox decides both the same way.
+
+**Through the forward proxy.** Tools that speak HTTP `CONNECT` set `ALL_PROXY` (or their own
+option) to ProxyBox's port 3128 and ask for `host:port`; SSH takes
+`-o ProxyCommand='nc -X connect -x proxybox:3128 %h %p'`. ProxyBox allows the tunnel when a
+`tcp` grant covers the host and the port, and refuses otherwise with a 403 whose body says
+`port 22 of db.example.net is not granted; raw TCP takes a tcp grant for the host and port`.
+Connections must be asked for by name; an address is refused.
+
+**Transparently.** Most tools do not know about proxies, so the name has to travel in the
+address. ProxyBox's DNS answers a name granted over raw TCP not with its real address, which
+the environment could not reach anyway, but with one of its own, from `[tcp] addresses`
+(198.18.0.0/16 by default, the range RFC 2544 reserves for benchmarking, where nothing real
+lives). Each name gets one address, the same across restarts (they are kept in the store) and
+for every environment. The environment's network leads connections to that range back to
+ProxyBox, which knows the name each address stands for, and decides as above for the port
+the client used. `AAAA` queries for such names are answered empty, so that clients use the
+IPv4 address.
+
+How the connections get back depends on the network:
+
+- When ProxyBox is the environment's gateway, as in `examples/compose`, a netfilter rule in
+  ProxyBox's network namespace redirects the range into `[tcp] transparent_listen` (port
+  3940 in the example), where ProxyBox reads the original destination off the socket.
+- When it is not, as in `examples/kubevirt`, where VMs and ProxyBox are peers on the pod
+  network, the environment runs `mondenkind relay`: a small service of the CLI listening on
+  port 3940, to which the VM's own nftables rules redirect the range (`redirect` in the
+  `output` and `prerouting` chains, after the rules for ports 80 and 443). The relay reads
+  each connection's original destination and asks ProxyBox's forward proxy for it with
+  `CONNECT address:port`; ProxyBox takes the address as the name it stands for. Allowed, the
+  bytes flow; refused, the relay closes the connection and logs ProxyBox's reason
+  (`journalctl -u mondenkind-relay`).
+
+Either way the environment just connects, by name, with no proxy settings:
+
+```sh
+dig +short db.example.net        # 198.18.0.1
+psql -h db.example.net           # connects, through ProxyBox
+ssh -T git@github.com            # with tcp = [{ domain = "github.com", ports = [22] }]
+```
+
+A host granted both over HTTP(S) and raw TCP resolves to a ProxyBox address too; its ports 80
+and 443 are redirected into the transparent HTTP(S) proxy like anyone else's, which reads the
+name from the connection, so nothing changes for HTTP(S).
+
+## Limits worth knowing
+
+- The redirect and the relay are a convenience, not the boundary: a root who removes them
+  reaches nothing, since the network lets the environment reach only ProxyBox.
+- UDP is not carried. Neither is anything to an address rather than a name, or to a port a
+  grant does not name: there is no way to tell what it is.
+- Nothing inside a raw TCP connection is checked or logged; the grant is for the host and the
+  port. Secrets are not injected, since there is no request to put them into.
+- IPv4 only: the addresses handed out are IPv4, and so is what the transparent listener and
+  the relay read off their sockets.
+- The addresses are ProxyBox-wide: every environment resolving a name gets the same address.
+  An address says _what_, never _who_; the policy is checked for the connecting environment on
+  every connection.

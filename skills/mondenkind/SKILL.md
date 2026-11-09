@@ -33,7 +33,9 @@ access with the `mondenkind` command:
 
    Use `--set NAME` for a requestable set. If no set covers the host, ask for the host
    itself: `--domain api.example.com` for one host, `--domain '*.example.com'` for a host
-   and everything below it. Several `--set` and `--domain` may be combined in one request.
+   and everything below it. For something other than HTTP(S), such as SSH or a database,
+   ask for the host and port: `--tcp db.example.com:5432` (`--tcp host:22,6000-6010` for
+   several). Several `--set`, `--domain` and `--tcp` may be combined in one request.
    Pick a duration (`--for`) that covers the task; the owner may shorten it.
 
    The reason is read by a person. Say what you are doing and why the access is needed.
@@ -87,6 +89,13 @@ method and path that are not allowed; it is not a reason to try another way in. 
 trusts the CA once `ca install` has run with `certutil` available; Firefox-based browsers
 (Camoufox included) need `{"policies": {"Certificates": {"Install": ["<path of ca.crt>"]}}}`
 as `distribution/policies.json` next to their binary.
+
+Raw TCP (a `tcp` grant, for SSH, databases and the like) usually just works: connect by
+name, and the environment's network carries the connection to ProxyBox, which checks the
+host and the port. Where it does not, go through the proxy's `CONNECT`:
+`ALL_PROXY=http://<proxybox>:3128` for tools that speak it, or
+`ssh -o ProxyCommand='nc -X connect -x <proxybox>:3128 %h %p' <host>`. Connect by name; an
+address is refused, and a port the grant does not name is refused with a message saying so.
 
 If `mondenkind` cannot find ProxyBox, run `eval "$(mondenkind env --host <proxybox>)"` with
 the gateway's name or address, or set `MONDENKIND_API`.

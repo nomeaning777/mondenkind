@@ -15,7 +15,7 @@ use rusqlite::{Connection, Transaction, params};
 use crate::{
     SecretKind, SecretSource, SecretSpec, StoreError, corrupt, http_from_value, http_value,
     injections_from_value, injections_value, mcp_from_value, mcp_value, secret_from_value,
-    secret_value,
+    secret_value, tcp_from_value, tcp_value,
 };
 
 /// Where a user can be reached, per channel: `slack` → `U0…`.
@@ -165,6 +165,7 @@ const KIND_DOMAIN: &str = "domain";
 const KIND_HTTP: &str = "http";
 const KIND_SECRET: &str = "secret";
 const KIND_MCP: &str = "mcp";
+const KIND_TCP: &str = "tcp";
 const SOURCE_FILE: &str = "file";
 const MODE_GRANTED: &str = "granted";
 const MODE_REQUESTABLE: &str = "requestable";
@@ -198,6 +199,7 @@ fn permission_row(permission: &Permission) -> (&'static str, String) {
         Permission::Http(access) => (KIND_HTTP, http_value(access)),
         Permission::Secret { secret, scope, .. } => (KIND_SECRET, secret_value(secret, scope)),
         Permission::Mcp(access) => (KIND_MCP, mcp_value(access)),
+        Permission::Tcp(access) => (KIND_TCP, tcp_value(access)),
     }
 }
 
@@ -210,6 +212,7 @@ fn permission_from_row(kind: &str, value: &str) -> Result<Permission, StoreError
         KIND_HTTP => http_from_value("permissions", value),
         KIND_SECRET => secret_from_value("permissions", value),
         KIND_MCP => mcp_from_value("permissions", value),
+        KIND_TCP => tcp_from_value("permissions", value),
         other => Err(corrupt(
             "permissions",
             format!("unknown permission kind {other:?}"),
@@ -847,6 +850,13 @@ mod tests {
             )],
         );
         docs.description = "library docs".into();
+        web.permissions.push(mondenkind_core::Permission::Tcp(
+            mondenkind_core::TcpAccess::from_parts(
+                "db.example.com",
+                &["5432".into(), "6000-6010".into()],
+            )
+            .unwrap(),
+        ));
         let mut definitions = Definitions {
             mcp_servers: BTreeMap::from([(
                 McpServerId::new("context7").unwrap(),

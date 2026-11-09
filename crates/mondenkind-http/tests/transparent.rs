@@ -112,6 +112,31 @@ async fn start_http_proxy(
     (address, seen)
 }
 
+/// Starts the proxy's raw TCP listener, with every connection reported as headed for
+/// `destination`.
+async fn start_tcp_proxy(
+    upstream: Result<SocketAddr, Rejection>,
+    destination: SocketAddr,
+) -> (SocketAddr, Arc<Mutex<Vec<Target>>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let proxy = TransparentProxy::new(
+        Recording {
+            upstream,
+            seen: seen.clone(),
+        },
+        no_upstream_tls(),
+    );
+    tokio::spawn(async move {
+        proxy
+            .serve_tcp_with(listener, move |_| Ok(destination))
+            .await
+            .unwrap()
+    });
+    (address, seen)
+}
+
 /// HTTP origin that describes the request it received.
 async fn start_origin() -> SocketAddr {
     use http_body_util::{BodyExt, Full};
@@ -388,4 +413,63 @@ async fn rejected_http_requests_get_the_rejection() {
     assert!(response.starts_with("HTTP/1.1 403 Forbidden"), "{response}");
     assert!(response.ends_with("no matching grant\n"), "{response}");
     assert_eq!(seen.lock().unwrap()[0].host, "example.org");
+}
+
+#[tokio::test]
+async fn tcp_connections_are_spliced_to_their_original_destination() {
+    let echo = start_echo().await;
+    let destination: SocketAddr = "203.0.113.9:5432".parse().unwrap();
+    let (proxy, seen) = start_tcp_proxy(Ok(echo), destination).await;
+
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client.write_all(b"select 1").await.unwrap();
+    let mut buf = [0; 8];
+    timeout(IO_TIMEOUT, client.read_exact(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf, b"SELECT 1");
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].host, "203.0.113.9");
+    assert_eq!(seen[0].port, 5432);
+    assert_eq!(seen[0].kind, TargetKind::Tunnel);
+}
+
+#[tokio::test]
+async fn refused_tcp_connections_are_closed_without_a_word() {
+    let destination: SocketAddr = "203.0.113.9:22".parse().unwrap();
+    let (proxy, seen) = start_tcp_proxy(
+        Err(Rejection::new(StatusCode::FORBIDDEN, "not granted")),
+        destination,
+    )
+    .await;
+
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    let _ = client.write_all(b"SSH-2.0-client\r\n").await;
+    // Closed, or reset when the greeting was still unread: either way, not a byte back.
+    let mut bytes = Vec::new();
+    match timeout(IO_TIMEOUT, client.read_to_end(&mut bytes))
+        .await
+        .expect("peer did not close")
+    {
+        Ok(_) => assert!(bytes.is_empty(), "{bytes:?}"),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+    }
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_original_destination_of_an_unredirected_connection_is_its_own() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let client = TcpStream::connect(address).await.unwrap();
+    let (accepted, _) = listener.accept().await.unwrap();
+    // Without connection tracking there is no answer; with it, the address connected to.
+    match mondenkind_http::original_destination(&accepted) {
+        Ok(destination) => assert_eq!(destination, address),
+        Err(error) => eprintln!("no connection tracking here: {error}"),
+    }
+    drop(client);
 }

@@ -101,6 +101,44 @@ impl Store {
         })
     }
 
+    /// The addresses handed out for names granted over raw TCP, with their names.
+    pub fn tcp_addresses(
+        &self,
+    ) -> Result<Vec<(std::net::Ipv4Addr, mondenkind_core::DomainName)>, StoreError> {
+        self.with(|connection| {
+            let mut statement = connection.prepare("SELECT address, name FROM tcp_addresses")?;
+            let rows = statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut addresses = Vec::new();
+            for row in rows {
+                let (address, name) = row?;
+                let address = address
+                    .parse()
+                    .map_err(|e| corrupt("tcp_addresses", format!("address {address:?}: {e}")))?;
+                let name = mondenkind_core::DomainName::parse(&name)
+                    .map_err(|e| corrupt("tcp_addresses", format!("name {name:?}: {e}")))?;
+                addresses.push((address, name));
+            }
+            Ok(addresses)
+        })
+    }
+
+    /// Records that `name` is answered with `address` from now on.
+    pub fn record_tcp_address(
+        &self,
+        address: std::net::Ipv4Addr,
+        name: &mondenkind_core::DomainName,
+    ) -> Result<(), StoreError> {
+        self.with(|connection| {
+            connection.execute(
+                "INSERT INTO tcp_addresses (address, name) VALUES (?1, ?2)",
+                rusqlite::params![address.to_string(), name.to_string()],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Every request ever recorded, oldest first.
     pub fn requests(&self) -> Result<Vec<mondenkind_core::PermissionRequest>, StoreError> {
         self.with(requests::read_all)
@@ -333,6 +371,29 @@ pub(crate) fn mcp_from_value(
     mondenkind_core::McpAccess::from_parts(&parsed.server, parsed.tools.as_deref())
         .map(mondenkind_core::Permission::Mcp)
         .map_err(|e| corrupt(table, format!("mcp {value:?}: {e}")))
+}
+
+/// A raw TCP access as stored: `{"domain": "db.example.com", "ports": ["5432", "6000-6010"]}`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TcpValue {
+    pub(crate) domain: String,
+    pub(crate) ports: Vec<String>,
+}
+
+pub(crate) fn tcp_value(access: &mondenkind_core::TcpAccess) -> String {
+    let (domain, ports) = access.parts();
+    serde_json::to_string(&TcpValue { domain, ports }).expect("plain data")
+}
+
+pub(crate) fn tcp_from_value(
+    table: &'static str,
+    value: &str,
+) -> Result<mondenkind_core::Permission, StoreError> {
+    let parsed: TcpValue =
+        serde_json::from_str(value).map_err(|e| corrupt(table, format!("tcp {value:?}: {e}")))?;
+    mondenkind_core::TcpAccess::from_parts(&parsed.domain, &parsed.ports)
+        .map(mondenkind_core::Permission::Tcp)
+        .map_err(|e| corrupt(table, format!("tcp {value:?}: {e}")))
 }
 
 /// A corrupt-row error for `table`.

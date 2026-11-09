@@ -3,7 +3,8 @@
 use std::fmt;
 
 use crate::{
-    DomainMatcher, DomainName, HttpAccess, Injection, McpAccess, Scope, SecretRef, display_scope,
+    DomainMatcher, DomainName, HttpAccess, Injection, McpAccess, Scope, SecretRef, TcpAccess,
+    display_scope,
 };
 
 /// One rule allowing something. mondenkind denies everything that no permission allows.
@@ -23,6 +24,10 @@ pub enum Permission {
     },
     /// Call the tools of a relayed MCP server, within the access's limits.
     Mcp(McpAccess),
+    /// Open raw TCP connections to the matching hosts on the listed ports; nothing inside is
+    /// checked. On ports 80 and 443 the HTTP(S) rules come first wherever an `Http` grant
+    /// covers the host.
+    Tcp(TcpAccess),
 }
 
 impl Permission {
@@ -39,6 +44,7 @@ impl Permission {
     pub fn covers_domain(&self, name: &DomainName) -> bool {
         match self {
             Self::Http(access) => access.covers_host(name),
+            Self::Tcp(access) => access.covers_host(name),
             Self::Secret { .. } | Self::Mcp(_) => false,
         }
     }
@@ -47,14 +53,14 @@ impl Permission {
     pub fn http(&self) -> Option<&HttpAccess> {
         match self {
             Self::Http(access) => Some(access),
-            Self::Secret { .. } | Self::Mcp(_) => None,
+            Self::Secret { .. } | Self::Mcp(_) | Self::Tcp(_) => None,
         }
     }
 
     /// The secret this permission grants, if it is one.
     pub fn secret(&self) -> Option<(&SecretRef, &Scope)> {
         match self {
-            Self::Http(_) | Self::Mcp(_) => None,
+            Self::Http(_) | Self::Mcp(_) | Self::Tcp(_) => None,
             Self::Secret { secret, scope, .. } => Some((secret, scope)),
         }
     }
@@ -62,7 +68,7 @@ impl Permission {
     /// Where this permission injects its secret; empty for anything but an injected secret.
     pub fn injections(&self) -> &[Injection] {
         match self {
-            Self::Http(_) | Self::Mcp(_) => &[],
+            Self::Http(_) | Self::Mcp(_) | Self::Tcp(_) => &[],
             Self::Secret { inject, .. } => inject,
         }
     }
@@ -71,7 +77,15 @@ impl Permission {
     pub fn mcp(&self) -> Option<&McpAccess> {
         match self {
             Self::Mcp(access) => Some(access),
-            Self::Http(_) | Self::Secret { .. } => None,
+            Self::Http(_) | Self::Secret { .. } | Self::Tcp(_) => None,
+        }
+    }
+
+    /// The raw TCP access this permission grants, if it is one.
+    pub fn tcp(&self) -> Option<&TcpAccess> {
+        match self {
+            Self::Tcp(access) => Some(access),
+            Self::Http(_) | Self::Secret { .. } | Self::Mcp(_) => None,
         }
     }
 }
@@ -81,6 +95,7 @@ impl fmt::Display for Permission {
         match self {
             Self::Http(access) => write!(f, "{access}"),
             Self::Mcp(access) => write!(f, "{access}"),
+            Self::Tcp(access) => write!(f, "{access}"),
             Self::Secret {
                 secret,
                 scope,

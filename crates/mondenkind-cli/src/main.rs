@@ -13,9 +13,11 @@ use mondenkind_api as api;
 mod ca;
 mod client;
 mod endpoint;
+mod relay;
 mod skill;
 
 use client::{Client, ClientError};
+use relay::RelayArgs;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -66,6 +68,10 @@ enum Command {
     /// 4 when the request expired undecided, 5 when --wait ran out of time, 1 on any other
     /// error (2 is left to usage errors).
     Request(Box<RequestArgs>),
+    /// Relay redirected raw TCP connections through ProxyBox's forward proxy. Runs until
+    /// stopped; for environments whose network cannot lead such connections to ProxyBox
+    /// itself. Logs at the level RUST_LOG says (info by default).
+    Relay(RelayArgs),
 }
 
 #[derive(Debug, Args)]
@@ -83,6 +89,9 @@ struct RequestArgs {
     /// A relayed MCP server to ask for, every tool or `server:tool,tool`; repeatable.
     #[arg(long = "mcp", value_name = "SERVER[:TOOLS]", group = "items")]
     mcp: Vec<String>,
+    /// Raw TCP to a host on ports, as `host:22` or `host:22,6000-6010`; repeatable.
+    #[arg(long = "tcp", value_name = "HOST:PORTS", group = "items")]
+    tcp: Vec<String>,
     /// Limit every requested secret to this, as `key=value`; repeatable. The keys depend on
     /// the secret's kind, such as `repositories` for a GitHub App.
     #[arg(long = "scope", value_name = "KEY=VALUE", requires = "secrets")]
@@ -196,6 +205,8 @@ enum Error {
     Client(#[from] ClientError),
     #[error("could not write the output: {0}")]
     Output(#[from] serde_json::Error),
+    #[error(transparent)]
+    Relay(#[from] relay::RelayError),
     #[error("--timeout {0:#} is not a positive duration")]
     Timeout(Span),
     #[error(transparent)]
@@ -210,6 +221,8 @@ enum Error {
     NoHost(http::Uri),
     #[error("--scope {0:?} is not key=value")]
     Scope(String),
+    #[error("--tcp {0:?} is not host:ports, such as db.example.com:5432")]
+    Tcp(String),
 }
 
 #[tokio::main]
@@ -249,9 +262,19 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         }
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::Relay(args) = cli.command {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .init();
+        relay::run(args, &endpoint).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let client = Client::new(endpoint);
     match cli.command {
-        Command::Env(_) => unreachable!("handled above"),
+        Command::Env(_) | Command::Relay(_) => unreachable!("handled above"),
         Command::Request(args) => return request(&client, *args, cli.json).await,
         Command::Secret(command) => return secret(&client, command, cli.json).await,
         Command::Mcp(command) => return mcp(&client, command, cli.json).await,
@@ -576,6 +599,20 @@ fn submission(args: &RequestArgs) -> Result<api::SubmitRequest, Error> {
                 .ok_or_else(|| Error::Scope(pair.clone()))
         })
         .collect::<Result<std::collections::BTreeMap<_, _>, _>>()?;
+    let tcp = args
+        .tcp
+        .iter()
+        .map(|entry| {
+            let (domain, ports) = entry
+                .rsplit_once(':')
+                .filter(|(domain, ports)| !domain.is_empty() && !ports.is_empty())
+                .ok_or_else(|| Error::Tcp(entry.clone()))?;
+            Ok(api::Permission::Tcp {
+                domain: domain.to_owned(),
+                ports: ports.split(',').map(str::to_owned).collect(),
+            })
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
     let items =
         args.sets
             .iter()
@@ -599,6 +636,7 @@ fn submission(args: &RequestArgs) -> Result<api::SubmitRequest, Error> {
                 };
                 api::RequestedItem::Permission(api::Permission::Mcp { server, tools })
             }))
+            .chain(tcp.into_iter().map(api::RequestedItem::Permission))
             .collect();
     Ok(api::SubmitRequest {
         items,
@@ -731,6 +769,9 @@ fn render_items(items: &[api::RequestedItem]) -> Vec<String> {
                 Some(tools) => format!("mcp {server} {}", tools.join(",")),
                 None => format!("mcp {server}"),
             },
+            api::RequestedItem::Permission(api::Permission::Tcp { domain, ports }) => {
+                format!("tcp {domain}:{}", ports.join(","))
+            }
         })
         .collect()
 }
@@ -885,6 +926,7 @@ mod tests {
             ],
             secrets: vec!["github-app".into(), "group:infra/aws-key".into()],
             mcp: vec![],
+            tcp: Vec::new(),
             scope: vec!["repositories=nomeaning777/tot".into()],
             reason: "deploy".into(),
             requested_for: Some("2h".parse().unwrap()),
@@ -983,6 +1025,7 @@ mod tests {
             domains: vec![],
             secrets: vec![],
             mcp: vec!["context7".into(), "github:list_issues,get_issue".into()],
+            tcp: Vec::new(),
             scope: vec![],
             reason: "docs".into(),
             requested_for: None,

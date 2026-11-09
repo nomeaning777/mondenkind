@@ -167,6 +167,11 @@ const MIGRATIONS: &[&str] = &[
          principal_kind TEXT NOT NULL CHECK (principal_kind IN ('user', 'group')),
          principal_id TEXT NOT NULL
      );",
+    // 14: the address each name granted over raw TCP is answered with; stable across restarts
+    "CREATE TABLE tcp_addresses (
+         address TEXT PRIMARY KEY,
+         name TEXT NOT NULL UNIQUE
+     );",
 ];
 
 /// The schema version this build writes.

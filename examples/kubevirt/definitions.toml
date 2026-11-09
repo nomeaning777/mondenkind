@@ -29,6 +29,13 @@ inject = [
 description = "Claude Code with a Claude subscription"
 domains = ["api.anthropic.com", "platform.claude.com"]
 
+# Raw TCP, for what is not HTTP(S): the host and the ports, nothing inside checked. Such hosts
+# resolve to addresses in 198.18.0.0/16, which the VM's nftables rules lead to the relay the
+# VM runs (environment.yaml), and on to ProxyBox; see docs/tcp.md.
+# [permission_sets.database]
+# description = "the staging database"
+# tcp = [{ domain = "db.example.net", ports = [5432] }]
+
 [users.alice]
 permission_sets = ["web", "claude-code", "github"]
 tailscale = "alice@example.com" # the login shown in the Tailscale admin console

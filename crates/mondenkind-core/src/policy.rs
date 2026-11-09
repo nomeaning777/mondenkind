@@ -443,7 +443,9 @@ impl Policy {
                         });
                     }
                 }
-                RequestedItem::Permission(Permission::Http(_) | Permission::Mcp(_)) => {}
+                RequestedItem::Permission(
+                    Permission::Http(_) | Permission::Mcp(_) | Permission::Tcp(_),
+                ) => {}
             }
         }
         self.requests.insert(request.id.clone(), request);
@@ -821,6 +823,42 @@ impl Policy {
                 .or_insert_with(|| access.tools.clone());
         }
         servers
+    }
+
+    /// Whether some `tcp` grant of `environment` names `name` now, on any port: such names
+    /// are resolved to addresses that lead back to the proxy, since raw TCP carries no name.
+    pub fn tcp_covers(
+        &self,
+        environment: &EnvironmentId,
+        name: &DomainName,
+        now: Timestamp,
+    ) -> bool {
+        self.environment(environment).is_some_and(|environment| {
+            self.effective_grants(environment, now).any(
+                |grant| matches!(&grant.permission, Permission::Tcp(access) if access.covers_host(name)),
+            )
+        })
+    }
+
+    /// The grant that lets `environment` open a raw TCP connection to `name` on `port` now.
+    /// HTTP(S) grants do not answer here: ports 80 and 443 are decided by
+    /// [`Self::access_mode`] first, and a TCP grant stands in only where that finds nothing.
+    pub fn tcp_decision(
+        &self,
+        environment: &EnvironmentId,
+        name: &DomainName,
+        port: u16,
+        now: Timestamp,
+    ) -> Decision {
+        let Some(environment) = self.environment(environment) else {
+            return Decision::Deny(DenyReason::UnknownEnvironment);
+        };
+        self.effective_grants(environment, now)
+            .find(|grant| {
+                matches!(&grant.permission, Permission::Tcp(access) if access.allows(name, port))
+            })
+            .map(Decision::Allow)
+            .unwrap_or(Decision::Deny(DenyReason::NoMatchingGrant))
     }
 
     /// How a connection from `environment` to `name` over HTTP(S) is to be handled: passed

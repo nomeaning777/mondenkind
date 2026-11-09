@@ -14,6 +14,14 @@ description = "GitHub over HTTPS"
 max_request_duration = "8h"
 domains = ["github.com", "*.github.com", "*.githubusercontent.com"]
 
+# Raw TCP: SSH to GitHub. Such hosts resolve to addresses of ProxyBox's own (198.18.0.0/16),
+# which the netfilter service leads to ProxyBox; it checks the port and passes the bytes
+# through untouched. `ssh -T git@github.com` works in the sandbox once this is granted.
+[permission_sets.github-ssh]
+description = "SSH to GitHub"
+max_request_duration = "8h"
+tcp = [{ domain = "github.com", ports = [22] }]
+
 # Allowed only in part: these connections are intercepted and each request is checked.
 [permission_sets.github-api]
 description = "a read-only corner of the GitHub API"
@@ -29,7 +37,7 @@ inject = [{ secret = "demo-token", domain = "httpbin.org", header = "Authorizati
 
 [users.alice]
 permission_sets = ["web", "github-api", "demo-secret"]
-requestable_permission_sets = ["nodejs", "github"]
+requestable_permission_sets = ["nodejs", "github", "github-ssh"]
 # slack = "U0123ABCDE" # your Slack member ID, when using compose.slack.yaml
 
 # A sample value, mounted from demo-secrets/; real ones belong in files only ProxyBox reads.

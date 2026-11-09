@@ -3,6 +3,7 @@
 //! The gateway process: wires the policy from `mondenkind-core` into the network components.
 
 pub mod access;
+pub mod addresses;
 pub mod admin;
 pub mod api;
 pub mod approval;
