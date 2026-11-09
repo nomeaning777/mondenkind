@@ -9,7 +9,7 @@ bytes = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
-hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "server-auto", "tokio"] }
 libc = { workspace = true }
 rustls = { workspace = true, features = ["ring"] }
 rustls-native-certs = { workspace = true }
@@ -22,6 +22,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 bytes = { workspace = true }
+futures-util = { workspace = true }
 mondenkind-tls = { path = "../mondenkind-tls" }
 rustls = { workspace = true, features = ["ring"] }
 tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "time"] }

@@ -28,7 +28,7 @@ hickory-resolver = { version = "0.26.3", default-features = false, features = ["
 hickory-server = "0.26.3"
 http = "1.5.0"
 http-body-util = "0.1.5"
-hyper = { version = "1.12.0", features = ["client", "http1", "server"] }
+hyper = { version = "1.12.0", features = ["client", "http1", "http2", "server"] }
 hyper-rustls = { version = "0.27.10", default-features = false, features = [
   "http1",
   "native-tokio",

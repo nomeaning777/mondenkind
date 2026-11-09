@@ -7,9 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use http_body_util::{BodyExt, Full};
-use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use mondenkind_http::{
     ConnectHandler, Connection, HttpProxy, Inspection, Interception, Rejection, RequestHandler,
     StatusCode, Target, TransparentProxy, UpstreamStream, upstream_stream,
@@ -146,30 +145,62 @@ async fn start_origin(authority: &Arc<Authority>) -> SocketAddr {
                 };
                 let service = service_fn(|request: hyper::Request<hyper::body::Incoming>| async {
                     let method = request.method().clone();
-                    let uri = request.uri().clone();
+                    let version = request.version();
+                    let uri = request
+                        .uri()
+                        .path_and_query()
+                        .map(|p| p.as_str().to_owned())
+                        .unwrap_or_default();
                     let host = request
                         .headers()
                         .get("host")
                         .map(|h| h.to_str().unwrap().to_owned())
+                        .or_else(|| request.uri().authority().map(|a| a.host().to_owned()))
                         .unwrap_or_default();
                     let auth = request
                         .headers()
                         .get("authorization")
                         .map(|h| h.to_str().unwrap().to_owned())
                         .unwrap_or_default();
+                    if uri == "/trailers" {
+                        // A gRPC-like answer: data, then trailers, which only HTTP/2 carries.
+                        let frames: Vec<
+                            Result<hyper::body::Frame<bytes::Bytes>, std::convert::Infallible>,
+                        > = vec![
+                            Ok(hyper::body::Frame::data(bytes::Bytes::from_static(
+                                b"payload",
+                            ))),
+                            Ok(hyper::body::Frame::trailers({
+                                let mut trailers = hyper::HeaderMap::new();
+                                trailers.insert("grpc-status", "0".parse().unwrap());
+                                trailers
+                            })),
+                        ];
+                        return Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .header("content-type", "application/grpc")
+                                .body(
+                                    http_body_util::StreamBody::new(futures_util::stream::iter(
+                                        frames,
+                                    ))
+                                    .boxed(),
+                                )
+                                .unwrap(),
+                        );
+                    }
                     let body = request.into_body().collect().await.unwrap().to_bytes();
                     let text = format!(
-                        "{method} {uri} host={host} auth={auth} body={}",
+                        "{method} {uri} host={host} auth={auth} body={} version={version:?}",
                         String::from_utf8_lossy(&body)
                     );
                     Ok::<_, std::convert::Infallible>(
                         hyper::Response::builder()
                             .header("x-origin", "yes")
-                            .body(Full::new(bytes::Bytes::from(text)))
+                            .body(Full::new(bytes::Bytes::from(text)).boxed())
                             .unwrap(),
                     )
                 });
-                let _ = http1::Builder::new()
+                let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
                     .serve_connection(TokioIo::new(stream), service)
                     .await;
             });
@@ -181,6 +212,7 @@ async fn start_origin(authority: &Arc<Authority>) -> SocketAddr {
 /// The proxy's CA, the origin's CA, the checker, and the interception they make.
 struct Setup {
     proxy_ca: Arc<Authority>,
+    origin_ca: Arc<Authority>,
     origin: SocketAddr,
     checker: Arc<Checker>,
     interception: Interception,
@@ -213,10 +245,11 @@ async fn setup() -> Setup {
     };
     Setup {
         proxy_ca,
+        origin_ca: origin_ca.clone(),
         origin,
         checker,
         interception,
-        upstream_tls: client_config(&origin_ca),
+        upstream_tls: h2_client_config(&origin_ca),
         dials: Arc::new(AtomicUsize::new(0)),
     }
 }
@@ -255,6 +288,137 @@ async fn https_over(stream: TcpStream, proxy_ca: &Authority, requests: &[&str]) 
         responses.push(format!("{head}{}", String::from_utf8(body).unwrap()));
     }
     responses
+}
+
+/// Like `client_config`, offering HTTP/2 first; `client_config` itself offers HTTP/1.1 only,
+/// for the tests that write raw HTTP/1.1.
+fn h2_client_config(authority: &Authority) -> Arc<rustls::ClientConfig> {
+    let config = client_config(authority);
+    let mut config = (*config).clone();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Arc::new(config)
+}
+
+#[tokio::test]
+async fn http2_clients_are_intercepted_and_reach_the_origin_over_http2() {
+    let setup = setup().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy_address = listener.local_addr().unwrap();
+    let proxy = HttpProxy::new(setup.handler(), setup.upstream_tls.clone());
+    tokio::spawn(async move { proxy.serve(listener).await.unwrap() });
+
+    let mut stream = TcpStream::connect(proxy_address).await.unwrap();
+    stream
+        .write_all(b"CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        timeout(IO_TIMEOUT, stream.read_exact(&mut byte))
+            .await
+            .expect("no CONNECT response")
+            .unwrap();
+        head.push(byte[0]);
+    }
+    let connector = TlsConnector::from(h2_client_config(&setup.proxy_ca));
+    let tls = connector
+        .connect(ServerName::try_from(ORIGIN_HOST).unwrap(), stream)
+        .await
+        .unwrap();
+    assert_eq!(
+        tls.get_ref().1.alpn_protocol(),
+        Some(b"h2".as_slice()),
+        "the proxy agreed to HTTP/2"
+    );
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let request = hyper::Request::builder()
+        .method("POST")
+        .uri("https://origin.test/h2?x=1")
+        .body(Full::new(bytes::Bytes::from_static(b"over h2")))
+        .unwrap();
+    let response = timeout(IO_TIMEOUT, sender.send_request(request))
+        .await
+        .expect("no response")
+        .unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert_eq!(status, 200, "{text}");
+    assert!(
+        text.contains("POST /h2?x=1 host=origin.test auth=Bearer injected body=over h2"),
+        "{text}"
+    );
+    assert!(
+        text.contains("version=HTTP/2.0"),
+        "the origin was spoken to over HTTP/2: {text}"
+    );
+    let seen = setup.checker.seen.lock().unwrap();
+    assert_eq!(
+        seen[0],
+        (
+            "origin.test".to_owned(),
+            "POST".to_owned(),
+            "/h2".to_owned()
+        )
+    );
+}
+
+#[tokio::test]
+async fn trailers_pass_through_over_http2() {
+    let setup = setup().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy_address = listener.local_addr().unwrap();
+    let proxy = HttpProxy::new(setup.handler(), setup.upstream_tls.clone());
+    tokio::spawn(async move { proxy.serve(listener).await.unwrap() });
+
+    let mut stream = TcpStream::connect(proxy_address).await.unwrap();
+    stream
+        .write_all(b"CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        timeout(IO_TIMEOUT, stream.read_exact(&mut byte))
+            .await
+            .expect("no CONNECT response")
+            .unwrap();
+        head.push(byte[0]);
+    }
+    let connector = TlsConnector::from(h2_client_config(&setup.proxy_ca));
+    let tls = connector
+        .connect(ServerName::try_from(ORIGIN_HOST).unwrap(), stream)
+        .await
+        .unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let request = hyper::Request::builder()
+        .method("POST")
+        .uri("https://origin.test/trailers")
+        .header("content-type", "application/grpc")
+        .body(Full::new(bytes::Bytes::from_static(b"call")))
+        .unwrap();
+    let response = timeout(IO_TIMEOUT, sender.send_request(request))
+        .await
+        .expect("no response")
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let collected = response.into_body().collect().await.unwrap();
+    let trailers = collected.trailers().cloned();
+    assert_eq!(collected.to_bytes(), bytes::Bytes::from_static(b"payload"));
+    assert_eq!(
+        trailers.and_then(|t| t.get("grpc-status").cloned()),
+        Some("0".parse().unwrap()),
+        "the trailers came through"
+    );
 }
 
 #[tokio::test]
@@ -368,7 +532,9 @@ async fn connect_tunnels_are_intercepted_checked_and_forwarded_over_tls() {
         responses[0]
     );
     assert!(
-        responses[0].ends_with("POST /items?x=1 host=origin.test auth=Bearer injected body=hi"),
+        responses[0].ends_with(
+            "POST /items?x=1 host=origin.test auth=Bearer injected body=hi version=HTTP/2.0"
+        ),
         "{}",
         responses[0]
     );
@@ -380,7 +546,8 @@ async fn connect_tunnels_are_intercepted_checked_and_forwarded_over_tls() {
     assert!(responses[1].ends_with("no deleting\n"), "{}", responses[1]);
     // The connection survived the rejection: a later request still goes through.
     assert!(
-        responses[2].ends_with("GET /again host=origin.test auth=Bearer injected body="),
+        responses[2]
+            .ends_with("GET /again host=origin.test auth=Bearer injected body= version=HTTP/2.0"),
         "{}",
         responses[2]
     );
@@ -419,7 +586,7 @@ async fn redirected_tls_connections_are_intercepted_the_same_way() {
     let setup = setup().await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let proxy_address = listener.local_addr().unwrap();
-    let proxy = TransparentProxy::new(setup.handler(), setup.upstream_tls.clone());
+    let proxy = TransparentProxy::new(setup.handler(), client_config(&setup.origin_ca));
     tokio::spawn(async move { proxy.serve_tls(listener).await.unwrap() });
 
     let stream = TcpStream::connect(proxy_address).await.unwrap();
@@ -435,7 +602,8 @@ async fn redirected_tls_connections_are_intercepted_the_same_way() {
         responses[0]
     );
     assert!(
-        responses[0].ends_with("GET /path host=origin.test auth=Bearer injected body="),
+        responses[0]
+            .ends_with("GET /path host=origin.test auth=Bearer injected body= version=HTTP/1.1"),
         "{}",
         responses[0]
     );

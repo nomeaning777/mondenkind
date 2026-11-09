@@ -13,11 +13,11 @@ use std::time::Duration;
 use http::{Request, Response, Uri, header};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::server::conn::http1 as server;
 use hyper::service::service_fn;
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection as ClientConnection};
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -34,7 +34,8 @@ const POOL_IDLE: Duration = Duration::from_secs(90);
 /// How many idle connections to one origin are kept.
 const POOL_MAX_IDLE_PER_HOST: usize = 8;
 
-/// The proxy's pooled HTTP/1.1 client for intercepted hosts: connections are opened through
+/// The proxy's pooled client for intercepted hosts (HTTP/2 where the origin agrees, HTTP/1.1
+/// otherwise): connections are opened through
 /// the handler and kept for later requests, from any client.
 pub(crate) type UpstreamClient<H> = Client<OriginConnector<HandlerDialer<H>>, Body>;
 
@@ -83,7 +84,7 @@ impl<H: ConnectHandler> OriginDialer for HandlerDialer<H> {
     }
 }
 
-/// An HTTP/1.1 client whose connections to origins are opened by an [`OriginDialer`]: over
+/// A client whose connections to origins are opened by an [`OriginDialer`]: over
 /// TLS verified with `tls` for `https` URIs, in the clear for `http` ones.
 pub type OriginClient<D, B> = Client<OriginConnector<D>, B>;
 
@@ -255,7 +256,16 @@ impl hyper::rt::Write for OriginConnection {
 
 impl ClientConnection for OriginConnection {
     fn connected(&self) -> Connected {
-        Connected::new()
+        // The pool speaks HTTP/2 to origins that agreed to it in ALPN, HTTP/1.1 otherwise.
+        let h2 = match self.0.inner() {
+            OriginIo::Tls(stream) => stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()),
+            OriginIo::Plain(_) => false,
+        };
+        if h2 {
+            Connected::new().negotiated_h2()
+        } else {
+            Connected::new()
+        }
     }
 }
 
@@ -276,7 +286,7 @@ fn client_failure(error: hyper_util::client::legacy::Error, host: &str) -> Upstr
 }
 
 /// A client configuration for the proxy's own connections to origins: the system's root
-/// certificates, HTTP/1.1.
+/// certificates, HTTP/2 where the origin agrees and HTTP/1.1 otherwise.
 pub fn upstream_tls_config() -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
     let mut roots = rustls::RootCertStore::empty();
     let loaded = rustls_native_certs::load_native_certs();
@@ -299,7 +309,7 @@ pub fn upstream_tls_config() -> Result<Arc<rustls::ClientConfig>, rustls::Error>
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(config))
 }
 
@@ -349,9 +359,13 @@ pub(crate) async fn intercept_tls<S, H>(
         let session = session.clone();
         async move { Ok::<_, Infallible>(session.handle(request).await) }
     });
-    if let Err(error) = server::Builder::new()
+    // HTTP/2 or HTTP/1.1, whichever the client speaks; the TLS offered both.
+    let mut builder = auto::Builder::new(TokioExecutor::new());
+    builder
+        .http1()
         .preserve_header_case(true)
-        .title_case_headers(true)
+        .title_case_headers(true);
+    if let Err(error) = builder
         .serve_connection(TokioIo::new(stream), service)
         .await
     {
@@ -381,8 +395,11 @@ impl<H: ConnectHandler> Session<H> {
 
     async fn forward(&self, request: Request<Incoming>) -> Result<Response<Body>, Rejection> {
         let (mut parts, body) = request.into_parts();
-        // The request must be for the host the client named in TLS and that was checked.
-        if let Some(named) = host_header(&parts.headers)
+        // The request must be for the host the client named in TLS and that was checked: the
+        // Host header over HTTP/1.1, `:authority` over HTTP/2.
+        let named = host_header(&parts.headers)
+            .or_else(|| parts.uri.authority().map(|a| a.host().to_owned()));
+        if let Some(named) = named
             && !named.eq_ignore_ascii_case(&self.host)
         {
             info!(peer = %self.peer, host = %self.host, %named, "rejected: Host header names another host");
@@ -423,6 +440,9 @@ impl<H: ConnectHandler> Session<H> {
             .parse()
             .map_err(|_| bad_request("the request path cannot be sent on"))?;
         strip_hop_by_hop(&mut parts.headers);
+        // The pool decides the version by what the origin agreed to; a request that came in
+        // over HTTP/2 must not insist on it towards an origin that speaks HTTP/1.1.
+        parts.version = http::Version::HTTP_11;
         let request = Request::from_parts(parts, body);
         let response = match self.upstream.request(request).await {
             Ok(response) => response,

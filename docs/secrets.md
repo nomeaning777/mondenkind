@@ -249,7 +249,8 @@ appear in logs; the type that carries them prints as `Secret(redacted)`.
 - A value handed out stays with the environment after the grant expires; expiry stops
   further reads, not use. Short-lived derived tokens are the answer to that, and the reason
   the design keeps value resolution inside ProxyBox.
-- Injection speaks HTTP/1.1 to the origin and offers only that to the client; HTTP/2 is
-  not negotiated on intercepted hosts.
+- Intercepted connections speak HTTP/2 or HTTP/1.1, as the client prefers, and the origin is
+  spoken to over HTTP/2 where it agrees in ALPN, so gRPC and its trailers pass; plain HTTP on
+  port 80 stays HTTP/1.1.
 - The environment API is plain HTTP on the isolated network; anything with the
   environment's address can read its secrets, as it can use its network grants.
