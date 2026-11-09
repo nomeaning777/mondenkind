@@ -146,6 +146,9 @@ enum SecretCommand {
     Env {
         /// Only these secrets.
         names: Vec<String>,
+        /// Print `NAME='value'` lines for a `.env` file instead of `export` lines for a shell.
+        #[arg(long)]
+        dotenv: bool,
     },
 }
 
@@ -710,7 +713,7 @@ async fn secret(client: &Client, command: SecretCommand, json: bool) -> Result<E
                 println!("{}", value.value);
             }
         }
-        SecretCommand::Env { names } => {
+        SecretCommand::Env { names, dotenv } => {
             let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
             let mut variables: Vec<(String, String)> = Vec::new();
             for grant in client.secrets().await? {
@@ -749,7 +752,11 @@ async fn secret(client: &Client, command: SecretCommand, json: bool) -> Result<E
                     .iter()
                     .map(|(name, value)| (name.as_str(), value.clone()))
                     .collect();
-                print!("{}", render_exports(&variables));
+                if dotenv {
+                    print!("{}", render_dotenv(&variables));
+                } else {
+                    print!("{}", render_exports(&variables));
+                }
             }
         }
     }
@@ -792,7 +799,10 @@ fn render_secret_grants(grants: &[api::SecretGrant]) -> String {
                 let targets: Vec<String> = grant
                     .inject
                     .iter()
-                    .map(|i| format!("{} {}", i.domain, i.header))
+                    .map(|i| match &i.paths {
+                        Some(paths) => format!("{} {} {}", i.domain, i.header, paths.join(",")),
+                        None => format!("{} {}", i.domain, i.header),
+                    })
                     .collect();
                 line.push_str(&format!("  -> {}", targets.join(", ")));
             }
@@ -943,6 +953,15 @@ fn render_exports(variables: &[(&str, String)]) -> String {
     variables
         .iter()
         .map(|(name, value)| format!("export {name}='{}'\n", value.replace('\'', "'\\''")))
+        .collect()
+}
+
+/// `NAME='value'` lines for a `.env` file, as dotenv readers take them: single quotes keep
+/// the value as it is, and a quote inside is escaped.
+fn render_dotenv(variables: &[(&str, String)]) -> String {
+    variables
+        .iter()
+        .map(|(name, value)| format!("{name}='{}'\n", value.replace('\'', "\\'")))
         .collect()
 }
 
@@ -1101,6 +1120,18 @@ fn render_sets(sets: &[api::PermissionSet]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dotenv_lines_quote_values_for_dotenv_readers() {
+        let variables = vec![
+            ("SLACK_BOT_TOKEN", "mondenkind-injected".to_owned()),
+            ("DEMO", "it's".to_owned()),
+        ];
+        assert_eq!(
+            render_dotenv(&variables),
+            "SLACK_BOT_TOKEN='mondenkind-injected'\nDEMO='it\\'s'\n"
+        );
+    }
 
     #[test]
     fn the_env_log_is_rendered_newest_first_with_what_to_do() {
@@ -1301,6 +1332,7 @@ mod tests {
                 inject: vec![api::InjectionTarget {
                     domain: "api.github.com".into(),
                     header: "Authorization".into(),
+                    paths: None,
                 }],
             },
             api::SecretGrant {

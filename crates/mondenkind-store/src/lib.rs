@@ -263,6 +263,8 @@ pub(crate) struct InjectionValue {
     pub(crate) domain: String,
     pub(crate) header: String,
     pub(crate) format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) paths: Option<Vec<String>>,
 }
 
 pub(crate) fn injections_value(injections: &[mondenkind_core::Injection]) -> String {
@@ -272,6 +274,7 @@ pub(crate) fn injections_value(injections: &[mondenkind_core::Injection]) -> Str
             domain: injection.domain.to_string(),
             header: injection.header().to_owned(),
             format: injection.format(),
+            paths: injection.paths(),
         })
         .collect();
     serde_json::to_string(&values).expect("plain data")
@@ -286,10 +289,11 @@ pub(crate) fn injections_from_value(
     parsed
         .iter()
         .map(|injection| {
-            mondenkind_core::Injection::from_parts(
+            mondenkind_core::Injection::from_parts_on(
                 &injection.domain,
                 &injection.header,
                 Some(&injection.format),
+                injection.paths.as_deref(),
             )
             .map_err(|e| corrupt(table, format!("inject {value:?}: {e}")))
         })

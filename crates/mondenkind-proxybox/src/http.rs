@@ -685,12 +685,17 @@ impl PolicyRequestHandler {
                 .policy
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let found = policy.injections(environment, name, Timestamp::now());
+            let path = request.uri.path();
+            // Injections limited to paths apply only there.
+            let found: Vec<_> = policy
+                .injections(environment, name, Timestamp::now())
+                .into_iter()
+                .filter(|injected| injected.injection.covers_path(path))
+                .collect();
             if found.is_empty() {
                 return Ok(Vec::new());
             }
             let owner = policy.environment(environment).map(|env| env.owner.clone());
-            let path = request.uri.path();
             let mut applicable = Vec::new();
             for injected in found {
                 let Some(spec) = policy
@@ -816,8 +821,9 @@ impl PolicyRequestHandler {
     }
 }
 
-/// One injection per header: the environment owner's secret when one is offered, else the
-/// first by name, with the ones passed over. The same secret offered twice counts once.
+/// One injection per header: one limited to paths over one for every path, then the
+/// environment owner's secret over others', then the first by name; with the ones passed
+/// over. The same secret offered twice counts once.
 fn choose_injections<'a, T>(
     found: &'a [(Injected, T)],
     owner: Option<&Principal>,
@@ -833,7 +839,13 @@ fn choose_injections<'a, T>(
     by_header
         .into_values()
         .map(|mut candidates| {
-            candidates.sort_by_key(|(i, _)| (Some(&i.secret.owner) != owner, &i.secret));
+            candidates.sort_by_key(|(i, _)| {
+                (
+                    !i.injection.is_path_scoped(),
+                    Some(&i.secret.owner) != owner,
+                    &i.secret,
+                )
+            });
             candidates.dedup_by(|a, b| a.0.secret == b.0.secret);
             let chosen = candidates[0];
             (chosen, candidates[1..].iter().map(|(i, _)| i).collect())
@@ -1217,6 +1229,14 @@ mod tests {
                     vec![
                         inject("api.example.org", "authorization", "Token {value}"),
                         inject("api.example.org", "X-Shared", "{value}"),
+                        // Limited to paths: wins the shared header there, and only there.
+                        Injection::from_parts_on(
+                            "api.example.org",
+                            "Authorization",
+                            Some("App {value}"),
+                            Some(&["/v1/connections/*".to_owned()]),
+                        )
+                        .unwrap(),
                     ],
                 ),
                 set(
@@ -1274,6 +1294,38 @@ mod tests {
 
     fn minter() -> Arc<Minter> {
         Arc::new(crate::github::tests::test_minter())
+    }
+
+    #[tokio::test]
+    async fn an_injection_limited_to_paths_wins_the_header_there() {
+        let (policy, _dir) = injecting_policy();
+        let handler = PolicyRequestHandler {
+            policy: policy.clone(),
+            github: minter(),
+            env_log: Arc::new(EnvLog::new()),
+            pinning: Arc::new(Pinning::new(None)),
+        };
+        let peer = SocketAddr::from((DEV_IP, 40000));
+
+        // On the limited path the group's secret, in its own format, beats the owner's.
+        let mut request = parts("GET", "/v1/connections/open");
+        handler
+            .inspect(peer, "api.example.org", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(request.headers.get("authorization").unwrap(), "App s3cret");
+        assert_eq!(request.headers.get("x-shared").unwrap(), "s3cret");
+
+        // Elsewhere the owner's unlimited injection stands.
+        let mut request = parts("GET", "/v1/items");
+        handler
+            .inspect(peer, "api.example.org", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            request.headers.get("authorization").unwrap(),
+            "Bearer ghp_alice"
+        );
     }
 
     #[tokio::test]

@@ -190,6 +190,19 @@ inject = [
 - `format` is text around exactly one placeholder: `{value}` (the default) for the value as
   it is, or `{basic:<user>}` for the Base64 of `<user>:<value>` that HTTP Basic
   authentication takes. The GitHub lines above cover the REST API and git over HTTPS.
+- `paths` limits an injection to requests for those paths (`*` one segment, `**` any
+  number), and on those paths it wins over an injection of the same header without paths.
+  That is how two tokens share a host and a header: Slack's app token goes to
+  `apps.connections.open`, its bot token everywhere else.
+
+  ```toml
+  inject = [
+    { secret = "slack-bot", domain = "slack.com", header = "Authorization", format = "Bearer {value}" },
+    { secret = "slack-app", domain = "slack.com", header = "Authorization", format = "Bearer {value}", paths = [
+      "/api/apps.connections.open",
+    ] },
+  ]
+  ```
 
 Injection never widens access: a request gets the header only when some grant allows it.
 And it takes looking inside the connection: a host that some grant injects into is
@@ -217,6 +230,7 @@ reason, rather than reaching the origin without credentials.
 mondenkind secret list                 # every secret the environment may read, with its source
 mondenkind secret get github-token     # the value
 eval "$(mondenkind secret env)"        # export lines for every secret that has an env name
+mondenkind secret env --dotenv > ~/.hermes/.env   # NAME='value' lines for a .env file
 ```
 
 The API behind this is `GET /v1/secrets` and `GET /v1/secrets/{name}`.

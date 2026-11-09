@@ -11,7 +11,8 @@ use std::str::FromStr;
 use base64::Engine;
 
 use crate::{
-    DomainMatcher, DomainMatcherError, DomainName, IdError, Principal, PrincipalError, SecretName,
+    DomainMatcher, DomainMatcherError, DomainName, IdError, PathPattern, Paths, Principal,
+    PrincipalError, SecretName,
 };
 
 /// Identifies one secret: its owner's `name`. Displays as `user:alice/github-token`.
@@ -92,6 +93,10 @@ pub struct Injection {
     /// As written; header names are compared without regard to case.
     header: String,
     format: InjectionFormat,
+    /// The paths the injection is for; every path unless limited. Where two injections
+    /// name the same header of the same host, the one limited to paths wins on those paths:
+    /// Slack's app token goes to `apps.connections.open`, its bot token everywhere else.
+    paths: Paths,
 }
 
 /// Why written parts do not make an injection.
@@ -103,6 +108,8 @@ pub enum InjectionError {
     Header(String),
     #[error("format {0:?}: {1}")]
     Format(String, FormatError),
+    #[error("path {0:?}: {1}")]
+    Path(String, Box<<PathPattern as std::str::FromStr>::Err>),
 }
 
 /// Why text is not an injection format.
@@ -129,7 +136,22 @@ impl Injection {
             domain,
             header: header.to_owned(),
             format,
+            paths: Paths::Any,
         })
+    }
+
+    /// Limits the injection to the paths the patterns match (`*` one segment, `**` any).
+    pub fn on_paths(mut self, patterns: &[String]) -> Result<Self, InjectionError> {
+        let patterns = patterns
+            .iter()
+            .map(|pattern| {
+                pattern
+                    .parse::<PathPattern>()
+                    .map_err(|e| InjectionError::Path(pattern.clone(), Box::new(e)))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        self.paths = Paths::Only(patterns);
+        Ok(self)
     }
 
     /// From the parts as written in definitions; `format` defaults to the value itself.
@@ -143,6 +165,38 @@ impl Injection {
             header,
             format.unwrap_or(InjectionFormat::DEFAULT),
         )
+    }
+
+    /// From the parts as written, limited to `paths` when given.
+    pub fn from_parts_on(
+        domain: &str,
+        header: &str,
+        format: Option<&str>,
+        paths: Option<&[String]>,
+    ) -> Result<Self, InjectionError> {
+        let injection = Self::from_parts(domain, header, format)?;
+        match paths {
+            Some(patterns) => injection.on_paths(patterns),
+            None => Ok(injection),
+        }
+    }
+
+    /// The path patterns as written, when limited.
+    pub fn paths(&self) -> Option<Vec<String>> {
+        match &self.paths {
+            Paths::Any => None,
+            Paths::Only(patterns) => Some(patterns.iter().map(|p| p.as_str().to_owned()).collect()),
+        }
+    }
+
+    /// Whether the injection is limited to paths.
+    pub fn is_path_scoped(&self) -> bool {
+        !matches!(self.paths, Paths::Any)
+    }
+
+    /// Whether a request for `path` gets this injection.
+    pub fn covers_path(&self, path: &str) -> bool {
+        self.paths.allows(path)
     }
 
     pub fn header(&self) -> &str {
@@ -167,7 +221,11 @@ impl Injection {
 
 impl fmt::Display for Injection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}", self.domain, self.header)
+        write!(f, "{} {}", self.domain, self.header)?;
+        if let Some(paths) = self.paths() {
+            write!(f, " {}", paths.join(","))?;
+        }
+        Ok(())
     }
 }
 
@@ -373,5 +431,40 @@ mod tests {
             display_scope(&scope),
             "{permissions.contents=read, repositories=nomeaning777/tot}"
         );
+    }
+
+    #[test]
+    fn injections_may_be_limited_to_paths() {
+        let any =
+            Injection::from_parts("slack.com", "Authorization", Some("Bearer {value}")).unwrap();
+        let open = Injection::from_parts_on(
+            "slack.com",
+            "Authorization",
+            Some("Bearer {value}"),
+            Some(&["/api/apps.connections.open".to_owned()]),
+        )
+        .unwrap();
+        assert!(!any.is_path_scoped());
+        assert!(any.covers_path("/api/chat.postMessage"));
+        assert!(open.is_path_scoped());
+        assert!(open.covers_path("/api/apps.connections.open"));
+        assert!(!open.covers_path("/api/chat.postMessage"));
+        assert_eq!(
+            open.paths(),
+            Some(vec!["/api/apps.connections.open".to_owned()])
+        );
+        assert_eq!(
+            open.to_string(),
+            "slack.com Authorization /api/apps.connections.open"
+        );
+        assert!(matches!(
+            Injection::from_parts_on(
+                "slack.com",
+                "Authorization",
+                None,
+                Some(&["bad".to_owned()])
+            ),
+            Err(InjectionError::Path(..))
+        ));
     }
 }

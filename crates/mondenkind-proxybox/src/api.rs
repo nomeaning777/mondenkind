@@ -660,6 +660,7 @@ async fn list_secrets(
                     .map(|injection| api::InjectionTarget {
                         domain: injection.domain.to_string(),
                         header: injection.header().to_owned(),
+                        paths: injection.paths(),
                     })
                     .collect(),
             })

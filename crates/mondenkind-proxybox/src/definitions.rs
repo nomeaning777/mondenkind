@@ -392,6 +392,10 @@ pub struct InjectConfig {
     /// `{value}` (the default), or text around `{value}` or `{basic:<user>}`.
     #[serde(default)]
     pub format: Option<String>,
+    /// Only requests for these paths (`*` one segment, `**` any); every path when omitted.
+    /// On those paths it wins over an injection of the same header without paths.
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
 }
 
 /// Limited HTTP access: the domain, and the methods and path patterns allowed (omitted:
@@ -873,10 +877,11 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
                 set: name.to_owned(),
                 secret: inject.secret.clone(),
             })?;
-        let injection = mondenkind_core::Injection::from_parts(
+        let injection = mondenkind_core::Injection::from_parts_on(
             &inject.domain,
             &inject.header,
             inject.format.as_deref(),
+            inject.paths.as_deref(),
         )
         .map_err(|source| DefinitionsError::Inject {
             set: name.to_owned(),
@@ -1187,6 +1192,39 @@ addresses = ["10.1.0.0/16"]
         // The group environment does not get alice's set.
         assert!(allowed(&policy, "10.1.2.3", "s3.amazonaws.com").is_some());
         assert!(allowed(&policy, "10.1.2.3", "npmjs.org").is_none());
+    }
+
+    #[test]
+    fn injections_can_be_limited_to_paths() {
+        let definitions = DefinitionsFile::parse(
+            "[permission_sets.slack]\ndomains = [\"slack.com\"]\nsecrets = [\"slack-bot\", \"slack-app\"]\ninject = [\n  { secret = \"slack-bot\", domain = \"slack.com\", header = \"Authorization\", format = \"Bearer {value}\" },\n  { secret = \"slack-app\", domain = \"slack.com\", header = \"Authorization\", format = \"Bearer {value}\", paths = [\"/api/apps.connections.open\"] },\n]\n",
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let set = &definitions.permission_sets[0];
+        let shown: Vec<String> = set
+            .secrets
+            .iter()
+            .flat_map(|s| s.inject.iter().map(ToString::to_string))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "slack.com Authorization",
+                "slack.com Authorization /api/apps.connections.open"
+            ]
+        );
+        let app = &set.secrets[1].inject[0];
+        assert!(app.covers_path("/api/apps.connections.open"));
+        assert!(!app.covers_path("/api/chat.postMessage"));
+        let error = DefinitionsFile::parse(
+            "[permission_sets.slack]\nsecrets = [\"s\"]\ninject = [{ secret = \"s\", domain = \"slack.com\", header = \"Authorization\", paths = [\"no-slash\"] }]\n",
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap_err();
+        assert!(matches!(error, DefinitionsError::Inject { .. }), "{error}");
     }
 
     #[test]
