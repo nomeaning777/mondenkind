@@ -424,8 +424,10 @@ impl<H: ConnectHandler> Session<H> {
         // What was sent, for the handler to place the response by.
         let sent = parts.clone();
 
-        // The pooled client wants an absolute URI to pick a connection by; the origin still
-        // gets the origin form, with the Host header as the client sent it.
+        // The pooled client wants an absolute URI to pick a connection by, and names the host
+        // from it: as the Host header over HTTP/1.1, as `:authority` over HTTP/2. The Host
+        // header the client sent goes, since over HTTP/2 it would travel beside `:authority`,
+        // which origins refuse (Azure's CDN answers 400).
         let path = parts
             .uri
             .path_and_query()
@@ -440,6 +442,7 @@ impl<H: ConnectHandler> Session<H> {
             .parse()
             .map_err(|_| bad_request("the request path cannot be sent on"))?;
         strip_hop_by_hop(&mut parts.headers);
+        parts.headers.remove(header::HOST);
         // The pool decides the version by what the origin agreed to; a request that came in
         // over HTTP/2 must not insist on it towards an origin that speaks HTTP/1.1.
         parts.version = http::Version::HTTP_11;

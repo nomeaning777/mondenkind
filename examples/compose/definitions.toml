@@ -50,34 +50,88 @@ max_request_duration = "2h"
 gcp_hosts = ["*.googleapis.com", "*.pkg.dev", "gcr.io", "*.gcr.io"]
 gcp = ["writer"]
 
-# Hermes Agent (docs/hermes.md): what its installer fetches, then what the running gateway
-# needs. Slack is reached over Socket Mode, so nothing listens: both Slack tokens are put into
-# the requests by ProxyBox, told apart by path (the app token opens the socket, the bot token
-# does everything else), and the model's key likewise. `*.slack.com` passes whole: the
-# websocket and file uploads carry no token.
+# Hermes Agent (docs/hermes.md), in two sets: what its installer (and `hermes update`) fetch,
+# to be held only while installing, and what the running gateway needs. Both are written as
+# `http` rules, so that each host allows only the methods and paths Hermes uses: fetches are
+# GET, and the one POST the installer makes is git's pack request. Slack is reached over
+# Socket Mode, so nothing listens: both Slack tokens are put into the requests by ProxyBox,
+# told apart by path (the app token opens the socket, the bot token does everything else),
+# and the model's key likewise. Only the Socket Mode websocket passes whole: it carries a
+# ticket from apps.connections.open, not a token.
 [permission_sets.hermes-install]
-description = "Hermes Agent's installer: its release channel, uv, Python, Node.js, npm and PyPI"
-max_request_duration = "8h"
-domains = [
-  "hermes-agent.nousresearch.com",
-  "hermes-assets.nousresearch.com",
-  "github.com",
-  "*.github.com",
-  "*.githubusercontent.com",
-  "releases.astral.sh",
-  "pypi.org",
-  "files.pythonhosted.org",
-  "nodejs.org",
-  "*.npmjs.org",
-  "cdn.playwright.dev",
+description = "Hermes Agent's installer: its release channel, uv, Python, Node.js, npm, PyPI and a browser, fetched"
+max_request_duration = "2h"
+http = [
+  { domain = "hermes-agent.nousresearch.com", methods = ["GET", "HEAD"], paths = ["/install.sh"] },
+  { domain = "hermes-assets.nousresearch.com", methods = ["GET", "HEAD"] },
+  # git over smart HTTP: the refs by GET, the pack by POST; releases looked up and downloaded
+  { domain = "github.com", methods = ["GET", "HEAD"], paths = [
+    "/NousResearch/hermes-agent.git/info/refs",
+    "/NousResearch/hermes-agent/releases/**",
+    "/*/*/releases/download/**",
+  ] },
+  { domain = "github.com", methods = ["POST"], paths = ["/NousResearch/hermes-agent.git/git-upload-pack"] },
+  { domain = "api.github.com", methods = ["GET", "HEAD"], paths = [
+    "/repos/NousResearch/hermes-agent/releases/**",
+    "/repos/NousResearch/hermes-agent/commits/**", # `hermes update` compares versions
+  ] },
+  { domain = "*.githubusercontent.com", methods = ["GET", "HEAD"] }, # release assets, raw files
+  { domain = "releases.astral.sh", methods = ["GET", "HEAD"] }, # uv's own download site, a fallback
+  { domain = "pypi.org", methods = ["GET", "HEAD"], paths = ["/simple/**"] },
+  { domain = "files.pythonhosted.org", methods = ["GET", "HEAD"], paths = ["/packages/**"] },
+  { domain = "registry.npmjs.org", methods = ["GET", "HEAD"] },
+  { domain = "nodejs.org", methods = ["GET", "HEAD"], paths = ["/dist/**"] },
+  { domain = "cdn.playwright.dev", methods = ["GET", "HEAD"] },
+  { domain = "storage.googleapis.com", methods = ["GET", "HEAD"], paths = ["/chrome-for-testing-public/**"] },
 ]
 
 [permission_sets.hermes]
 description = "Hermes Agent on Slack, with an OpenAI-compatible model"
-domains = ["slack.com", "*.slack.com", "llm.example.com"]
+http = [
+  # Slack's Web API: the methods Hermes calls, and nothing else on the host
+  { domain = "slack.com", methods = ["GET", "POST"], paths = [
+    "/api/apps.connections.open",
+    "/api/auth.test",
+    "/api/chat.postMessage",
+    "/api/chat.update",
+    "/api/chat.delete",
+    "/api/chat.postEphemeral",
+    "/api/chat.startStream",
+    "/api/chat.appendStream",
+    "/api/chat.stopStream",
+    "/api/conversations.info",
+    "/api/conversations.open",
+    "/api/conversations.replies",
+    "/api/conversations.history",
+    "/api/users.info",
+    "/api/users.conversations",
+    "/api/reactions.add",
+    "/api/reactions.remove",
+    "/api/files.info",
+    "/api/files.getUploadURLExternal",
+    "/api/files.completeUploadExternal",
+    "/api/agents.sessions.setStatus",
+    "/api/agents.sessions.rename",
+    "/api/assistant.threads.setStatus",
+    "/api/assistant.threads.setTitle",
+    "/api/assistant.threads.setSuggestedPrompts",
+  ] },
+  # attachments people send are fetched from here with the bot token; uploads go to signed URLs
+  { domain = "files.slack.com", methods = ["GET"], paths = ["/files-pri/**"] },
+  { domain = "files.slack.com", methods = ["POST"], paths = ["/upload/v1/**"] },
+  # Hermes's catalogue of models (names, context sizes, prices), read at start; the first
+  # host redirects to the second
+  { domain = "hermes-agent.nousresearch.com", methods = ["GET"], paths = ["/docs/api/model-catalog.json"] },
+  { domain = "nousresearch.github.io", methods = ["GET"], paths = ["/hermes-agent/docs/api/model-catalog.json"] },
+  # the model: its list, and completions
+  { domain = "llm.example.com", methods = ["GET"], paths = ["/v1/models"] },
+  { domain = "llm.example.com", methods = ["POST"], paths = ["/v1/chat/completions"] },
+]
+domains = ["wss-primary.slack.com"] # Socket Mode's websocket
 secrets = ["slack-bot", "slack-app", "llm-key"]
 inject = [
   { secret = "slack-bot", domain = "slack.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "slack-bot", domain = "files.slack.com", header = "Authorization", format = "Bearer {value}" },
   { secret = "slack-app", domain = "slack.com", header = "Authorization", format = "Bearer {value}", paths = [
     "/api/apps.connections.open",
   ] },

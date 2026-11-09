@@ -151,6 +151,9 @@ async fn start_origin(authority: &Arc<Authority>) -> SocketAddr {
                         .path_and_query()
                         .map(|p| p.as_str().to_owned())
                         .unwrap_or_default();
+                    // Over HTTP/2 the host arrives as `:authority`; a Host header beside it is
+                    // what the proxy must not send on (origins refuse the pair).
+                    let host_header = request.headers().contains_key("host");
                     let host = request
                         .headers()
                         .get("host")
@@ -190,7 +193,7 @@ async fn start_origin(authority: &Arc<Authority>) -> SocketAddr {
                     }
                     let body = request.into_body().collect().await.unwrap().to_bytes();
                     let text = format!(
-                        "{method} {uri} host={host} auth={auth} body={} version={version:?}",
+                        "{method} {uri} host={host} auth={auth} body={} version={version:?} host_header={host_header}",
                         String::from_utf8_lossy(&body)
                     );
                     Ok::<_, std::convert::Infallible>(
@@ -533,7 +536,7 @@ async fn connect_tunnels_are_intercepted_checked_and_forwarded_over_tls() {
     );
     assert!(
         responses[0].ends_with(
-            "POST /items?x=1 host=origin.test auth=Bearer injected body=hi version=HTTP/2.0"
+            "POST /items?x=1 host=origin.test auth=Bearer injected body=hi version=HTTP/2.0 host_header=false"
         ),
         "{}",
         responses[0]
@@ -547,7 +550,7 @@ async fn connect_tunnels_are_intercepted_checked_and_forwarded_over_tls() {
     // The connection survived the rejection: a later request still goes through.
     assert!(
         responses[2]
-            .ends_with("GET /again host=origin.test auth=Bearer injected body= version=HTTP/2.0"),
+            .ends_with("GET /again host=origin.test auth=Bearer injected body= version=HTTP/2.0 host_header=false"),
         "{}",
         responses[2]
     );
@@ -603,7 +606,7 @@ async fn redirected_tls_connections_are_intercepted_the_same_way() {
     );
     assert!(
         responses[0]
-            .ends_with("GET /path host=origin.test auth=Bearer injected body= version=HTTP/1.1"),
+            .ends_with("GET /path host=origin.test auth=Bearer injected body= version=HTTP/1.1 host_header=true"),
         "{}",
         responses[0]
     );
