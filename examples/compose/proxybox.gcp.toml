@@ -1,0 +1,34 @@
+# How ProxyBox runs in the compose example. What it enforces is in definitions.toml.
+
+[dns]
+listen = ["0.0.0.0:53"]
+upstream = ["1.1.1.1:53", "1.0.0.1:53"]
+
+[http]
+listen = ["0.0.0.0:3128"] # forward proxy, for clients that set HTTP_PROXY
+transparent_tls_listen = ["0.0.0.0:3443"] # port 443, redirected by the netfilter service
+transparent_http_listen = ["0.0.0.0:3080"] # port 80, likewise
+
+[tcp]
+# Hosts granted over raw TCP resolve to addresses in here (the default range); the netfilter
+# service redirects the sandbox's connections to them into transparent_listen.
+addresses = "198.18.0.0/16"
+transparent_listen = ["0.0.0.0:3940"]
+
+[api]
+listen = ["0.0.0.0:8080"]
+admin_listen = ["127.0.0.1:9090"] # loopback only: the sandbox must not approve its own requests
+
+[requests]
+pending_timeout = "30m"
+default_max_duration = "2h"
+
+[state]
+path = "/var/lib/mondenkind/proxybox.db"
+
+# GCP through workload identity federation (docs/gcp.md). `issuer` is the provider's issuer
+# URI, a name nothing is served at; `audience` is the provider's resource name.
+[gcp]
+issuer = "https://proxybox.example.internal"
+audience = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/mondenkind/providers/proxybox"
+key_file = "/run/secrets/gcp-issuer"

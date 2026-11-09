@@ -109,6 +109,12 @@ id_type! {
 }
 
 id_type! {
+    /// A role an environment may take towards GCP: a claim in the tokens ProxyBox issues,
+    /// which the workload identity pool maps to what the role may do there.
+    GcpRole
+}
+
+id_type! {
     /// Names a secret within the principal that owns it.
     SecretName
 }

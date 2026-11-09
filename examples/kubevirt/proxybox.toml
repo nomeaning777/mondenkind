@@ -55,3 +55,9 @@ default_max_duration = "2h"
 
 [state]
 path = "/var/lib/mondenkind/proxybox.db"
+
+# GCP through workload identity federation (docs/gcp.md): ProxyBox issues the environments
+# OIDC tokens that a pool trusts; roles come from permission sets (`gcp = ["deploy"]`).
+# [gcp]
+# issuer = "https://proxybox.example.internal"
+# audience = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/mondenkind/providers/proxybox"

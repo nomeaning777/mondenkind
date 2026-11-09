@@ -3,6 +3,7 @@
 //! Shows what the environment may reach, asks for more, and prints the settings the
 //! environment's tools need. Talks to ProxyBox over the environment API.
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -60,6 +61,10 @@ enum Command {
     /// MCP servers ProxyBox relays to this environment.
     #[command(subcommand)]
     Mcp(McpCommand),
+    /// GCP through workload identity federation: the roles this environment holds, tokens,
+    /// and the ADC file that makes gcloud and Google's libraries use them.
+    #[command(subcommand)]
+    Gcp(GcpCommand),
     /// Skills ProxyBox hands out to agents (Agent Skills format), and their installation.
     #[command(subcommand)]
     Skill(SkillCommand),
@@ -99,6 +104,10 @@ struct RequestArgs {
     /// Raw TCP to a host on ports, as `host:22` or `host:22,6000-6010`; repeatable.
     #[arg(long = "tcp", value_name = "HOST:PORTS", group = "items")]
     tcp: Vec<String>,
+    /// A role towards GCP to ask for, by name; repeatable. See `mondenkind gcp` for the
+    /// roles you hold.
+    #[arg(long = "gcp", value_name = "ROLE", group = "items")]
+    gcp: Vec<String>,
     /// Limit every requested secret to this, as `key=value`; repeatable. The keys depend on
     /// the secret's kind, such as `repositories` for a GitHub App.
     #[arg(long = "scope", value_name = "KEY=VALUE", requires = "secrets")]
@@ -131,6 +140,35 @@ enum SecretCommand {
     Env {
         /// Only these secrets.
         names: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GcpCommand {
+    /// The roles this environment holds, and the pool's audience.
+    Roles,
+    /// Print a token for GCP's STS, in a role you hold.
+    Token {
+        /// The role the token is to carry.
+        #[arg(long, value_name = "ROLE")]
+        role: String,
+    },
+    /// Write the ADC file that has gcloud and Google's libraries get their tokens from
+    /// ProxyBox, in a role, impersonating a service account the pool lets the role use.
+    /// Without --out it is the default ADC file (~/.config/gcloud/application_default_credentials.json),
+    /// which libraries read with no setting; for another role at the same time, write it
+    /// elsewhere and point GOOGLE_APPLICATION_CREDENTIALS at it. gcloud itself takes it
+    /// with `gcloud auth login --cred-file=<file>`.
+    Adc {
+        /// The role the tokens are to carry.
+        #[arg(long, value_name = "ROLE")]
+        role: String,
+        /// The service account to impersonate, such as deployer@proj.iam.gserviceaccount.com.
+        #[arg(long, value_name = "EMAIL")]
+        impersonate: Option<String>,
+        /// Where to write the file.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
     },
 }
 
@@ -230,6 +268,18 @@ enum Error {
     Scope(String),
     #[error("--tcp {0:?} is not host:ports, such as db.example.com:5432")]
     Tcp(String),
+    #[error(
+        "this environment does not hold the GCP role {role:?}; it holds {held:?}. Ask with `mondenkind request --gcp {role}`"
+    )]
+    GcpRole { role: String, held: Vec<String> },
+    #[error("cannot write {path}: {source}", path = .path.display())]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("HOME is not set; pass --out")]
+    NoHome,
 }
 
 #[tokio::main]
@@ -367,6 +417,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 }
             }
         }
+        Command::Gcp(command) => return gcp(&client, command, cli.json).await,
         Command::EnvLog { since } => {
             let entries = client.env_log(&since.to_string()).await?;
             if cli.json {
@@ -380,6 +431,97 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+async fn gcp(client: &Client, command: GcpCommand, json: bool) -> Result<ExitCode, Error> {
+    match command {
+        GcpCommand::Roles => {
+            let gcp = client.gcp().await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&gcp)?);
+            } else {
+                println!("audience  {}", gcp.audience);
+                println!("issuer    {}", gcp.issuer);
+                if gcp.roles.is_empty() {
+                    println!("roles     none; ask with `mondenkind request --gcp <role>`");
+                } else {
+                    println!("roles     {}", gcp.roles.join(", "));
+                }
+            }
+        }
+        GcpCommand::Token { role } => {
+            let token = client.gcp_token(&role).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&token)?);
+            } else {
+                println!("{}", token.token);
+            }
+        }
+        GcpCommand::Adc {
+            role,
+            impersonate,
+            out,
+        } => {
+            let gcp = client.gcp().await?;
+            if !gcp.roles.contains(&role) {
+                return Err(Error::GcpRole {
+                    role: role.clone(),
+                    held: gcp.roles.clone(),
+                });
+            }
+            let token_url = format!("{}/v1/gcp/token?role={role}", client.endpoint());
+            let file = api::AdcFile::new(&gcp.audience, &token_url, impersonate.as_deref());
+            let path = match out {
+                Some(path) => path,
+                None => default_adc_path()?,
+            };
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|source| Error::Write {
+                    path: path.clone(),
+                    source,
+                })?;
+            }
+            std::fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&file)?)).map_err(
+                |source| Error::Write {
+                    path: path.clone(),
+                    source,
+                },
+            )?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "path": path,
+                        "role": role,
+                        "impersonate": impersonate,
+                    }))?
+                );
+            } else {
+                println!("wrote {}", path.display());
+                println!(
+                    "libraries: GOOGLE_APPLICATION_CREDENTIALS={}",
+                    path.display()
+                );
+                println!(
+                    "gcloud:    gcloud auth login --cred-file={}",
+                    path.display()
+                );
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Where Google's libraries look for application default credentials when nothing says
+/// otherwise: `$CLOUDSDK_CONFIG`, else `~/.config/gcloud`.
+fn default_adc_path() -> Result<PathBuf, Error> {
+    let dir = match std::env::var_os("CLOUDSDK_CONFIG") {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(std::env::var_os("HOME").ok_or(Error::NoHome)?)
+            .join(".config")
+            .join("gcloud"),
+    };
+    Ok(dir.join("application_default_credentials.json"))
 }
 
 /// The log as text: a line per entry, newest first, and under it what to do about it.
@@ -718,6 +860,9 @@ fn submission(args: &RequestArgs) -> Result<api::SubmitRequest, Error> {
                 api::RequestedItem::Permission(api::Permission::Mcp { server, tools })
             }))
             .chain(tcp.into_iter().map(api::RequestedItem::Permission))
+            .chain(args.gcp.iter().map(|role| {
+                api::RequestedItem::Permission(api::Permission::Gcp { role: role.clone() })
+            }))
             .collect();
     Ok(api::SubmitRequest {
         items,
@@ -853,6 +998,7 @@ fn render_items(items: &[api::RequestedItem]) -> Vec<String> {
             api::RequestedItem::Permission(api::Permission::Tcp { domain, ports }) => {
                 format!("tcp {domain}:{}", ports.join(","))
             }
+            api::RequestedItem::Permission(api::Permission::Gcp { role }) => format!("gcp {role}"),
         })
         .collect()
 }
@@ -1090,6 +1236,7 @@ mod tests {
             secrets: vec!["github-app".into(), "group:infra/aws-key".into()],
             mcp: vec![],
             tcp: Vec::new(),
+            gcp: vec![],
             scope: vec!["repositories=nomeaning777/tot".into()],
             reason: "deploy".into(),
             requested_for: Some("2h".parse().unwrap()),
@@ -1189,6 +1336,7 @@ mod tests {
             secrets: vec![],
             mcp: vec!["context7".into(), "github:list_issues,get_issue".into()],
             tcp: Vec::new(),
+            gcp: vec![],
             scope: vec![],
             reason: "docs".into(),
             requested_for: None,

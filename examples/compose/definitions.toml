@@ -35,9 +35,22 @@ http = [{ domain = "httpbin.org", methods = ["GET"], paths = ["/headers", "/get"
 secrets = ["demo-token"]
 inject = [{ secret = "demo-token", domain = "httpbin.org", header = "Authorization", format = "Bearer {value}" }]
 
+# GCP through workload identity federation (compose.gcp.yaml, docs/gcp.md): roles the pool
+# maps to what they may do; here, reading and writing one bucket.
+[permission_sets.gcp-reader]
+description = "GCP as the reader role"
+domains = ["*.googleapis.com"]
+gcp = ["reader"]
+
+[permission_sets.gcp-writer]
+description = "GCP as the writer role"
+max_request_duration = "2h"
+domains = ["*.googleapis.com"]
+gcp = ["writer"]
+
 [users.alice]
-permission_sets = ["web", "github-api", "demo-secret"]
-requestable_permission_sets = ["nodejs", "github", "github-ssh"]
+permission_sets = ["web", "github-api", "demo-secret", "gcp-reader"]
+requestable_permission_sets = ["nodejs", "github", "github-ssh", "gcp-writer"]
 # slack = "U0123ABCDE" # your Slack member ID, when using compose.slack.yaml
 
 # A sample value, mounted from demo-secrets/; real ones belong in files only ProxyBox reads.

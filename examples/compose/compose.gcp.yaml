@@ -1,0 +1,14 @@
+# Adds GCP through workload identity federation (docs/gcp.md). Put the issuer's key in
+# secrets/gcp-issuer.p8 (`mondenkind-proxybox gcp jwks` makes it and prints the JWKS for the
+# pool's provider), set the pool in proxybox.gcp.toml, then:
+#   docker compose -f compose.yaml -f compose.gcp.yaml up --build -d
+services:
+  proxybox:
+    volumes:
+      - ./proxybox.gcp.toml:/etc/mondenkind/proxybox.toml:ro
+    secrets:
+      - gcp-issuer
+
+secrets:
+  gcp-issuer:
+    file: ./secrets/gcp-issuer.p8

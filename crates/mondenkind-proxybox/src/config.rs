@@ -40,6 +40,10 @@
 //! definitions = "/etc/mondenkind/definitions.toml"  # the file they are added to (`kubernetes` subcommand)
 //! resync = "1m"                      # how often the cluster is listed afresh
 //!
+//! [gcp]                              # optional: tokens for GCP's workload identity federation
+//! issuer = "https://proxybox.example.internal"
+//! audience = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/mondenkind/providers/proxybox"
+//!
 //! [state]
 //! path = "/var/lib/mondenkind/proxybox.db"
 //!
@@ -71,6 +75,8 @@ pub enum ConfigError {
     Tailscale(String),
     #[error("[tcp]: {0}")]
     Tcp(String),
+    #[error("[gcp]: {0}")]
+    Gcp(String),
     #[error(
         "[{section}] is a definition; definitions live in the store, apply them with `mondenkind-proxybox apply <file>`"
     )]
@@ -105,6 +111,10 @@ pub struct Config {
     /// ProxyBox on a tailnet; omit to run without.
     #[serde(default)]
     pub tailscale: Option<TailscaleConfig>,
+    /// GCP through Workload Identity Federation: ProxyBox issues the environments OIDC
+    /// tokens that a workload identity pool trusts; omit to run without.
+    #[serde(default)]
+    pub gcp: Option<GcpConfig>,
     /// Environments from the workloads of a Kubernetes cluster, kept in step by the
     /// `kubernetes` subcommand; omit to run without.
     #[serde(default)]
@@ -428,6 +438,33 @@ impl Default for RequestsConfig {
     }
 }
 
+/// GCP through Workload Identity Federation (`docs/gcp.md`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GcpConfig {
+    /// The `iss` of the tokens: the issuer URI the pool's provider is configured with. An
+    /// `https` URL as a name; nothing needs to be served there, the JWKS is uploaded.
+    pub issuer: String,
+    /// The `aud` of the tokens: the provider's resource name,
+    /// `//iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>`.
+    pub audience: String,
+    /// The signing key, PKCS#8; made when missing. Its public half is what `gcp jwks` prints.
+    #[serde(default = "default_gcp_key_file")]
+    pub key_file: PathBuf,
+    /// How long a token is good for, such as `10m`: long enough for the exchange at STS,
+    /// which happens right away; a minute at least, an hour at most.
+    #[serde(default = "default_gcp_token_lifetime")]
+    pub token_lifetime: Span,
+}
+
+fn default_gcp_key_file() -> PathBuf {
+    PathBuf::from("/var/lib/mondenkind/gcp-issuer.p8")
+}
+
+fn default_gcp_token_lifetime() -> Span {
+    Span::new().minutes(10)
+}
+
 /// Where the store lives.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -508,6 +545,35 @@ impl Config {
             )));
         }
         Ok(())
+    }
+
+    /// The `[gcp]` section's own consistency, and the token lifetime as a duration.
+    pub fn check_gcp(&self) -> Result<Option<jiff::SignedDuration>, ConfigError> {
+        let Some(gcp) = &self.gcp else {
+            return Ok(None);
+        };
+        if !gcp.issuer.starts_with("https://") {
+            return Err(ConfigError::Gcp(format!(
+                "issuer {} must be an https URL; providers take no other",
+                gcp.issuer
+            )));
+        }
+        if !gcp.audience.starts_with("//iam.googleapis.com/projects/") {
+            return Err(ConfigError::Gcp(
+                "audience must be the provider's resource name, //iam.googleapis.com/projects/..."
+                    .to_owned(),
+            ));
+        }
+        let lifetime = duration("gcp: token_lifetime", gcp.token_lifetime)?;
+        if lifetime < jiff::SignedDuration::from_mins(1)
+            || lifetime > jiff::SignedDuration::from_hours(1)
+        {
+            return Err(ConfigError::Gcp(format!(
+                "token_lifetime {} is out of range; a minute to an hour",
+                gcp.token_lifetime
+            )));
+        }
+        Ok(Some(lifetime))
     }
 
     /// The `[tcp]` section's own consistency: the range must hold a few addresses, and must
@@ -777,5 +843,44 @@ ca_dir = "/tmp/ca"
             Err(ConfigError::Tailscale(_))
         ));
         assert!(Config::parse("[tailscale]\nudp_ports = \"x\"\n").is_err());
+    }
+
+    #[test]
+    fn the_gcp_section_is_checked() {
+        let base = "[dns]\nupstream = [\"1.1.1.1:53\"]\n";
+        let config = Config::parse(&format!(
+            "{base}[gcp]\nissuer = \"https://proxybox.example\"\naudience = \"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x\"\n"
+        ))
+        .unwrap();
+        let gcp = config.gcp.as_ref().unwrap();
+        assert_eq!(
+            gcp.key_file,
+            PathBuf::from("/var/lib/mondenkind/gcp-issuer.p8")
+        );
+        assert_eq!(
+            config.check_gcp().unwrap(),
+            Some(jiff::SignedDuration::from_mins(10))
+        );
+        for (section, wrong) in [
+            (
+                "issuer = \"http://proxybox.example\"\naudience = \"//iam.googleapis.com/projects/1\"",
+                "issuer",
+            ),
+            (
+                "issuer = \"https://proxybox.example\"\naudience = \"projects/1\"",
+                "audience",
+            ),
+            (
+                "issuer = \"https://proxybox.example\"\naudience = \"//iam.googleapis.com/projects/1\"\ntoken_lifetime = \"2h\"",
+                "lifetime",
+            ),
+        ] {
+            let config = Config::parse(&format!("{base}[gcp]\n{section}\n")).unwrap();
+            assert!(
+                matches!(config.check_gcp(), Err(ConfigError::Gcp(_))),
+                "{wrong}"
+            );
+        }
+        assert_eq!(Config::parse(base).unwrap().check_gcp().unwrap(), None);
     }
 }

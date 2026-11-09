@@ -3,8 +3,8 @@
 use std::fmt;
 
 use crate::{
-    DomainMatcher, DomainName, HttpAccess, Injection, McpAccess, Scope, SecretRef, TcpAccess,
-    display_scope,
+    DomainMatcher, DomainName, GcpRole, HttpAccess, Injection, McpAccess, Scope, SecretRef,
+    TcpAccess, display_scope,
 };
 
 /// One rule allowing something. mondenkind denies everything that no permission allows.
@@ -28,6 +28,10 @@ pub enum Permission {
     /// checked. On ports 80 and 443 the HTTP(S) rules come first wherever an `Http` grant
     /// covers the host.
     Tcp(TcpAccess),
+    /// Take a role towards GCP: ProxyBox issues the environment tokens that carry it, and the
+    /// workload identity pool decides what the role may do. Nothing is reached through it;
+    /// the hosts of Google's APIs take `Http` grants as any other.
+    Gcp(GcpRole),
 }
 
 impl Permission {
@@ -45,7 +49,7 @@ impl Permission {
         match self {
             Self::Http(access) => access.covers_host(name),
             Self::Tcp(access) => access.covers_host(name),
-            Self::Secret { .. } | Self::Mcp(_) => false,
+            Self::Secret { .. } | Self::Mcp(_) | Self::Gcp(_) => false,
         }
     }
 
@@ -53,14 +57,14 @@ impl Permission {
     pub fn http(&self) -> Option<&HttpAccess> {
         match self {
             Self::Http(access) => Some(access),
-            Self::Secret { .. } | Self::Mcp(_) | Self::Tcp(_) => None,
+            Self::Secret { .. } | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) => None,
         }
     }
 
     /// The secret this permission grants, if it is one.
     pub fn secret(&self) -> Option<(&SecretRef, &Scope)> {
         match self {
-            Self::Http(_) | Self::Mcp(_) | Self::Tcp(_) => None,
+            Self::Http(_) | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) => None,
             Self::Secret { secret, scope, .. } => Some((secret, scope)),
         }
     }
@@ -68,7 +72,7 @@ impl Permission {
     /// Where this permission injects its secret; empty for anything but an injected secret.
     pub fn injections(&self) -> &[Injection] {
         match self {
-            Self::Http(_) | Self::Mcp(_) | Self::Tcp(_) => &[],
+            Self::Http(_) | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) => &[],
             Self::Secret { inject, .. } => inject,
         }
     }
@@ -77,7 +81,7 @@ impl Permission {
     pub fn mcp(&self) -> Option<&McpAccess> {
         match self {
             Self::Mcp(access) => Some(access),
-            Self::Http(_) | Self::Secret { .. } | Self::Tcp(_) => None,
+            Self::Http(_) | Self::Secret { .. } | Self::Tcp(_) | Self::Gcp(_) => None,
         }
     }
 
@@ -85,7 +89,15 @@ impl Permission {
     pub fn tcp(&self) -> Option<&TcpAccess> {
         match self {
             Self::Tcp(access) => Some(access),
-            Self::Http(_) | Self::Secret { .. } | Self::Mcp(_) => None,
+            Self::Http(_) | Self::Secret { .. } | Self::Mcp(_) | Self::Gcp(_) => None,
+        }
+    }
+
+    /// The GCP role this permission grants, if it is one.
+    pub fn gcp(&self) -> Option<&GcpRole> {
+        match self {
+            Self::Gcp(role) => Some(role),
+            Self::Http(_) | Self::Secret { .. } | Self::Mcp(_) | Self::Tcp(_) => None,
         }
     }
 }
@@ -96,6 +108,7 @@ impl fmt::Display for Permission {
             Self::Http(access) => write!(f, "{access}"),
             Self::Mcp(access) => write!(f, "{access}"),
             Self::Tcp(access) => write!(f, "{access}"),
+            Self::Gcp(role) => write!(f, "gcp {role}"),
             Self::Secret {
                 secret,
                 scope,

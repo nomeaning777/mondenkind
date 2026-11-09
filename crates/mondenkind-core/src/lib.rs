@@ -25,7 +25,7 @@ pub use environment::IsolatedEnvironment;
 pub use grant::{Grant, Provenance};
 pub use http::{HttpAccess, HttpAccessError, HttpError, HttpMethod, Methods, PathPattern, Paths};
 pub use id::{
-    EnvironmentId, GroupId, IdError, MAX_ID_LEN, McpServerId, PermissionSetId, RequestId,
+    EnvironmentId, GcpRole, GroupId, IdError, MAX_ID_LEN, McpServerId, PermissionSetId, RequestId,
     SecretName, UserId,
 };
 pub use mcp::{MAX_TOOL_LEN, McpAccess, McpError, ToolName, Tools};

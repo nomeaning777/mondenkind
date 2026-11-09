@@ -80,6 +80,16 @@ the tools you may call on each, and the URL to register (`claude mcp add --trans
 <name> "$(mondenkind mcp url <name>)"`). A tool that is not allowed answers with a JSON-RPC
 error; ask for it with `mondenkind request --mcp <name>:<tool>` if you need it.
 
+GCP works through workload identity federation, by **roles**: `mondenkind gcp roles` lists the
+roles you hold; `mondenkind gcp adc --role <role> --impersonate <service account>` writes the
+ADC file that Google's libraries read with no setting, and `gcloud auth login --cred-file=<that
+file>` makes gcloud use it too (then `kubectl` against GKE, through gcloud). For a second role
+at the same time, write another file with `--out` and point `GOOGLE_APPLICATION_CREDENTIALS` at
+it for the commands that need it. A role you do not hold is asked for like anything else:
+`mondenkind request --set <set>` or `--gcp <role>`; `env-log` names the set. GKE clusters must
+be reached by their DNS endpoint (`gcloud container clusters get-credentials --dns-endpoint`),
+never by address.
+
 A secret that ProxyBox puts into your requests itself is exported as the placeholder
 `mondenkind-injected`; keep it, tools work with it. If a GitHub request that names no
 repository (GraphQL) must go to a particular account, set

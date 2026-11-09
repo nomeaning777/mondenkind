@@ -75,6 +75,17 @@ impl Client {
         self.call(Method::GET, "/requests", None::<&()>).await
     }
 
+    /// GCP through workload identity federation: the audience and the roles held.
+    pub async fn gcp(&self) -> Result<api::Gcp, ClientError> {
+        self.call(Method::GET, "/gcp", None::<&()>).await
+    }
+
+    /// A token for GCP's STS, in `role`.
+    pub async fn gcp_token(&self, role: &str) -> Result<api::GcpToken, ClientError> {
+        self.call(Method::GET, &format!("/gcp/token?role={role}"), None::<&()>)
+            .await
+    }
+
     /// What became of the environment's attempts within `since`, an ISO 8601 duration.
     pub async fn env_log(&self, since: &str) -> Result<Vec<api::LogEntry>, ClientError> {
         self.call(Method::GET, &format!("/log?since={since}"), None::<&()>)

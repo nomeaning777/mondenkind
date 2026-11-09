@@ -50,6 +50,9 @@ pub enum Permission {
     /// bytes pass through unchecked. On 80 and 443 the HTTP(S) rules come first wherever a
     /// `domain` or `http` grant covers the host.
     Tcp { domain: String, ports: Vec<String> },
+    /// A role towards GCP, carried in the tokens ProxyBox issues for the workload identity
+    /// pool to map (`docs/gcp.md`).
+    Gcp { role: String },
 }
 
 /// One thing a request asks for.
@@ -160,6 +163,8 @@ pub enum LogWhat {
     Mcp,
     /// A secret: reading it, or having it injected.
     Secret,
+    /// A token for GCP's workload identity federation, in a role.
+    Gcp,
 }
 
 impl LogWhat {
@@ -170,6 +175,82 @@ impl LogWhat {
             Self::Http => "http",
             Self::Mcp => "mcp",
             Self::Secret => "secret",
+            Self::Gcp => "gcp",
+        }
+    }
+}
+
+/// GCP through workload identity federation, from `GET /v1/gcp`: what the pool is told, and
+/// the roles the environment holds now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gcp {
+    /// The `aud` of the tokens, which the ADC file names too.
+    pub audience: String,
+    /// The `iss` of the tokens.
+    pub issuer: String,
+    /// Roles the environment may ask a token for, in name order.
+    pub roles: Vec<String>,
+}
+
+/// A token from `GET /v1/gcp/token`, for the exchange at STS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcpToken {
+    pub token: String,
+    pub expires_at: Timestamp,
+    /// The role it carries.
+    pub role: String,
+}
+
+/// The application default credentials file (`external_account`) that has Google's
+/// libraries and gcloud get their tokens from ProxyBox: the pool's audience, the token
+/// endpoint the subject token is read from, and the service account to impersonate, if any.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdcFile {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub audience: String,
+    pub subject_token_type: String,
+    pub token_url: String,
+    pub credential_source: AdcSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_account_impersonation_url: Option<String>,
+}
+
+/// Where the subject token comes from: a URL answering JSON with the token in a field.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdcSource {
+    pub url: String,
+    pub format: AdcFormat,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdcFormat {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub subject_token_field_name: String,
+}
+
+impl AdcFile {
+    /// For `audience`, reading the token from `token_url` (`GET /v1/gcp/token`, with the
+    /// role in the query), impersonating `impersonate` when given.
+    pub fn new(audience: &str, token_url: &str, impersonate: Option<&str>) -> Self {
+        Self {
+            kind: "external_account".to_owned(),
+            audience: audience.to_owned(),
+            subject_token_type: "urn:ietf:params:oauth:token-type:jwt".to_owned(),
+            token_url: "https://sts.googleapis.com/v1/token".to_owned(),
+            credential_source: AdcSource {
+                url: token_url.to_owned(),
+                format: AdcFormat {
+                    kind: "json".to_owned(),
+                    subject_token_field_name: "token".to_owned(),
+                },
+            },
+            service_account_impersonation_url: impersonate.map(|account| {
+                format!(
+                    "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/{account}:generateAccessToken"
+                )
+            }),
         }
     }
 }
@@ -594,5 +675,31 @@ mod tests {
             serde_json::to_value(&approve).unwrap(),
             json!({"by": "alice"})
         );
+    }
+
+    #[test]
+    fn the_adc_file_points_libraries_at_the_token_endpoint() {
+        let file = AdcFile::new(
+            "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x",
+            "http://proxybox:8080/v1/gcp/token?role=deploy",
+            Some("deployer@proj.iam.gserviceaccount.com"),
+        );
+        let json = serde_json::to_value(&file).unwrap();
+        assert_eq!(json["type"], "external_account");
+        assert_eq!(
+            json["credential_source"]["url"],
+            "http://proxybox:8080/v1/gcp/token?role=deploy"
+        );
+        assert_eq!(json["credential_source"]["format"]["type"], "json");
+        assert_eq!(
+            json["credential_source"]["format"]["subject_token_field_name"],
+            "token"
+        );
+        assert_eq!(
+            json["service_account_impersonation_url"],
+            "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/deployer@proj.iam.gserviceaccount.com:generateAccessToken"
+        );
+        let plain = serde_json::to_value(AdcFile::new("aud", "url", None)).unwrap();
+        assert!(plain.get("service_account_impersonation_url").is_none());
     }
 }

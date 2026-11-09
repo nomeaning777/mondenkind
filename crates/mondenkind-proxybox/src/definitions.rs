@@ -36,6 +36,7 @@
 //! ]
 //! # raw TCP to a host on given ports, nothing inside checked; a port or a "first-last" range
 //! tcp = [{ domain = "db.example.com", ports = [5432, "6000-6010"] }]
+//! gcp = ["deploy"] # roles towards GCP, for the tokens of workload identity federation
 //!
 //! [users.alice]
 //! permission_sets = ["nodejs"]
@@ -146,6 +147,13 @@ pub enum DefinitionsError {
         domain: String,
         #[source]
         source: mondenkind_core::TcpError,
+    },
+    #[error("permission set {set}: gcp role {role:?}: {source}")]
+    GcpRole {
+        set: String,
+        role: String,
+        #[source]
+        source: mondenkind_core::IdError,
     },
     #[error("{field}: {source}")]
     Duration {
@@ -311,6 +319,10 @@ pub struct PermissionSetConfig {
     /// Hosts reachable over raw TCP on the given ports; nothing inside is checked.
     #[serde(default)]
     pub tcp: Vec<TcpRuleConfig>,
+    /// Roles towards GCP, as claims in the tokens the environments get for the workload
+    /// identity pool.
+    #[serde(default)]
+    pub gcp: Vec<String>,
     /// Secrets of the principal the set is bound to, by name, with an optional scope.
     #[serde(default)]
     pub secrets: Vec<SecretEntry>,
@@ -811,6 +823,16 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
             })?;
         permissions.push(Permission::Tcp(access));
     }
+    for role in &set.gcp {
+        let role = mondenkind_core::GcpRole::new(role.as_str()).map_err(|source| {
+            DefinitionsError::GcpRole {
+                set: name.to_owned(),
+                role: role.clone(),
+                source,
+            }
+        })?;
+        permissions.push(Permission::Gcp(role));
+    }
     let mut permission_set = PermissionSet::new(id, permissions);
     permission_set.description = set.description;
     permission_set.secrets = set
@@ -1157,6 +1179,24 @@ addresses = ["10.1.0.0/16"]
         // The group environment does not get alice's set.
         assert!(allowed(&policy, "10.1.2.3", "s3.amazonaws.com").is_some());
         assert!(allowed(&policy, "10.1.2.3", "npmjs.org").is_none());
+    }
+
+    #[test]
+    fn gcp_roles_are_permissions_of_their_own() {
+        let definitions = DefinitionsFile::parse(
+            "[permission_sets.gcp-deploy]\ngcp = [\"deploy\", \"gke-dev\"]\n",
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let set = &definitions.permission_sets[0];
+        let shown: Vec<String> = set.permissions.iter().map(ToString::to_string).collect();
+        assert_eq!(shown, ["gcp deploy", "gcp gke-dev"]);
+        let error = DefinitionsFile::parse("[permission_sets.gcp]\ngcp = [\"Deploy\"]\n")
+            .unwrap()
+            .into_definitions()
+            .unwrap_err();
+        assert!(matches!(error, DefinitionsError::GcpRole { .. }), "{error}");
     }
 
     #[test]

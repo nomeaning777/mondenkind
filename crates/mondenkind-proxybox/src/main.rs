@@ -17,7 +17,7 @@ use mondenkind_proxybox::admin;
 use mondenkind_proxybox::api;
 use mondenkind_proxybox::approval::PolicyDecisionHandler;
 use mondenkind_proxybox::config::{
-    ApiConfig, Config, ConfigError, DnsConfig, HttpConfig, TailscaleConfig, TcpConfig,
+    ApiConfig, Config, ConfigError, DnsConfig, GcpConfig, HttpConfig, TailscaleConfig, TcpConfig,
 };
 use mondenkind_proxybox::definitions::{DefinitionsError, DefinitionsFile};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
@@ -99,6 +99,17 @@ enum Command {
         #[arg(long)]
         print: bool,
     },
+    /// GCP through Workload Identity Federation ([gcp]).
+    #[command(subcommand)]
+    Gcp(GcpCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum GcpCommand {
+    /// Print the JSON Web Key Set the workload identity pool's provider is to be given
+    /// (`gcloud iam workload-identity-pools providers update-oidc --jwk-json-path`). The key
+    /// is made if there is none yet.
+    Jwks,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -115,6 +126,10 @@ enum Error {
         #[source]
         source: Box<ConfigError>,
     },
+    #[error("[gcp] is not configured")]
+    NoGcp,
+    #[error("the OIDC issuer: {0}")]
+    Oidc(#[from] mondenkind_proxybox::oidc::OidcError),
     #[error("dns.upstream must list at least one resolver")]
     NoUpstream,
     #[error("cannot create the upstream resolver: {0}")]
@@ -181,9 +196,16 @@ struct Servers {
     api: ApiConfig,
     slack: Option<Slack>,
     tailscale: Option<Tailscale>,
+    gcp: Option<Gcp>,
     state: PathBuf,
     ca_dir: PathBuf,
     limits: mondenkind_core::RequestLimits,
+}
+
+/// The GCP section, with the token lifetime as a duration.
+struct Gcp {
+    config: GcpConfig,
+    token_lifetime: jiff::SignedDuration,
 }
 
 /// The Slack section, with the tokens already read.
@@ -220,6 +242,7 @@ fn main() -> ExitCode {
         Command::Kubernetes { once, print } => tokio::runtime::Runtime::new()
             .expect("tokio runtime")
             .block_on(kubernetes_command(&cli.config, once, print)),
+        Command::Gcp(GcpCommand::Jwks) => gcp_jwks(&cli.config),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -242,6 +265,14 @@ fn load(path: &Path) -> Result<Servers, Error> {
     let config = Config::parse(&text).map_err(config_error)?;
     config.check_tailscale().map_err(config_error)?;
     config.check_tcp().map_err(config_error)?;
+    let gcp = config
+        .check_gcp()
+        .map_err(config_error)?
+        .zip(config.gcp.clone())
+        .map(|(token_lifetime, config)| Gcp {
+            config,
+            token_lifetime,
+        });
     let limits = config.request_limits().map_err(config_error)?;
     let slack = config
         .slack
@@ -271,6 +302,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
         api: config.api,
         slack,
         tailscale,
+        gcp,
         state: config.state.path,
         ca_dir: config.tls.ca_dir,
         limits,
@@ -377,6 +409,19 @@ fn read_secret(path: &Path) -> Result<String, Error> {
     Ok(secret.to_owned())
 }
 
+/// Prints the issuer's JWKS, for the pool's provider.
+fn gcp_jwks(path: &Path) -> Result<(), Error> {
+    let servers = load(path)?;
+    let gcp = servers.gcp.as_ref().ok_or(Error::NoGcp)?;
+    let issuer =
+        mondenkind_proxybox::oidc::Issuer::open(&gcp.config.key_file, gcp.config.issuer.clone())?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&issuer.jwks()).expect("plain data")
+    );
+    Ok(())
+}
+
 fn check(path: &Path) -> Result<(), Error> {
     let servers = load(path)?;
     if servers.dns.upstream.is_empty() {
@@ -392,6 +437,29 @@ async fn run(
     advertise_hosts: Vec<std::net::IpAddr>,
 ) -> Result<(), Error> {
     let servers = load(path)?;
+    // The OIDC issuer for GCP's workload identity federation, when configured; the tokens
+    // are handed out by the environment API.
+    let gcp = match &servers.gcp {
+        Some(gcp) => {
+            let issuer = mondenkind_proxybox::oidc::Issuer::open(
+                &gcp.config.key_file,
+                gcp.config.issuer.clone(),
+            )?;
+            info!(
+                issuer = %issuer.issuer(),
+                kid = %issuer.kid(),
+                audience = %gcp.config.audience,
+                lifetime = %gcp.token_lifetime,
+                "issuing OIDC tokens for GCP's workload identity federation"
+            );
+            Some(Arc::new(mondenkind_proxybox::gcp::Gcp::new(
+                issuer,
+                gcp.config.audience.clone(),
+                gcp.token_lifetime,
+            )))
+        }
+        None => None,
+    };
     if servers.dns.upstream.is_empty() {
         return Err(Error::NoUpstream);
     }
@@ -572,6 +640,7 @@ async fn run(
         nodes: nodes.clone(),
         dist_dir: servers.api.dist_dir.clone(),
         env_log: env_log.clone(),
+        gcp,
     };
     let mut api_servers = tokio::task::JoinSet::new();
     for (addresses, router, what) in [

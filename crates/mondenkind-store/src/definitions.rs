@@ -166,6 +166,7 @@ const KIND_HTTP: &str = "http";
 const KIND_SECRET: &str = "secret";
 const KIND_MCP: &str = "mcp";
 const KIND_TCP: &str = "tcp";
+const KIND_GCP: &str = "gcp";
 const SOURCE_FILE: &str = "file";
 const MODE_GRANTED: &str = "granted";
 const MODE_REQUESTABLE: &str = "requestable";
@@ -200,6 +201,7 @@ fn permission_row(permission: &Permission) -> (&'static str, String) {
         Permission::Secret { secret, scope, .. } => (KIND_SECRET, secret_value(secret, scope)),
         Permission::Mcp(access) => (KIND_MCP, mcp_value(access)),
         Permission::Tcp(access) => (KIND_TCP, tcp_value(access)),
+        Permission::Gcp(role) => (KIND_GCP, role.to_string()),
     }
 }
 
@@ -213,6 +215,10 @@ fn permission_from_row(kind: &str, value: &str) -> Result<Permission, StoreError
         KIND_SECRET => secret_from_value("permissions", value),
         KIND_MCP => mcp_from_value("permissions", value),
         KIND_TCP => tcp_from_value("permissions", value),
+        KIND_GCP => value
+            .parse::<mondenkind_core::GcpRole>()
+            .map(Permission::Gcp)
+            .map_err(|e| corrupt("permissions", format!("gcp role {value:?}: {e}"))),
         other => Err(corrupt(
             "permissions",
             format!("unknown permission kind {other:?}"),
@@ -856,6 +862,9 @@ mod tests {
                 &["5432".into(), "6000-6010".into()],
             )
             .unwrap(),
+        ));
+        web.permissions.push(mondenkind_core::Permission::Gcp(
+            mondenkind_core::GcpRole::new("deploy").unwrap(),
         ));
         let mut definitions = Definitions {
             mcp_servers: BTreeMap::from([(

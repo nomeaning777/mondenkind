@@ -50,6 +50,8 @@ pub struct ApiState {
     pub dist_dir: std::path::PathBuf,
     /// What became of the environments' attempts, for them to read.
     pub env_log: std::sync::Arc<crate::env_log::EnvLog>,
+    /// Tokens for GCP's workload identity federation, when `[gcp]` is configured.
+    pub gcp: Option<std::sync::Arc<crate::gcp::Gcp>>,
 }
 
 /// Routes for environments. Serve with `into_make_service_with_connect_info::<SocketAddr>()`.
@@ -57,6 +59,8 @@ pub fn environment_router(state: ApiState) -> Router {
     Router::new()
         .route("/v1/environment", get(environment))
         .route("/v1/log", get(environment_log))
+        .route("/v1/gcp", get(gcp_status))
+        .route("/v1/gcp/token", get(gcp_token))
         .route("/v1/requests", get(list_own_requests).post(submit_request))
         .route("/v1/requests/{id}", get(get_own_request))
         .route("/v1/secrets", get(list_secrets))
@@ -368,6 +372,7 @@ fn log_view(
             What::Http => api::LogWhat::Http,
             What::Mcp => api::LogWhat::Mcp,
             What::Secret => api::LogWhat::Secret,
+            What::Gcp => api::LogWhat::Gcp,
         },
         target: entry.target.clone(),
         reason: entry.reason.clone(),
@@ -388,6 +393,97 @@ fn log_view(
             Now::Nothing => api::LogNow::Nothing,
         },
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct GcpTokenQuery {
+    /// The role the token is to carry.
+    pub(crate) role: Option<String>,
+}
+
+fn gcp_not_configured() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        api::ErrorCode::Internal,
+        "this ProxyBox issues no tokens for GCP; [gcp] is not configured",
+    )
+}
+
+/// What the pool is told, and the roles the environment holds now.
+async fn gcp_status(
+    State(ApiState { policy, gcp, .. }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> ApiResult<api::Gcp> {
+    let gcp = gcp.ok_or_else(gcp_not_configured)?;
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    Ok(Json(api::Gcp {
+        audience: gcp.audience().to_owned(),
+        issuer: gcp.issuer().issuer().to_owned(),
+        roles: policy
+            .gcp_roles(environment, Timestamp::now())
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    }))
+}
+
+/// A token for the environment, in a role it holds.
+async fn gcp_token(
+    State(ApiState {
+        policy,
+        gcp,
+        env_log,
+        ..
+    }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(query): Query<GcpTokenQuery>,
+) -> ApiResult<api::GcpToken> {
+    use crate::env_log::{Event, Subject, What};
+
+    let gcp = gcp.ok_or_else(gcp_not_configured)?;
+    let now = Timestamp::now();
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let name = query
+        .role
+        .as_deref()
+        .ok_or_else(|| ApiError::invalid("role is required: ?role=<role>"))?;
+    let role = mondenkind_core::GcpRole::new(name)
+        .map_err(|e| ApiError::invalid(format!("role {name:?}: {e}")))?;
+    if !policy
+        .check_gcp_role(&environment.id, &role, now)
+        .is_allowed()
+    {
+        info!(environment = %environment.id, %peer, %role, "rejected: gcp role not held");
+        env_log.record(
+            &environment.id,
+            Event::refused(What::Gcp, Subject::Gcp(role.clone()), "not granted"),
+        );
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            api::ErrorCode::NotRequestable,
+            format!("this environment does not hold the GCP role {role}"),
+        ));
+    }
+    env_log.record(
+        &environment.id,
+        Event::allowed(What::Gcp, Subject::Gcp(role.clone())),
+    );
+    let issued = gcp.token(environment, &role, now).map_err(|error| {
+        warn!(environment = %environment.id, %error, "the OIDC issuer failed");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            api::ErrorCode::Internal,
+            "the token could not be issued",
+        )
+    })?;
+    info!(environment = %environment.id, %peer, %role, "gcp token issued");
+    Ok(Json(api::GcpToken {
+        token: issued.token,
+        expires_at: issued.expires_at,
+        role: role.to_string(),
+    }))
 }
 
 /// The CA certificate, PEM encoded, for any caller that can reach the environment API.
@@ -872,6 +968,11 @@ fn requested_item(
                 .map_err(|e| ApiError::invalid(format!("tcp {domain:?}: {e}")))?;
             RequestedItem::Permission(Permission::Tcp(access))
         }
+        api::RequestedItem::Permission(api::Permission::Gcp { role }) => {
+            let role = mondenkind_core::GcpRole::new(role.as_str())
+                .map_err(|e| ApiError::invalid(format!("gcp role {role:?}: {e}")))?;
+            RequestedItem::Permission(Permission::Gcp(role))
+        }
     })
 }
 
@@ -897,6 +998,11 @@ fn item_view(item: &RequestedItem) -> api::RequestedItem {
         RequestedItem::Permission(Permission::Tcp(access)) => {
             let (domain, ports) = access.parts();
             api::RequestedItem::Permission(api::Permission::Tcp { domain, ports })
+        }
+        RequestedItem::Permission(Permission::Gcp(role)) => {
+            api::RequestedItem::Permission(api::Permission::Gcp {
+                role: role.to_string(),
+            })
         }
         RequestedItem::Permission(Permission::Secret { secret, scope, .. }) => {
             api::RequestedItem::Permission(api::Permission::Secret {
@@ -1150,6 +1256,7 @@ mod tests {
             nodes: None,
             dist_dir: std::path::PathBuf::from("/nonexistent"),
             env_log: std::sync::Arc::new(crate::env_log::EnvLog::new()),
+            gcp: None,
         }
     }
 
@@ -1241,6 +1348,127 @@ mod tests {
         let (status, body) = call(router, DEV_IP, "GET", "/v1/ca", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, Value::String(authority.certificate_pem().to_owned()));
+    }
+
+    #[tokio::test]
+    async fn gcp_tokens_carry_the_roles_an_environment_holds_and_no_other() {
+        use base64::Engine;
+
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        let role_set = |id: &str, role: &str| {
+            PermissionSet::new(
+                PermissionSetId::new(id).unwrap(),
+                vec![Permission::Gcp(
+                    mondenkind_core::GcpRole::new(role).unwrap(),
+                )],
+            )
+        };
+        let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
+        dev.addresses
+            .insert(format!("{DEV_IP}/32").parse().unwrap());
+        let policy = Policy::new(
+            vec![
+                role_set("gcp-viewer", "viewer"),
+                role_set("gcp-deploy", "deploy"),
+            ],
+            BTreeMap::from([(
+                alice,
+                Attachment {
+                    granted: vec![PermissionSetId::new("gcp-viewer").unwrap()],
+                    requestable: vec![PermissionSetId::new("gcp-deploy").unwrap()],
+                },
+            )]),
+            vec![dev],
+        )
+        .unwrap();
+        let policy = crate::state::shared_in_memory(policy);
+        let key = std::env::temp_dir()
+            .join(format!("mondenkind-gcp-api-{}", uuid::Uuid::new_v4()))
+            .join("issuer.p8");
+        let audience =
+            "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x";
+        let state = ApiState {
+            gcp: Some(std::sync::Arc::new(crate::gcp::Gcp::new(
+                crate::oidc::Issuer::open(&key, "https://proxybox.example").unwrap(),
+                audience.to_owned(),
+                SignedDuration::from_mins(10),
+            ))),
+            ..state(&policy)
+        };
+
+        let (status, json) = call(
+            environment_router(state.clone()),
+            DEV_IP,
+            "GET",
+            "/v1/gcp",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["audience"], audience);
+        assert_eq!(json["roles"], json!(["viewer"]));
+
+        let (status, json) = call(
+            environment_router(state.clone()),
+            DEV_IP,
+            "GET",
+            "/v1/gcp/token?role=viewer",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["role"], "viewer");
+        let token = json["token"].as_str().unwrap();
+        let payload = token.split('.').nth(1).unwrap();
+        let claims: Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(claims["sub"], "dev");
+        assert_eq!(claims["role"], "viewer");
+        assert_eq!(claims["aud"], audience);
+
+        // A role not held is refused, and the log says which set would grant it.
+        let (status, json) = call(
+            environment_router(state.clone()),
+            DEV_IP,
+            "GET",
+            "/v1/gcp/token?role=deploy",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+        let (_, log) = call(
+            environment_router(state.clone()),
+            DEV_IP,
+            "GET",
+            "/v1/log",
+            None,
+        )
+        .await;
+        let refused = log
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["outcome"] == "refused")
+            .unwrap();
+        assert_eq!(refused["what"], "gcp");
+        assert_eq!(refused["target"], "deploy");
+        assert_eq!(refused["now"], "requestable");
+        assert_eq!(refused["sets"], json!(["gcp-deploy"]));
+
+        // Every token carries a role; asking for none is a mistake.
+        let (status, _) = call(
+            environment_router(state),
+            DEV_IP,
+            "GET",
+            "/v1/gcp/token",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     #[tokio::test]

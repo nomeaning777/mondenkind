@@ -7,10 +7,10 @@ use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::{
-    DomainName, EnvironmentId, Grant, GroupId, Injection, IsolatedEnvironment, McpServerId,
-    Permission, PermissionRequest, PermissionSet, PermissionSetId, Principal, Provenance,
-    RequestError, RequestId, RequestState, RequestedItem, Scope, SecretName, SecretRef, Tools,
-    UserId,
+    DomainName, EnvironmentId, GcpRole, Grant, GroupId, Injection, IsolatedEnvironment,
+    McpServerId, Permission, PermissionRequest, PermissionSet, PermissionSetId, Principal,
+    Provenance, RequestError, RequestId, RequestState, RequestedItem, Scope, SecretName, SecretRef,
+    Tools, UserId,
 };
 
 /// The permission sets a principal uses.
@@ -444,7 +444,10 @@ impl Policy {
                     }
                 }
                 RequestedItem::Permission(
-                    Permission::Http(_) | Permission::Mcp(_) | Permission::Tcp(_),
+                    Permission::Http(_)
+                    | Permission::Mcp(_)
+                    | Permission::Tcp(_)
+                    | Permission::Gcp(_),
                 ) => {}
             }
         }
@@ -802,6 +805,32 @@ impl Policy {
                     .mcp()
                     .is_some_and(|access| access.allows(server, tool))
             })
+            .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
+    }
+
+    /// The roles towards GCP that `environment` holds now, in name order.
+    pub fn gcp_roles(
+        &self,
+        environment: &IsolatedEnvironment,
+        now: Timestamp,
+    ) -> BTreeSet<GcpRole> {
+        self.effective_grants(environment, now)
+            .filter_map(|grant| grant.permission.gcp().cloned())
+            .collect()
+    }
+
+    /// Whether `environment` holds the GCP role `role` now.
+    pub fn check_gcp_role(
+        &self,
+        environment: &EnvironmentId,
+        role: &GcpRole,
+        now: Timestamp,
+    ) -> Decision {
+        let Some(environment) = self.environment(environment) else {
+            return Decision::Deny(DenyReason::UnknownEnvironment);
+        };
+        self.effective_grants(environment, now)
+            .find(|grant| grant.permission.gcp() == Some(role))
             .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
     }
 
@@ -1901,6 +1930,43 @@ mod tests {
         assert_eq!(
             policy.restore_request(kept).unwrap_err(),
             PolicyError::DuplicateRequest(request_id("kept"))
+        );
+    }
+
+    #[test]
+    fn gcp_roles_are_the_union_of_the_grants() {
+        let role = |name: &str| GcpRole::new(name).unwrap();
+        let viewer =
+            PermissionSet::new(set_id("gcp-viewer"), vec![Permission::Gcp(role("viewer"))]);
+        let deploy =
+            PermissionSet::new(set_id("gcp-deploy"), vec![Permission::Gcp(role("deploy"))]);
+        let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), user("alice"));
+        dev.addresses.insert("10.0.0.5/32".parse().unwrap());
+        let policy = Policy::new(
+            vec![viewer, deploy],
+            BTreeMap::from([(
+                user("alice"),
+                Attachment {
+                    granted: vec![set_id("gcp-viewer")],
+                    requestable: vec![set_id("gcp-deploy")],
+                },
+            )]),
+            vec![dev.clone()],
+        )
+        .unwrap();
+        assert_eq!(
+            policy.gcp_roles(&dev, now()),
+            BTreeSet::from([role("viewer")])
+        );
+        assert!(
+            policy
+                .check_gcp_role(&dev.id, &role("viewer"), now())
+                .is_allowed()
+        );
+        assert!(
+            !policy
+                .check_gcp_role(&dev.id, &role("deploy"), now())
+                .is_allowed()
         );
     }
 

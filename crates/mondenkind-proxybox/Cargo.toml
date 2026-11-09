@@ -32,6 +32,7 @@ mondenkind-store = { path = "../mondenkind-store" }
 mondenkind-tailnet = { path = "../mondenkind-tailnet" }
 mondenkind-tls = { path = "../mondenkind-tls" }
 regex = { workspace = true }
+ring = { workspace = true }
 rustls = { workspace = true, features = ["ring"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
