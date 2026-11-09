@@ -98,14 +98,14 @@ stringData:
               fib daddr type local return
               tcp dport 443 dnat to 10.43.0.53:3443
               tcp dport 80 dnat to 10.43.0.53:3080
-              ip daddr 198.18.0.0/16 redirect to :3940
+              ip daddr 198.18.0.0/16 meta l4proto tcp redirect to :3940
             }
             chain prerouting {
               type nat hook prerouting priority dstnat; policy accept;
               fib daddr type local return
               tcp dport 443 dnat to 10.43.0.53:3443
               tcp dport 80 dnat to 10.43.0.53:3080
-              ip daddr 198.18.0.0/16 redirect to :3940
+              ip daddr 198.18.0.0/16 meta l4proto tcp redirect to :3940
             }
           }
       - path: /etc/systemd/system/mondenkind-redirect.service
