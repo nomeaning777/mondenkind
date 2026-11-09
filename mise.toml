@@ -6,3 +6,18 @@ rust = "1.99.1"
 [settings]
 pin = true
 lockfile = true
+
+# `mise run image`: the ProxyBox image, built once and pushed under every name in IMAGES.
+# The first is what examples/kubevirt/proxybox.yaml pulls; the second is a public copy.
+[tasks.image]
+description = "Build the ProxyBox image and push it under every name in IMAGES"
+env = { IMAGES = "harbor.hoge.cc/nomeaning/mondenkind:latest docker.io/nomeaning/mondenkind:latest" }
+run = """
+set -eu
+set -- $IMAGES
+docker build --target runtime -t "$1" .
+for image in "$@"; do
+  [ "$image" = "$1" ] || docker tag "$1" "$image"
+  docker push "$image"
+done
+"""

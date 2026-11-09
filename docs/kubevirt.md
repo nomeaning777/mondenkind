@@ -43,7 +43,9 @@ ports: ProxyBox's node and nine environments.
 
 ## ProxyBox
 
-1. **Image.** Build the `runtime` target and push it under the name `proxybox.yaml` uses:
+1. **Image.** Build the `runtime` target and push it under the name `proxybox.yaml` uses.
+   `mise run image` does that for every name in `IMAGES` (`mise.toml`): the registry the
+   example pulls from, and a public copy at `docker.io/nomeaning/mondenkind:latest`. By hand:
 
    ```sh
    docker build --target runtime -t harbor.hoge.cc/nomeaning/mondenkind:latest .
