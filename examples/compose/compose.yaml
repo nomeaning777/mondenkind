@@ -74,6 +74,8 @@ services:
       CARGO_HTTP_CAINFO: /etc/mondenkind/ca-bundle.crt
       NODE_EXTRA_CA_CERTS: /etc/mondenkind/ca.crt
       DENO_CERT: /etc/mondenkind/ca.crt
+      PIP_CERT: /etc/mondenkind/ca-bundle.crt
+      CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE: /etc/mondenkind/ca-bundle.crt
     command:
       - sh
       - -ec

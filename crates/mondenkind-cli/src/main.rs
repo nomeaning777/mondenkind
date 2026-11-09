@@ -999,6 +999,9 @@ fn render_items(items: &[api::RequestedItem]) -> Vec<String> {
                 format!("tcp {domain}:{}", ports.join(","))
             }
             api::RequestedItem::Permission(api::Permission::Gcp { role }) => format!("gcp {role}"),
+            api::RequestedItem::Permission(api::Permission::GcpHost { domain }) => {
+                format!("gcp host {domain}")
+            }
         })
         .collect()
 }

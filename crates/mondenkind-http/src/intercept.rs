@@ -24,7 +24,10 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, info, warn};
 
 use crate::server::{Body, bad_request, reply, strip_hop_by_hop};
-use crate::{ConnectHandler, Interception, Rejection, Target, UpstreamFailure, UpstreamStream};
+use crate::{
+    ConnectHandler, Inspection, Interception, Rejection, RequestHandler, Target, UpstreamFailure,
+    UpstreamStream,
+};
 
 /// How long an idle pooled connection to an origin is kept.
 const POOL_IDLE: Duration = Duration::from_secs(90);
@@ -33,7 +36,7 @@ const POOL_MAX_IDLE_PER_HOST: usize = 8;
 
 /// The proxy's pooled HTTP/1.1 client for intercepted hosts: connections are opened through
 /// the handler and kept for later requests, from any client.
-pub(crate) type UpstreamClient<H> = Client<OriginConnector<HandlerDialer<H>>, Incoming>;
+pub(crate) type UpstreamClient<H> = Client<OriginConnector<HandlerDialer<H>>, Body>;
 
 pub(crate) fn upstream_client<H: ConnectHandler>(
     handler: Arc<H>,
@@ -387,10 +390,22 @@ impl<H: ConnectHandler> Session<H> {
                 "the Host header must name the host the connection was made to",
             ));
         }
-        self.interception
+        let inspection = self
+            .interception
             .requests
             .inspect(self.peer, &self.host, &mut parts)
             .await?;
+        let body = request_body(
+            &*self.interception.requests,
+            self.peer,
+            &self.host,
+            &parts,
+            body,
+            inspection,
+        )
+        .await?;
+        // What was sent, for the handler to place the response by.
+        let sent = parts.clone();
 
         // The pooled client wants an absolute URI to pick a connection by; the origin still
         // gets the origin form, with the Host header as the client sent it.
@@ -423,8 +438,104 @@ impl<H: ConnectHandler> Session<H> {
         debug!(peer = %self.peer, host = %self.host, status = %response.status(), "forwarded");
         let (mut parts, body) = response.into_parts();
         strip_hop_by_hop(&mut parts.headers);
-        Ok(Response::from_parts(parts, body.boxed()))
+        response_body(
+            &*self.interception.requests,
+            self.peer,
+            &self.host,
+            &sent,
+            Response::from_parts(parts, body.boxed()),
+            inspection,
+        )
+        .await
     }
+}
+
+/// The request body as it goes on: read whole and shown to the handler when it asked, else
+/// as it comes.
+pub(crate) async fn request_body(
+    requests: &dyn RequestHandler,
+    peer: SocketAddr,
+    host: &str,
+    parts: &http::request::Parts,
+    body: Incoming,
+    inspection: Inspection,
+) -> Result<Body, Rejection> {
+    let Some(limit) = inspection.request_body else {
+        return Ok(body.boxed());
+    };
+    let bytes = collect_up_to(body.boxed(), limit)
+        .await
+        .map_err(|too_large| match too_large {
+            TooLarge::Failed(error) => Rejection::new(
+                http::StatusCode::BAD_REQUEST,
+                format!("the request body could not be read: {error}"),
+            ),
+            TooLarge::Over => Rejection::new(
+                http::StatusCode::PAYLOAD_TOO_LARGE,
+                format!("the request body is looked at and must be under {limit} bytes"),
+            ),
+        })?;
+    requests.inspect_body(peer, host, parts, &bytes).await?;
+    Ok(full(bytes))
+}
+
+/// The response as the client gets it: read whole and shown to the handler when it asked,
+/// else as it comes.
+pub(crate) async fn response_body(
+    requests: &dyn RequestHandler,
+    peer: SocketAddr,
+    host: &str,
+    sent: &http::request::Parts,
+    response: Response<Body>,
+    inspection: Inspection,
+) -> Result<Response<Body>, Rejection> {
+    let Some(limit) = inspection.response_body else {
+        return Ok(response);
+    };
+    let (parts, body) = response.into_parts();
+    let bytes = collect_up_to(body, limit)
+        .await
+        .map_err(|too_large| match too_large {
+            TooLarge::Failed(error) => Rejection::new(
+                http::StatusCode::BAD_GATEWAY,
+                format!("the answer could not be read: {error}"),
+            ),
+            TooLarge::Over => Rejection::new(
+                http::StatusCode::BAD_GATEWAY,
+                format!("the answer is looked at and must be under {limit} bytes"),
+            ),
+        })?;
+    requests
+        .response(peer, host, sent, parts.status, &bytes)
+        .await;
+    Ok(Response::from_parts(parts, full(bytes)))
+}
+
+enum TooLarge {
+    Over,
+    Failed(hyper::Error),
+}
+
+/// The whole body, unless it is over `limit` bytes.
+async fn collect_up_to(mut body: Body, limit: usize) -> Result<bytes::Bytes, TooLarge> {
+    let mut collected = bytes::BytesMut::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(TooLarge::Failed)?;
+        if let Ok(data) = frame.into_data() {
+            if collected.len() + data.len() > limit {
+                return Err(TooLarge::Over);
+            }
+            collected.extend_from_slice(&data);
+        }
+    }
+    Ok(collected.freeze())
+}
+
+/// A body of known bytes, as the boxed body type.
+pub(crate) fn full(bytes: bytes::Bytes) -> Body {
+    http_body_util::Full::new(bytes)
+        .map_err(|never| match never {})
+        .boxed()
 }
 
 /// The host named by the `Host` header, without a port.

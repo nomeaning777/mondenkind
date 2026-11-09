@@ -11,8 +11,8 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use mondenkind_http::{
-    ConnectHandler, Connection, HttpProxy, Interception, Rejection, RequestHandler, StatusCode,
-    Target, TransparentProxy, UpstreamStream, upstream_stream,
+    ConnectHandler, Connection, HttpProxy, Inspection, Interception, Rejection, RequestHandler,
+    StatusCode, Target, TransparentProxy, UpstreamStream, upstream_stream,
 };
 use mondenkind_tls::Authority;
 use rustls::pki_types::pem::PemObject;
@@ -25,9 +25,13 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const ORIGIN_HOST: &str = "origin.test";
 
-/// Refuses DELETE, adds a header to everything else, and records what it saw.
+/// Refuses DELETE, adds a header to everything else, asks for the bodies of PUTs, and
+/// records what it saw.
 struct Checker {
     seen: Mutex<Vec<(String, String, String)>>,
+    /// The request bodies shown to it, and the responses, as (status, body).
+    bodies: Mutex<Vec<String>>,
+    responses: Mutex<Vec<(u16, String)>>,
 }
 
 #[async_trait::async_trait]
@@ -37,7 +41,7 @@ impl RequestHandler for Checker {
         _peer: SocketAddr,
         host: &str,
         request: &mut http::request::Parts,
-    ) -> Result<(), Rejection> {
+    ) -> Result<Inspection, Rejection> {
         self.seen.lock().unwrap().push((
             host.to_owned(),
             request.method.to_string(),
@@ -49,7 +53,42 @@ impl RequestHandler for Checker {
         request
             .headers
             .insert("authorization", "Bearer injected".parse().unwrap());
+        if request.method == http::Method::PUT {
+            return Ok(Inspection {
+                request_body: Some(16),
+                response_body: Some(4096),
+            });
+        }
+        Ok(Inspection::none())
+    }
+
+    async fn inspect_body(
+        &self,
+        _peer: SocketAddr,
+        _host: &str,
+        _request: &http::request::Parts,
+        body: &[u8],
+    ) -> Result<(), Rejection> {
+        let text = String::from_utf8_lossy(body).into_owned();
+        self.bodies.lock().unwrap().push(text.clone());
+        if text.contains("forbidden") {
+            return Err(Rejection::new(StatusCode::FORBIDDEN, "that word"));
+        }
         Ok(())
+    }
+
+    async fn response(
+        &self,
+        _peer: SocketAddr,
+        _host: &str,
+        _request: &http::request::Parts,
+        status: StatusCode,
+        body: &[u8],
+    ) {
+        self.responses
+            .lock()
+            .unwrap()
+            .push((status.as_u16(), String::from_utf8_lossy(body).into_owned()));
     }
 }
 
@@ -165,6 +204,8 @@ async fn setup() -> Setup {
     let origin = start_origin(&origin_ca).await;
     let checker = Arc::new(Checker {
         seen: Mutex::new(Vec::new()),
+        bodies: Mutex::new(Vec::new()),
+        responses: Mutex::new(Vec::new()),
     });
     let interception = Interception {
         tls: proxy_ca.server_config().unwrap(),
@@ -214,6 +255,71 @@ async fn https_over(stream: TcpStream, proxy_ca: &Authority, requests: &[&str]) 
         responses.push(format!("{head}{}", String::from_utf8(body).unwrap()));
     }
     responses
+}
+
+#[tokio::test]
+async fn bodies_are_shown_to_the_handler_when_it_asks() {
+    let setup = setup().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy_address = listener.local_addr().unwrap();
+    let proxy = HttpProxy::new(setup.handler(), setup.upstream_tls.clone());
+    tokio::spawn(async move { proxy.serve(listener).await.unwrap() });
+
+    let mut stream = TcpStream::connect(proxy_address).await.unwrap();
+    stream
+        .write_all(b"CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        timeout(IO_TIMEOUT, stream.read_exact(&mut byte))
+            .await
+            .expect("no CONNECT response")
+            .unwrap();
+        head.push(byte[0]);
+    }
+    let responses = https_over(
+        stream,
+        &setup.proxy_ca,
+        &[
+            // Shown to the handler and sent on whole; the answer is shown too.
+            "PUT /a HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 5\r\n\r\nhello",
+            // The handler refuses on what it reads.
+            "PUT /b HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 9\r\n\r\nforbidden",
+            // Over the size the handler asked for.
+            "PUT /c HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 20\r\n\r\n12345678901234567890",
+            // A POST is not looked into, and goes through as it comes.
+            "POST /d HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi",
+        ],
+    )
+    .await;
+
+    assert!(
+        responses[0].starts_with("HTTP/1.1 200 OK"),
+        "{}",
+        responses[0]
+    );
+    assert!(
+        responses[0].contains("PUT /a host=origin.test auth=Bearer injected body=hello"),
+        "{}",
+        responses[0]
+    );
+    assert!(responses[1].starts_with("HTTP/1.1 403"), "{}", responses[1]);
+    assert!(responses[2].starts_with("HTTP/1.1 413"), "{}", responses[2]);
+    assert!(
+        responses[3].contains("POST /d") && responses[3].contains("body=hi"),
+        "{}",
+        responses[3]
+    );
+    assert_eq!(
+        *setup.checker.bodies.lock().unwrap(),
+        vec!["hello".to_owned(), "forbidden".to_owned()]
+    );
+    let seen = setup.checker.responses.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].0, 200);
+    assert!(seen[0].1.contains("body=hello"), "{}", seen[0].1);
 }
 
 #[tokio::test]

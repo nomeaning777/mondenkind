@@ -5,8 +5,12 @@
 //! GCP token: which roles an environment may claim is the policy's, `Permission::Gcp`, and the
 //! rest is Google's. See `docs/gcp.md`.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 use jiff::{SignedDuration, Timestamp};
-use mondenkind_core::{GcpRole, IsolatedEnvironment};
+use mondenkind_core::{EnvironmentId, GcpRole, IsolatedEnvironment};
+use mondenkind_http::Inspection;
 use serde_json::{Map, json};
 
 use crate::oidc::{Issuer, OidcError, Token};
@@ -73,6 +77,310 @@ impl Gcp {
     }
 }
 
+/// Pinning Google's credentials on the hosts a `gcp_hosts` grant names: only credentials that
+/// came out of this environment's own tokens are let through, so that Google's hosts cannot
+/// carry data out under a credential brought in from elsewhere. ProxyBox learns the
+/// credentials as they are made, from the answers of the exchanges it watches: STS, where its
+/// own tokens become Google's; IAM Credentials, where those become a service account's; and
+/// the registries' token endpoints, where those become registry tokens. Everything else
+/// to a pinned host must carry one of those, except that reading without any is allowed.
+pub struct Pinning {
+    /// The issuer whose tokens may be exchanged; none means no exchange is let through.
+    gcp: Option<Arc<Gcp>>,
+    known: Mutex<HashMap<EnvironmentId, Vec<Known>>>,
+}
+
+/// A credential ProxyBox saw being made, by digest, until it expires.
+struct Known {
+    digest: [u8; 32],
+    expires_at: Timestamp,
+}
+
+/// How many credentials an environment is remembered to hold at most.
+const KNOWN_CAP: usize = 256;
+/// The bodies of the exchanges watched are small; this is plenty.
+pub const EXCHANGE_BODY_LIMIT: usize = 64 * 1024;
+/// How long a credential is trusted when its answer does not say.
+const DEFAULT_CREDENTIAL_LIFETIME: SignedDuration = SignedDuration::from_hours(1);
+
+/// Why a request to a pinned host is not let through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinRefusal {
+    /// For the log and the client, in a few words.
+    pub reason: &'static str,
+    /// What to do instead.
+    pub advice: &'static str,
+}
+
+const ADVICE_USE_OWN: &str = "Google's hosts take only credentials from this environment's GCP roles here; set them up with `mondenkind gcp adc`";
+
+/// The credential a request carries, as far as pinning cares.
+enum Credential {
+    None,
+    Bearer(String),
+    Basic { user: String, password: String },
+    Other,
+}
+
+fn credential(headers: &http::HeaderMap) -> Credential {
+    let Some(value) = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Credential::None;
+    };
+    let value = value.trim();
+    if let Some(token) = value
+        .strip_prefix("Bearer ")
+        .or_else(|| value.strip_prefix("bearer "))
+    {
+        return Credential::Bearer(token.trim().to_owned());
+    }
+    if let Some(encoded) = value
+        .strip_prefix("Basic ")
+        .or_else(|| value.strip_prefix("basic "))
+    {
+        use base64::Engine;
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
+            return Credential::Other;
+        };
+        let decoded = String::from_utf8_lossy(&decoded).into_owned();
+        return match decoded.split_once(':') {
+            Some((user, password)) => Credential::Basic {
+                user: user.to_owned(),
+                password: password.to_owned(),
+            },
+            None => Credential::Other,
+        };
+    }
+    Credential::Other
+}
+
+/// Whether `host` is one of Google's artifact registries.
+fn is_registry(host: &str) -> bool {
+    host == "gcr.io" || host.ends_with(".gcr.io") || host.ends_with(".pkg.dev")
+}
+
+impl Pinning {
+    pub fn new(gcp: Option<Arc<Gcp>>) -> Self {
+        Self {
+            gcp,
+            known: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Decides a request to a pinned host: let through, with the bodies to watch, or not.
+    pub fn check(
+        &self,
+        environment: &EnvironmentId,
+        host: &str,
+        request: &http::request::Parts,
+        now: Timestamp,
+    ) -> Result<Inspection, PinRefusal> {
+        let path = request.uri.path();
+        let method = &request.method;
+        let watch_exchange = Inspection {
+            request_body: Some(EXCHANGE_BODY_LIMIT),
+            response_body: Some(EXCHANGE_BODY_LIMIT),
+        };
+        let watch_answer = Inspection {
+            request_body: None,
+            response_body: Some(EXCHANGE_BODY_LIMIT),
+        };
+        // Other Google logins: a refresh token, a key's assertion, an authorization code.
+        if host == "oauth2.googleapis.com"
+            && path.starts_with("/token")
+            && method != http::Method::GET
+        {
+            return Err(PinRefusal {
+                reason: "a Google login from elsewhere",
+                advice: ADVICE_USE_OWN,
+            });
+        }
+        // The exchange of ProxyBox's own tokens; the body says which, and is checked then.
+        if host == "sts.googleapis.com" && path == "/v1/token" && method == http::Method::POST {
+            return match &self.gcp {
+                Some(_) => Ok(watch_exchange),
+                None => Err(PinRefusal {
+                    reason: "no GCP tokens are issued here",
+                    advice: "ProxyBox has no [gcp] section; there is nothing to exchange",
+                }),
+            };
+        }
+        let carried = self.carried(environment, request, now)?;
+        // Credentials made from known ones: a service account's, a registry's.
+        let makes_credentials = (host == "iamcredentials.googleapis.com"
+            && (path.ends_with(":generateAccessToken") || path.ends_with(":generateIdToken")))
+            || (is_registry(host) && (path == "/v2/token" || path == "/token"));
+        if makes_credentials {
+            return if carried {
+                Ok(watch_answer)
+            } else {
+                Err(PinRefusal {
+                    reason: "credentials asked for without a known one",
+                    advice: ADVICE_USE_OWN,
+                })
+            };
+        }
+        if carried
+            || matches!(
+                *method,
+                http::Method::GET | http::Method::HEAD | http::Method::OPTIONS
+            )
+        {
+            Ok(Inspection::none())
+        } else {
+            Err(PinRefusal {
+                reason: "written to without a credential",
+                advice: "writes to Google's hosts need a credential ProxyBox knows; `mondenkind gcp adc` sets one up",
+            })
+        }
+    }
+
+    /// Whether the request carries a credential known for the environment: `Bearer` one, or
+    /// `Basic` as `oauth2accesstoken` with one. A credential from elsewhere is a refusal, not
+    /// a mere absence.
+    fn carried(
+        &self,
+        environment: &EnvironmentId,
+        request: &http::request::Parts,
+        now: Timestamp,
+    ) -> Result<bool, PinRefusal> {
+        match credential(&request.headers) {
+            Credential::None => Ok(false),
+            Credential::Bearer(token) if self.knows(environment, &token, now) => Ok(true),
+            Credential::Bearer(_) => Err(PinRefusal {
+                reason: "a credential ProxyBox did not see made",
+                advice: ADVICE_USE_OWN,
+            }),
+            Credential::Basic { user, password }
+                if user == "oauth2accesstoken" && self.knows(environment, &password, now) =>
+            {
+                Ok(true)
+            }
+            Credential::Basic { .. } => Err(PinRefusal {
+                reason: "a key or password from elsewhere",
+                advice: ADVICE_USE_OWN,
+            }),
+            Credential::Other => Err(PinRefusal {
+                reason: "a credential of an unknown kind",
+                advice: ADVICE_USE_OWN,
+            }),
+        }
+    }
+
+    /// The body of an exchange at STS: the token exchanged must be one of ProxyBox's own,
+    /// issued to this environment.
+    pub fn check_exchange(
+        &self,
+        environment: &EnvironmentId,
+        body: &[u8],
+        now: Timestamp,
+    ) -> Result<(), PinRefusal> {
+        let Some(gcp) = &self.gcp else {
+            return Err(PinRefusal {
+                reason: "no GCP tokens are issued here",
+                advice: "ProxyBox has no [gcp] section; there is nothing to exchange",
+            });
+        };
+        let form: HashMap<String, String> = form_urlencoded::parse(body).into_owned().collect();
+        let Some(subject) = form.get("subject_token") else {
+            return Err(PinRefusal {
+                reason: "an exchange without a subject token",
+                advice: ADVICE_USE_OWN,
+            });
+        };
+        let claims = gcp.issuer().verify(subject, now).map_err(|_| PinRefusal {
+            reason: "an exchange of a token ProxyBox did not issue",
+            advice: ADVICE_USE_OWN,
+        })?;
+        if claims.get("sub").and_then(serde_json::Value::as_str) != Some(environment.as_str()) {
+            return Err(PinRefusal {
+                reason: "an exchange of another environment's token",
+                advice: ADVICE_USE_OWN,
+            });
+        }
+        Ok(())
+    }
+
+    /// Learns the credential in the answer of an exchange, if there is one: STS's
+    /// `access_token` with `expires_in`, IAM Credentials' `accessToken` with `expireTime` or
+    /// `token`, a registry's `token` or `access_token`.
+    pub fn learn(
+        &self,
+        environment: &EnvironmentId,
+        status: http::StatusCode,
+        body: &[u8],
+        now: Timestamp,
+    ) {
+        if !status.is_success() {
+            return;
+        }
+        let Ok(answer) = serde_json::from_slice::<serde_json::Value>(body) else {
+            return;
+        };
+        let token = ["access_token", "accessToken", "token"]
+            .iter()
+            .find_map(|key| answer.get(*key).and_then(serde_json::Value::as_str));
+        let Some(token) = token else {
+            return;
+        };
+        let expires_at = answer
+            .get("expires_in")
+            .and_then(serde_json::Value::as_i64)
+            .map(|seconds| now + SignedDuration::from_secs(seconds))
+            .or_else(|| {
+                answer
+                    .get("expireTime")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|text| text.parse::<Timestamp>().ok())
+            })
+            .unwrap_or(now + DEFAULT_CREDENTIAL_LIFETIME);
+        self.remember(environment, token, expires_at, now);
+    }
+
+    pub fn remember(
+        &self,
+        environment: &EnvironmentId,
+        token: &str,
+        expires_at: Timestamp,
+        now: Timestamp,
+    ) {
+        let mut known = self
+            .known
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let list = known.entry(environment.clone()).or_default();
+        list.retain(|entry| entry.expires_at > now);
+        if list.len() >= KNOWN_CAP {
+            list.remove(0);
+        }
+        list.push(Known {
+            digest: digest(token),
+            expires_at,
+        });
+    }
+
+    pub fn knows(&self, environment: &EnvironmentId, token: &str, now: Timestamp) -> bool {
+        let wanted = digest(token);
+        let known = self
+            .known
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        known.get(environment).is_some_and(|list| {
+            list.iter()
+                .any(|entry| entry.digest == wanted && entry.expires_at > now)
+        })
+    }
+}
+
+fn digest(token: &str) -> [u8; 32] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, token.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use base64::Engine;
@@ -113,5 +421,244 @@ mod tests {
         assert_eq!(claims["owner"], "user:alice");
         assert_eq!(claims["role"], "deploy");
         assert_eq!(claims["aud"], gcp.audience());
+    }
+
+    mod pinning {
+        use super::*;
+
+        fn env(name: &str) -> EnvironmentId {
+            EnvironmentId::new(name).unwrap()
+        }
+
+        fn gcp() -> Arc<Gcp> {
+            let key = std::env::temp_dir()
+                .join(format!("mondenkind-pin-{}", uuid::Uuid::new_v4()))
+                .join("issuer.p8");
+            Arc::new(Gcp::new(
+                Issuer::open(&key, "https://proxybox.example").unwrap(),
+                "aud".into(),
+                SignedDuration::from_mins(10),
+            ))
+        }
+
+        fn parts(method: &str, uri: &str, authorization: Option<&str>) -> http::request::Parts {
+            let mut builder = http::Request::builder().method(method).uri(uri);
+            if let Some(value) = authorization {
+                builder = builder.header("authorization", value);
+            }
+            builder.body(()).unwrap().into_parts().0
+        }
+
+        fn basic(user: &str, password: &str) -> String {
+            use base64::Engine;
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+            )
+        }
+
+        #[test]
+        fn only_credentials_seen_made_are_let_through_and_reads_without_any() {
+            let now = Timestamp::from_second(1_700_000_000).unwrap();
+            let pinning = Pinning::new(Some(gcp()));
+            let dev = env("dev");
+            let storage = |method: &str, auth: Option<&str>| {
+                pinning.check(
+                    &dev,
+                    "storage.googleapis.com",
+                    &parts(method, "/storage/v1/b/x/o", auth),
+                    now,
+                )
+            };
+            assert_eq!(storage("GET", None), Ok(Inspection::none()));
+            assert_eq!(
+                storage("POST", None).unwrap_err().reason,
+                "written to without a credential"
+            );
+            assert_eq!(
+                storage("GET", Some("Bearer ya29.elsewhere"))
+                    .unwrap_err()
+                    .reason,
+                "a credential ProxyBox did not see made"
+            );
+            assert_eq!(
+                storage("GET", Some(&basic("_json_key", "{...}")))
+                    .unwrap_err()
+                    .reason,
+                "a key or password from elsewhere"
+            );
+
+            // A credential learnt from STS's answer is good, as Bearer or as docker's Basic.
+            pinning.learn(
+                &dev,
+                http::StatusCode::OK,
+                br#"{"access_token":"ya29.ours","expires_in":3600}"#,
+                now,
+            );
+            assert_eq!(
+                storage("POST", Some("Bearer ya29.ours")),
+                Ok(Inspection::none())
+            );
+            assert_eq!(
+                storage("PUT", Some(&basic("oauth2accesstoken", "ya29.ours"))),
+                Ok(Inspection::none())
+            );
+            // Another environment does not know it; nobody does once it has expired.
+            assert_eq!(
+                pinning
+                    .check(
+                        &env("other"),
+                        "storage.googleapis.com",
+                        &parts("GET", "/", Some("Bearer ya29.ours")),
+                        now
+                    )
+                    .unwrap_err()
+                    .reason,
+                "a credential ProxyBox did not see made"
+            );
+            assert!(!pinning.knows(&dev, "ya29.ours", now + SignedDuration::from_hours(2)));
+        }
+
+        #[test]
+        fn exchanges_are_watched_and_only_own_tokens_exchanged() {
+            let now = Timestamp::from_second(1_700_000_000).unwrap();
+            let gcp = gcp();
+            let pinning = Pinning::new(Some(gcp.clone()));
+            let dev = IsolatedEnvironment::new(
+                env("dev"),
+                mondenkind_core::Principal::User(mondenkind_core::UserId::new("alice").unwrap()),
+            );
+            let sts = parts("POST", "/v1/token", None);
+            assert_eq!(
+                pinning.check(&dev.id, "sts.googleapis.com", &sts, now),
+                Ok(Inspection {
+                    request_body: Some(EXCHANGE_BODY_LIMIT),
+                    response_body: Some(EXCHANGE_BODY_LIMIT),
+                })
+            );
+            let own = gcp
+                .token(&dev, &GcpRole::new("reader").unwrap(), now)
+                .unwrap()
+                .token;
+            let form = |token: &str| {
+                form_urlencoded::Serializer::new(String::new())
+                    .append_pair(
+                        "grant_type",
+                        "urn:ietf:params:oauth:grant-type:token-exchange",
+                    )
+                    .append_pair("subject_token", token)
+                    .finish()
+                    .into_bytes()
+            };
+            assert_eq!(pinning.check_exchange(&dev.id, &form(&own), now), Ok(()));
+            assert_eq!(
+                pinning
+                    .check_exchange(&env("other"), &form(&own), now)
+                    .unwrap_err()
+                    .reason,
+                "an exchange of another environment's token"
+            );
+            assert_eq!(
+                pinning
+                    .check_exchange(&dev.id, &form("eyJ.foreign.token"), now)
+                    .unwrap_err()
+                    .reason,
+                "an exchange of a token ProxyBox did not issue"
+            );
+            assert_eq!(
+                pinning
+                    .check_exchange(&dev.id, b"grant_type=refresh_token", now)
+                    .unwrap_err()
+                    .reason,
+                "an exchange without a subject token"
+            );
+
+            // Other Google logins never pass; credential-making endpoints need a known one and
+            // are watched for their answer.
+            assert_eq!(
+                pinning
+                    .check(
+                        &dev.id,
+                        "oauth2.googleapis.com",
+                        &parts("POST", "/token", None),
+                        now
+                    )
+                    .unwrap_err()
+                    .reason,
+                "a Google login from elsewhere"
+            );
+            let mint = |auth: Option<&str>| {
+                parts(
+                    "POST",
+                    "/v1/projects/-/serviceAccounts/sa@p.iam.gserviceaccount.com:generateAccessToken",
+                    auth,
+                )
+            };
+            assert_eq!(
+                pinning
+                    .check(&dev.id, "iamcredentials.googleapis.com", &mint(None), now)
+                    .unwrap_err()
+                    .reason,
+                "credentials asked for without a known one"
+            );
+            assert_eq!(
+                pinning
+                    .check(
+                        &dev.id,
+                        "iamcredentials.googleapis.com",
+                        &mint(Some("Bearer federated")),
+                        now
+                    )
+                    .unwrap_err()
+                    .reason,
+                "a credential ProxyBox did not see made"
+            );
+            let mint = mint(Some("Bearer federated"));
+            pinning.remember(
+                &dev.id,
+                "federated",
+                now + SignedDuration::from_hours(1),
+                now,
+            );
+            assert_eq!(
+                pinning.check(&dev.id, "iamcredentials.googleapis.com", &mint, now),
+                Ok(Inspection {
+                    request_body: None,
+                    response_body: Some(EXCHANGE_BODY_LIMIT),
+                })
+            );
+            pinning.learn(
+                &dev.id,
+                http::StatusCode::OK,
+                br#"{"accessToken":"ya29.sa","expireTime":"2023-11-14T23:13:20Z"}"#,
+                now,
+            );
+            assert!(pinning.knows(&dev.id, "ya29.sa", now));
+            let registry = parts(
+                "GET",
+                "/v2/token?service=asia-docker.pkg.dev&scope=repository:p/r:push",
+                Some(&basic("oauth2accesstoken", "ya29.sa")),
+            );
+            assert!(
+                pinning
+                    .check(&dev.id, "asia-docker.pkg.dev", &registry, now)
+                    .is_ok()
+            );
+            pinning.learn(
+                &dev.id,
+                http::StatusCode::OK,
+                br#"{"token":"registry.jwt","expires_in":300}"#,
+                now,
+            );
+            assert!(pinning.knows(&dev.id, "registry.jwt", now));
+            // A failed exchange teaches nothing.
+            pinning.learn(
+                &dev.id,
+                http::StatusCode::UNAUTHORIZED,
+                br#"{"access_token":"never"}"#,
+                now,
+            );
+            assert!(!pinning.knows(&dev.id, "never", now));
+        }
     }
 }

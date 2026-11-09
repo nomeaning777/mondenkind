@@ -447,7 +447,8 @@ impl Policy {
                     Permission::Http(_)
                     | Permission::Mcp(_)
                     | Permission::Tcp(_)
-                    | Permission::Gcp(_),
+                    | Permission::Gcp(_)
+                    | Permission::GcpHost(_),
                 ) => {}
             }
         }
@@ -905,6 +906,7 @@ impl Policy {
         };
         let mut unrestricted = None;
         let mut limited = None;
+        let mut pinned = None;
         let mut injected = false;
         for grant in self.effective_grants(environment, now) {
             match &grant.permission {
@@ -915,6 +917,9 @@ impl Policy {
                         limited.get_or_insert(grant);
                     }
                 }
+                Permission::GcpHost(domain) if domain.matches(name) => {
+                    pinned.get_or_insert(grant);
+                }
                 Permission::Secret { inject, .. }
                     if inject.iter().any(|injection| injection.covers_host(name)) =>
                 {
@@ -922,6 +927,10 @@ impl Policy {
                 }
                 _ => {}
             }
+        }
+        // Pinned credentials take looking at every request, whatever else allows the host.
+        if let Some(grant) = pinned {
+            return AccessMode::Intercept(grant);
         }
         match (unrestricted, limited) {
             (Some(grant), _) if !injected => AccessMode::Tunnel(grant),
@@ -985,8 +994,30 @@ impl Policy {
                     .permission
                     .http()
                     .is_some_and(|access| access.covers_request(name, method, path))
+                    || grant
+                        .permission
+                        .gcp_host()
+                        .is_some_and(|domain| domain.matches(name))
             })
             .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
+    }
+
+    /// Whether some grant of `environment` pins Google's credentials on `name` now: requests
+    /// to it carry only credentials that came out of the environment's own GCP tokens.
+    pub fn pins_gcp_credentials(
+        &self,
+        environment: &EnvironmentId,
+        name: &DomainName,
+        now: Timestamp,
+    ) -> bool {
+        self.environment(environment).is_some_and(|environment| {
+            self.effective_grants(environment, now).any(|grant| {
+                grant
+                    .permission
+                    .gcp_host()
+                    .is_some_and(|domain| domain.matches(name))
+            })
+        })
     }
 }
 
@@ -1931,6 +1962,59 @@ mod tests {
             policy.restore_request(kept).unwrap_err(),
             PolicyError::DuplicateRequest(request_id("kept"))
         );
+    }
+
+    #[test]
+    fn pinned_gcp_hosts_are_intercepted_whatever_else_allows_them() {
+        let google = DomainMatcher::Suffix(name("googleapis.com"));
+        let open = PermissionSet::new(set_id("open"), vec![Permission::domain(google.clone())]);
+        let pinned = PermissionSet::new(set_id("gcp"), vec![Permission::GcpHost(google)]);
+        let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), user("alice"));
+        dev.addresses.insert("10.0.0.5/32".parse().unwrap());
+        let mut other = IsolatedEnvironment::new(EnvironmentId::new("other").unwrap(), user("bob"));
+        other.addresses.insert("10.0.0.6/32".parse().unwrap());
+        let policy = Policy::new(
+            vec![open, pinned],
+            BTreeMap::from([
+                (
+                    user("alice"),
+                    Attachment {
+                        granted: vec![set_id("open"), set_id("gcp")],
+                        requestable: vec![],
+                    },
+                ),
+                (
+                    user("bob"),
+                    Attachment {
+                        granted: vec![set_id("open")],
+                        requestable: vec![],
+                    },
+                ),
+            ]),
+            vec![dev.clone(), other.clone()],
+        )
+        .unwrap();
+        let storage = name("storage.googleapis.com");
+        // alice: the open grant would tunnel, the pinned one makes it intercepted.
+        assert!(matches!(
+            policy.access_mode(&dev.id, &storage, now()),
+            AccessMode::Intercept(_)
+        ));
+        assert!(policy.pins_gcp_credentials(&dev.id, &storage, now()));
+        // Every method and path of the pinned host passes the request check; the pinning
+        // itself is applied by the proxy.
+        assert!(
+            policy
+                .check_request(&dev.id, &storage, "POST", "/upload/storage/v1/b/x/o", now())
+                .is_allowed()
+        );
+        assert!(policy.check_domain(&dev.id, &storage, now()).is_allowed());
+        // bob: open only, tunnelled, nothing pinned.
+        assert!(matches!(
+            policy.access_mode(&other.id, &storage, now()),
+            AccessMode::Tunnel(_)
+        ));
+        assert!(!policy.pins_gcp_credentials(&other.id, &storage, now()));
     }
 
     #[test]

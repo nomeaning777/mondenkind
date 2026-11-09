@@ -88,7 +88,9 @@ at the same time, write another file with `--out` and point `GOOGLE_APPLICATION_
 it for the commands that need it. A role you do not hold is asked for like anything else:
 `mondenkind request --set <set>` or `--gcp <role>`; `env-log` names the set. GKE clusters must
 be reached by their DNS endpoint (`gcloud container clusters get-credentials --dns-endpoint`),
-never by address.
+never by address. On Google's hosts only credentials from your roles work: a token or key from
+anywhere else, another Google login, or an anonymous write is refused with a 403 that
+`env-log` explains; use `mondenkind gcp adc` rather than bringing credentials in.
 
 A secret that ProxyBox puts into your requests itself is exported as the placeholder
 `mondenkind-injected`; keep it, tools work with it. If a GitHub request that names no

@@ -29,10 +29,36 @@ requestable_permission_sets = ["gcp-deploy"]
 ```
 
 A role is a name (`a-z`, `0-9`, `-`), and means nothing to ProxyBox beyond "this environment
-may claim it". The Google API hosts still take ordinary `domains` grants: at least
-`sts.googleapis.com` and `iamcredentials.googleapis.com`, which `*.googleapis.com` covers.
-An agent asks for a role as for anything else: `mondenkind request --set gcp-deploy`, or
-`--gcp deploy` for the role alone.
+may claim it". Google's hosts are granted with `gcp_hosts` rather than `domains`, which pins
+the credentials (next section); the list must hold the hosts the tools talk to: STS and IAM
+Credentials (`*.googleapis.com` covers both), Artifact Registry (`*.pkg.dev`), Container
+Registry (`gcr.io`, `*.gcr.io`), GKE's DNS endpoints (`*.gke.goog`) as needed. An agent asks
+for a role as for anything else: `mondenkind request --set gcp-deploy`, or `--gcp deploy` for
+the role alone.
+
+## Pinned credentials
+
+A host granted with `domains` is a tunnel: anything may be sent to it, with any credential.
+For Google's hosts that would be a way out: data written to another project's bucket or
+registry under a credential brought in from elsewhere, or under none, into a bucket that
+takes anonymous writes. `gcp_hosts` closes it. Such hosts are always intercepted, and ProxyBox
+lets a request through only when
+
+- it carries a credential ProxyBox saw being made from this environment's own tokens: the
+  federated token STS answered, the service account token IAM Credentials answered, the
+  registry token a registry's `/v2/token` answered (`Bearer`, or docker's and pip's
+  `Basic oauth2accesstoken:…`);
+- or it carries none and only reads (`GET`, `HEAD`, `OPTIONS`); public downloads still work.
+
+Everything else is refused with a 403 and a line in `mondenkind env-log`: a `Bearer` from
+another account, a `_json_key` login, a `POST` to `oauth2.googleapis.com/token` (another
+Google login), a write without a credential, an exchange at STS of a token ProxyBox did not
+issue or issued to another environment. ProxyBox learns the credentials by watching the
+exchanges, which is why they are intercepted: the sandbox trusts ProxyBox's CA, and `mondenkind
+ca env` sets `CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE` and `PIP_CERT` for the tools that keep roots
+of their own (gcloud, pip); docker uses the system store, which `ca install --system` fills.
+
+What stays: the Google tokens live in the environment for an hour, as they do on a GCE VM.
 
 ## Configuring ProxyBox
 

@@ -543,8 +543,12 @@ async fn run(
     let origins = Arc::new(origins);
     let github = Arc::new(mondenkind_proxybox::github::Minter::new(origins.clone())?);
     let connect_handler = |tls| {
-        PolicyConnectHandler::with_origins(policy.clone(), origins.clone())
-            .with_env_log(env_log.clone())
+        let mut handler = PolicyConnectHandler::with_origins(policy.clone(), origins.clone())
+            .with_env_log(env_log.clone());
+        if let Some(gcp) = &gcp {
+            handler = handler.with_gcp(gcp.clone());
+        }
+        handler
             .with_tls(tls, github.clone())
             .with_tcp_addresses(tcp_addresses.clone())
     };

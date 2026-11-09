@@ -30,8 +30,13 @@ pub enum Permission {
     Tcp(TcpAccess),
     /// Take a role towards GCP: ProxyBox issues the environment tokens that carry it, and the
     /// workload identity pool decides what the role may do. Nothing is reached through it;
-    /// the hosts of Google's APIs take `Http` grants as any other.
+    /// the hosts are granted with [`Permission::GcpHost`].
     Gcp(GcpRole),
+    /// Reach the matching hosts over HTTP(S) as Google's, with the credentials pinned: every
+    /// request is looked at, and only credentials that came out of the environment's own GCP
+    /// tokens are let through, so that the hosts cannot be used with credentials brought in
+    /// from elsewhere. Wins over an unrestricted `Http` grant for the same host.
+    GcpHost(DomainMatcher),
 }
 
 impl Permission {
@@ -49,6 +54,7 @@ impl Permission {
         match self {
             Self::Http(access) => access.covers_host(name),
             Self::Tcp(access) => access.covers_host(name),
+            Self::GcpHost(domain) => domain.matches(name),
             Self::Secret { .. } | Self::Mcp(_) | Self::Gcp(_) => false,
         }
     }
@@ -57,14 +63,16 @@ impl Permission {
     pub fn http(&self) -> Option<&HttpAccess> {
         match self {
             Self::Http(access) => Some(access),
-            Self::Secret { .. } | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) => None,
+            Self::Secret { .. } | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) | Self::GcpHost(_) => {
+                None
+            }
         }
     }
 
     /// The secret this permission grants, if it is one.
     pub fn secret(&self) -> Option<(&SecretRef, &Scope)> {
         match self {
-            Self::Http(_) | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) => None,
+            Self::Http(_) | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) | Self::GcpHost(_) => None,
             Self::Secret { secret, scope, .. } => Some((secret, scope)),
         }
     }
@@ -72,7 +80,7 @@ impl Permission {
     /// Where this permission injects its secret; empty for anything but an injected secret.
     pub fn injections(&self) -> &[Injection] {
         match self {
-            Self::Http(_) | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) => &[],
+            Self::Http(_) | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) | Self::GcpHost(_) => &[],
             Self::Secret { inject, .. } => inject,
         }
     }
@@ -81,7 +89,11 @@ impl Permission {
     pub fn mcp(&self) -> Option<&McpAccess> {
         match self {
             Self::Mcp(access) => Some(access),
-            Self::Http(_) | Self::Secret { .. } | Self::Tcp(_) | Self::Gcp(_) => None,
+            Self::Http(_)
+            | Self::Secret { .. }
+            | Self::Tcp(_)
+            | Self::Gcp(_)
+            | Self::GcpHost(_) => None,
         }
     }
 
@@ -89,7 +101,11 @@ impl Permission {
     pub fn tcp(&self) -> Option<&TcpAccess> {
         match self {
             Self::Tcp(access) => Some(access),
-            Self::Http(_) | Self::Secret { .. } | Self::Mcp(_) | Self::Gcp(_) => None,
+            Self::Http(_)
+            | Self::Secret { .. }
+            | Self::Mcp(_)
+            | Self::Gcp(_)
+            | Self::GcpHost(_) => None,
         }
     }
 
@@ -97,7 +113,21 @@ impl Permission {
     pub fn gcp(&self) -> Option<&GcpRole> {
         match self {
             Self::Gcp(role) => Some(role),
-            Self::Http(_) | Self::Secret { .. } | Self::Mcp(_) | Self::Tcp(_) => None,
+            Self::Http(_)
+            | Self::Secret { .. }
+            | Self::Mcp(_)
+            | Self::Tcp(_)
+            | Self::GcpHost(_) => None,
+        }
+    }
+
+    /// The hosts this permission pins Google's credentials on, if it is one.
+    pub fn gcp_host(&self) -> Option<&DomainMatcher> {
+        match self {
+            Self::GcpHost(domain) => Some(domain),
+            Self::Http(_) | Self::Secret { .. } | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) => {
+                None
+            }
         }
     }
 }
@@ -109,6 +139,7 @@ impl fmt::Display for Permission {
             Self::Mcp(access) => write!(f, "{access}"),
             Self::Tcp(access) => write!(f, "{access}"),
             Self::Gcp(role) => write!(f, "gcp {role}"),
+            Self::GcpHost(domain) => write!(f, "gcp host {domain}"),
             Self::Secret {
                 secret,
                 scope,

@@ -37,6 +37,8 @@ pub enum OidcError {
     Random,
     #[error("signing failed")]
     Sign,
+    #[error("not a token of this issuer's: {0}")]
+    NotOurs(&'static str),
 }
 
 /// What a token says, besides who issued it and when: whom it is for, whom it is about, and
@@ -57,6 +59,8 @@ pub struct Token {
 pub struct Issuer {
     issuer: String,
     key: EcdsaKeyPair,
+    /// The public key as an uncompressed point, for verifying what was signed here.
+    public: Vec<u8>,
     kid: String,
     jwk: Value,
     rng: SystemRandom,
@@ -127,11 +131,55 @@ impl Issuer {
         });
         Ok(Self {
             issuer: issuer.into(),
+            public: point.to_vec(),
             key,
             kid,
             jwk,
             rng,
         })
+    }
+
+    /// The claims of `token` if this issuer signed it and it is good at `now`; else why not.
+    /// Audience and subject are the caller's to check.
+    pub fn verify(&self, token: &str, now: Timestamp) -> Result<Map<String, Value>, OidcError> {
+        let mut parts = token.split('.');
+        let (Some(header), Some(payload), Some(signature), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(OidcError::NotOurs("not three parts"));
+        };
+        let decode = |part: &str, what: &'static str| {
+            URL_SAFE_NO_PAD
+                .decode(part)
+                .map_err(|_| OidcError::NotOurs(what))
+        };
+        let head: Value = serde_json::from_slice(&decode(header, "header")?)
+            .map_err(|_| OidcError::NotOurs("header"))?;
+        if head["alg"] != "ES256" || head["kid"] != self.kid.as_str() {
+            return Err(OidcError::NotOurs("another key"));
+        }
+        ring::signature::UnparsedPublicKey::new(
+            &ring::signature::ECDSA_P256_SHA256_FIXED,
+            &self.public,
+        )
+        .verify(
+            format!("{header}.{payload}").as_bytes(),
+            &decode(signature, "signature")?,
+        )
+        .map_err(|_| OidcError::NotOurs("signature"))?;
+        let claims: Map<String, Value> = serde_json::from_slice(&decode(payload, "claims")?)
+            .map_err(|_| OidcError::NotOurs("claims"))?;
+        if claims.get("iss").and_then(Value::as_str) != Some(self.issuer.as_str()) {
+            return Err(OidcError::NotOurs("issuer"));
+        }
+        let expires = claims
+            .get("exp")
+            .and_then(Value::as_i64)
+            .ok_or(OidcError::NotOurs("exp"))?;
+        if expires <= now.as_second() {
+            return Err(OidcError::NotOurs("expired"));
+        }
+        Ok(claims)
     }
 
     /// The `iss` claim.
@@ -265,6 +313,44 @@ mod tests {
 
     fn token_audience() -> &'static str {
         "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x"
+    }
+
+    #[test]
+    fn the_issuer_verifies_its_own_tokens_and_no_other() {
+        let issuer = Issuer::open(&temp_key_path(), "https://proxybox.example").unwrap();
+        let now = Timestamp::from_second(1_700_000_000).unwrap();
+        let token = Token {
+            subject: "dev".into(),
+            audience: "aud".into(),
+            lifetime: SignedDuration::from_mins(10),
+            claims: Map::new(),
+        };
+        let signed = issuer.issue(&token, now).unwrap();
+        let claims = issuer
+            .verify(&signed, now + SignedDuration::from_mins(5))
+            .unwrap();
+        assert_eq!(claims["sub"], "dev");
+        assert!(matches!(
+            issuer.verify(&signed, now + SignedDuration::from_mins(11)),
+            Err(OidcError::NotOurs("expired"))
+        ));
+        // Another issuer's token, and a token tampered with.
+        let other = Issuer::open(&temp_key_path(), "https://proxybox.example").unwrap();
+        assert!(matches!(
+            issuer.verify(&other.issue(&token, now).unwrap(), now),
+            Err(OidcError::NotOurs("another key"))
+        ));
+        let mut parts: Vec<String> = signed.split('.').map(str::to_owned).collect();
+        parts[1] = URL_SAFE_NO_PAD
+            .encode(r#"{"sub":"other","iss":"https://proxybox.example","exp":1800000000}"#);
+        assert!(matches!(
+            issuer.verify(&parts.join("."), now),
+            Err(OidcError::NotOurs("signature"))
+        ));
+        assert!(matches!(
+            issuer.verify("nonsense", now),
+            Err(OidcError::NotOurs(_))
+        ));
     }
 
     #[test]

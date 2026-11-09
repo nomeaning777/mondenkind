@@ -11,8 +11,9 @@ use jiff::Timestamp;
 use mondenkind_core::{DomainName, EnvironmentId, Injected, Principal, SecretRef};
 use mondenkind_dns::Resolver;
 use mondenkind_http::{
-    ConnectHandler, Connection, DialFuture, Interception, OriginDialer, Rejection, RequestHandler,
-    StatusCode, Target, TargetKind, UpstreamFailure, UpstreamStream, upstream_stream,
+    ConnectHandler, Connection, DialFuture, Inspection, Interception, OriginDialer, Rejection,
+    RequestHandler, StatusCode, Target, TargetKind, UpstreamFailure, UpstreamStream,
+    upstream_stream,
 };
 use mondenkind_store::github::Installation;
 use mondenkind_store::{SecretKind, SecretSource, SecretSpec};
@@ -28,6 +29,7 @@ use crate::github::Minter;
 use mondenkind_dns::ResponseCode;
 
 use crate::env_log::{EnvLog, Event, Subject, What};
+use crate::gcp::{Gcp, Pinning};
 use crate::private_names::PrivateNames;
 use crate::resolve::{ResolveError, resolve_public};
 use crate::secrets;
@@ -93,6 +95,8 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     tcp_addresses: Option<SharedAddressBook>,
     /// Where what became of the environments' attempts is noted, for them to read.
     env_log: Arc<EnvLog>,
+    /// Google's credentials, pinned on the hosts the grants name.
+    pinning: Arc<Pinning>,
 }
 
 /// How ProxyBox reaches origins by name: the safeguarded resolver and the host's network for
@@ -219,6 +223,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             interception: None,
             tcp_addresses: None,
             env_log: Arc::new(EnvLog::new()),
+            pinning: Arc::new(Pinning::new(None)),
         }
     }
 
@@ -242,6 +247,12 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     /// Notes what becomes of connections in `log`, the environments' own.
     pub fn with_env_log(mut self, log: Arc<EnvLog>) -> Self {
         self.env_log = log;
+        self
+    }
+
+    /// Lets the tokens `gcp` issues be exchanged on the pinned hosts.
+    pub fn with_gcp(mut self, gcp: Arc<Gcp>) -> Self {
+        self.pinning = Arc::new(Pinning::new(Some(gcp)));
         self
     }
 
@@ -299,6 +310,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 policy: self.policy.clone(),
                 github,
                 env_log: self.env_log.clone(),
+                pinning: self.pinning.clone(),
             }),
         });
         self
@@ -583,6 +595,8 @@ pub struct PolicyRequestHandler {
     github: Arc<Minter>,
     /// Where what became of the requests is noted, for the environments to read.
     env_log: Arc<EnvLog>,
+    /// Google's credentials, pinned on the hosts the grants name.
+    pinning: Arc<Pinning>,
 }
 
 /// How one injected secret's value is to be obtained for a request: decided under the
@@ -604,6 +618,7 @@ impl PolicyRequestHandler {
             policy,
             github,
             env_log: Arc::new(EnvLog::new()),
+            pinning: Arc::new(Pinning::new(None)),
         }
     }
 
@@ -611,6 +626,38 @@ impl PolicyRequestHandler {
     pub fn with_env_log(mut self, log: Arc<EnvLog>) -> Self {
         self.env_log = log;
         self
+    }
+
+    /// Lets the tokens `gcp` issues be exchanged on the pinned hosts.
+    pub fn with_gcp(mut self, gcp: Arc<Gcp>) -> Self {
+        self.pinning = Arc::new(Pinning::new(Some(gcp)));
+        self
+    }
+
+    /// Refuses a request to a pinned host, noting why for the environment.
+    fn pin_refused(
+        &self,
+        environment: &EnvironmentId,
+        name: &DomainName,
+        method: &str,
+        path: &str,
+        refusal: crate::gcp::PinRefusal,
+    ) -> Rejection {
+        info!(%environment, %name, method, path, reason = refusal.reason, "rejected: pinned credentials");
+        self.env_log.record(
+            environment,
+            Event::refused(
+                What::Http,
+                Subject::host(name.clone(), None),
+                refusal.reason,
+            )
+            .example(format!("{method} {path}"))
+            .advice(refusal.advice),
+        );
+        refused(format!(
+            "{method} {path} on {name} is not allowed: {}",
+            refusal.reason
+        ))
     }
 
     /// Notes that an injected secret could not be put onto a request.
@@ -801,11 +848,29 @@ impl RequestHandler for PolicyRequestHandler {
         peer: SocketAddr,
         host: &str,
         request: &mut http::request::Parts,
-    ) -> Result<(), Rejection> {
+    ) -> Result<Inspection, Rejection> {
         let method = request.method.to_string();
         let path = request.uri.path().to_owned();
         match authorize_request(&self.policy, peer.ip(), host, &method, &path) {
             Ok(access) => {
+                let now = Timestamp::now();
+                let pinned =
+                    read(&self.policy).pins_gcp_credentials(&access.environment, &access.name, now);
+                let inspection = if pinned {
+                    self.pinning
+                        .check(&access.environment, access.name.as_str(), request, now)
+                        .map_err(|refusal| {
+                            self.pin_refused(
+                                &access.environment,
+                                &access.name,
+                                &method,
+                                &path,
+                                refusal,
+                            )
+                        })?
+                } else {
+                    Inspection::none()
+                };
                 let injected = self
                     .inject(peer, &access.environment, &access.name, request)
                     .await?;
@@ -824,7 +889,7 @@ impl RequestHandler for PolicyRequestHandler {
                     injected = injected.join(","),
                     "allowed"
                 );
-                Ok(())
+                Ok(inspection)
             }
             Err(denied @ AccessDenied::UnknownEnvironment) => {
                 warn!(%peer, %host, method, path, "rejected: {denied}");
@@ -850,6 +915,51 @@ impl RequestHandler for PolicyRequestHandler {
                 )))
             }
         }
+    }
+
+    /// The body of an exchange at STS: only this environment's own tokens are exchanged.
+    async fn inspect_body(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        body: &[u8],
+    ) -> Result<(), Rejection> {
+        let Some(environment) = read(&self.policy).identify(peer.ip()).map(|e| e.id.clone()) else {
+            return Err(forbidden("unknown environment"));
+        };
+        let Ok(name) = DomainName::parse(host) else {
+            return Ok(());
+        };
+        self.pinning
+            .check_exchange(&environment, body, Timestamp::now())
+            .map_err(|refusal| {
+                self.pin_refused(
+                    &environment,
+                    &name,
+                    request.method.as_str(),
+                    request.uri.path(),
+                    refusal,
+                )
+            })
+    }
+
+    /// The answer of an exchange: the credential it carries is remembered as the
+    /// environment's.
+    async fn response(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        _request: &http::request::Parts,
+        status: StatusCode,
+        body: &[u8],
+    ) {
+        let Some(environment) = read(&self.policy).identify(peer.ip()).map(|e| e.id.clone()) else {
+            return;
+        };
+        let now = Timestamp::now();
+        self.pinning.learn(&environment, status, body, now);
+        debug!(%environment, %host, %status, "watched an exchange of Google's credentials");
     }
 
     async fn failed(&self, peer: SocketAddr, host: &str, _port: u16, failure: &UpstreamFailure) {
@@ -1173,6 +1283,7 @@ mod tests {
             policy: policy.clone(),
             github: minter(),
             env_log: Arc::new(EnvLog::new()),
+            pinning: Arc::new(Pinning::new(None)),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -1299,6 +1410,7 @@ mod tests {
             policy: app_policy(&key, None),
             github: Arc::new(crate::github::tests::test_minter().with_api_base(base)),
             env_log: Arc::new(EnvLog::new()),
+            pinning: Arc::new(Pinning::new(None)),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -1386,6 +1498,7 @@ mod tests {
             policy: app_policy(&key, Some("nomeaning777")),
             github: Arc::new(crate::github::tests::test_minter().with_api_base(base)),
             env_log: Arc::new(EnvLog::new()),
+            pinning: Arc::new(Pinning::new(None)),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -1451,6 +1564,7 @@ mod tests {
             policy: policy(),
             github: minter(),
             env_log: Arc::new(EnvLog::new()),
+            pinning: Arc::new(Pinning::new(None)),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         handler

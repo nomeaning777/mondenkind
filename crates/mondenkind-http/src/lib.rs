@@ -80,10 +80,29 @@ impl UpstreamFailure {
     }
 }
 
+/// What the handler wants to see of a request beyond its head: the bodies, up to a size.
+/// Bodies are read whole before they go on, so the sizes are for the small ones a handler has
+/// business with (tokens, forms); a body over the size fails the request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Inspection {
+    /// Show the request body to [`RequestHandler::inspect_body`] before sending it on.
+    pub request_body: Option<usize>,
+    /// Show the response body to [`RequestHandler::response`] before relaying it.
+    pub response_body: Option<usize>,
+}
+
+impl Inspection {
+    /// The head was enough.
+    pub fn none() -> Self {
+        Self::default()
+    }
+}
+
 /// Checks, and may change, each request of an intercepted connection before it is sent.
 ///
-/// The handler sees the request head only. It may reject the request, which the client gets
-/// as the response, or edit its headers, which is how credentials are added.
+/// The handler sees the request head, and the bodies it asks for. It may reject the request,
+/// which the client gets as the response, or edit its headers, which is how credentials are
+/// added.
 #[async_trait::async_trait]
 pub trait RequestHandler: Send + Sync + 'static {
     async fn inspect(
@@ -91,7 +110,34 @@ pub trait RequestHandler: Send + Sync + 'static {
         peer: SocketAddr,
         host: &str,
         request: &mut http::request::Parts,
-    ) -> Result<(), Rejection>;
+    ) -> Result<Inspection, Rejection>;
+
+    /// The request body, when [`inspect`](Self::inspect) asked for it; a rejection stops the
+    /// request. Nothing to say, unless the handler says otherwise.
+    async fn inspect_body(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        body: &[u8],
+    ) -> Result<(), Rejection> {
+        let _ = (peer, host, request, body);
+        Ok(())
+    }
+
+    /// The response to a request, when [`inspect`](Self::inspect) asked for its body: the
+    /// status and the body, before the client gets them. Nothing, unless the handler says
+    /// otherwise.
+    async fn response(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        status: StatusCode,
+        body: &[u8],
+    ) {
+        let _ = (peer, host, request, status, body);
+    }
 
     /// Told when a request that [`inspect`](Self::inspect) let through got no answer from
     /// the origin. The client gets a bad gateway either way; this is for the handler's own

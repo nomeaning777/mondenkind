@@ -37,6 +37,7 @@
 //! # raw TCP to a host on given ports, nothing inside checked; a port or a "first-last" range
 //! tcp = [{ domain = "db.example.com", ports = [5432, "6000-6010"] }]
 //! gcp = ["deploy"] # roles towards GCP, for the tokens of workload identity federation
+//! gcp_hosts = ["*.googleapis.com", "*.pkg.dev"] # Google's hosts, credentials pinned to those tokens
 //!
 //! [users.alice]
 //! permission_sets = ["nodejs"]
@@ -323,6 +324,10 @@ pub struct PermissionSetConfig {
     /// identity pool.
     #[serde(default)]
     pub gcp: Vec<String>,
+    /// Google's hosts, reachable with the credentials pinned to those tokens: every request
+    /// is looked at, and credentials brought in from elsewhere are refused.
+    #[serde(default)]
+    pub gcp_hosts: Vec<String>,
     /// Secrets of the principal the set is bound to, by name, with an optional scope.
     #[serde(default)]
     pub secrets: Vec<SecretEntry>,
@@ -833,6 +838,9 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
         })?;
         permissions.push(Permission::Gcp(role));
     }
+    for entry in &set.gcp_hosts {
+        permissions.push(Permission::GcpHost(domain_matcher(name, entry)?));
+    }
     let mut permission_set = PermissionSet::new(id, permissions);
     permission_set.description = set.description;
     permission_set.secrets = set
@@ -1192,6 +1200,18 @@ addresses = ["10.1.0.0/16"]
         let set = &definitions.permission_sets[0];
         let shown: Vec<String> = set.permissions.iter().map(ToString::to_string).collect();
         assert_eq!(shown, ["gcp deploy", "gcp gke-dev"]);
+        let definitions = DefinitionsFile::parse(
+            "[permission_sets.gcp-hosts]\ngcp_hosts = [\"*.googleapis.com\", \"gcr.io\"]\n",
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let shown: Vec<String> = definitions.permission_sets[0]
+            .permissions
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(shown, ["gcp host *.googleapis.com", "gcp host gcr.io"]);
         let error = DefinitionsFile::parse("[permission_sets.gcp]\ngcp = [\"Deploy\"]\n")
             .unwrap()
             .into_definitions()

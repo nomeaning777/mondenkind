@@ -36,16 +36,18 @@ secrets = ["demo-token"]
 inject = [{ secret = "demo-token", domain = "httpbin.org", header = "Authorization", format = "Bearer {value}" }]
 
 # GCP through workload identity federation (compose.gcp.yaml, docs/gcp.md): roles the pool
-# maps to what they may do; here, reading and writing one bucket.
+# maps to what they may do; here, reading and writing one bucket. `gcp_hosts` are Google's
+# hosts, reached with the credentials pinned: only those made from the environment's own
+# tokens get through, so nothing leaves under a credential brought in from elsewhere.
 [permission_sets.gcp-reader]
 description = "GCP as the reader role"
-domains = ["*.googleapis.com"]
+gcp_hosts = ["*.googleapis.com", "*.pkg.dev", "gcr.io", "*.gcr.io"]
 gcp = ["reader"]
 
 [permission_sets.gcp-writer]
 description = "GCP as the writer role"
 max_request_duration = "2h"
-domains = ["*.googleapis.com"]
+gcp_hosts = ["*.googleapis.com", "*.pkg.dev", "gcr.io", "*.gcr.io"]
 gcp = ["writer"]
 
 [users.alice]

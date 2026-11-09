@@ -548,6 +548,7 @@ fn covers(permission: &Permission, subject: &Subject) -> bool {
                 Some(port) => access.allows(name, *port),
                 None => access.covers_host(name),
             },
+            Permission::GcpHost(domain) => Subject::is_http_port(*port) && domain.matches(name),
             Permission::Secret { .. } | Permission::Mcp(_) | Permission::Gcp(_) => false,
         },
         Subject::Address { .. } => false,

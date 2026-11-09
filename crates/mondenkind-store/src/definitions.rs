@@ -167,6 +167,7 @@ const KIND_SECRET: &str = "secret";
 const KIND_MCP: &str = "mcp";
 const KIND_TCP: &str = "tcp";
 const KIND_GCP: &str = "gcp";
+const KIND_GCP_HOST: &str = "gcp-host";
 const SOURCE_FILE: &str = "file";
 const MODE_GRANTED: &str = "granted";
 const MODE_REQUESTABLE: &str = "requestable";
@@ -202,6 +203,7 @@ fn permission_row(permission: &Permission) -> (&'static str, String) {
         Permission::Mcp(access) => (KIND_MCP, mcp_value(access)),
         Permission::Tcp(access) => (KIND_TCP, tcp_value(access)),
         Permission::Gcp(role) => (KIND_GCP, role.to_string()),
+        Permission::GcpHost(domain) => (KIND_GCP_HOST, domain.to_string()),
     }
 }
 
@@ -219,6 +221,10 @@ fn permission_from_row(kind: &str, value: &str) -> Result<Permission, StoreError
             .parse::<mondenkind_core::GcpRole>()
             .map(Permission::Gcp)
             .map_err(|e| corrupt("permissions", format!("gcp role {value:?}: {e}"))),
+        KIND_GCP_HOST => value
+            .parse::<DomainMatcher>()
+            .map(Permission::GcpHost)
+            .map_err(|e| corrupt("permissions", format!("gcp host {value:?}: {e}"))),
         other => Err(corrupt(
             "permissions",
             format!("unknown permission kind {other:?}"),
@@ -865,6 +871,9 @@ mod tests {
         ));
         web.permissions.push(mondenkind_core::Permission::Gcp(
             mondenkind_core::GcpRole::new("deploy").unwrap(),
+        ));
+        web.permissions.push(mondenkind_core::Permission::GcpHost(
+            "*.googleapis.com".parse().unwrap(),
         ));
         let mut definitions = Definitions {
             mcp_servers: BTreeMap::from([(

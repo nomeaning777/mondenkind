@@ -42,6 +42,7 @@ const ITEM_SECRET: &str = "secret";
 const ITEM_MCP: &str = "mcp";
 const ITEM_TCP: &str = "tcp";
 const ITEM_GCP: &str = "gcp";
+const ITEM_GCP_HOST: &str = "gcp-host";
 
 /// The row of a state: name, decider, time, expiry, denial reason.
 fn state_row(
@@ -149,6 +150,9 @@ fn item_row(item: &RequestedItem) -> (&'static str, String) {
         RequestedItem::Permission(Permission::Mcp(access)) => (ITEM_MCP, mcp_value(access)),
         RequestedItem::Permission(Permission::Tcp(access)) => (ITEM_TCP, tcp_value(access)),
         RequestedItem::Permission(Permission::Gcp(role)) => (ITEM_GCP, role.to_string()),
+        RequestedItem::Permission(Permission::GcpHost(domain)) => {
+            (ITEM_GCP_HOST, domain.to_string())
+        }
     }
 }
 
@@ -170,6 +174,10 @@ fn item_from_row(kind: &str, value: &str) -> Result<RequestedItem, StoreError> {
             .parse::<mondenkind_core::GcpRole>()
             .map(|role| RequestedItem::Permission(Permission::Gcp(role)))
             .map_err(|e| corrupt("request_items", format!("gcp role {value:?}: {e}"))),
+        ITEM_GCP_HOST => value
+            .parse::<DomainMatcher>()
+            .map(|domain| RequestedItem::Permission(Permission::GcpHost(domain)))
+            .map_err(|e| corrupt("request_items", format!("gcp host {value:?}: {e}"))),
         other => Err(corrupt(
             "request_items",
             format!("unknown item kind {other:?}"),

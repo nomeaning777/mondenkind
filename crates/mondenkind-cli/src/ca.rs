@@ -246,7 +246,9 @@ pub fn variables(installed: &Installed) -> Vec<(&'static str, String)> {
         ("CURL_CA_BUNDLE", bundle.clone()), // curl
         ("REQUESTS_CA_BUNDLE", bundle.clone()), // Python requests
         ("GIT_SSL_CAINFO", bundle.clone()), // git
-        ("CARGO_HTTP_CAINFO", bundle),     // cargo
+        ("CARGO_HTTP_CAINFO", bundle.clone()), // cargo
+        ("PIP_CERT", bundle.clone()),      // pip, which ships its own roots
+        ("CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE", bundle), // gcloud, likewise
         ("NODE_EXTRA_CA_CERTS", ca.clone()), // Node.js, Bun
         ("DENO_CERT", ca),                 // Deno
     ]
@@ -330,7 +332,12 @@ mod tests {
         assert_eq!(get("SSL_CERT_FILE"), "/etc/mondenkind/ca-bundle.crt");
         assert_eq!(get("GIT_SSL_CAINFO"), "/etc/mondenkind/ca-bundle.crt");
         assert_eq!(get("NODE_EXTRA_CA_CERTS"), "/etc/mondenkind/ca.crt");
-        assert_eq!(variables.len(), 7);
+        assert_eq!(get("PIP_CERT"), "/etc/mondenkind/ca-bundle.crt");
+        assert_eq!(
+            get("CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE"),
+            "/etc/mondenkind/ca-bundle.crt"
+        );
+        assert_eq!(variables.len(), 9);
     }
 
     #[test]

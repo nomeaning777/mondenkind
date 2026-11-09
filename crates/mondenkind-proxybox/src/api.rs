@@ -973,6 +973,12 @@ fn requested_item(
                 .map_err(|e| ApiError::invalid(format!("gcp role {role:?}: {e}")))?;
             RequestedItem::Permission(Permission::Gcp(role))
         }
+        api::RequestedItem::Permission(api::Permission::GcpHost { domain }) => {
+            let domain = domain
+                .parse::<DomainMatcher>()
+                .map_err(|e| ApiError::invalid(format!("gcp host {domain:?}: {e}")))?;
+            RequestedItem::Permission(Permission::GcpHost(domain))
+        }
     })
 }
 
@@ -1002,6 +1008,11 @@ fn item_view(item: &RequestedItem) -> api::RequestedItem {
         RequestedItem::Permission(Permission::Gcp(role)) => {
             api::RequestedItem::Permission(api::Permission::Gcp {
                 role: role.to_string(),
+            })
+        }
+        RequestedItem::Permission(Permission::GcpHost(domain)) => {
+            api::RequestedItem::Permission(api::Permission::GcpHost {
+                domain: domain.to_string(),
             })
         }
         RequestedItem::Permission(Permission::Secret { secret, scope, .. }) => {

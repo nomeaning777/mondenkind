@@ -218,6 +218,9 @@ fn item(item: &RequestedItem) -> String {
             format!("• tcp `{domain}` ports `{}`", ports.join("`, `"))
         }
         RequestedItem::Permission(Permission::Gcp { role }) => format!("• gcp role `{role}`"),
+        RequestedItem::Permission(Permission::GcpHost { domain }) => {
+            format!("• gcp host `{domain}` (credentials pinned)")
+        }
     }
 }
 

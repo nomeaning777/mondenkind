@@ -53,6 +53,9 @@ pub enum Permission {
     /// A role towards GCP, carried in the tokens ProxyBox issues for the workload identity
     /// pool to map (`docs/gcp.md`).
     Gcp { role: String },
+    /// Google's hosts, reached with the credentials pinned to the environment's own GCP
+    /// tokens: exact, `*.` for a suffix, or `regex:`.
+    GcpHost { domain: String },
 }
 
 /// One thing a request asks for.

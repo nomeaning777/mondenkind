@@ -298,22 +298,45 @@ pub(crate) async fn forward_to<H: ConnectHandler>(
     handler: Arc<H>,
 ) -> Result<Response<Body>, Rejection> {
     match connect(&*handler, &target).await? {
-        Connection::Tunnel(upstream) => forward_over(request, target, peer, upstream).await,
+        Connection::Tunnel(upstream) => {
+            forward_over(request.map(BodyExt::boxed), target, peer, upstream).await
+        }
         Connection::Intercept { interception } => {
             let (mut parts, body) = request.into_parts();
-            interception
+            let inspection = interception
                 .requests
                 .inspect(peer, &target.host, &mut parts)
                 .await?;
+            let body = crate::intercept::request_body(
+                &*interception.requests,
+                peer,
+                &target.host,
+                &parts,
+                body,
+                inspection,
+            )
+            .await?;
+            let sent = parts.clone();
+            let host = target.host.clone();
             let upstream = handler.dial(&target.host, target.port).await?;
-            forward_over(Request::from_parts(parts, body), target, peer, upstream).await
+            let response =
+                forward_over(Request::from_parts(parts, body), target, peer, upstream).await?;
+            crate::intercept::response_body(
+                &*interception.requests,
+                peer,
+                &host,
+                &sent,
+                response,
+                inspection,
+            )
+            .await
         }
     }
 }
 
 /// Sends `request` over `upstream` as an origin-form request and relays the response.
 pub(crate) async fn forward_over<U>(
-    mut request: Request<Incoming>,
+    mut request: Request<Body>,
     target: Target,
     peer: SocketAddr,
     upstream: U,
