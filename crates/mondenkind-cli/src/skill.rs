@@ -12,15 +12,18 @@ pub enum Agent {
     Claude,
     /// The shared Agent Skills location, `~/.agents/skills`, read by Codex and others.
     Agents,
+    /// Hermes Agent's: `~/.hermes/skills` (docs/hermes.md).
+    Hermes,
 }
 
 impl Agent {
-    const ALL: [Agent; 2] = [Agent::Claude, Agent::Agents];
+    const ALL: [Agent; 3] = [Agent::Claude, Agent::Agents, Agent::Hermes];
 
     fn dir(self, home: &Path) -> PathBuf {
         match self {
             Agent::Claude => home.join(".claude").join("skills"),
             Agent::Agents => home.join(".agents").join("skills"),
+            Agent::Hermes => home.join(".hermes").join("skills"),
         }
     }
 }
@@ -151,7 +154,8 @@ mod tests {
             targets_in(&[], &[], Some(home)).unwrap(),
             [
                 PathBuf::from("/home/alice/.claude/skills"),
-                PathBuf::from("/home/alice/.agents/skills")
+                PathBuf::from("/home/alice/.agents/skills"),
+                PathBuf::from("/home/alice/.hermes/skills")
             ]
         );
         assert_eq!(

@@ -50,9 +50,43 @@ max_request_duration = "2h"
 gcp_hosts = ["*.googleapis.com", "*.pkg.dev", "gcr.io", "*.gcr.io"]
 gcp = ["writer"]
 
+# Hermes Agent (docs/hermes.md): what its installer fetches, then what the running gateway
+# needs. Slack is reached over Socket Mode, so nothing listens: both Slack tokens are put into
+# the requests by ProxyBox, told apart by path (the app token opens the socket, the bot token
+# does everything else), and the model's key likewise. `*.slack.com` passes whole: the
+# websocket and file uploads carry no token.
+[permission_sets.hermes-install]
+description = "Hermes Agent's installer: its release channel, uv, Python, Node.js, npm and PyPI"
+max_request_duration = "8h"
+domains = [
+  "hermes-agent.nousresearch.com",
+  "hermes-assets.nousresearch.com",
+  "github.com",
+  "*.github.com",
+  "*.githubusercontent.com",
+  "releases.astral.sh",
+  "pypi.org",
+  "files.pythonhosted.org",
+  "nodejs.org",
+  "*.npmjs.org",
+  "cdn.playwright.dev",
+]
+
+[permission_sets.hermes]
+description = "Hermes Agent on Slack, with an OpenAI-compatible model"
+domains = ["slack.com", "*.slack.com", "llm.example.com"]
+secrets = ["slack-bot", "slack-app", "llm-key"]
+inject = [
+  { secret = "slack-bot", domain = "slack.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "slack-app", domain = "slack.com", header = "Authorization", format = "Bearer {value}", paths = [
+    "/api/apps.connections.open",
+  ] },
+  { secret = "llm-key", domain = "llm.example.com", header = "Authorization", format = "Bearer {value}" },
+]
+
 [users.alice]
 permission_sets = ["web", "github-api", "demo-secret", "gcp-reader"]
-requestable_permission_sets = ["nodejs", "github", "github-ssh", "gcp-writer"]
+requestable_permission_sets = ["nodejs", "github", "github-ssh", "gcp-writer", "hermes-install", "hermes"]
 # slack = "U0123ABCDE" # your Slack member ID, when using compose.slack.yaml
 
 # A sample value, mounted from demo-secrets/; real ones belong in files only ProxyBox reads.
@@ -60,6 +94,22 @@ requestable_permission_sets = ["nodejs", "github", "github-ssh", "gcp-writer"]
 file = "/etc/mondenkind/secrets/demo-token"
 env = "DEMO_TOKEN"
 description = "sample token"
+
+# Hermes's tokens, sample values here; the env names are what Hermes reads from ~/.hermes/.env.
+[users.alice.secrets.slack-bot]
+file = "/etc/mondenkind/secrets/slack-bot"
+env = "SLACK_BOT_TOKEN"
+description = "Hermes's Slack bot token (xoxb-)"
+
+[users.alice.secrets.slack-app]
+file = "/etc/mondenkind/secrets/slack-app"
+env = "SLACK_APP_TOKEN"
+description = "Hermes's Slack app-level token (xapp-), for Socket Mode"
+
+[users.alice.secrets.llm-key]
+file = "/etc/mondenkind/secrets/llm-key"
+env = "OPENAI_API_KEY"
+description = "the model endpoint's key"
 
 [environments.sandbox]
 owner = "user:alice"

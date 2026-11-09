@@ -40,7 +40,7 @@ FROM debian:trixie-slim AS sandbox
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
-    ca-certificates curl dnsutils git jq nodejs npm python3 \
+    ca-certificates curl dnsutils git jq libatomic1 nodejs npm python3 \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=builder /app/target/release/mondenkind /usr/local/bin/mondenkind
 WORKDIR /work

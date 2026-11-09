@@ -199,9 +199,9 @@ enum SkillCommand {
     Install {
         /// Skills to install, by name; all of them when none is named.
         names: Vec<String>,
-        /// Whose directory to install into: `claude` (~/.claude/skills, Claude Code's own) or
-        /// `agents` (~/.agents/skills, the shared Agent Skills location); repeatable. Both,
-        /// unless --into or --dir says otherwise.
+        /// Whose directory to install into: `claude` (~/.claude/skills, Claude Code's own),
+        /// `agents` (~/.agents/skills, the shared Agent Skills location) or `hermes`
+        /// (~/.hermes/skills); repeatable. All three, unless --into or --dir says otherwise.
         #[arg(long, value_enum, value_name = "AGENT")]
         into: Vec<skill::Agent>,
         /// A directory to install into, such as a project's `.claude/skills`; repeatable.

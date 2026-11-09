@@ -29,6 +29,40 @@ inject = [
 description = "Claude Code with a Claude subscription"
 domains = ["api.anthropic.com", "platform.claude.com"]
 
+# Hermes Agent (docs/hermes.md): what its installer fetches, then what the running gateway
+# needs. Slack is reached over Socket Mode, so nothing listens: both Slack tokens are put into
+# the requests by ProxyBox, told apart by path (the app token opens the socket, the bot token
+# does everything else), and the model's key likewise. `*.slack.com` passes whole: the
+# websocket and file uploads carry no token.
+[permission_sets.hermes-install]
+description = "Hermes Agent's installer: its release channel, uv, Python, Node.js, npm and PyPI"
+max_request_duration = "8h"
+domains = [
+  "hermes-agent.nousresearch.com",
+  "hermes-assets.nousresearch.com",
+  "github.com",
+  "*.github.com",
+  "*.githubusercontent.com",
+  "releases.astral.sh",
+  "pypi.org",
+  "files.pythonhosted.org",
+  "nodejs.org",
+  "*.npmjs.org",
+  "cdn.playwright.dev",
+]
+
+[permission_sets.hermes]
+description = "Hermes Agent on Slack, with an OpenAI-compatible model"
+domains = ["slack.com", "*.slack.com", "llm.example.com"]
+secrets = ["slack-bot", "slack-app", "llm-key"]
+inject = [
+  { secret = "slack-bot", domain = "slack.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "slack-app", domain = "slack.com", header = "Authorization", format = "Bearer {value}", paths = [
+    "/api/apps.connections.open",
+  ] },
+  { secret = "llm-key", domain = "llm.example.com", header = "Authorization", format = "Bearer {value}" },
+]
+
 # Raw TCP, for what is not HTTP(S): the host and the ports, nothing inside checked. Such hosts
 # resolve to addresses in 198.18.0.0/16, which the VM's nftables rules lead to the relay the
 # VM runs (environment.yaml), and on to ProxyBox; see docs/tcp.md.
@@ -38,6 +72,7 @@ domains = ["api.anthropic.com", "platform.claude.com"]
 
 [users.alice]
 permission_sets = ["web", "claude-code", "github"]
+requestable_permission_sets = ["hermes-install", "hermes"]
 tailscale = "alice@example.com" # the login shown in the Tailscale admin console
 kubernetes_namespaces = ["dev-env"] # the VMs there are alice's environments
 # slack = "U0123ABCDE" # your Slack member ID, with [slack] in proxybox.toml
@@ -56,6 +91,22 @@ installations = [
   ], permissions = { contents = "write", pull_requests = "write", issues = "write" } },
 ]
 default = "alice"
+
+# Hermes's tokens, from the same Secret (`--from-file=slack-bot=...` and so on).
+[users.alice.secrets.slack-bot]
+file = "/etc/mondenkind/secrets/slack-bot"
+env = "SLACK_BOT_TOKEN"
+description = "Hermes's Slack bot token (xoxb-)"
+
+[users.alice.secrets.slack-app]
+file = "/etc/mondenkind/secrets/slack-app"
+env = "SLACK_APP_TOKEN"
+description = "Hermes's Slack app-level token (xapp-), for Socket Mode"
+
+[users.alice.secrets.llm-key]
+file = "/etc/mondenkind/secrets/llm-key"
+env = "OPENAI_API_KEY"
+description = "the model endpoint's key"
 
 # Environments come from the VMs (environment.yaml): one in dev-env labelled
 # `mondenkind/environment: <name>` is alice's environment <name>, at its launcher pod's

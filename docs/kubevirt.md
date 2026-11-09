@@ -136,8 +136,8 @@ and idempotently:
 - **git** has SSH remotes of github.com, and of the GitHub Enterprise Servers the environment
   has Apps for, rewritten to HTTPS (`/etc/gitconfig` includes `/etc/mondenkind/gitconfig`),
   since HTTPS is what passes through ProxyBox and gets the tokens.
-- **The skills** go into the user's `~/.claude/skills` and `~/.agents/skills`
-  (`docs/agent-skill.md`).
+- **The skills** go into the user's `~/.claude/skills`, `~/.agents/skills` and
+  `~/.hermes/skills` (`docs/agent-skill.md`).
 - **At every boot** the `mondenkind-setup` service runs `mondenkind setup --refresh`, so the
   CLI, the CA and the skills follow ProxyBox. `--skip <step>` leaves a step out (`cli`, `ca`,
   `env`, `redirect`, `relay`, `git`, `skills`, `boot`); `mondenkind setup --json` says what was

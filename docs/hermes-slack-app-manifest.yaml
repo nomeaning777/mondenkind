@@ -1,0 +1,54 @@
+# Slack app manifest for Hermes Agent running in an environment (docs/hermes.md).
+# What `hermes slack manifest --agent-view` generates, without its slash commands (and the
+# `commands` scope they need): Hermes is talked to in messages. Create the app at
+# https://api.slack.com/apps > "Create New App" > "From a manifest".
+display_information:
+  name: Hermes
+  description: Your Hermes agent on Slack
+  background_color: "#1a1a2e"
+features:
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: true # direct messages to the bot
+    messages_tab_read_only_enabled: false
+  bot_user:
+    display_name: Hermes
+    always_online: true
+  agent_view:
+    agent_description: Chat with Hermes in Slack Messages.
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read # @mentions in channels
+      - assistant:write # the "is thinking…" status line
+      - channels:history # messages in public channels the bot is in
+      - channels:read
+      - chat:write
+      - files:read # attachments people send
+      - files:write # files Hermes sends
+      - groups:history # private channels it is invited to
+      - groups:read
+      - im:history # direct messages
+      - im:read
+      - im:write
+      - mpim:history # group direct messages
+      - mpim:read
+      - reactions:read
+      - users:read
+settings:
+  event_subscriptions:
+    bot_events:
+      - app_context_changed
+      - app_home_opened
+      - app_mention
+      - message.channels
+      - message.groups
+      - message.im
+      - message.mpim
+      - reaction_added
+      - reaction_removed
+  interactivity:
+    is_enabled: true
+  org_deploy_enabled: false
+  socket_mode_enabled: true # Hermes connects out; nothing listens
+  token_rotation_enabled: false

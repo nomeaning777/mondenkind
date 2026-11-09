@@ -10,8 +10,9 @@ to:
 
 ```sh
 mondenkind skill list                 # what ProxyBox offers
-mondenkind skill install              # all of them, for Claude Code (~/.claude/skills) and
-                                      # the shared Agent Skills location (~/.agents/skills)
+mondenkind skill install              # all of them, for Claude Code (~/.claude/skills), the
+                                      # shared Agent Skills location (~/.agents/skills) and
+                                      # Hermes Agent (~/.hermes/skills)
 mondenkind skill install --into claude          # one location only
 mondenkind skill install --dir .claude/skills   # into a project, or anywhere else
 ```
