@@ -25,8 +25,6 @@ use tracing::{debug, info, warn};
 
 use crate::secrets::Secret;
 
-/// Where GitHub's API is.
-pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 /// How long the App JWT is good for; GitHub allows ten minutes at most.
 const JWT_LIFETIME: SignedDuration = SignedDuration::from_mins(9);
 /// How far back the JWT's issue time is set, for clocks that run ahead.
@@ -54,9 +52,10 @@ pub enum GithubError {
 /// the bare placeholder), if any.
 pub fn placeholder_account(value: &str) -> Option<&str> {
     let value = value.trim();
-    let value = value
-        .strip_prefix("Bearer ")
-        .or_else(|| value.strip_prefix("bearer "))
+    // `Bearer` as documented, `token` as `gh` sends it.
+    let value = ["Bearer ", "bearer ", "token ", "Token "]
+        .iter()
+        .find_map(|scheme| value.strip_prefix(scheme))
         .unwrap_or(value)
         .trim();
     let rest = value.strip_prefix(mondenkind_api::INJECTED_PLACEHOLDER)?;
@@ -82,17 +81,18 @@ struct Wanted {
     permissions: BTreeMap<String, String>,
 }
 
-/// Talks to GitHub's API, and keeps the tokens it got.
+/// Talks to the GitHubs' APIs, and keeps the tokens it got.
 pub struct Minter {
     client: Client<HttpsConnector<HttpConnector>, Full<Bytes>>,
-    api_base: String,
+    /// Where to talk instead of each App's own GitHub; for tests.
+    api_base_override: Option<String>,
     cache: Mutex<HashMap<Wanted, IssuedToken>>,
 }
 
 impl std::fmt::Debug for Minter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Minter")
-            .field("api_base", &self.api_base)
+            .field("api_base_override", &self.api_base_override)
             .finish()
     }
 }
@@ -128,14 +128,14 @@ impl Minter {
             .build();
         Ok(Self {
             client: Client::builder(TokioExecutor::new()).build(https),
-            api_base: DEFAULT_API_BASE.to_owned(),
+            api_base_override: None,
             cache: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Talks to `api_base` instead of GitHub; for tests. No trailing slash.
+    /// Talks to `api_base` instead of each App's GitHub; for tests. No trailing slash.
     pub fn with_api_base(mut self, api_base: impl Into<String>) -> Self {
-        self.api_base = api_base.into();
+        self.api_base_override = Some(api_base.into());
         self
     }
 
@@ -215,9 +215,14 @@ impl Minter {
             source,
         })?;
         let jwt = app_jwt(&key, app.app_id, now)?;
-        let issued = self.request_token(&jwt, &wanted).await?;
+        let api_base = self
+            .api_base_override
+            .clone()
+            .unwrap_or_else(|| app.api_base());
+        let issued = self.request_token(&api_base, &jwt, &wanted).await?;
         info!(
             %secret,
+            github = %app.host,
             installation = installation.id,
             repositories = wanted.repositories.join(","),
             permissions = ?issued.permissions,
@@ -239,7 +244,12 @@ impl Minter {
             .cloned()
     }
 
-    async fn request_token(&self, jwt: &str, wanted: &Wanted) -> Result<IssuedToken, GithubError> {
+    async fn request_token(
+        &self,
+        api_base: &str,
+        jwt: &str,
+        wanted: &Wanted,
+    ) -> Result<IssuedToken, GithubError> {
         #[derive(serde::Serialize)]
         struct Body<'a> {
             #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -259,8 +269,8 @@ impl Minter {
         })
         .expect("plain data");
         let request = http::Request::post(format!(
-            "{}/app/installations/{}/access_tokens",
-            self.api_base, wanted.installation
+            "{api_base}/app/installations/{}/access_tokens",
+            wanted.installation
         ))
         .header(http::header::AUTHORIZATION, format!("Bearer {jwt}"))
         .header(http::header::ACCEPT, "application/vnd.github+json")
@@ -430,6 +440,7 @@ pub(crate) mod tests {
     fn app() -> GithubApp {
         GithubApp::from_config(GithubAppConfig {
             app_id: 42,
+            host: None,
             installations: vec![
                 InstallationConfig {
                     id: 1,
@@ -542,7 +553,12 @@ pub(crate) mod tests {
             placeholder_account("mondenkind-injected:acme"),
             Some("acme")
         );
+        assert_eq!(
+            placeholder_account("token mondenkind-injected:acme"),
+            Some("acme")
+        );
         assert_eq!(placeholder_account("Bearer mondenkind-injected"), None);
+        assert_eq!(placeholder_account("token mondenkind-injected"), None);
         assert_eq!(placeholder_account("Bearer mondenkind-injected:"), None);
         assert_eq!(placeholder_account("Bearer ghp_real"), None);
     }

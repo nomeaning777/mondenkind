@@ -52,6 +52,7 @@
 //!
 //! [users.alice.secrets.github-app]   # installation tokens minted from the App's key
 //! kind = "github-app"
+//! # host = "ghe.example.com"       # a GitHub Enterprise Server; github.com otherwise
 //! file = "/etc/mondenkind/secrets/alice/github-app.pem"
 //! app_id = 123456
 //! installations = [
@@ -472,6 +473,10 @@ pub struct SecretConfig {
     /// `github-app` only: the account serving requests that name none.
     #[serde(default)]
     pub default: Option<String>,
+    /// `github-app` only: the GitHub Enterprise Server the App belongs to, by host name;
+    /// github.com otherwise.
+    #[serde(default)]
+    pub host: Option<String>,
 }
 
 /// One installation of a GitHub App.
@@ -680,8 +685,10 @@ fn secret_specs(
                 source,
             })?;
         let kind_name = config.kind.as_deref().unwrap_or("opaque");
-        let has_app_fields =
-            config.app_id.is_some() || !config.installations.is_empty() || config.default.is_some();
+        let has_app_fields = config.app_id.is_some()
+            || !config.installations.is_empty()
+            || config.default.is_some()
+            || config.host.is_some();
         let kind = if kind_name == "github-app" {
             let Some(app_id) = config.app_id else {
                 return Err(DefinitionsError::SecretFields {
@@ -692,6 +699,7 @@ fn secret_specs(
             };
             let app = mondenkind_store::github::GithubAppConfig {
                 app_id,
+                host: config.host.clone(),
                 installations: config
                     .installations
                     .iter()
@@ -717,7 +725,7 @@ fn secret_specs(
                     owner: owner.to_string(),
                     name,
                     detail: format!(
-                        "app_id, installations and default are for github-app, not {kind_name}"
+                        "app_id, installations, default and host are for github-app, not {kind_name}"
                     ),
                 });
             }
@@ -1176,6 +1184,36 @@ addresses = ["10.1.0.0/16"]
         )
         .unwrap_err();
         assert!(error.to_string().ends_with("no ports"), "{error}");
+    }
+
+    #[test]
+    fn a_github_app_may_name_its_enterprise_server() {
+        let parsed = definitions(
+            "[users.alice.secrets.ghe-app]\nkind = \"github-app\"\nfile = \"/k.pem\"\napp_id = 7\nhost = \"ghe.example.com\"\ninstallations = [{ id = 1, repositories = [\"acme/*\"] }]\n",
+        )
+        .unwrap();
+        let owner = Principal::User(UserId::new("alice").unwrap());
+        let spec = parsed
+            .secret(
+                &owner,
+                &mondenkind_core::SecretName::new("ghe-app").unwrap(),
+            )
+            .unwrap();
+        let SecretKind::GithubApp(app) = &spec.kind else {
+            panic!("{:?}", spec.kind);
+        };
+        assert_eq!(app.host, "ghe.example.com");
+        assert_eq!(app.api_base(), "https://ghe.example.com/api/v3");
+        assert_eq!(spec.env.as_deref(), Some("GH_ENTERPRISE_TOKEN"));
+
+        let error = definitions(
+            "[users.alice.secrets.t]\nkind = \"github-token\"\nfile = \"/t\"\nhost = \"ghe.example.com\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("host are for github-app"),
+            "{error}"
+        );
     }
 
     #[test]

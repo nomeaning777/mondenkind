@@ -9,12 +9,19 @@
 //! A scope narrows a grant within the definition: `repositories` lists repositories or
 //! `owner/*` patterns, `permissions.<name>` lowers a permission's level. A scope may not
 //! name what the definition does not allow.
+//!
+//! An App belongs to one GitHub: github.com, or a GitHub Enterprise Server named by its
+//! `host`. That decides where tokens are minted (`https://api.github.com`, or
+//! `https://<host>/api/v3`) and how requests name their account.
 
 use std::collections::BTreeMap;
 use std::fmt;
 
-use mondenkind_core::Scope;
+use mondenkind_core::{DomainName, Scope};
 use serde::{Deserialize, Serialize};
+
+/// The GitHub an App belongs to when none is named.
+pub const GITHUB_COM: &str = "github.com";
 
 /// Permission levels GitHub knows, lowest first.
 const LEVELS: [&str; 3] = ["read", "write", "admin"];
@@ -28,6 +35,8 @@ pub const SCOPE_PERMISSION_PREFIX: &str = "permissions.";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GithubApp {
     pub app_id: u64,
+    /// The GitHub the App belongs to: `github.com`, or a GitHub Enterprise Server's host.
+    pub host: String,
     /// At least one; each in a different account.
     pub installations: Vec<Installation>,
     /// The account whose installation serves requests that name none; `None` leaves such
@@ -121,6 +130,10 @@ pub enum GithubAppError {
     Level { permission: String, level: String },
     #[error("default {0:?} is not an account of any installation")]
     UnknownDefault(String),
+    #[error(
+        "host {0:?} is not a host name; write a GitHub Enterprise Server's name, such as ghe.example.com"
+    )]
+    Host(String),
 }
 
 /// Why a scope cannot be applied to a secret.
@@ -169,6 +182,9 @@ pub struct Narrowed<'a> {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GithubAppConfig {
     pub app_id: u64,
+    /// The GitHub Enterprise Server the App belongs to, by host name; github.com when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     #[serde(default)]
     pub installations: Vec<InstallationConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +207,12 @@ fn level_index(level: &str) -> Option<usize> {
 impl GithubApp {
     /// Checks a written definition.
     pub fn from_config(config: GithubAppConfig) -> Result<Self, GithubAppError> {
+        let host = match config.host.as_deref().map(str::trim) {
+            None | Some("") => GITHUB_COM.to_owned(),
+            Some(written) => DomainName::parse(written)
+                .map_err(|_| GithubAppError::Host(written.to_owned()))?
+                .to_string(),
+        };
         if config.installations.is_empty() {
             return Err(GithubAppError::NoInstallations);
         }
@@ -241,6 +263,7 @@ impl GithubApp {
         }
         Ok(Self {
             app_id: config.app_id,
+            host,
             installations,
             default: config.default,
         })
@@ -249,6 +272,7 @@ impl GithubApp {
     pub fn to_config(&self) -> GithubAppConfig {
         GithubAppConfig {
             app_id: self.app_id,
+            host: (!self.is_github_com()).then(|| self.host.clone()),
             installations: self
                 .installations
                 .iter()
@@ -259,6 +283,57 @@ impl GithubApp {
                 })
                 .collect(),
             default: self.default.clone(),
+        }
+    }
+
+    pub fn is_github_com(&self) -> bool {
+        self.host == GITHUB_COM
+    }
+
+    /// Where the App's REST API is, without a trailing slash: tokens are minted there.
+    pub fn api_base(&self) -> String {
+        if self.is_github_com() {
+            "https://api.github.com".to_owned()
+        } else {
+            format!("https://{}/api/v3", self.host)
+        }
+    }
+
+    /// The account a request to `host` for `path` names, on the App's GitHub:
+    /// `/repos/{owner}/…`, `/orgs/{org}/…` and `/users/{user}/…` on the API and the uploads
+    /// host, `/{owner}/{repo}…` on the web and content hosts. A GitHub Enterprise Server has
+    /// them under one name (`/api/v3/…`, `/api/uploads/…`, `/raw/…`, `/_codeload/…`) and,
+    /// with subdomain isolation, as `api.`, `uploads.`, `raw.` and `codeload.` subdomains;
+    /// both are known. Any other host names no account.
+    pub fn owner_in_path<'a>(&self, host: &str, path: &'a str) -> Option<&'a str> {
+        if self.is_github_com() {
+            return match host {
+                "api.github.com" | "uploads.github.com" => api_owner(path),
+                "github.com" | "raw.githubusercontent.com" | "codeload.github.com" => {
+                    content_owner(path)
+                }
+                _ => None,
+            };
+        }
+        match host.strip_suffix(self.host.as_str())? {
+            "" => {
+                if let Some(rest) = path.strip_prefix("/api/v3") {
+                    api_owner(rest)
+                } else if let Some(rest) = path.strip_prefix("/api/uploads") {
+                    api_owner(rest)
+                } else if path.starts_with("/api/") || path == "/api" {
+                    None
+                } else if let Some(rest) = path.strip_prefix("/raw") {
+                    content_owner(rest)
+                } else if let Some(rest) = path.strip_prefix("/_codeload") {
+                    content_owner(rest)
+                } else {
+                    content_owner(path)
+                }
+            }
+            "api." | "uploads." => api_owner(path),
+            "raw." | "codeload." => content_owner(path),
+            _ => None,
         }
     }
 
@@ -278,10 +353,14 @@ impl GithubApp {
         path: &str,
         hint: Option<&str>,
     ) -> Option<&Installation> {
-        [owner_in_path(host, path), hint, self.default.as_deref()]
-            .into_iter()
-            .flatten()
-            .find_map(|owner| self.installation_for_owner(owner))
+        [
+            self.owner_in_path(host, path),
+            hint,
+            self.default.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|owner| self.installation_for_owner(owner))
     }
 
     /// Checks `scope` against the definition and says what it narrows a grant to.
@@ -354,23 +433,21 @@ impl GithubApp {
     }
 }
 
-/// The account a GitHub request's path names, by host: `/repos/{owner}/...`,
-/// `/orgs/{org}/...` and `/users/{user}/...` on the API, `/{owner}/{repo}...` on github.com
-/// and the content hosts.
-pub fn owner_in_path<'a>(host: &str, path: &'a str) -> Option<&'a str> {
+/// The account an API path names: `/repos/{owner}/…`, `/orgs/{org}/…`, `/users/{user}/…`.
+fn api_owner(path: &str) -> Option<&str> {
     let mut segments = path.split('/').filter(|s| !s.is_empty());
-    let first = segments.next()?;
-    match host {
-        "api.github.com" | "uploads.github.com" => match first {
-            "repos" | "orgs" | "users" => segments.next(),
-            _ => None,
-        },
-        "github.com" | "raw.githubusercontent.com" | "codeload.github.com" => {
-            segments.next()?;
-            Some(first)
-        }
+    match segments.next()? {
+        "repos" | "orgs" | "users" => segments.next(),
         _ => None,
     }
+}
+
+/// The account a web or content path names: `/{owner}/{repo}…`, two segments at least.
+fn content_owner(path: &str) -> Option<&str> {
+    let mut segments = path.split('/').filter(|s| !s.is_empty());
+    let first = segments.next()?;
+    segments.next()?;
+    Some(first)
 }
 
 #[cfg(test)]
@@ -378,8 +455,13 @@ mod tests {
     use super::*;
 
     fn app() -> GithubApp {
+        app_on(None)
+    }
+
+    fn app_on(host: Option<&str>) -> GithubApp {
         GithubApp::from_config(GithubAppConfig {
             app_id: 42,
+            host: host.map(str::to_owned),
             installations: vec![
                 InstallationConfig {
                     id: 1,
@@ -412,6 +494,7 @@ mod tests {
         let bad = |installations: Vec<InstallationConfig>, default: Option<&str>| {
             GithubApp::from_config(GithubAppConfig {
                 app_id: 1,
+                host: None,
                 installations,
                 default: default.map(str::to_owned),
             })
@@ -463,6 +546,88 @@ mod tests {
             ["acme/tot", "acme/web"]
         );
         assert_eq!(GithubApp::from_config(app.to_config()).unwrap(), app);
+        assert_eq!(app.host, "github.com");
+        assert_eq!(app.to_config().host, None);
+        assert_eq!(app.api_base(), "https://api.github.com");
+    }
+
+    #[test]
+    fn an_app_may_belong_to_a_github_enterprise_server() {
+        let app = app_on(Some("GHE.example.com."));
+        assert_eq!(app.host, "ghe.example.com");
+        assert!(!app.is_github_com());
+        assert_eq!(app.api_base(), "https://ghe.example.com/api/v3");
+        assert_eq!(app.to_config().host.as_deref(), Some("ghe.example.com"));
+        assert_eq!(GithubApp::from_config(app.to_config()).unwrap(), app);
+        for bad in [
+            "https://ghe.example.com",
+            "ghe.example.com/api/v3",
+            "ghe example",
+        ] {
+            let mut config = app.to_config();
+            config.host = Some(bad.to_owned());
+            assert_eq!(
+                GithubApp::from_config(config).unwrap_err(),
+                GithubAppError::Host(bad.to_owned()),
+                "{bad}"
+            );
+        }
+
+        let pick = |host, path| app.installation_for_request(host, path, None).map(|i| i.id);
+        // Everything under the server's own name...
+        assert_eq!(
+            pick("ghe.example.com", "/api/v3/repos/acme/tot/pulls"),
+            Some(2)
+        );
+        assert_eq!(
+            pick("ghe.example.com", "/api/v3/orgs/acme/members"),
+            Some(2)
+        );
+        assert_eq!(
+            pick(
+                "ghe.example.com",
+                "/api/uploads/repos/acme/tot/releases/1/assets"
+            ),
+            Some(2)
+        );
+        assert_eq!(pick("ghe.example.com", "/acme/tot.git/info/refs"), Some(2));
+        assert_eq!(pick("ghe.example.com", "/raw/acme/tot/main/x"), Some(2));
+        assert_eq!(
+            pick("ghe.example.com", "/_codeload/acme/tot/zip/main"),
+            Some(2)
+        );
+        // ...and, with subdomain isolation, under its subdomains.
+        assert_eq!(pick("api.ghe.example.com", "/repos/acme/tot"), Some(2));
+        assert_eq!(
+            pick(
+                "uploads.ghe.example.com",
+                "/repos/acme/tot/releases/1/assets"
+            ),
+            Some(2)
+        );
+        assert_eq!(pick("raw.ghe.example.com", "/acme/tot/main/x"), Some(2));
+        assert_eq!(
+            pick("codeload.ghe.example.com", "/acme/tot/zip/main"),
+            Some(2)
+        );
+        // No account named: the default. `api` is not an account.
+        assert_eq!(pick("ghe.example.com", "/api/graphql"), Some(1));
+        assert_eq!(pick("ghe.example.com", "/api/v3/rate_limit"), Some(1));
+        assert_eq!(pick("ghe.example.com", "/login"), Some(1));
+        // Any other host names no account: the hint, then the default, decide. Where the
+        // token goes is the inject rules' business.
+        assert_eq!(pick("api.github.com", "/repos/acme/tot"), Some(1));
+        assert_eq!(pick("notghe.example.com", "/acme/tot"), Some(1));
+        assert_eq!(
+            app.installation_for_request("ghcr.io", "/v2/x/y", Some("acme"))
+                .map(|i| i.id),
+            Some(2)
+        );
+        assert_eq!(
+            app.owner_in_path("ghe.example.com", "/api/v3/repos/acme/tot"),
+            Some("acme")
+        );
+        assert_eq!(app.owner_in_path("api.github.com", "/repos/acme/tot"), None);
     }
 
     #[test]

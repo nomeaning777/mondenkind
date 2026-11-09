@@ -83,6 +83,7 @@ installations = [
   ], permissions = { contents = "read" } },
 ]
 default = "nomeaning777" # optional: the account for requests that name none
+# host = "ghe.example.com" # a GitHub Enterprise Server's App; github.com otherwise
 ```
 
 - An installation is the App in one account (a user or an organization); its
@@ -122,13 +123,39 @@ Which installation a token is for:
   account, or the App must have a `default`; otherwise the request is refused with a
   message asking for `--scope repositories=…`.
 
+### GitHub Enterprise Server
+
+An App of a GitHub Enterprise Server names the server with `host`. Tokens are then minted
+at `https://<host>/api/v3`, and requests are located by the server's own layout: the API
+under `/api/v3/…` and `/api/uploads/…`, raw content under `/raw/…`, archives under
+`/_codeload/…`, all on the one host; or, with subdomain isolation, on `api.<host>`,
+`uploads.<host>`, `raw.<host>` and `codeload.<host>`. Both are known. Where the tokens go is
+decided by the `inject` rules alone, as for any secret: point them at the server's hosts.
+
+Since API and git share the one host, one `inject` rule serves both when the format is the
+one git takes, which the API accepts as well:
+
+```toml
+[permission_sets.ghe]
+domains = ["ghe.example.com"]
+secrets = ["ghe-app"]
+inject = [
+  { secret = "ghe-app", domain = "ghe.example.com", header = "Authorization", format = "Basic {basic:x-access-token}" },
+]
+```
+
+For `gh`, the kind's default variable is `GH_ENTERPRISE_TOKEN` rather than `GITHUB_TOKEN`
+(what `gh` reads for hosts other than github.com), so `mondenkind secret env` exports the
+placeholder as `GH_ENTERPRISE_TOKEN='mondenkind-injected'`; `gh` also needs `GH_HOST=<host>`,
+or a repository whose remote is on the server.
+
 The environment never needs the key, and with injection it never sees a token. Tools that
 insist on having one, `gh` among them, get a placeholder: `mondenkind secret env` exports
 `GITHUB_TOKEN='mondenkind-injected'` for an injected secret, and ProxyBox replaces it in the
-request. To steer requests that name no account, append the account:
-`GH_TOKEN=mondenkind-injected:acme`. When no token applies, the placeholder is removed and
-the request goes on without credentials, rather than carrying `mondenkind-injected` to
-GitHub as a bad one.
+request, whether the client sent it as `Bearer` or as `token`, the way `gh` does. To steer
+requests that name no account, append the account: `GH_TOKEN=mondenkind-injected:acme`.
+When no token applies, the placeholder is removed and the request goes on without
+credentials, rather than carrying `mondenkind-injected` to GitHub as a bad one.
 
 ## Injecting them into requests
 

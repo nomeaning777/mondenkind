@@ -37,11 +37,14 @@ impl SecretKind {
         }
     }
 
-    /// The environment variable tools of this kind expect, if there is a convention.
+    /// The environment variable tools of this kind expect, if there is a convention: what
+    /// `gh` reads for github.com, or for any other host.
     pub fn default_env(&self) -> Option<&'static str> {
         match self {
             SecretKind::Opaque => None,
-            SecretKind::GithubToken | SecretKind::GithubApp(_) => Some("GITHUB_TOKEN"),
+            SecretKind::GithubToken => Some("GITHUB_TOKEN"),
+            SecretKind::GithubApp(app) if app.is_github_com() => Some("GITHUB_TOKEN"),
+            SecretKind::GithubApp(_) => Some("GH_ENTERPRISE_TOKEN"),
         }
     }
 
