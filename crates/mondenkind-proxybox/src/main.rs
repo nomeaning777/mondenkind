@@ -645,6 +645,21 @@ async fn run(
         dist_dir: servers.api.dist_dir.clone(),
         env_log: env_log.clone(),
         gcp,
+        listeners: api::Listeners {
+            forward_proxy: servers.http.listen.first().map(|a| a.port()),
+            transparent_tls: servers
+                .http
+                .transparent_tls_listen
+                .first()
+                .map(|a| a.port()),
+            transparent_http: servers
+                .http
+                .transparent_http_listen
+                .first()
+                .map(|a| a.port()),
+            tcp_transparent: servers.tcp.transparent_listen.first().map(|a| a.port()),
+            tcp_addresses: servers.tcp.addresses.to_string(),
+        },
     };
     let mut api_servers = tokio::task::JoinSet::new();
     for (addresses, router, what) in [

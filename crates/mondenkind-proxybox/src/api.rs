@@ -52,12 +52,28 @@ pub struct ApiState {
     pub env_log: std::sync::Arc<crate::env_log::EnvLog>,
     /// Tokens for GCP's workload identity federation, when `[gcp]` is configured.
     pub gcp: Option<std::sync::Arc<crate::gcp::Gcp>>,
+    /// ProxyBox's listeners, for `GET /v1/setup`.
+    pub listeners: Listeners,
+}
+
+/// The ports ProxyBox listens on, as `GET /v1/setup` tells the environments; `None` for a
+/// listener that is not configured. From the configuration, at start.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listeners {
+    pub forward_proxy: Option<u16>,
+    pub transparent_tls: Option<u16>,
+    pub transparent_http: Option<u16>,
+    pub tcp_transparent: Option<u16>,
+    /// The raw TCP range, as text.
+    pub tcp_addresses: String,
 }
 
 /// Routes for environments. Serve with `into_make_service_with_connect_info::<SocketAddr>()`.
 pub fn environment_router(state: ApiState) -> Router {
     Router::new()
         .route("/v1/environment", get(environment))
+        .route("/v1/setup", get(setup))
+        .route("/v1/bootstrap", get(bootstrap))
         .route("/v1/log", get(environment_log))
         .route("/v1/gcp", get(gcp_status))
         .route("/v1/gcp/token", get(gcp_token))
@@ -312,6 +328,89 @@ pub(crate) fn environment_view(
             .collect(),
         tailnet,
     }
+}
+
+/// ProxyBox's host and port as the caller reached them, from the request's `Host`.
+fn reached_at(headers: &axum::http::HeaderMap) -> Result<(String, u16), ApiError> {
+    let value = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::invalid("the request names no Host"))?;
+    let authority: axum::http::uri::Authority = value
+        .parse()
+        .map_err(|_| ApiError::invalid(format!("Host {value:?} is not host[:port]")))?;
+    Ok((
+        authority.host().to_owned(),
+        authority.port_u16().unwrap_or(80),
+    ))
+}
+
+/// What the environment needs to set itself up: ProxyBox's listeners as reached, and the
+/// git hosts to rewrite (github.com, and the GitHub Enterprise Servers of the Apps its
+/// principals declare).
+async fn setup(
+    State(ApiState {
+        policy, listeners, ..
+    }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
+) -> ApiResult<api::Setup> {
+    let (host, api_port) = reached_at(&headers)?;
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let mut git_hosts = std::collections::BTreeSet::from(["github.com".to_owned()]);
+    for principal in environment.principals() {
+        for name in policy.declared_secrets(&principal) {
+            if let Some(spec) = policy.definitions().secret(&principal, name)
+                && let SecretKind::GithubApp(app) = &spec.kind
+                && !app.is_github_com()
+            {
+                git_hosts.insert(app.host.clone());
+            }
+        }
+    }
+    Ok(Json(api::Setup {
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        host,
+        api_port,
+        forward_proxy_port: listeners.forward_proxy,
+        transparent_tls_port: listeners.transparent_tls,
+        transparent_http_port: listeners.transparent_http,
+        tcp_addresses: listeners.tcp_addresses.clone(),
+        tcp_transparent_port: listeners.tcp_transparent,
+        git_hosts: git_hosts.into_iter().collect(),
+    }))
+}
+
+/// A shell script that installs the CLI from this ProxyBox and runs `mondenkind setup`:
+/// `curl -fsS http://proxybox:8080/v1/bootstrap | sh -s -- [setup options]`. For any caller;
+/// it holds nothing but where to fetch from.
+async fn bootstrap(headers: axum::http::HeaderMap) -> Response {
+    let (host, port) = match reached_at(&headers) {
+        Ok(reached) => reached,
+        Err(error) => return error.into_response(),
+    };
+    let api = format!("http://{host}:{port}");
+    let script = format!(
+        r#"#!/bin/sh
+# mondenkind: the CLI from ProxyBox, then `mondenkind setup`, which sets this machine up to
+# use it (CA, environment, redirects, relay, git, skills). Run as root.
+#   curl -fsS {api}/v1/bootstrap | sh -s -- [setup options]
+set -eu
+API="${{MONDENKIND_API:-{api}}}"
+arch=$(uname -m)
+curl -fsS --retry 30 --retry-connrefused --retry-delay 2 "$API/v1/cli/linux/$arch" -o /usr/local/bin/mondenkind.new
+chmod 755 /usr/local/bin/mondenkind.new
+mv -f /usr/local/bin/mondenkind.new /usr/local/bin/mondenkind
+MONDENKIND_API="$API" exec /usr/local/bin/mondenkind setup "$@"
+"#
+    );
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "text/x-shellscript")],
+        script,
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -1268,6 +1367,7 @@ mod tests {
             dist_dir: std::path::PathBuf::from("/nonexistent"),
             env_log: std::sync::Arc::new(crate::env_log::EnvLog::new()),
             gcp: None,
+            listeners: Listeners::default(),
         }
     }
 
@@ -1359,6 +1459,75 @@ mod tests {
         let (status, body) = call(router, DEV_IP, "GET", "/v1/ca", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, Value::String(authority.certificate_pem().to_owned()));
+    }
+
+    #[tokio::test]
+    async fn setup_tells_where_proxybox_was_reached_and_what_it_listens_on() {
+        let (policy, _key) = policy_with_secrets();
+        let state = ApiState {
+            listeners: Listeners {
+                forward_proxy: Some(3128),
+                transparent_tls: Some(3443),
+                transparent_http: Some(3080),
+                tcp_transparent: None,
+                tcp_addresses: "198.18.0.0/16".into(),
+            },
+            ..state(&policy)
+        };
+        let mut request = Request::builder()
+            .method("GET")
+            .uri("/v1/setup")
+            .header("host", "10.43.0.53:8080")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((DEV_IP, 40000))));
+        let response = environment_router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let json: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(json["host"], "10.43.0.53");
+        assert_eq!(json["api_port"], 8080);
+        assert_eq!(json["forward_proxy_port"], 3128);
+        assert_eq!(json["transparent_tls_port"], 3443);
+        assert!(json.get("tcp_transparent_port").is_none());
+        assert_eq!(json["tcp_addresses"], "198.18.0.0/16");
+        assert_eq!(json["git_hosts"], json!(["github.com"]));
+
+        let mut request = Request::builder()
+            .method("GET")
+            .uri("/v1/bootstrap")
+            .header("host", "proxybox:8080")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((DEV_IP, 40000))));
+        let response = environment_router(state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], "text/x-shellscript");
+        let script = String::from_utf8(
+            response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(script.starts_with("#!/bin/sh\n"), "{script}");
+        assert!(
+            script.contains("MONDENKIND_API:-http://proxybox:8080"),
+            "{script}"
+        );
+        assert!(script.contains("/v1/cli/linux/$arch"), "{script}");
+        assert!(script.contains("mondenkind setup \"$@\""), "{script}");
     }
 
     #[tokio::test]

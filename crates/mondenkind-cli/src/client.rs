@@ -75,6 +75,16 @@ impl Client {
         self.call(Method::GET, "/requests", None::<&()>).await
     }
 
+    /// What this machine needs to set itself up: ProxyBox's listeners as reached, and more.
+    pub async fn setup(&self) -> Result<api::Setup, ClientError> {
+        self.call(Method::GET, "/setup", None::<&()>).await
+    }
+
+    /// The CLI binary ProxyBox hands out for `os`/`arch`.
+    pub async fn cli_binary(&self, os: &str, arch: &str) -> Result<Bytes, ClientError> {
+        self.get_bytes(&format!("/cli/{os}/{arch}")).await
+    }
+
     /// GCP through workload identity federation: the audience and the roles held.
     pub async fn gcp(&self) -> Result<api::Gcp, ClientError> {
         self.call(Method::GET, "/gcp", None::<&()>).await
@@ -114,6 +124,14 @@ impl Client {
 
     /// A text resource under the API prefix, as it is.
     async fn get_text(&self, path: &str) -> Result<String, ClientError> {
+        let bytes = self.get_bytes(path).await?;
+        String::from_utf8(bytes.to_vec()).map_err(|_| ClientError::Unexpected {
+            status: StatusCode::OK,
+        })
+    }
+
+    /// A resource under the API prefix, as bytes.
+    async fn get_bytes(&self, path: &str) -> Result<Bytes, ClientError> {
         let uri = format!(
             "{}{}{path}",
             self.endpoint.to_string().trim_end_matches('/'),
@@ -143,7 +161,7 @@ impl Client {
                 Err(_) => ClientError::Unexpected { status },
             });
         }
-        String::from_utf8(bytes.to_vec()).map_err(|_| ClientError::Unexpected { status })
+        Ok(bytes)
     }
 
     pub async fn secrets(&self) -> Result<Vec<api::SecretGrant>, ClientError> {

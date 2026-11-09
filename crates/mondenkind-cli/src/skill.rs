@@ -50,6 +50,15 @@ pub fn targets(into: &[Agent], dirs: &[PathBuf]) -> Result<Vec<PathBuf>, SkillEr
     targets_in(into, dirs, home.as_deref())
 }
 
+/// The directories to install into for the user whose home is `home`.
+pub fn targets_in_home(
+    into: &[Agent],
+    dirs: &[PathBuf],
+    home: &Path,
+) -> Result<Vec<PathBuf>, SkillError> {
+    targets_in(into, dirs, Some(home))
+}
+
 fn targets_in(
     into: &[Agent],
     dirs: &[PathBuf],

@@ -183,6 +183,38 @@ impl LogWhat {
     }
 }
 
+/// What an environment needs to set itself up to use ProxyBox, from `GET /v1/setup`: where
+/// ProxyBox's listeners are, as the caller reached it, and what to rewrite. `mondenkind setup`
+/// turns it into the machine's configuration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Setup {
+    /// ProxyBox's version, which the CLI should match.
+    pub version: String,
+    /// ProxyBox's address as the caller reached it: the host of the request.
+    pub host: String,
+    /// The environment API's port, likewise.
+    pub api_port: u16,
+    /// The forward proxy (`HTTP_PROXY`), when listening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_proxy_port: Option<u16>,
+    /// Where connections to port 443 are to be redirected, when listening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent_tls_port: Option<u16>,
+    /// Where connections to port 80 are to be redirected, when listening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent_http_port: Option<u16>,
+    /// The range names granted over raw TCP resolve into, such as `198.18.0.0/16`.
+    pub tcp_addresses: String,
+    /// Where connections into that range are to be redirected when ProxyBox is the
+    /// gateway, when listening; otherwise `mondenkind relay` takes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_transparent_port: Option<u16>,
+    /// Hosts whose SSH remotes git should rewrite to HTTPS, which is what passes through
+    /// ProxyBox and gets the tokens: github.com and the GitHub Enterprise Servers the
+    /// environment has Apps for.
+    pub git_hosts: Vec<String>,
+}
+
 /// GCP through workload identity federation, from `GET /v1/gcp`: what the pool is told, and
 /// the roles the environment holds now.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

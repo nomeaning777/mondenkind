@@ -694,6 +694,7 @@ pub(crate) mod tests {
             dist_dir: std::path::PathBuf::from("/nonexistent"),
             env_log: Arc::new(crate::env_log::EnvLog::new()),
             gcp: None,
+            listeners: Default::default(),
         }
     }
 

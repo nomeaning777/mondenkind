@@ -15,6 +15,7 @@ mod ca;
 mod client;
 mod endpoint;
 mod relay;
+mod setup;
 mod skill;
 
 use client::{Client, ClientError};
@@ -84,6 +85,11 @@ enum Command {
     /// stopped; for environments whose network cannot lead such connections to ProxyBox
     /// itself. Logs at the level RUST_LOG says (info by default).
     Relay(RelayArgs),
+    /// Set this machine up as an environment of ProxyBox's, as root: the CLI kept at
+    /// ProxyBox's version, its CA in the system store, the variables every process needs,
+    /// the redirects and the relay as services, git's SSH remotes rewritten to HTTPS, the
+    /// skills for the user, and a service that does it all again at boot. Idempotent.
+    Setup(setup::SetupArgs),
 }
 
 #[derive(Debug, Args)]
@@ -252,6 +258,8 @@ enum Error {
     Output(#[from] serde_json::Error),
     #[error(transparent)]
     Relay(#[from] relay::RelayError),
+    #[error(transparent)]
+    Setup(#[from] setup::SetupError),
     #[error("--timeout {0:#} is not a positive duration")]
     Timeout(Span),
     #[error(transparent)]
@@ -418,6 +426,17 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             }
         }
         Command::Gcp(command) => return gcp(&client, command, cli.json).await,
+        Command::Setup(args) => {
+            let report = setup::run(&client, &args).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for step in &report.steps {
+                    println!("{:<9} {}", step.step, step.done);
+                }
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
         Command::EnvLog { since } => {
             let entries = client.env_log(&since.to_string()).await?;
             if cli.json {

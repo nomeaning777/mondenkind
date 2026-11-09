@@ -64,9 +64,13 @@ roleRef:
   name: mondenkind-environments
   apiGroup: rbac.authorization.k8s.io
 ---
-# KubeVirt caps inline cloud-init data at 2048 bytes, and the user data below is more than
-# that, so it is a Secret the VM refers to (key `userdata`). Nothing in it is secret; a
-# Secret is just where KubeVirt reads larger cloud-init data from.
+# The VM's cloud-init: the SSH keys, and one line that fetches `mondenkind` from ProxyBox and
+# runs `mondenkind setup`, which does the rest (the CA into the system store, the variables
+# every process needs, the redirects of ports 80 and 443 and of the raw TCP range to ProxyBox
+# as a service, `mondenkind relay` as a service, git's SSH remotes rewritten to HTTPS, the
+# skills for the user, and a service that keeps it all current at every boot). Everything
+# the machine needs to know, ProxyBox tells it (`GET /v1/setup`). A Secret rather than inline
+# data only so that the keys are kept with the other objects; nothing in it is secret.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -75,127 +79,14 @@ metadata:
 stringData:
   userdata: |
     #cloud-config
-    # 10.43.0.53 is ProxyBox's Service address (proxybox.yaml).
-    # The keys go to the image's default user (`ubuntu` on Ubuntu's cloud images); an image
-    # with another user takes them in its `users:` entry instead.
+    # 10.43.0.53 is ProxyBox's Service address (proxybox.yaml). The keys go to the image's
+    # default user (`ubuntu` on Ubuntu's cloud images); an image with another user takes
+    # them in its `users:` entry, and `--user <name>` below.
     ssh_authorized_keys:
       - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleEx alice@laptop
-    write_files:
-      # Ports 80 and 443 are led to ProxyBox's transparent proxy, from the VM itself
-      # and from containers inside it. Convenience, not the boundary: a root who
-      # removes this reaches nothing, the NetworkPolicy sees to that. ProxyBox never
-      # trusts the destination address; it resolves the server name itself. Local
-      # destinations are left alone.
-      #
-      # Hosts granted over raw TCP (`tcp` in a permission set) resolve to addresses in
-      # 198.18.0.0/16 (`[tcp] addresses` in proxybox.toml); any other port there goes to
-      # the relay below, which asks ProxyBox for the connection by address and port.
-      - path: /etc/mondenkind/redirect.nft
-        content: |
-          table ip mondenkind {
-            chain output {
-              type nat hook output priority dstnat; policy accept;
-              fib daddr type local return
-              tcp dport 443 dnat to 10.43.0.53:3443
-              tcp dport 80 dnat to 10.43.0.53:3080
-              ip daddr 198.18.0.0/16 meta l4proto tcp redirect to :3940
-            }
-            chain prerouting {
-              type nat hook prerouting priority dstnat; policy accept;
-              fib daddr type local return
-              tcp dport 443 dnat to 10.43.0.53:3443
-              tcp dport 80 dnat to 10.43.0.53:3080
-              ip daddr 198.18.0.0/16 meta l4proto tcp redirect to :3940
-            }
-          }
-      - path: /etc/systemd/system/mondenkind-redirect.service
-        content: |
-          [Unit]
-          Description=Lead ports 80 and 443, and raw TCP to granted hosts, to mondenkind ProxyBox
-          Before=network-online.target
-
-          [Service]
-          Type=oneshot
-          RemainAfterExit=yes
-          ExecStart=/usr/sbin/nft -f /etc/mondenkind/redirect.nft
-          ExecStop=/usr/sbin/nft delete table ip mondenkind
-
-          [Install]
-          WantedBy=multi-user.target
-      # Raw TCP: the redirected connections arrive here, and go on to ProxyBox's forward
-      # proxy as CONNECT requests, which the policy decides. Needs the CLI, so it starts
-      # once mondenkind-setup has installed it. Unprivileged: port 3940 needs no root.
-      - path: /etc/systemd/system/mondenkind-relay.service
-        content: |
-          [Unit]
-          Description=Relay raw TCP to granted hosts through mondenkind ProxyBox
-          After=mondenkind-setup.service
-          Wants=mondenkind-setup.service
-          StartLimitIntervalSec=0
-
-          [Service]
-          Environment=MONDENKIND_API=http://10.43.0.53:8080
-          ExecStart=/usr/local/bin/mondenkind relay
-          DynamicUser=yes
-          # Also what waits for the CLI to be installed, when it is not yet.
-          Restart=always
-          RestartSec=2
-
-          [Install]
-          WantedBy=multi-user.target
-      # The CLI from ProxyBox itself (the build matching it), then, with the CLI, the CA
-      # into the system store (hosts allowed only in part, and hosts a secret is injected
-      # into, are intercepted with certificates from it) and the skills into the agents'
-      # directories. A service rather than commands, so that it retries until ProxyBox
-      # answers without holding cloud-init up; `systemctl status mondenkind-setup` says
-      # where it stands.
-      - path: /etc/systemd/system/mondenkind-setup.service
-        content: |
-          [Unit]
-          Description=Install mondenkind's CLI, CA and skills from ProxyBox
-          After=network-online.target
-          Wants=network-online.target
-          StartLimitIntervalSec=0
-
-          [Service]
-          Type=oneshot
-          RemainAfterExit=yes
-          Restart=on-failure
-          RestartSec=5
-          Environment=MONDENKIND_API=http://10.43.0.53:8080
-          ExecStart=/bin/sh -c 'curl -fsS "$MONDENKIND_API/v1/cli/linux/$(uname -m)" -o /usr/local/bin/mondenkind.new && chmod 755 /usr/local/bin/mondenkind.new && mv -f /usr/local/bin/mondenkind.new /usr/local/bin/mondenkind'
-          ExecStart=/usr/local/bin/mondenkind ca install --system
-          ExecStart=/bin/sh -c 'HOME=/home/ubuntu /usr/local/bin/mondenkind skill install && chown -R ubuntu:ubuntu /home/ubuntu/.claude /home/ubuntu/.agents'
-
-          [Install]
-          WantedBy=multi-user.target
-      # Where the CLI finds ProxyBox (the default gateway is KubeVirt's here, so it
-      # cannot guess), and the CA for tools that bring their own roots; curl, git,
-      # apt and the like use the system store, which `ca install --system` fills.
-      # /etc/mondenkind/ca.crt is where `ca install` puts the CA as root. GH_TOKEN is the
-      # placeholder ProxyBox replaces with the App's token (definitions.toml); git never
-      # gets to prompt for credentials, since it never has any to give.
-      - path: /etc/environment
-        append: true
-        content: |
-          MONDENKIND_API=http://10.43.0.53:8080
-          NODE_EXTRA_CA_CERTS=/etc/mondenkind/ca.crt
-          DENO_CERT=/etc/mondenkind/ca.crt
-          PIP_CERT=/etc/mondenkind/ca-bundle.crt
-          CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE=/etc/mondenkind/ca-bundle.crt
-          REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
-          GH_TOKEN=mondenkind-injected
-          GIT_TERMINAL_PROMPT=0
-      # Only HTTPS passes through ProxyBox: SSH remotes are rewritten to it.
-      - path: /etc/gitconfig
-        content: |
-          [url "https://github.com/"]
-            insteadOf = git@github.com:
-            insteadOf = ssh://git@github.com/
     runcmd:
-      - systemctl daemon-reload
-      # --no-block: cloud-init finishes whether or not ProxyBox is up yet.
-      - systemctl enable --now --no-block mondenkind-redirect.service mondenkind-setup.service mondenkind-relay.service
+      # Retries until ProxyBox answers; `journalctl -u cloud-final` has its output.
+      - curl -fsS --retry 60 --retry-connrefused --retry-delay 5 http://10.43.0.53:8080/v1/bootstrap | sh -s -- --user ubuntu
 ---
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine

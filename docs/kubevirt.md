@@ -96,43 +96,58 @@ onto the virt-launcher pod.
 
 `environment.yaml` has, for the namespace the VMs live in, `dev-env`: the NetworkPolicy, a
 Role that lets the sidecar read the namespace's VMs and nothing else, and a sample VM. An
-existing VM needs only the label, the annotations and the cloud-init pieces. The pieces, all
-pointed at ProxyBox's Service address:
+existing VM needs only the label, the annotations and two lines of cloud-init: the SSH keys,
+and the bootstrap, which fetches the `mondenkind` CLI from ProxyBox and runs `mondenkind setup`:
 
-- **Names.** `networkData` takes the address and route from KubeVirt's DHCP but not its name
-  servers; ProxyBox is the only one the VM knows, and it answers only for names the policy
-  allows.
-- **Ports 80 and 443.** A small nftables table leads them to ProxyBox's transparent proxy,
-  from the VM and from containers inside it, so that tools need no proxy settings. This is a
-  convenience, not the boundary: a root who removes it reaches nothing, because the policy
-  drops everything that is not bound for ProxyBox. ProxyBox never trusts the address a
-  connection was bound for; it resolves the server name (or the Host header) itself, which is
-  why DNAT from another host works. Local destinations are left alone.
-- **Raw TCP.** Hosts granted with `tcp` resolve to addresses in `198.18.0.0/16`, which
-  the same nftables table redirects to port 3940 of the VM, where `mondenkind relay`
-  (a service of the CLI, so it starts after the setup below) reads each connection's
-  original destination and asks ProxyBox's forward proxy for it; ProxyBox knows the name the
-  address stands for and decides on it and the port. `docs/tcp.md` has the whole picture.
-- **The CLI, the CA and the skills.** A small service, retrying until ProxyBox answers,
-  downloads the `mondenkind` CLI from ProxyBox (`GET /v1/cli/linux/<arch>`: the build that
-  matches it, static, for any libc), has it install the CA into the system store (hosts
-  allowed only in part, and hosts a secret is injected into, are intercepted with
-  certificates from it) and the skills into the user's `~/.claude/skills` and
-  `~/.agents/skills` (`docs/agent-skill.md`). `/etc/environment` names the CA for tools
-  with roots of their own (Node, Deno, Python requests) and sets `MONDENKIND_API`, since the
-  CLI cannot find ProxyBox as the default gateway here.
-- **SSH.** `ssh_authorized_keys` is whoever may log in once the forward lets them through.
-
-Together these are more than the 2048 bytes KubeVirt accepts as inline user data, so the
-user data is a Secret in the VM's namespace (key `userdata`) that the VM names in
-`cloudInitNoCloud.secretRef`; the short network data stays inline. Nothing in that Secret
-is secret.
-
-```sh
-kubectl apply -f examples/kubevirt/environment.yaml
+```yaml
+runcmd:
+  - curl -fsS --retry 60 --retry-connrefused --retry-delay 5 http://10.43.0.53:8080/v1/bootstrap | sh -s -- --user ubuntu
 ```
 
-### How the sidecar keeps up
+`setup` asks ProxyBox what the machine needs to know (`GET /v1/setup`: its listeners as the
+machine reaches them, the raw TCP range, the git hosts to rewrite) and does the rest, as root
+and idempotently:
+
+- **Names** are not its business: `networkData` takes the address and route from KubeVirt's
+  DHCP but not its name servers; ProxyBox is the only one the VM knows, and it answers only
+  for names the policy allows.
+- **The CLI** at `/usr/local/bin/mondenkind` is kept at ProxyBox's version (`GET
+  /v1/cli/linux/<arch>`: the build that matches it, static, for any libc).
+- **The CA** goes into `/etc/mondenkind` and the system store: hosts allowed only in part,
+  hosts a secret is injected into, and Google's hosts with pinned credentials are intercepted
+  with certificates from it.
+- **`/etc/environment`** gets `MONDENKIND_API` (the CLI cannot find ProxyBox as the default
+  gateway here), the proxy variables, the trust variables for tools with roots of their own
+  (Node, Deno, pip, gcloud, Python requests), and `GIT_TERMINAL_PROMPT=0`; **`/etc/profile.d/
+  mondenkind.sh`** exports the secrets' variables at each login, as ProxyBox hands them out then
+  (`GH_TOKEN=mondenkind-injected` and the like).
+- **Ports 80 and 443.** A small nftables table (`/etc/mondenkind/redirect.nft`, the
+  `mondenkind-redirect` service) leads them to ProxyBox's transparent proxy, from the VM and
+  from containers inside it, so that tools need no proxy settings. This is a convenience, not
+  the boundary: a root who removes it reaches nothing, because the policy drops everything that
+  is not bound for ProxyBox. ProxyBox never trusts the address a connection was bound for; it
+  resolves the server name (or the Host header) itself, which is why DNAT from another host
+  works. Local destinations are left alone.
+- **Raw TCP.** Hosts granted with `tcp` resolve to addresses in `198.18.0.0/16`, which the
+  same table redirects to port 3940 of the VM, where `mondenkind relay` (the
+  `mondenkind-relay` service) reads each connection's original destination and asks ProxyBox's
+  forward proxy for it; ProxyBox knows the name the address stands for and decides on it and
+  the port. `docs/tcp.md` has the whole picture.
+- **git** has SSH remotes of github.com, and of the GitHub Enterprise Servers the environment
+  has Apps for, rewritten to HTTPS (`/etc/gitconfig` includes `/etc/mondenkind/gitconfig`),
+  since HTTPS is what passes through ProxyBox and gets the tokens.
+- **The skills** go into the user's `~/.claude/skills` and `~/.agents/skills`
+  (`docs/agent-skill.md`).
+- **At every boot** the `mondenkind-setup` service runs `mondenkind setup --refresh`, so the
+  CLI, the CA and the skills follow ProxyBox. `--skip <step>` leaves a step out (`cli`, `ca`,
+  `env`, `redirect`, `relay`, `git`, `skills`, `boot`); `mondenkind setup --json` says what was
+  done.
+- **SSH.** `ssh_authorized_keys` is whoever may log in once the forward lets them through.
+
+The user data is a Secret in the VM's namespace (key `userdata`) that the VM names in
+`cloudInitNoCloud.secretRef`, kept with the other objects; nothing in it is secret.
+
+## How the sidecar keeps up
 
 `mondenkind-proxybox kubernetes`, the second container of the pod, reads `definitions.toml`,
 lists the labelled VMs of every claimed namespace, adds an environment for each and applies
@@ -204,9 +219,11 @@ curl http://mondenkind.tail1234.ts.net/v1/me
   address in the definitions is not the VM's.
 - **cloud-init.** Open the serial console with `virtctl -n dev-env console <vm>` and look
   at `cloud-init status --long`, `sudo cloud-init schema --system` (complaints about the user
-  data), `systemctl status mondenkind-redirect mondenkind-setup mondenkind-relay ssh`, and whose
-  `authorized_keys` got the key (`ls /home/*/.ssh`). `/var/lib/cloud/instance/user-data.txt`
-  is the user data the VM actually received.
+  data), `journalctl -u cloud-final` for the bootstrap's output, `systemctl status
+  mondenkind-redirect mondenkind-setup mondenkind-relay ssh`, and whose `authorized_keys` got
+  the key (`ls /home/*/.ssh`). `/var/lib/cloud/instance/user-data.txt` is the user data the VM
+  actually received; `sudo mondenkind setup --user ubuntu` runs the setup again by hand and
+  says what it did.
 - **An unknown address in ProxyBox's log** that is a node's rather than a pod's (the `.1`
   of a node's pod subnet, say) means something rewrites the source on the way between nodes.
   When the nodes talk to each other over Tailscale, with the pod subnets advertised as
