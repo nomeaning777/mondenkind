@@ -124,6 +124,97 @@ pub struct PermissionSet {
     pub max_request_duration: Option<Span>,
 }
 
+/// How an attempt of the environment's ended, in its log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogOutcome {
+    /// The policy said no.
+    Refused,
+    /// Allowed, but it did not work.
+    Failed,
+    /// It went through.
+    Allowed,
+}
+
+impl LogOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+            Self::Allowed => "allowed",
+        }
+    }
+}
+
+/// What an attempt in the environment's log was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogWhat {
+    /// A name looked up at ProxyBox's DNS.
+    Dns,
+    /// A `CONNECT` tunnel, or a raw TCP connection, to a host and port.
+    Connect,
+    /// A request to an intercepted host, or plain HTTP through the proxy.
+    Http,
+    /// A relayed MCP server, or a tool on one.
+    Mcp,
+    /// A secret: reading it, or having it injected.
+    Secret,
+}
+
+impl LogWhat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dns => "dns",
+            Self::Connect => "connect",
+            Self::Http => "http",
+            Self::Mcp => "mcp",
+            Self::Secret => "secret",
+        }
+    }
+}
+
+/// What to make of a log entry now, judged against the policy when the log is read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "now", rename_all = "snake_case")]
+pub enum LogNow {
+    /// Allowed as things stand: worth trying again.
+    Granted,
+    /// A request that would cover it awaits a decision; do not ask again.
+    Pending { request: String },
+    /// Requestable sets that would cover it, to ask for by name.
+    Requestable { sets: Vec<String> },
+    /// No requestable set covers it; `mondenkind request` arguments that ask for it itself.
+    Ask { arguments: String },
+    /// Not a matter of permission; what to do instead.
+    Advice { advice: String },
+    /// Nothing to say: it was allowed.
+    Nothing,
+}
+
+/// One entry of the environment's log, from `GET /v1/log`: the same attempts, counted,
+/// newest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub outcome: LogOutcome,
+    pub what: LogWhat,
+    /// The target as the environment would name it: `api.example.com:443`,
+    /// `db.example.net:5432`, `context7:resolve-library`, `user:alice/token`.
+    pub target: String,
+    /// Why, in a few words; empty when allowed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reason: String,
+    /// How many times, between `first` and `last`.
+    pub count: u64,
+    pub first: Timestamp,
+    pub last: Timestamp,
+    /// The latest example, such as the method and path of a refused request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example: Option<String>,
+    #[serde(flatten)]
+    pub now: LogNow,
+}
+
 /// What an environment learns about itself from `GET /v1/environment`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Environment {

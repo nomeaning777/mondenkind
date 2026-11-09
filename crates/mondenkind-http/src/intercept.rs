@@ -24,7 +24,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, info, warn};
 
 use crate::server::{Body, bad_request, reply, strip_hop_by_hop};
-use crate::{ConnectHandler, Interception, Rejection, Target, UpstreamStream};
+use crate::{ConnectHandler, Interception, Rejection, Target, UpstreamFailure, UpstreamStream};
 
 /// How long an idle pooled connection to an origin is kept.
 const POOL_IDLE: Duration = Duration::from_secs(90);
@@ -256,20 +256,20 @@ impl ClientConnection for OriginConnection {
     }
 }
 
-/// The rejection behind a client error: the connect handler's own when there is one, else a
-/// bad gateway naming the failure.
-fn client_rejection(error: hyper_util::client::legacy::Error, host: &str) -> Rejection {
+/// The failure behind a client error: the connect handler's own rejection when connecting
+/// is what failed, else a bad gateway naming the failure of the exchange.
+fn client_failure(error: hyper_util::client::legacy::Error, host: &str) -> UpstreamFailure {
     let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
     while let Some(current) = source {
         if let Some(rejection) = current.downcast_ref::<ConnectError>() {
-            return rejection.0.clone();
+            return UpstreamFailure::Connect(rejection.0.clone());
         }
         source = current.source();
     }
-    Rejection::new(
+    UpstreamFailure::Exchange(Rejection::new(
         http::StatusCode::BAD_GATEWAY,
         format!("request to {host} failed: {}", crate::error_chain(&error)),
-    )
+    ))
 }
 
 /// A client configuration for the proxy's own connections to origins: the system's root
@@ -409,11 +409,17 @@ impl<H: ConnectHandler> Session<H> {
             .map_err(|_| bad_request("the request path cannot be sent on"))?;
         strip_hop_by_hop(&mut parts.headers);
         let request = Request::from_parts(parts, body);
-        let response = self
-            .upstream
-            .request(request)
-            .await
-            .map_err(|error| client_rejection(error, &self.host))?;
+        let response = match self.upstream.request(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                let failure = client_failure(error, &self.host);
+                self.interception
+                    .requests
+                    .failed(self.peer, &self.host, self.port, &failure)
+                    .await;
+                return Err(failure.into_rejection());
+            }
+        };
         debug!(peer = %self.peer, host = %self.host, status = %response.status(), "forwarded");
         let (mut parts, body) = response.into_parts();
         strip_hop_by_hop(&mut parts.headers);

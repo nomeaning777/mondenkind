@@ -126,11 +126,18 @@ The sandbox has the `mondenkind` command, which finds ProxyBox through `MONDENKI
 (set by `compose.yaml`) and talks to the environment API:
 
 ```sh
+mondenkind env-log
 mondenkind status
 mondenkind request --set nodejs --set github --reason "npm install and git clone" --for 2h --wait
 ```
 
-`--wait` returns once the request is decided: exit status 0 when approved, 3 when denied.
+`env-log` shows what became of the environment's attempts in the last hour (`--since 24h`
+for longer): what ProxyBox refused, what was allowed but failed, and what went through,
+newest first, each with what to do about it: the set or host to ask for, a pending request
+that already covers it, "granted now", or advice for a failure no permission fixes. It is
+`GET /v1/log` on the environment API, kept in memory for a day; a 403 from the proxy points
+at it. `--wait` returns once the request is decided: exit status 0 when approved, 3 when
+denied.
 [agent-skill.md](agent-skill.md) tells an agent the same in its own terms.
 
 ## Secrets

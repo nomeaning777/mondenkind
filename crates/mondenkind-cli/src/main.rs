@@ -45,6 +45,13 @@ enum Command {
         /// Id of the request to show.
         id: Option<String>,
     },
+    /// What became of this environment's attempts, newest first: what ProxyBox refused,
+    /// what was allowed but failed, what went through, and what to do about each.
+    EnvLog {
+        /// Only the last so long, such as 30m or 24h.
+        #[arg(long, value_name = "DURATION", default_value = "1h")]
+        since: Span,
+    },
     /// Print the environment variables that point tools at ProxyBox, for `eval "$(mondenkind env)"`.
     Env(EnvArgs),
     /// Secrets this environment may use.
@@ -360,8 +367,82 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 }
             }
         }
+        Command::EnvLog { since } => {
+            let entries = client.env_log(&since.to_string()).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else {
+                print!(
+                    "{}",
+                    render_env_log(&entries, since, jiff::Timestamp::now())
+                );
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The log as text: a line per entry, newest first, and under it what to do about it.
+fn render_env_log(entries: &[api::LogEntry], since: Span, now: jiff::Timestamp) -> String {
+    let window = jiff::fmt::friendly::SpanPrinter::new().span_to_string(&since);
+    if entries.is_empty() {
+        return format!(
+            "nothing in the last {window}: no attempt of this environment's reached ProxyBox\n"
+        );
+    }
+    let mut out = String::new();
+    for entry in entries {
+        let count = if entry.count > 1 {
+            format!("  x{}", entry.count)
+        } else {
+            String::new()
+        };
+        let reason = if entry.reason.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", entry.reason)
+        };
+        out.push_str(&format!(
+            "{:>8}  {:<7}  {:<7}  {}{reason}{count}\n",
+            ago(now, entry.last),
+            entry.outcome.as_str(),
+            entry.what.as_str(),
+            entry.target
+        ));
+        if let Some(example) = &entry.example {
+            out.push_str(&format!("{:>8}  e.g. {example}\n", ""));
+        }
+        let advice = match &entry.now {
+            api::LogNow::Granted => Some("granted now: try again".to_owned()),
+            api::LogNow::Pending { request } => Some(format!(
+                "asked already: request {request} is pending; do not ask again"
+            )),
+            api::LogNow::Requestable { sets } => Some(format!(
+                "ask: mondenkind request {}",
+                sets.iter()
+                    .map(|set| format!("--set {set}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )),
+            api::LogNow::Ask { arguments } => Some(format!("ask: mondenkind request {arguments}")),
+            api::LogNow::Advice { advice } => Some(advice.clone()),
+            api::LogNow::Nothing => None,
+        };
+        if let Some(advice) = advice {
+            out.push_str(&format!("{:>8}  -> {advice}\n", ""));
+        }
+    }
+    out
+}
+
+/// How long ago, roughly: `3s ago`, `12m ago`, `5h ago`.
+fn ago(now: jiff::Timestamp, at: jiff::Timestamp) -> String {
+    let seconds = now.duration_since(at).as_secs().max(0);
+    match seconds {
+        0..=59 => format!("{seconds}s ago"),
+        60..=3599 => format!("{}m ago", seconds / 60),
+        _ => format!("{}h ago", seconds / 3600),
+    }
 }
 
 async fn skill_command(
@@ -852,6 +933,88 @@ fn render_sets(sets: &[api::PermissionSet]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_env_log_is_rendered_newest_first_with_what_to_do() {
+        let now = jiff::Timestamp::from_second(1_700_000_000).unwrap();
+        let at =
+            |seconds_ago: i64| jiff::Timestamp::from_second(1_700_000_000 - seconds_ago).unwrap();
+        let entry = |outcome, what, target: &str, reason: &str, count, last, now_| api::LogEntry {
+            outcome,
+            what,
+            target: target.into(),
+            reason: reason.into(),
+            count,
+            first: last,
+            last,
+            example: None,
+            now: now_,
+        };
+        let mut refused = entry(
+            api::LogOutcome::Refused,
+            api::LogWhat::Http,
+            "api.github.com",
+            "not allowed by the grant's limits",
+            3,
+            at(5),
+            api::LogNow::Ask {
+                arguments: "--domain api.github.com".into(),
+            },
+        );
+        refused.example = Some("POST /repos/x/y/issues".into());
+        let entries = vec![
+            refused,
+            entry(
+                api::LogOutcome::Failed,
+                api::LogWhat::Dns,
+                "typo.example.org",
+                "name does not exist",
+                1,
+                at(130),
+                api::LogNow::Advice {
+                    advice: "check the name".into(),
+                },
+            ),
+            entry(
+                api::LogOutcome::Refused,
+                api::LogWhat::Connect,
+                "registry.npmjs.org:443",
+                "not granted",
+                12,
+                at(7200),
+                api::LogNow::Requestable {
+                    sets: vec!["nodejs".into()],
+                },
+            ),
+            entry(
+                api::LogOutcome::Allowed,
+                api::LogWhat::Connect,
+                "api.example.com:443",
+                "",
+                40,
+                at(7300),
+                api::LogNow::Nothing,
+            ),
+        ];
+        let text = render_env_log(&entries, "1h".parse().unwrap(), now);
+        let expected = [
+            "  5s ago  refused  http     api.github.com  not allowed by the grant's limits  x3",
+            "          e.g. POST /repos/x/y/issues",
+            "          -> ask: mondenkind request --domain api.github.com",
+            "  2m ago  failed   dns      typo.example.org  name does not exist",
+            "          -> check the name",
+            "  2h ago  refused  connect  registry.npmjs.org:443  not granted  x12",
+            "          -> ask: mondenkind request --set nodejs",
+            "  2h ago  allowed  connect  api.example.com:443  x40",
+            "",
+        ]
+        .join("\n");
+        assert_eq!(text, expected);
+        assert_eq!(
+            render_env_log(&[], "30m".parse().unwrap(), now),
+            "nothing in the last 30m: no attempt of this environment's reached ProxyBox\n"
+        );
+    }
 
     #[test]
     fn status_is_rendered_as_a_table() {

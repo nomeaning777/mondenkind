@@ -1,6 +1,6 @@
 ---
 name: mondenkind
-description: Network access from inside a mondenkind environment. Use when a host does not resolve, a request gets 403 or CONNECT fails, a token or MCP server is needed, or a tool rejects the certificate issuer. Explains how to see what is granted, ask the owner for more with `mondenkind request`, use secrets and MCP servers through ProxyBox, and trust its CA.
+description: Network access from inside a mondenkind environment. Use when a host does not resolve, a request gets 403 or CONNECT fails, a token or MCP server is needed, or a tool rejects the certificate issuer. Explains how to see what ProxyBox refused and what to ask for (`mondenkind env-log`), ask the owner for more with `mondenkind request`, use secrets and MCP servers through ProxyBox, and trust its CA.
 ---
 
 # Network access in a mondenkind environment
@@ -16,7 +16,21 @@ the hosts your environment has been granted are reachable. Everything else fails
 When that happens, do not retry blindly and do not look for a way around the proxy. Ask for
 access with the `mondenkind` command:
 
-1. See what you have and what you may ask for:
+1. See what ProxyBox did with your attempts, and what to do about it:
+
+   ```sh
+   mondenkind env-log
+   ```
+
+   Newest first: what was refused, what was allowed but failed, and what went through,
+   each with a line saying what to do. `ask: mondenkind request ...` names the set or the
+   host to ask for; `asked already` means a request covering it is pending, so do not ask
+   again; `granted now` means try again; anything else is advice about a failure that no
+   permission fixes (a mistyped name, a host that does not answer). An attempt that does
+   not appear never reached ProxyBox: the tool is not using the proxy or its DNS; check
+   `eval "$(mondenkind env)"`.
+
+2. See what you have and what you may ask for:
 
    ```sh
    mondenkind status
@@ -25,7 +39,7 @@ access with the `mondenkind` command:
    `granted` lists permission sets you already hold. `requestable` lists sets you may ask
    for, with a description and the longest approval allowed.
 
-2. Ask for the smallest thing that unblocks you, say why, and wait for the decision:
+3. Ask for the smallest thing that unblocks you, say why, and wait for the decision:
 
    ```sh
    mondenkind request --set nodejs --reason "npm install for the build" --for 2h --wait
@@ -40,7 +54,7 @@ access with the `mondenkind` command:
 
    The reason is read by a person. Say what you are doing and why the access is needed.
 
-3. Act on the exit status of `mondenkind request --wait`:
+4. Act on the exit status of `mondenkind request --wait`:
 
    | exit | meaning                                | what to do                                                                                            |
    | ---- | -------------------------------------- | ----------------------------------------------------------------------------------------------------- |

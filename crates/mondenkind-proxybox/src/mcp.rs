@@ -24,6 +24,7 @@ use std::net::SocketAddr;
 use tracing::{debug, info, warn};
 
 use crate::api::{ApiError, ApiState, identify};
+use crate::env_log::{Event, Subject, What};
 use crate::state::read;
 
 /// The JSON-RPC error code a refused tool call gets.
@@ -81,6 +82,15 @@ fn access(
     let server = McpServerId::new(server)
         .map_err(|e| ApiError::invalid(format!("MCP server {server:?}: {e}")))?;
     let Some(spec) = policy.definitions().mcp_servers.get(&server) else {
+        state.env_log.record(
+            &environment.id,
+            Event::refused(
+                What::Mcp,
+                Subject::mcp(server.clone(), None),
+                "no such MCP server",
+            )
+            .advice("check the server's name; `mondenkind mcp list` shows the servers"),
+        );
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             mondenkind_api::ErrorCode::InvalidRequest,
@@ -89,6 +99,10 @@ fn access(
     };
     let Some(tools) = policy.mcp_servers(environment, now).remove(&server) else {
         info!(environment = %environment.id, %peer, %server, "rejected: no access to the MCP server");
+        state.env_log.record(
+            &environment.id,
+            Event::refused(What::Mcp, Subject::mcp(server.clone(), None), "no access"),
+        );
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             mondenkind_api::ErrorCode::NotRequestable,
@@ -141,9 +155,21 @@ async fn relay_post(
         match decision {
             Decision::Allow(grant) => {
                 info!(environment = %access.environment, %peer, server = %access.server, tool, provenance = ?grant.provenance, "mcp tool call allowed");
+                state.env_log.record(
+                    &access.environment,
+                    Event::allowed(What::Mcp, Subject::mcp(access.server.clone(), Some(tool))),
+                );
             }
             Decision::Deny(reason) => {
                 info!(environment = %access.environment, %peer, server = %access.server, tool, ?reason, "rejected: mcp tool call");
+                state.env_log.record(
+                    &access.environment,
+                    Event::refused(
+                        What::Mcp,
+                        Subject::mcp(access.server.clone(), Some(tool)),
+                        "tool is not allowed",
+                    ),
+                );
                 return Ok(jsonrpc_error(
                     &message["id"],
                     TOOL_NOT_ALLOWED,
@@ -162,7 +188,7 @@ async fn relay_post(
         .client
         .request(request)
         .await
-        .map_err(|e| bad_gateway(&access.server, e))?;
+        .map_err(|e| bad_gateway(state, &access, e))?;
     let (parts, upstream_body) = response.into_parts();
     let filter = match (method.as_deref(), &access.tools) {
         (Some("tools/list"), Tools::Only(names)) => Some(
@@ -186,7 +212,7 @@ async fn relay_post(
         let bytes = upstream_body
             .collect()
             .await
-            .map_err(|e| bad_gateway(&access.server, e))?
+            .map_err(|e| bad_gateway(state, &access, e))?
             .to_bytes();
         match serde_json::from_slice::<Value>(&bytes) {
             Ok(mut message) => {
@@ -250,7 +276,7 @@ async fn relay_plain(
         .client
         .request(request)
         .await
-        .map_err(|e| bad_gateway(&access.server, e))?;
+        .map_err(|e| bad_gateway(state, &access, e))?;
     let (parts, body) = response.into_parts();
     let mut response = Response::builder().status(parts.status);
     for name in MCP_HEADERS.iter().chain([&"content-type"]) {
@@ -311,8 +337,18 @@ async fn upstream_request(
     Ok(http::Request::from_parts(parts, body))
 }
 
-fn bad_gateway(server: &McpServerId, error: impl std::fmt::Display) -> ApiError {
+fn bad_gateway(state: &ApiState, access: &Access, error: impl std::fmt::Display) -> ApiError {
+    let server = &access.server;
     warn!(%server, %error, "the MCP server did not answer");
+    state.env_log.record(
+        &access.environment,
+        Event::failed(
+            What::Mcp,
+            Subject::mcp(server.clone(), None),
+            "the MCP server did not answer",
+        )
+        .advice("not a matter of permission: try again later, or tell the user"),
+    );
     ApiError::new(
         StatusCode::BAD_GATEWAY,
         mondenkind_api::ErrorCode::Internal,
@@ -656,6 +692,7 @@ pub(crate) mod tests {
             mcp: Arc::new(Relay::new().unwrap()),
             nodes: None,
             dist_dir: std::path::PathBuf::from("/nonexistent"),
+            env_log: Arc::new(crate::env_log::EnvLog::new()),
         }
     }
 

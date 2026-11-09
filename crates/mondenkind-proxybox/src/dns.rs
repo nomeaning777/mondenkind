@@ -4,13 +4,16 @@ use std::sync::Arc;
 
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{RData, Record, RecordType};
+use mondenkind_core::DomainName;
 use mondenkind_dns::{QueryHandler, QueryRequest, QueryResponse, Resolver, ResponseCode};
 use tracing::{debug, info, warn};
 
 use crate::access::{Access, AccessDenied, SharedPolicy, authorize, tcp_covers};
 use crate::addresses::{self, SharedAddressBook};
+use crate::env_log::{EnvLog, Event, Subject, What};
 use crate::private_names::PrivateNames;
 use crate::resolve::find_non_public_address;
+use crate::state::read;
 
 /// How long an answer from the address book may be cached. The mapping never changes, so
 /// this only bounds how long a client keeps asking the wrong thing after a change of range.
@@ -31,6 +34,8 @@ pub struct PolicyQueryHandler<R> {
     /// Names that live on the tailnet, whose real addresses are private and stay with
     /// ProxyBox: answered from the address book too.
     private_names: Option<Arc<PrivateNames>>,
+    /// Where what became of the environments' lookups is noted, for them to read.
+    env_log: Arc<EnvLog>,
 }
 
 impl<R: Resolver> PolicyQueryHandler<R> {
@@ -40,7 +45,14 @@ impl<R: Resolver> PolicyQueryHandler<R> {
             resolver,
             tcp_addresses: None,
             private_names: None,
+            env_log: Arc::new(EnvLog::new()),
         }
+    }
+
+    /// Notes what becomes of lookups in `log`, the environments' own.
+    pub fn with_env_log(mut self, log: Arc<EnvLog>) -> Self {
+        self.env_log = log;
+        self
     }
 
     /// Answers names that live on the tailnet from the address book, so that the
@@ -124,9 +136,31 @@ impl<R: Resolver> PolicyQueryHandler<R> {
             }
             Err(denied) => {
                 info!(%peer, name = %query.name, query_type = %query.query_type, "refused: {denied}");
+                if let Ok(name) = DomainName::parse(&query.name.to_ascii())
+                    && let Some(environment) = read(&self.policy).identify(peer.ip())
+                {
+                    self.env_log.record(
+                        &environment.id,
+                        Event::refused(What::Dns, Subject::host(name, None), "not granted"),
+                    );
+                }
             }
         }
         result
+    }
+
+    /// Notes what became of an allowed lookup: answered, or why not.
+    fn note(&self, access: &Access, response: &QueryResponse) {
+        let subject = Subject::host(access.name.clone(), None);
+        let event = match response.rcode {
+            ResponseCode::NoError => Event::allowed(What::Dns, subject),
+            ResponseCode::NXDomain => {
+                Event::failed(What::Dns, subject, "name does not exist").advice("check the name")
+            }
+            _ => Event::failed(What::Dns, subject, "name resolution failed")
+                .advice("ProxyBox's resolver did not answer; try again later"),
+        };
+        self.env_log.record(&access.environment, event);
     }
 }
 
@@ -136,13 +170,29 @@ impl<R: Resolver> QueryHandler for PolicyQueryHandler<R> {
             return refused();
         };
         if let Some(response) = self.answer_from_book(&request, &access).await {
+            if response.rcode == ResponseCode::ServFail {
+                self.env_log.record(
+                    &access.environment,
+                    Event::failed(
+                        What::Dns,
+                        Subject::host(access.name.clone(), None),
+                        "no address left to stand for the name",
+                    )
+                    .advice("ProxyBox has run out of addresses for such names; tell the user"),
+                );
+            } else {
+                self.note(&access, &response);
+            }
             return response;
         }
         let environment = &access.environment;
 
         match self.resolver.resolve(&request.query).await {
             Ok(response) => match find_non_public_address(&response) {
-                None => response,
+                None => {
+                    self.note(&access, &response);
+                    response
+                }
                 Some(bad) => {
                     warn!(
                         %environment,
@@ -150,15 +200,26 @@ impl<R: Resolver> QueryHandler for PolicyQueryHandler<R> {
                         address = %bad.address,
                         "refused: answer contains a non-public address"
                     );
+                    self.env_log.record(
+                        environment,
+                        Event::refused(
+                            What::Dns,
+                            Subject::host(access.name.clone(), None),
+                            "resolves to a private address",
+                        )
+                        .advice("hosts on private networks are not reached this way"),
+                    );
                     refused()
                 }
             },
             Err(error) => {
                 warn!(%environment, name = %request.query.name, %error, "upstream resolution failed");
-                QueryResponse {
+                let response = QueryResponse {
                     rcode: ResponseCode::ServFail,
                     ..Default::default()
-                }
+                };
+                self.note(&access, &response);
+                response
             }
         }
     }
@@ -309,6 +370,83 @@ mod tests {
             .handle(request(DEV_IP, "other.com.", RecordType::A))
             .await;
         assert_eq!(response, refused());
+    }
+
+    #[tokio::test]
+    async fn what_became_of_lookups_is_noted_for_the_environment() {
+        use crate::env_log::{EnvLog, Outcome};
+
+        let policy = policy();
+        let log = Arc::new(EnvLog::new());
+        let dev = read(&policy).identify(DEV_IP.into()).unwrap().id.clone();
+        for (result, name) in [
+            (
+                Ok(answer(vec![a("www.example.com.", PUBLIC)])),
+                "www.example.com.",
+            ),
+            (
+                Ok(answer(vec![a(
+                    "www.example.com.",
+                    Ipv4Addr::new(10, 0, 0, 1),
+                )])),
+                "www.example.com.",
+            ),
+            (
+                Ok(QueryResponse {
+                    rcode: ResponseCode::NXDomain,
+                    ..Default::default()
+                }),
+                "www.example.com.",
+            ),
+            (Err(Failed), "www.example.com."),
+            (Ok(answer(vec![])), "example.org."),
+        ] {
+            let handler = PolicyQueryHandler::new(
+                policy.clone(),
+                FakeResolver::new([(RecordType::A, result)]),
+            )
+            .with_env_log(log.clone());
+            handler.handle(request(DEV_IP, name, RecordType::A)).await;
+            handler
+                .handle(request(STRANGER_IP, name, RecordType::A))
+                .await;
+        }
+        let mut seen: Vec<(Outcome, String, String)> = log
+            .entries(&dev, None)
+            .into_iter()
+            .map(|e| (e.outcome, e.target, e.reason))
+            .collect();
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    Outcome::Refused,
+                    "example.org".to_owned(),
+                    "not granted".to_owned()
+                ),
+                (
+                    Outcome::Refused,
+                    "www.example.com".to_owned(),
+                    "resolves to a private address".to_owned()
+                ),
+                (
+                    Outcome::Failed,
+                    "www.example.com".to_owned(),
+                    "name does not exist".to_owned()
+                ),
+                (
+                    Outcome::Failed,
+                    "www.example.com".to_owned(),
+                    "name resolution failed".to_owned()
+                ),
+                (
+                    Outcome::Allowed,
+                    "www.example.com".to_owned(),
+                    String::new()
+                ),
+            ]
+        );
     }
 
     #[tokio::test]

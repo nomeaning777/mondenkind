@@ -12,7 +12,7 @@ use mondenkind_core::{DomainName, EnvironmentId, Injected, Principal, SecretRef}
 use mondenkind_dns::Resolver;
 use mondenkind_http::{
     ConnectHandler, Connection, DialFuture, Interception, OriginDialer, Rejection, RequestHandler,
-    StatusCode, Target, TargetKind, UpstreamStream, upstream_stream,
+    StatusCode, Target, TargetKind, UpstreamFailure, UpstreamStream, upstream_stream,
 };
 use mondenkind_store::github::Installation;
 use mondenkind_store::{SecretKind, SecretSource, SecretSpec};
@@ -25,9 +25,13 @@ use crate::access::{
 };
 use crate::addresses::{self, SharedAddressBook};
 use crate::github::Minter;
+use mondenkind_dns::ResponseCode;
+
+use crate::env_log::{EnvLog, Event, Subject, What};
 use crate::private_names::PrivateNames;
-use crate::resolve::resolve_public;
+use crate::resolve::{ResolveError, resolve_public};
 use crate::secrets;
+use crate::state::read;
 
 /// The only port a `CONNECT` may target: the proxy carries HTTPS, not arbitrary TCP.
 pub const HTTPS_PORT: u16 = 443;
@@ -87,6 +91,8 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     /// The addresses the DNS hands out for names granted over raw TCP: a connection to one
     /// is a connection to its name.
     tcp_addresses: Option<SharedAddressBook>,
+    /// Where what became of the environments' attempts is noted, for them to read.
+    env_log: Arc<EnvLog>,
 }
 
 /// How ProxyBox reaches origins by name: the safeguarded resolver and the host's network for
@@ -130,8 +136,61 @@ impl<R: Resolver, D: Dial> OriginDialer for Origins<R, D> {
                 warn!(%host, %error, "rejected: malformed name");
                 bad_gateway("malformed name")
             })?;
-            self.dial_name(&name, port).await
+            self.dial_name(&name, port)
+                .await
+                .map_err(|error| error.rejection())
         })
+    }
+}
+
+/// Why an origin could not be reached once the policy allowed it.
+#[derive(Debug)]
+pub enum DialError {
+    /// The name could not be resolved to public addresses.
+    Resolution(ResolveError),
+    /// Every address failed to connect.
+    Unreachable,
+    /// The node could not connect over the tailnet, or not in time.
+    Tailnet,
+}
+
+impl DialError {
+    /// What the client is told: a bad gateway, in a few words.
+    pub fn rejection(&self) -> Rejection {
+        match self {
+            DialError::Resolution(_) => bad_gateway("name resolution failed"),
+            DialError::Unreachable | DialError::Tailnet => bad_gateway("could not connect"),
+        }
+    }
+
+    /// What the environment's log says about it: a failure, with what to do about it, except
+    /// for a name that resolves to a private address, which ProxyBox refuses to reach.
+    fn event(&self, what: What, subject: Subject) -> Event {
+        const NOT_PERMISSION: &str = "the host did not answer; not a matter of permission: try again later, or tell the user";
+        match self {
+            DialError::Resolution(ResolveError::Negative {
+                rcode: ResponseCode::NXDomain,
+                ..
+            }) => Event::failed(what, subject, "name does not exist").advice("check the name"),
+            DialError::Resolution(
+                ResolveError::Negative { .. } | ResolveError::NoAddress { .. },
+            ) => Event::failed(what, subject, "name has no address").advice("check the name"),
+            DialError::Resolution(ResolveError::NonPublic { .. }) => {
+                Event::refused(what, subject, "resolves to a private address")
+                    .advice("hosts on private networks are not reached this way")
+            }
+            DialError::Resolution(ResolveError::Upstream(_)) => {
+                Event::failed(what, subject, "name resolution failed")
+                    .advice("ProxyBox's resolver did not answer; try again later")
+            }
+            DialError::Unreachable => {
+                Event::failed(what, subject, "could not connect").advice(NOT_PERMISSION)
+            }
+            DialError::Tailnet => {
+                Event::failed(what, subject, "could not connect over the tailnet")
+                    .advice(NOT_PERMISSION)
+            }
+        }
     }
 }
 
@@ -159,6 +218,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             origins,
             interception: None,
             tcp_addresses: None,
+            env_log: Arc::new(EnvLog::new()),
         }
     }
 
@@ -179,12 +239,27 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         self
     }
 
+    /// Notes what becomes of connections in `log`, the environments' own.
+    pub fn with_env_log(mut self, log: Arc<EnvLog>) -> Self {
+        self.env_log = log;
+        self
+    }
+
+    /// Notes `event` for the environment at `peer`, if the address is one's.
+    fn note(&self, peer: IpAddr, event: Event) {
+        if let Some(environment) = read(&self.policy).identify(peer) {
+            self.env_log.record(&environment.id, event);
+        }
+    }
+
     /// The name `host` stands for when it is an address from the book; `host` itself when
     /// it is a name; nothing for any other address, which no grant can cover.
-    fn host_name(&self, peer: SocketAddr, host: &str) -> Result<String, Rejection> {
+    fn host_name(&self, target: &Target) -> Result<String, Rejection> {
+        let (peer, host) = (target.peer, &target.host);
         let Ok(address) = host.trim_matches(['[', ']']).parse::<IpAddr>() else {
             return Ok(host.to_owned());
         };
+        let subject = Subject::address(address, Some(target.port));
         if let IpAddr::V4(address) = address
             && let Some(book) = &self.tcp_addresses
         {
@@ -195,13 +270,23 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             }
             if book.is_in_range(address) {
                 info!(%peer, %host, "rejected: address not handed out for any name");
-                return Err(forbidden(
+                self.note(
+                    peer.ip(),
+                    Event::refused(What::Connect, subject, "address stands for no name")
+                        .advice("connect by name, or resolve the name first"),
+                );
+                return Err(refused(
                     "this address stands for no name; connect by name, or resolve the name first",
                 ));
             }
         }
         info!(%peer, %host, "rejected: IP literal");
-        Err(forbidden("connect by name, not by address"))
+        self.note(
+            peer.ip(),
+            Event::refused(What::Connect, subject, "connected by address")
+                .advice("connect by name, not by address"),
+        );
+        Err(refused("connect by name, not by address"))
     }
 
     /// Intercepts connections to hosts with limited access, presenting certificates from `tls`
@@ -213,6 +298,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             requests: Arc::new(PolicyRequestHandler {
                 policy: self.policy.clone(),
                 github,
+                env_log: self.env_log.clone(),
             }),
         });
         self
@@ -220,15 +306,27 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
 
     fn authorize(&self, target: &Target) -> Result<Authorized, Rejection> {
         let peer = target.peer;
-        let host = &self.host_name(peer, &target.host)?;
+        let host = &self.host_name(target)?;
         // Whether the client came with an address rather than the name: it then cannot be
         // served certificates for the name, so nothing may be looked into.
         let by_address = *host != target.host;
+        let subject = |port| {
+            DomainName::parse(host)
+                .ok()
+                .map(|name| Subject::host(name, port))
+        };
         match target.kind {
             // A plain request the proxy forwards: HTTP on its port, nothing else.
             TargetKind::Http if target.port != HTTP_PORT => {
                 info!(%peer, %host, port = target.port, "rejected: plain HTTP only on port {HTTP_PORT}");
-                return Err(forbidden(format!("only port {HTTP_PORT} is allowed")));
+                if let Some(subject) = subject(Some(target.port)) {
+                    self.note(
+                        peer.ip(),
+                        Event::refused(What::Http, subject, "plain HTTP only on port 80")
+                            .advice("use https, or port 80"),
+                    );
+                }
+                return Err(refused(format!("only port {HTTP_PORT} is allowed")));
             }
             TargetKind::Http => {}
             // A tunnel to 443 is HTTPS and gets the HTTP(S) rules; any other port, or 443
@@ -255,7 +353,19 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             // Limited grants need the requests to be checked, which takes interception.
             Ok(ConnectionMode::Intercept(access)) if by_address => {
                 info!(environment = %access.environment, %peer, name = %access.name, address = %target.host, "rejected: limited access is looked into, which takes the name");
-                Err(forbidden(format!(
+                self.env_log.record(
+                    &access.environment,
+                    Event::refused(
+                        What::Connect,
+                        Subject::host(access.name.clone(), Some(target.port)),
+                        "limited access is looked into, which takes the name",
+                    )
+                    .advice(format!(
+                        "connect to {} by name, not by address",
+                        access.name
+                    )),
+                );
+                Err(refused(format!(
                     "access to {} is limited and looked into; connect to it by name",
                     access.name
                 )))
@@ -270,7 +380,16 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 }
                 None => {
                     info!(environment = %access.environment, %peer, name = %access.name, "rejected: only limited access is granted and interception is not configured");
-                    Err(forbidden(
+                    self.env_log.record(
+                        &access.environment,
+                        Event::refused(
+                            What::Connect,
+                            Subject::host(access.name.clone(), Some(target.port)),
+                            "only limited access is granted and interception is not configured",
+                        )
+                        .advice("ProxyBox is not set up to look into this host's requests; tell the user"),
+                    );
+                    Err(refused(
                         "only limited access is granted to this host and interception is not configured",
                     ))
                 }
@@ -285,7 +404,13 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             }
             Err(denied) => {
                 info!(%peer, %host, "rejected: {denied}");
-                Err(forbidden(denied.to_string()))
+                if let Some(subject) = subject(None) {
+                    self.note(
+                        peer.ip(),
+                        Event::refused(What::Http, subject, "not granted"),
+                    );
+                }
+                Err(refused(denied))
             }
         }
     }
@@ -315,7 +440,22 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             }
             Err(AccessDenied::NoMatchingGrant) => {
                 info!(%peer, %host, port = target.port, "rejected: port is not granted");
-                Err(forbidden(format!(
+                if let Ok(name) = DomainName::parse(host) {
+                    let reason = if target.port == HTTPS_PORT || target.port == HTTP_PORT {
+                        "not granted"
+                    } else {
+                        "port is not granted"
+                    };
+                    self.note(
+                        peer.ip(),
+                        Event::refused(
+                            What::Connect,
+                            Subject::host(name, Some(target.port)),
+                            reason,
+                        ),
+                    );
+                }
+                Err(refused(format!(
                     "port {} of {host} is not granted; raw TCP takes a tcp grant for the host and port",
                     target.port
                 )))
@@ -335,7 +475,7 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
         &self,
         name: &DomainName,
         port: u16,
-    ) -> Result<UpstreamStream, Rejection> {
+    ) -> Result<UpstreamStream, DialError> {
         if let Some(names) = &self.private
             && names.covers(name).await
         {
@@ -345,7 +485,7 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
             .await
             .map_err(|error| {
                 warn!(%name, %error, "rejected: name resolution failed");
-                bad_gateway("name resolution failed")
+                DialError::Resolution(error)
             })?;
         let mut last_error = None;
         for address in addresses {
@@ -361,7 +501,7 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
             }
         }
         warn!(%name, error = ?last_error, "rejected: could not connect");
-        Err(bad_gateway("could not connect"))
+        Err(DialError::Unreachable)
     }
 
     /// A name on the tailnet: connected to from ProxyBox's node, which resolves it there;
@@ -371,7 +511,7 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
         names: &PrivateNames,
         name: &DomainName,
         port: u16,
-    ) -> Result<UpstreamStream, Rejection> {
+    ) -> Result<UpstreamStream, DialError> {
         let target = mondenkind_tailnet::Target::Name(name.to_string());
         let attempt = names.node().connect(&target, port);
         match tokio::time::timeout(DEFAULT_DIAL_TIMEOUT, attempt).await {
@@ -381,11 +521,11 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
             }
             Ok(Err(error)) => {
                 warn!(%name, port, %error, "rejected: could not connect over the tailnet");
-                Err(bad_gateway("could not connect"))
+                Err(DialError::Tailnet)
             }
             Err(_elapsed) => {
                 warn!(%name, port, "rejected: connection over the tailnet timed out");
-                Err(bad_gateway("could not connect"))
+                Err(DialError::Tailnet)
             }
         }
     }
@@ -397,14 +537,27 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             access,
             interception,
         } = self.authorize(&target)?;
+        let subject = Subject::host(access.name.clone(), Some(target.port));
         match interception {
             // The proxy connects to intercepted hosts itself, as requests come, from its pool.
-            Some(interception) => Ok(Connection::Intercept { interception }),
-            None => {
-                let stream = self.origins.dial_name(&access.name, target.port).await?;
-                debug!(environment = %access.environment, name = %access.name, "tunnel connected");
-                Ok(Connection::Tunnel(stream))
+            Some(interception) => {
+                self.env_log
+                    .record(&access.environment, Event::allowed(What::Connect, subject));
+                Ok(Connection::Intercept { interception })
             }
+            None => match self.origins.dial_name(&access.name, target.port).await {
+                Ok(stream) => {
+                    debug!(environment = %access.environment, name = %access.name, "tunnel connected");
+                    self.env_log
+                        .record(&access.environment, Event::allowed(What::Connect, subject));
+                    Ok(Connection::Tunnel(stream))
+                }
+                Err(error) => {
+                    self.env_log
+                        .record(&access.environment, error.event(What::Connect, subject));
+                    Err(error.rejection())
+                }
+            },
         }
     }
 
@@ -413,7 +566,10 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             warn!(%host, %error, "rejected: malformed name");
             bad_gateway("malformed name")
         })?;
-        self.origins.dial_name(&name, port).await
+        self.origins
+            .dial_name(&name, port)
+            .await
+            .map_err(|error| error.rejection())
     }
 }
 
@@ -425,6 +581,8 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
 pub struct PolicyRequestHandler {
     policy: SharedPolicy,
     github: Arc<Minter>,
+    /// Where what became of the requests is noted, for the environments to read.
+    env_log: Arc<EnvLog>,
 }
 
 /// How one injected secret's value is to be obtained for a request: decided under the
@@ -442,7 +600,26 @@ enum Plan {
 
 impl PolicyRequestHandler {
     pub fn new(policy: SharedPolicy, github: Arc<Minter>) -> Self {
-        Self { policy, github }
+        Self {
+            policy,
+            github,
+            env_log: Arc::new(EnvLog::new()),
+        }
+    }
+
+    /// Notes what becomes of requests in `log`, the environments' own.
+    pub fn with_env_log(mut self, log: Arc<EnvLog>) -> Self {
+        self.env_log = log;
+        self
+    }
+
+    /// Notes that an injected secret could not be put onto a request.
+    fn secret_failed(&self, environment: &EnvironmentId, secret: &SecretRef, reason: &str) {
+        self.env_log.record(
+            environment,
+            Event::failed(What::Secret, Subject::Secret(secret.clone()), reason)
+                .advice("tell the owner; ProxyBox's log has the details"),
+        );
     }
 
     /// Puts every secret the grants inject into requests to `name` onto `request`, replacing
@@ -474,6 +651,11 @@ impl PolicyRequestHandler {
                     .secret(&injected.secret.owner, &injected.secret.name)
                 else {
                     warn!(%environment, %name, secret = %injected.secret, "rejected: an injected secret is no longer declared");
+                    self.secret_failed(
+                        environment,
+                        &injected.secret,
+                        "secret is no longer declared",
+                    );
                     return Err(bad_gateway(format!(
                         "secret {} is unavailable: it is no longer declared",
                         injected.secret
@@ -525,8 +707,9 @@ impl PolicyRequestHandler {
                     "several secrets want the same header; using the owner's, else the first by name"
                 );
             }
-            let unavailable = |error: String| {
+            let unavailable = |error: String, reason: &str| {
                 warn!(%environment, %peer, %name, secret = %injected.secret, %error, "rejected: an injected secret is unavailable");
+                self.secret_failed(environment, &injected.secret, reason);
                 bad_gateway(format!(
                     "secret {} is unavailable: {error}",
                     injected.secret
@@ -534,7 +717,7 @@ impl PolicyRequestHandler {
             };
             let value = match plan {
                 Plan::File(spec) => secrets::read_value(&injected.secret, &spec)
-                    .map_err(|e| unavailable(e.to_string()))?,
+                    .map_err(|e| unavailable(e.to_string(), "secret is unavailable"))?,
                 Plan::App { spec, installation } => {
                     let SecretKind::GithubApp(app) = &spec.kind else {
                         unreachable!("planned as an App");
@@ -549,7 +732,7 @@ impl PolicyRequestHandler {
                             &injected.scope,
                         )
                         .await
-                        .map_err(|e| unavailable(e.to_string()))?
+                        .map_err(|e| unavailable(e.to_string(), "token could not be minted"))?
                         .token
                 }
             };
@@ -558,6 +741,7 @@ impl PolicyRequestHandler {
             let mut value = HeaderValue::from_str(&injected.injection.render(value.expose()))
                 .map_err(|_| {
                     warn!(%environment, %name, secret = %injected.secret, "rejected: the secret's value cannot be sent as a header");
+                    self.secret_failed(environment, &injected.secret, "secret cannot be sent as a header");
                     bad_gateway(format!(
                         "secret {} cannot be sent as a header value",
                         injected.secret
@@ -625,6 +809,10 @@ impl RequestHandler for PolicyRequestHandler {
                 let injected = self
                     .inject(peer, &access.environment, &access.name, request)
                     .await?;
+                self.env_log.record(
+                    &access.environment,
+                    Event::allowed(What::Http, Subject::host(access.name.clone(), None)),
+                );
                 let injected: Vec<String> = injected.iter().map(ToString::to_string).collect();
                 info!(
                     environment = %access.environment,
@@ -644,16 +832,56 @@ impl RequestHandler for PolicyRequestHandler {
             }
             Err(denied) => {
                 info!(%peer, %host, method, path, "rejected: {denied}");
-                Err(forbidden(format!(
+                if let Some(environment) = read(&self.policy).identify(peer.ip())
+                    && let Ok(name) = DomainName::parse(host)
+                {
+                    self.env_log.record(
+                        &environment.id,
+                        Event::refused(
+                            What::Http,
+                            Subject::host(name, None),
+                            "not allowed by the grant's limits",
+                        )
+                        .example(format!("{method} {path}")),
+                    );
+                }
+                Err(refused(format!(
                     "{method} {path} on {host} is not allowed: {denied}"
                 )))
             }
         }
     }
+
+    async fn failed(&self, peer: SocketAddr, host: &str, _port: u16, failure: &UpstreamFailure) {
+        let Some(environment) = read(&self.policy).identify(peer.ip()).map(|e| e.id.clone()) else {
+            return;
+        };
+        let Ok(name) = DomainName::parse(host) else {
+            return;
+        };
+        let subject = Subject::host(name, None);
+        let reason = match failure {
+            UpstreamFailure::Connect(rejection) => rejection.reason.clone(),
+            UpstreamFailure::Exchange(_) => "the origin did not answer".to_owned(),
+        };
+        self.env_log.record(
+            &environment,
+            Event::failed(What::Http, subject, reason).advice(
+                "the host did not answer; not a matter of permission: try again later, or tell the user",
+            ),
+        );
+    }
 }
 
 fn forbidden(reason: impl Into<String>) -> Rejection {
     Rejection::new(StatusCode::FORBIDDEN, reason)
+}
+
+/// A refusal of the policy's, with where the environment can read what to ask for.
+fn refused(reason: impl std::fmt::Display) -> Rejection {
+    forbidden(format!(
+        "{reason} (refused by ProxyBox; `mondenkind env-log` says what to ask for)"
+    ))
 }
 
 fn bad_gateway(reason: impl Into<String>) -> Rejection {
@@ -711,6 +939,7 @@ mod tests {
         handler: PolicyConnectHandler<FakeResolver, Redirect>,
         listener: TcpListener,
         dialed: Arc<Mutex<Vec<SocketAddr>>>,
+        log: Arc<EnvLog>,
     }
 
     async fn fixture(
@@ -725,10 +954,13 @@ mod tests {
             seen: dialed.clone(),
         };
         let resolver = FakeResolver::new([(RecordType::A, a_answer)]);
+        let log = Arc::new(EnvLog::new());
         Fixture {
-            handler: PolicyConnectHandler::with_dial(policy(), resolver, dial),
+            handler: PolicyConnectHandler::with_dial(policy(), resolver, dial)
+                .with_env_log(log.clone()),
             listener,
             dialed,
+            log,
         }
     }
 
@@ -940,6 +1172,7 @@ mod tests {
         let handler = PolicyRequestHandler {
             policy: policy.clone(),
             github: minter(),
+            env_log: Arc::new(EnvLog::new()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -1065,6 +1298,7 @@ mod tests {
         let handler = PolicyRequestHandler {
             policy: app_policy(&key, None),
             github: Arc::new(crate::github::tests::test_minter().with_api_base(base)),
+            env_log: Arc::new(EnvLog::new()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -1151,6 +1385,7 @@ mod tests {
         let handler = PolicyRequestHandler {
             policy: app_policy(&key, Some("nomeaning777")),
             github: Arc::new(crate::github::tests::test_minter().with_api_base(base)),
+            env_log: Arc::new(EnvLog::new()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -1215,6 +1450,7 @@ mod tests {
         let handler = PolicyRequestHandler {
             policy: policy(),
             github: minter(),
+            env_log: Arc::new(EnvLog::new()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         handler
@@ -1237,7 +1473,9 @@ mod tests {
             assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{method} {uri}");
             assert_eq!(
                 rejection.reason,
-                format!("{method} {uri} on api.example.org is not allowed: no matching grant")
+                format!(
+                    "{method} {uri} on api.example.org is not allowed: no matching grant (refused by ProxyBox; `mondenkind env-log` says what to ask for)"
+                )
             );
         }
         let stranger = SocketAddr::from((STRANGER_IP, 40000));
@@ -1336,6 +1574,90 @@ mod tests {
             assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
             assert!(f.dialed.lock().unwrap().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn what_became_of_connections_is_noted_for_the_environment() {
+        use crate::env_log::Outcome;
+
+        let f = fixture(
+            Ok(answer(vec![a("www.example.com.", PUBLIC)])),
+            vec![PUBLIC.into()],
+        )
+        .await;
+        // Refused by the policy; refused as an address; failed although granted; and a
+        // stranger, who leaves no trace.
+        for (peer, host, port) in [
+            (DEV_IP, "example.org", 443),
+            (DEV_IP, "db.example.net", 6000),
+            (DEV_IP, "203.0.113.5", 443),
+            (DEV_IP, "www.example.com", 443),
+            (STRANGER_IP, "www.example.com", 443),
+        ] {
+            f.handler
+                .connect(target(peer, host, port))
+                .await
+                .unwrap_err();
+        }
+        let dev = read(&f.handler.policy)
+            .identify(DEV_IP.into())
+            .unwrap()
+            .id
+            .clone();
+        let mut seen: Vec<(Outcome, What, String, String, Option<String>)> = f
+            .log
+            .entries(&dev, None)
+            .into_iter()
+            .map(|e| (e.outcome, e.what, e.target, e.reason, e.advice))
+            .collect();
+        seen.sort_by(|a, b| a.2.cmp(&b.2));
+        assert_eq!(
+            seen,
+            vec![
+                (
+                    Outcome::Refused,
+                    What::Connect,
+                    "203.0.113.5:443".to_owned(),
+                    "connected by address".to_owned(),
+                    Some("connect by name, not by address".to_owned()),
+                ),
+                (
+                    Outcome::Refused,
+                    What::Connect,
+                    "db.example.net:6000".to_owned(),
+                    "port is not granted".to_owned(),
+                    None,
+                ),
+                (
+                    Outcome::Refused,
+                    What::Connect,
+                    "example.org:443".to_owned(),
+                    "not granted".to_owned(),
+                    None,
+                ),
+                (
+                    Outcome::Failed,
+                    What::Connect,
+                    "www.example.com:443".to_owned(),
+                    "could not connect".to_owned(),
+                    Some(
+                        "the host did not answer; not a matter of permission: try again later, or tell the user"
+                            .to_owned()
+                    ),
+                ),
+            ]
+        );
+
+        // A connection that goes through is counted.
+        let f = fixture(Ok(answer(vec![a("www.example.com.", PUBLIC)])), vec![]).await;
+        f.handler
+            .connect(target(DEV_IP, "www.example.com", 443))
+            .await
+            .unwrap();
+        let entries = f.log.entries(&dev, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].outcome, Outcome::Allowed);
+        assert_eq!(entries[0].target, "www.example.com:443");
     }
 
     #[tokio::test]

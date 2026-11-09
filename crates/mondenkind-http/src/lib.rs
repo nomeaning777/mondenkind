@@ -60,6 +60,26 @@ impl Rejection {
     }
 }
 
+/// Why a request that was let through got no answer from the origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpstreamFailure {
+    /// The connection to the origin could not be opened; the handler's own rejection, from
+    /// [`ConnectHandler::dial`], says why.
+    Connect(Rejection),
+    /// The connection was there, but the exchange on it failed: the origin closed it, or
+    /// answered with something that is not HTTP.
+    Exchange(Rejection),
+}
+
+impl UpstreamFailure {
+    /// What the client is told, a bad gateway either way.
+    pub fn into_rejection(self) -> Rejection {
+        match self {
+            Self::Connect(rejection) | Self::Exchange(rejection) => rejection,
+        }
+    }
+}
+
 /// Checks, and may change, each request of an intercepted connection before it is sent.
 ///
 /// The handler sees the request head only. It may reject the request, which the client gets
@@ -72,6 +92,13 @@ pub trait RequestHandler: Send + Sync + 'static {
         host: &str,
         request: &mut http::request::Parts,
     ) -> Result<(), Rejection>;
+
+    /// Told when a request that [`inspect`](Self::inspect) let through got no answer from
+    /// the origin. The client gets a bad gateway either way; this is for the handler's own
+    /// records. Nothing, unless the handler says otherwise.
+    async fn failed(&self, peer: SocketAddr, host: &str, port: u16, failure: &UpstreamFailure) {
+        let _ = (peer, host, port, failure);
+    }
 }
 
 /// What it takes to look inside a connection: the certificates to present, and who checks

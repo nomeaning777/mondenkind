@@ -12,6 +12,7 @@ pub mod definitions;
 pub mod dist;
 pub mod dns;
 pub mod duration;
+pub mod env_log;
 pub mod github;
 pub mod http;
 pub mod identity;

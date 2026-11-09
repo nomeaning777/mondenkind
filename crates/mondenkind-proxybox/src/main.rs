@@ -21,6 +21,7 @@ use mondenkind_proxybox::config::{
 };
 use mondenkind_proxybox::definitions::{DefinitionsError, DefinitionsFile};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
+use mondenkind_proxybox::env_log::EnvLog;
 use mondenkind_proxybox::http::{Origins, PolicyConnectHandler};
 use mondenkind_proxybox::identity::Identity;
 use mondenkind_proxybox::kubernetes;
@@ -443,8 +444,11 @@ async fn run(
     )
     .map_err(Error::Resolver)?;
 
+    // What becomes of each environment's attempts, for the agent inside it to read.
+    let env_log = Arc::new(EnvLog::new());
     let mut query_handler = PolicyQueryHandler::new(policy.clone(), resolver.clone())
-        .with_tcp_addresses(tcp_addresses.clone());
+        .with_tcp_addresses(tcp_addresses.clone())
+        .with_env_log(env_log.clone());
     if let Some(names) = &private_names {
         query_handler = query_handler.with_private_names(names.clone());
     }
@@ -472,6 +476,7 @@ async fn run(
     let github = Arc::new(mondenkind_proxybox::github::Minter::new(origins.clone())?);
     let connect_handler = |tls| {
         PolicyConnectHandler::with_origins(policy.clone(), origins.clone())
+            .with_env_log(env_log.clone())
             .with_tls(tls, github.clone())
             .with_tcp_addresses(tcp_addresses.clone())
     };
@@ -558,14 +563,15 @@ async fn run(
         policy: policy.clone(),
         notifications: notifications.clone(),
         authority: Some(authority.clone()),
-        injector: Arc::new(mondenkind_proxybox::http::PolicyRequestHandler::new(
-            policy.clone(),
-            github.clone(),
-        )),
+        injector: Arc::new(
+            mondenkind_proxybox::http::PolicyRequestHandler::new(policy.clone(), github.clone())
+                .with_env_log(env_log.clone()),
+        ),
         github,
         mcp: Arc::new(mondenkind_proxybox::mcp::Relay::new()?),
         nodes: nodes.clone(),
         dist_dir: servers.api.dist_dir.clone(),
+        env_log: env_log.clone(),
     };
     let mut api_servers = tokio::task::JoinSet::new();
     for (addresses, router, what) in [

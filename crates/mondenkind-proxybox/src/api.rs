@@ -28,6 +28,7 @@ use crate::secrets::{self, SecretError};
 use crate::state::{PersistentPolicy, SharedPolicy, WriteError};
 pub(crate) use crate::state::{read, write};
 use crate::tailnet::Nodes;
+use mondenkind_store::SecretKind;
 
 /// What every handler works with.
 #[derive(Clone)]
@@ -47,12 +48,15 @@ pub struct ApiState {
     pub nodes: Option<std::sync::Arc<Nodes>>,
     /// Where the CLI binaries handed to environments are (`[api] dist_dir`).
     pub dist_dir: std::path::PathBuf,
+    /// What became of the environments' attempts, for them to read.
+    pub env_log: std::sync::Arc<crate::env_log::EnvLog>,
 }
 
 /// Routes for environments. Serve with `into_make_service_with_connect_info::<SocketAddr>()`.
 pub fn environment_router(state: ApiState) -> Router {
     Router::new()
         .route("/v1/environment", get(environment))
+        .route("/v1/log", get(environment_log))
         .route("/v1/requests", get(list_own_requests).post(submit_request))
         .route("/v1/requests/{id}", get(get_own_request))
         .route("/v1/secrets", get(list_secrets))
@@ -306,6 +310,86 @@ pub(crate) fn environment_view(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct LogQuery {
+    /// Only entries seen within this long, such as `1h`; everything kept when absent.
+    pub(crate) since: Option<String>,
+}
+
+/// What became of the environment's attempts, newest first, each judged against the policy
+/// as it stands: granted by now, asked for already, or what to ask for.
+async fn environment_log(
+    State(ApiState {
+        policy, env_log, ..
+    }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(query): Query<LogQuery>,
+) -> ApiResult<Vec<api::LogEntry>> {
+    let now = Timestamp::now();
+    let since = match query.since.as_deref() {
+        None => None,
+        Some(text) => {
+            let span: jiff::Span = text
+                .parse()
+                .map_err(|error| ApiError::invalid(format!("since: {error}")))?;
+            let duration = crate::duration::span_to_duration(span)
+                .map_err(|error| ApiError::invalid(format!("since: {error}")))?;
+            Some(now - duration)
+        }
+    };
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let entries = env_log.entries_at(&environment.id, since, now);
+    Ok(Json(
+        entries
+            .iter()
+            .map(|entry| log_view(&policy, environment, entry, now))
+            .collect(),
+    ))
+}
+
+fn log_view(
+    policy: &PersistentPolicy,
+    environment: &IsolatedEnvironment,
+    entry: &crate::env_log::Entry,
+    now: Timestamp,
+) -> api::LogEntry {
+    use crate::env_log::{Now, Outcome, What};
+
+    api::LogEntry {
+        outcome: match entry.outcome {
+            Outcome::Refused => api::LogOutcome::Refused,
+            Outcome::Failed => api::LogOutcome::Failed,
+            Outcome::Allowed => api::LogOutcome::Allowed,
+        },
+        what: match entry.what {
+            What::Dns => api::LogWhat::Dns,
+            What::Connect => api::LogWhat::Connect,
+            What::Http => api::LogWhat::Http,
+            What::Mcp => api::LogWhat::Mcp,
+            What::Secret => api::LogWhat::Secret,
+        },
+        target: entry.target.clone(),
+        reason: entry.reason.clone(),
+        count: entry.count,
+        first: entry.first,
+        last: entry.last,
+        example: entry.example.clone(),
+        now: match crate::env_log::judge(policy, environment, entry, now) {
+            Now::Granted => api::LogNow::Granted,
+            Now::Pending(request) => api::LogNow::Pending {
+                request: request.to_string(),
+            },
+            Now::Requestable(sets) => api::LogNow::Requestable {
+                sets: sets.iter().map(ToString::to_string).collect(),
+            },
+            Now::Ask(arguments) => api::LogNow::Ask { arguments },
+            Now::Advice(advice) => api::LogNow::Advice { advice },
+            Now::Nothing => api::LogNow::Nothing,
+        },
+    }
+}
+
 /// The CA certificate, PEM encoded, for any caller that can reach the environment API.
 async fn get_ca(State(ApiState { authority, .. }): State<ApiState>) -> Response {
     match authority {
@@ -391,16 +475,47 @@ async fn list_secrets(
 
 /// The value of one secret, by qualified reference or bare name.
 async fn get_secret(
-    State(ApiState { policy, github, .. }): State<ApiState>,
+    State(ApiState {
+        policy,
+        github,
+        env_log,
+        ..
+    }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(name): Path<String>,
 ) -> ApiResult<api::SecretValue> {
+    use crate::env_log::{Event, Subject, What};
+
     let now = Timestamp::now();
     // Looked up under the lock; the value may take a round trip to GitHub, taken without it.
     let (secret, grant, spec, environment) = {
         let policy = read(&policy);
         let environment = identify(&policy, peer.ip())?;
-        let (secret, grant) = secrets::find_grant(&policy, environment, &name, now)?;
+        let (secret, grant) = match secrets::find_grant(&policy, environment, &name, now) {
+            Ok(found) => found,
+            Err(error) => {
+                // A well-formed name nobody granted; a bare name is the owner's by the rule.
+                let refused = match &error {
+                    SecretError::NotFound(secrets::SecretRefError::NotGranted(secret)) => {
+                        Some(secret.clone())
+                    }
+                    SecretError::Lookup(mondenkind_core::SecretLookupError::NotGranted(name)) => {
+                        Some(mondenkind_core::SecretRef::new(
+                            environment.owner.clone(),
+                            name.clone(),
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some(secret) = refused {
+                    env_log.record(
+                        &environment.id,
+                        Event::refused(What::Secret, Subject::Secret(secret), "not granted"),
+                    );
+                }
+                return Err(error.into());
+            }
+        };
         let spec = secrets::spec(&policy, &secret)?.clone();
         (secret, grant, spec, environment.clone())
     };
@@ -409,7 +524,30 @@ async fn get_secret(
         .secret()
         .map(|(_, scope)| scope.clone())
         .unwrap_or_default();
-    let value = secrets::resolve(&secret, &spec, &scope, &github).await?;
+    let value = match secrets::resolve(&secret, &spec, &scope, &github).await {
+        Ok(value) => value,
+        Err(error) => {
+            let subject = Subject::Secret(secret.clone());
+            let event = match &error {
+                SecretError::NeedsScope { reason, .. } => {
+                    Event::refused(What::Secret, subject, "the scope does not name the account")
+                        .advice(reason.clone())
+                }
+                _ if matches!(spec.kind, SecretKind::GithubApp(_)) => {
+                    Event::failed(What::Secret, subject, "token could not be minted")
+                        .advice("tell the owner; ProxyBox's log has the details")
+                }
+                _ => Event::failed(What::Secret, subject, "secret is unavailable")
+                    .advice("tell the owner; ProxyBox's log has the details"),
+            };
+            env_log.record(&environment.id, event);
+            return Err(error.into());
+        }
+    };
+    env_log.record(
+        &environment.id,
+        Event::allowed(What::Secret, Subject::Secret(secret.clone())),
+    );
     secrets::record_hand_out(&read(&policy), &environment, &secret, now);
     let expires_at = match (secrets::expiry_of(&grant), value.expires_at) {
         (Some(grant), Some(token)) => Some(grant.min(token)),
@@ -1011,6 +1149,7 @@ mod tests {
             mcp: std::sync::Arc::new(crate::mcp::Relay::new().unwrap()),
             nodes: None,
             dist_dir: std::path::PathBuf::from("/nonexistent"),
+            env_log: std::sync::Arc::new(crate::env_log::EnvLog::new()),
         }
     }
 
@@ -1102,6 +1241,73 @@ mod tests {
         let (status, body) = call(router, DEV_IP, "GET", "/v1/ca", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, Value::String(authority.certificate_pem().to_owned()));
+    }
+
+    #[tokio::test]
+    async fn the_log_tells_an_environment_what_became_of_its_attempts_and_what_to_ask_for() {
+        use crate::env_log::{Event, Subject, What};
+
+        let policy = policy();
+        let state = state(&policy);
+        let dev = EnvironmentId::new("dev").unwrap();
+        let host = |name: &str| Subject::host(DomainName::parse(name).unwrap(), Some(443));
+        state.env_log.record(
+            &dev,
+            Event::refused(What::Connect, host("api.prod.example.net"), "not granted"),
+        );
+        state.env_log.record(
+            &dev,
+            Event::refused(What::Connect, host("api.prod.example.net"), "not granted"),
+        );
+        state.env_log.record(
+            &dev,
+            Event::refused(What::Connect, host("example.org"), "not granted"),
+        );
+        state.env_log.record(
+            &EnvironmentId::new("other").unwrap(),
+            Event::refused(What::Connect, host("elsewhere.example.org"), "not granted"),
+        );
+
+        let router = environment_router(state.clone());
+        let (status, json) = call(router, DEV_IP, "GET", "/v1/log?since=1h", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let entries = json.as_array().unwrap();
+        assert_eq!(entries.len(), 2, "{json}");
+        let by_target = |target: &str| {
+            entries
+                .iter()
+                .find(|e| e["target"] == target)
+                .unwrap_or_else(|| panic!("{target} in {json}"))
+                .clone()
+        };
+        let prod = by_target("api.prod.example.net:443");
+        assert_eq!(prod["outcome"], "refused");
+        assert_eq!(prod["what"], "connect");
+        assert_eq!(prod["reason"], "not granted");
+        assert_eq!(prod["count"], 2);
+        assert_eq!(prod["now"], "requestable");
+        assert_eq!(prod["sets"], json!(["prod"]));
+        let other = by_target("example.org:443");
+        assert_eq!(other["now"], "ask");
+        assert_eq!(other["arguments"], "--domain example.org");
+
+        // A window must be a positive duration.
+        for since in ["0s", "soon", "-1h"] {
+            let router = environment_router(state.clone());
+            let (status, json) = call(
+                router,
+                DEV_IP,
+                "GET",
+                &format!("/v1/log?since={since}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{since}: {json}");
+        }
+        // Somebody else's address sees nothing of dev's.
+        let router = environment_router(state);
+        let (status, _) = call(router, Ipv4Addr::new(192, 0, 2, 99), "GET", "/v1/log", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
 
     async fn call(

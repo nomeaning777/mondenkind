@@ -75,6 +75,12 @@ impl Client {
         self.call(Method::GET, "/requests", None::<&()>).await
     }
 
+    /// What became of the environment's attempts within `since`, an ISO 8601 duration.
+    pub async fn env_log(&self, since: &str) -> Result<Vec<api::LogEntry>, ClientError> {
+        self.call(Method::GET, &format!("/log?since={since}"), None::<&()>)
+            .await
+    }
+
     pub async fn request(&self, id: &str) -> Result<api::PermissionRequest, ClientError> {
         self.call(Method::GET, &format!("/requests/{id}"), None::<&()>)
             .await
