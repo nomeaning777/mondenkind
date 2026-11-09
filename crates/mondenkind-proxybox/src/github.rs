@@ -296,7 +296,7 @@ impl Minter {
                 .ok()
                 .and_then(|v| v.get("message")?.as_str().map(str::to_owned))
                 .unwrap_or_else(|| String::from_utf8_lossy(&bytes).chars().take(200).collect());
-            warn!(status = status.as_u16(), %detail, "GitHub refused to issue an installation token");
+            warn!(%api_base, installation = wanted.installation, status = status.as_u16(), %detail, "GitHub refused to issue an installation token");
             return Err(GithubError::Refused {
                 status: status.as_u16(),
                 detail,
@@ -342,7 +342,9 @@ fn app_jwt(key_pem: &str, app_id: u64, now: Timestamp) -> Result<String, GithubE
         serde_json::json!({
             "iat": (now - JWT_SKEW).as_second(),
             "exp": (now + JWT_LIFETIME).as_second(),
-            "iss": app_id,
+            // A string: GitHub Enterprise Server takes no number here ("Integration must
+            // generate a public key"), github.com takes either.
+            "iss": app_id.to_string(),
         })
         .to_string()
         .as_bytes(),
@@ -403,7 +405,8 @@ pub(crate) mod tests {
         )
         .verify(signing_input.as_bytes(), &decode(signature))
         .expect("the JWT is signed with the App's key");
-        let app_id = claims["iss"].as_u64().unwrap();
+        // Sent as a string, which GitHub Enterprise Server insists on.
+        let app_id: u64 = claims["iss"].as_str().unwrap().parse().unwrap();
         seen.calls
             .lock()
             .unwrap()
