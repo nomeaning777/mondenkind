@@ -5,6 +5,7 @@
 //! themselves. Everything else, other people's environments included, is not there as far
 //! as they can tell.
 
+use mondenkind_store::Via;
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
@@ -193,7 +194,7 @@ async fn approve(
         .map(|duration| now + duration);
     let mut policy = write(&policy);
     let id = visible_request(&policy, &person, &id)?.id.clone();
-    policy.approve_request(&id, &person.user, now, expires_at)?;
+    policy.approve_request(&id, &person.user, now, expires_at, Via::Tailnet)?;
     info!(
         request = %id, by = %person.user, login = %person.login, device = %person.device,
         via = "tailnet", ?expires_at, "permission request approved"
@@ -217,7 +218,13 @@ async fn deny(
 ) -> ApiResult<api::PermissionRequest> {
     let mut policy = write(&policy);
     let id = visible_request(&policy, &person, &id)?.id.clone();
-    policy.deny_request(&id, &person.user, Timestamp::now(), body.reason)?;
+    policy.deny_request(
+        &id,
+        &person.user,
+        Timestamp::now(),
+        body.reason,
+        Via::Tailnet,
+    )?;
     info!(
         request = %id, by = %person.user, login = %person.login, device = %person.device,
         via = "tailnet", "permission request denied"
@@ -240,7 +247,7 @@ async fn revoke(
 ) -> ApiResult<api::PermissionRequest> {
     let mut policy = write(&policy);
     let id = visible_request(&policy, &person, &id)?.id.clone();
-    policy.revoke_request(&id, &person.user, Timestamp::now())?;
+    policy.revoke_request(&id, &person.user, Timestamp::now(), Via::Tailnet)?;
     info!(
         request = %id, by = %person.user, login = %person.login, device = %person.device,
         via = "tailnet", "permission request revoked"

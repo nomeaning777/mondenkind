@@ -19,6 +19,9 @@
 //! listen = ["0.0.0.0:8080"]          # for environments
 //! admin_listen = ["127.0.0.1:9090"]  # for the operator; takes the token of admin_token_file
 //! # admin_token_file = "/var/lib/mondenkind/admin.token"  # default: beside the state database
+//!
+//! # [api.admin_users]                 # people's own admin tokens: their decisions are theirs
+//! # alice = "/etc/mondenkind/secrets/admin-alice"
 //! dist_dir = "/usr/share/mondenkind/dist"  # CLI binaries served to environments, as <os>-<arch>/mondenkind
 //!
 //! [slack]                            # optional: approvals over Slack
@@ -47,6 +50,9 @@
 //!
 //! [gcp]                              # optional, with [issuer]: tokens for GCP's workload identity federation
 //! audience = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/mondenkind/providers/proxybox"
+//!
+//! [audit]
+//! retention = "180d"                 # how long the audit trail is kept (docs/audit.md)
 //!
 //! [jwt]                              # optional, with [issuer]: tokens for programs inside (`jwt` in a set)
 //! token_lifetime = "10m"
@@ -134,6 +140,9 @@ pub struct Config {
     /// Tokens for programs inside that check them, as permission sets grant them (`jwt`).
     #[serde(default)]
     pub jwt: Option<JwtConfig>,
+    /// The audit trail (`docs/audit.md`).
+    #[serde(default)]
+    pub audit: AuditConfig,
     /// Environments from the workloads of a Kubernetes cluster, kept in step by the
     /// `kubernetes` subcommand; omit to run without.
     #[serde(default)]
@@ -250,6 +259,11 @@ pub struct ApiConfig {
     /// beside the state database; `apply` and `kubernetes` read it from there too.
     #[serde(default)]
     pub admin_token_file: Option<PathBuf>,
+    /// People with admin tokens of their own, by user name, each read from its file: their
+    /// decisions are theirs on the audit trail, where the operator's token says only what
+    /// its caller claimed.
+    #[serde(default)]
+    pub admin_users: std::collections::BTreeMap<String, PathBuf>,
     /// Where the CLI binaries served to environments are, one per `<os>-<arch>/mondenkind`.
     /// A directory that is missing, or has no build for the asked target, answers 404.
     #[serde(default = "default_dist_dir")]
@@ -274,6 +288,7 @@ impl Default for ApiConfig {
             listen: default_api_listen(),
             admin_listen: default_admin_listen(),
             admin_token_file: None,
+            admin_users: std::collections::BTreeMap::new(),
             dist_dir: default_dist_dir(),
         }
     }
@@ -501,6 +516,28 @@ pub struct GcpConfig {
     /// Likewise the key.
     #[serde(default)]
     pub key_file: Option<PathBuf>,
+}
+
+/// The audit trail: how long it is kept.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditConfig {
+    /// How long the trail's events and the secrets read are kept, such as `180d`; older ones
+    /// are forgotten once a day. Requests keep their own history regardless.
+    #[serde(default = "default_audit_retention")]
+    pub retention: Span,
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            retention: default_audit_retention(),
+        }
+    }
+}
+
+fn default_audit_retention() -> Span {
+    Span::new().days(180)
 }
 
 /// Tokens for programs inside (`docs/jwt.md`).
@@ -740,6 +777,11 @@ impl Config {
             )));
         }
         Ok(())
+    }
+
+    /// How long the audit trail is kept.
+    pub fn audit_retention(&self) -> Result<jiff::SignedDuration, ConfigError> {
+        duration("audit: retention", self.audit.retention)
     }
 
     pub fn request_limits(&self) -> Result<RequestLimits, ConfigError> {

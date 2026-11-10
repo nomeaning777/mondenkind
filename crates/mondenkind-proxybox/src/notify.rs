@@ -366,7 +366,13 @@ pub(crate) mod tests {
         let event = notifier.events.recv().await.unwrap();
         notifier.handle(event).await;
         crate::state::write(&policy)
-            .approve_request(&id, &user("bob"), Timestamp::now(), None)
+            .approve_request(
+                &id,
+                &user("bob"),
+                Timestamp::now(),
+                None,
+                mondenkind_store::Via::Slack,
+            )
             .unwrap();
         notifications.changed(&id);
         drop(notifications);
@@ -424,7 +430,13 @@ pub(crate) mod tests {
         let event = notifier.events.recv().await.unwrap();
         notifier.handle(event).await;
         crate::state::write(&policy)
-            .deny_request(&id, &user("alice"), Timestamp::now(), None)
+            .deny_request(
+                &id,
+                &user("alice"),
+                Timestamp::now(),
+                None,
+                mondenkind_store::Via::Slack,
+            )
             .unwrap();
         notifications.changed(&id);
         drop(notifications);

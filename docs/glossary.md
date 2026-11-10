@@ -78,6 +78,11 @@ ProxyBox keeps in its state (`admin.token`).
 `gitconfig`, `secret`, `mcp`, `gcp`, `jwt`, `skill`, `ca`, `relay`, `watch`, `setup`. `mondenkind setup`
 makes a machine an environment from one bootstrap line.
 
+**Audit trail** — What ProxyBox keeps in its store of decisions (who, through what),
+definitions applied (what each set gained or lost), secrets read and put into requests, and
+tokens issued, the frequent ones counted per hour; kept 180 days by default and read with
+`mondenkind-proxybox audit` (`docs/audit.md`).
+
 **Env-log** — ProxyBox's per-environment record of what it refused, what was allowed but
 failed and what went through, coalesced, with what to do about each (`mondenkind env-log`).
 

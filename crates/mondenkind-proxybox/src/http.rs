@@ -1076,6 +1076,20 @@ impl PolicyRequestHandler {
             }
             used.push(format!("jwt:{audience}"));
         }
+        // On the audit trail, counted: what went into this request, and to where; a secret
+        // in two headers of one request is one use.
+        if !used.is_empty() {
+            let audit = read(&self.policy).audit().clone();
+            let host = name.to_string();
+            let once: std::collections::BTreeSet<&String> = used.iter().collect();
+            for what in once {
+                if what.starts_with("jwt:") {
+                    audit.token_issued(environment, what, &host);
+                } else {
+                    audit.secret_injected(environment, what, &host);
+                }
+            }
+        }
         // A placeholder left in a header no secret filled would reach the origin as a bad
         // credential; without it the request at least goes as an anonymous one.
         for header in unserved {
@@ -1705,6 +1719,41 @@ mod tests {
             request.headers.get("authorization").unwrap(),
             "Bearer ghp_alice"
         );
+
+        // The audit trail counts each secret put in, by environment, secret and host.
+        let (audit, store) = {
+            let policy = read(&policy);
+            (policy.audit().clone(), policy.store().clone())
+        };
+        audit.flush().unwrap();
+        let trail = store
+            .audit_since(Timestamp::now() - jiff::SignedDuration::from_hours(1), None)
+            .unwrap();
+        let injected: Vec<(String, u64)> = trail
+            .iter()
+            .filter(|event| event.kind == "secret.injected")
+            .map(|event| (event.subject.clone().unwrap(), event.count))
+            .collect();
+        assert!(!injected.is_empty(), "{trail:#?}");
+        assert!(
+            trail
+                .iter()
+                .all(|event| event.environment.as_deref() == Some("dev")
+                    && event.detail["host"] == "api.example.org"),
+            "{trail:#?}"
+        );
+        // Per request: the group's secret in both, the owner's in the second.
+        assert_eq!(
+            injected,
+            [
+                ("group:infra/shared".to_owned(), 2),
+                ("user:alice/token".to_owned(), 1)
+            ]
+        );
+        assert!(
+            !format!("{trail:?}").contains("s3cret") && !format!("{trail:?}").contains("ghp_alice"),
+            "no value on the trail"
+        );
     }
 
     /// alice's `dev` holds sets that put tokens into requests: `notes` for the audience
@@ -1890,6 +1939,27 @@ additional_groups = ["docs"]
         assert_eq!(
             claims_of(&request, "authorization", "Scoped ")["aud"],
             "mixed"
+        );
+
+        // Each token put into a request is on the audit trail, counted with where it went.
+        let (audit, store) = {
+            let policy = read(&policy);
+            (policy.audit().clone(), policy.store().clone())
+        };
+        audit.flush().unwrap();
+        let issued: Vec<_> = store
+            .audit_since(Timestamp::now() - jiff::SignedDuration::from_hours(1), None)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "token.issued")
+            .collect();
+        assert!(!issued.is_empty());
+        assert!(
+            issued
+                .iter()
+                .any(|event| event.subject.as_deref() == Some("jwt:notes-mcp")
+                    && event.detail["to"] == "notes.example.org"),
+            "{issued:#?}"
         );
     }
 

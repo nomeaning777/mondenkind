@@ -7,6 +7,7 @@ pub mod addresses;
 pub mod admin;
 pub mod api;
 pub mod approval;
+pub mod audit;
 pub mod builtin;
 pub mod config;
 pub mod definitions;

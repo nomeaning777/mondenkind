@@ -16,7 +16,7 @@ pub enum AdminError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
-    #[error("definitions refused: {0}")]
+    #[error("the admin API refused: {0}")]
     Refused(String),
     #[error(
         "admin token {path}: {source} (ProxyBox makes it when it starts; `[api] admin_token_file` says where)"
@@ -106,21 +106,110 @@ pub fn token_or_create(path: &Path) -> Result<String, AdminError> {
     Ok(token)
 }
 
-/// `router` answering only requests with `Authorization: Bearer <token>`; the others get 401.
-pub fn guarded(router: axum::Router, token: String) -> axum::Router {
+/// Who called the admin API, as the token says: the operator (the shared token), or a person
+/// with a token of their own (`[api.admin_users]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminCaller {
+    Operator,
+    Person(mondenkind_core::UserId),
+}
+
+/// The tokens the admin API takes: the operator's, and each person's, never the same.
+#[derive(Clone)]
+pub struct AdminTokens {
+    operator: String,
+    people: Vec<(mondenkind_core::UserId, String)>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AdminTokensError {
+    #[error(
+        "[api.admin_users] {0}: the token is the operator's (admin_token_file); a person's token must be their own, or what the operator's holders do is on the audit trail as {0}'s"
+    )]
+    Shared(mondenkind_core::UserId),
+}
+
+impl AdminTokens {
+    /// Only the operator's token.
+    pub fn operator(token: String) -> Self {
+        Self {
+            operator: token,
+            people: Vec::new(),
+        }
+    }
+
+    /// The operator's token and people's own, refusing a person's that is the operator's:
+    /// what its holders do would be on the trail as that person's.
+    pub fn new(
+        operator: String,
+        people: Vec<(mondenkind_core::UserId, String)>,
+    ) -> Result<Self, AdminTokensError> {
+        if let Some((user, _)) = people.iter().find(|(_, token)| *token == operator) {
+            return Err(AdminTokensError::Shared(user.clone()));
+        }
+        Ok(Self { operator, people })
+    }
+
+    /// Whose `given` is, comparing with every token in a time that tells nothing. The
+    /// operator's token is the operator's, whatever else it might also be.
+    fn caller(&self, given: &str) -> Option<AdminCaller> {
+        let mut person = None;
+        for (user, token) in &self.people {
+            if same(given.as_bytes(), token.as_bytes()) {
+                person = Some(AdminCaller::Person(user.clone()));
+            }
+        }
+        if same(given.as_bytes(), self.operator.as_bytes()) {
+            return Some(AdminCaller::Operator);
+        }
+        person
+    }
+}
+
+/// People's own tokens, read from the files `[api.admin_users]` names: each name a user's,
+/// each token different from the others.
+pub fn people_tokens(
+    files: &std::collections::BTreeMap<String, PathBuf>,
+) -> Result<Vec<(mondenkind_core::UserId, String)>, AdminError> {
+    let mut people: Vec<(mondenkind_core::UserId, String)> = Vec::new();
+    for (name, path) in files {
+        let invalid = |problem: String| AdminError::Token {
+            path: path.clone(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidData, problem),
+        };
+        let user = mondenkind_core::UserId::new(name.as_str())
+            .map_err(|e| invalid(format!("[api.admin_users] {name:?}: {e}")))?;
+        let token = read_token(path)?;
+        if token.len() < 32 {
+            return Err(invalid(
+                "shorter than 32 characters; make it with `openssl rand -base64 32`".to_owned(),
+            ));
+        }
+        if let Some((other, _)) = people.iter().find(|(_, t)| *t == token) {
+            return Err(invalid(format!("the same token as {other}'s")));
+        }
+        people.push((user, token));
+    }
+    Ok(people)
+}
+
+/// `router` answering only requests with `Authorization: Bearer <token>` of one of `tokens`,
+/// which then carry the [`AdminCaller`] as an extension; the others get 401.
+pub fn guarded(router: axum::Router, tokens: AdminTokens) -> axum::Router {
     use axum::response::IntoResponse;
 
-    let token = std::sync::Arc::new(token);
+    let tokens = std::sync::Arc::new(tokens);
     router.layer(axum::middleware::from_fn(
-        move |request: axum::extract::Request, next: axum::middleware::Next| {
-            let token = token.clone();
+        move |mut request: axum::extract::Request, next: axum::middleware::Next| {
+            let tokens = tokens.clone();
             async move {
                 let given = request
                     .headers()
                     .get(http::header::AUTHORIZATION)
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| value.strip_prefix("Bearer "));
-                if given.is_some_and(|given| same(given.as_bytes(), token.as_bytes())) {
+                if let Some(caller) = given.and_then(|given| tokens.caller(given)) {
+                    request.extensions_mut().insert(caller);
                     return next.run(request).await;
                 }
                 (
@@ -147,6 +236,61 @@ impl AdminError {
     pub fn is_transport(&self) -> bool {
         matches!(self, AdminError::Transport { .. })
     }
+}
+
+/// The running ProxyBox's audit trail since `since` (`24h`), for one environment or all, as
+/// the API gives it.
+pub async fn get_audit(
+    admin: &AdminApi,
+    since: &str,
+    environment: Option<&str>,
+) -> Result<Vec<serde_json::Value>, AdminError> {
+    let address = admin.address;
+    let transport = |source: Box<dyn std::error::Error + Send + Sync>| AdminError::Transport {
+        address,
+        source,
+    };
+    let encode = |text: &str| -> String {
+        text.bytes()
+            .map(|b| match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    let mut uri = format!("http://{address}/v1/audit?since={}", encode(since));
+    if let Some(environment) = environment {
+        uri.push_str(&format!("&environment={}", encode(environment)));
+    }
+    let client = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build_http::<Full<bytes::Bytes>>();
+    let request = http::Request::get(uri)
+        .header(
+            http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.token),
+        )
+        .body(Full::new(bytes::Bytes::new()))
+        .map_err(|e| transport(Box::new(e)))?;
+    let response = client
+        .request(request)
+        .await
+        .map_err(|e| transport(Box::new(e)))?;
+    let status = response.status();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|e| transport(Box::new(e)))?
+        .to_bytes();
+    if !status.is_success() {
+        let message = serde_json::from_slice::<api::Error>(&body)
+            .map(|e| e.message)
+            .unwrap_or_else(|_| format!("HTTP {status}"));
+        return Err(AdminError::Refused(message));
+    }
+    serde_json::from_slice(&body).map_err(|e| transport(Box::new(e)))
 }
 
 /// Replaces the running ProxyBox's definitions with `text`, a definitions file's contents.
@@ -224,10 +368,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_admin_api_answers_only_its_token() {
+    async fn the_admin_api_answers_only_its_tokens_and_says_whose() {
+        let alice = mondenkind_core::UserId::new("alice").unwrap();
         let router = guarded(
-            axum::Router::new().route("/v1/requests", axum::routing::get(|| async { "listed" })),
-            "s3cret-token".to_owned(),
+            axum::Router::new().route(
+                "/v1/requests",
+                axum::routing::get(|caller: axum::Extension<AdminCaller>| async move {
+                    match caller.0 {
+                        AdminCaller::Operator => "operator".to_owned(),
+                        AdminCaller::Person(user) => format!("person {user}"),
+                    }
+                }),
+            ),
+            AdminTokens::new(
+                "s3cret-token".to_owned(),
+                vec![(alice, "alice-token-0123456789abcdef0123456789".to_owned())],
+            )
+            .unwrap(),
         );
         let call = |authorization: Option<&str>| {
             let router = router.clone();
@@ -236,16 +393,22 @@ mod tests {
                 request = request.header(http::header::AUTHORIZATION, value);
             }
             async move {
-                router
+                let response = router
                     .oneshot(request.body(axum::body::Body::empty()).unwrap())
                     .await
-                    .unwrap()
-                    .status()
+                    .unwrap();
+                let status = response.status();
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                (status, String::from_utf8_lossy(&body).into_owned())
             }
         };
         assert_eq!(
             call(Some("Bearer s3cret-token")).await,
-            http::StatusCode::OK
+            (http::StatusCode::OK, "operator".to_owned())
+        );
+        assert_eq!(
+            call(Some("Bearer alice-token-0123456789abcdef0123456789")).await,
+            (http::StatusCode::OK, "person alice".to_owned())
         );
         for refused in [
             None,
@@ -256,12 +419,65 @@ mod tests {
             Some("Bearer "),
         ] {
             assert_eq!(
-                call(refused).await,
+                call(refused).await.0,
                 http::StatusCode::UNAUTHORIZED,
                 "{refused:?}"
             );
         }
         assert!(same(b"abc", b"abc"));
         assert!(!same(b"abc", b"abd") && !same(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn a_persons_token_may_not_be_the_operators() {
+        let alice = mondenkind_core::UserId::new("alice").unwrap();
+        let operator = "0123456789abcdef0123456789abcdef".to_owned();
+        let error = AdminTokens::new(operator.clone(), vec![(alice.clone(), operator.clone())])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("the operator's"), "{error}");
+        // Were it let through, the operator's token would still be the operator's.
+        let tokens = AdminTokens {
+            operator: operator.clone(),
+            people: vec![(alice, operator.clone())],
+        };
+        assert_eq!(tokens.caller(&operator), Some(AdminCaller::Operator));
+    }
+
+    #[test]
+    fn peoples_tokens_are_named_long_and_their_own() {
+        let dir = std::env::temp_dir().join(format!("mondenkind-admin-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, token: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("{token}\n")).unwrap();
+            path
+        };
+        let long = "0123456789abcdef0123456789abcdef";
+        let ok = std::collections::BTreeMap::from([
+            ("alice".to_owned(), file("a", long)),
+            ("bob".to_owned(), file("b", &format!("{long}b"))),
+        ]);
+        let people = people_tokens(&ok).unwrap();
+        assert_eq!(people.len(), 2);
+        assert_eq!(people[0].0.as_str(), "alice");
+        for (files, problem) in [
+            (vec![("Alice", file("c", long))], "Alice"),
+            (vec![("carol", file("d", "short"))], "shorter than 32"),
+            (
+                vec![("carol", file("e", long)), ("dave", file("f", long))],
+                "same token as carol",
+            ),
+            (vec![("erin", dir.join("missing"))], "ProxyBox makes it"),
+        ] {
+            let files = files
+                .into_iter()
+                .map(|(name, path)| (name.to_owned(), path))
+                .collect();
+            let error = people_tokens(&files).unwrap_err().to_string();
+            assert!(error.contains(problem), "{problem}: {error}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

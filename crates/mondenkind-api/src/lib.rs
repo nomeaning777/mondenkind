@@ -558,8 +558,10 @@ pub struct DefinitionsSummary {
 /// Body of `POST /v1/requests/{id}/approve`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ApproveRequest {
-    /// The deciding user.
-    pub by: String,
+    /// The deciding user: needed with the operator's token, implied by a personal one (where
+    /// another name is refused).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
     /// How long the grants last from now. Omit for grants that do not expire, where allowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in: Option<Span>,
@@ -568,7 +570,9 @@ pub struct ApproveRequest {
 /// Body of `POST /v1/requests/{id}/deny`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DenyRequest {
-    pub by: String,
+    /// As in [`ApproveRequest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -576,7 +580,9 @@ pub struct DenyRequest {
 /// Body of `POST /v1/requests/{id}/revoke`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RevokeRequest {
-    pub by: String,
+    /// As in [`ApproveRequest`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 /// Body of `POST /v1/requests/{id}/approve` on the user API, where the deciding user is

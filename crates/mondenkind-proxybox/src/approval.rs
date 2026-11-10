@@ -26,6 +26,14 @@ pub struct PolicyDecisionHandler {
 }
 
 impl PolicyDecisionHandler {
+    /// The channel, for the audit trail.
+    fn via(&self) -> mondenkind_store::Via {
+        match self.channel {
+            crate::definitions::SLACK_CHANNEL => mondenkind_store::Via::Slack,
+            _ => mondenkind_store::Via::System,
+        }
+    }
+
     pub fn new(policy: SharedPolicy, channel: &'static str) -> Self {
         Self {
             policy,
@@ -69,13 +77,13 @@ impl DecisionHandler for PolicyDecisionHandler {
                     .transpose()?
                     .map(|duration| now + duration);
                 policy
-                    .approve_request(&id, by, now, expires_at)
+                    .approve_request(&id, by, now, expires_at, self.via())
                     .map_err(ApiError::from)?;
                 info!(request = %id, %by, actor = %decision.actor, ?expires_at, "permission request approved");
             }
             Action::Deny { reason } => {
                 policy
-                    .deny_request(&id, by, now, reason)
+                    .deny_request(&id, by, now, reason, self.via())
                     .map_err(ApiError::from)?;
                 info!(request = %id, %by, actor = %decision.actor, "permission request denied");
             }

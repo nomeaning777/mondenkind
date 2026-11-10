@@ -236,6 +236,8 @@ pub struct EnvLog {
     retention: SignedDuration,
     trouble_cap: usize,
     allowed_cap: usize,
+    /// Where every attempt is counted too, per hour, to outlast this log (`docs/audit.md`).
+    audit: std::sync::OnceLock<std::sync::Arc<crate::audit::Audit>>,
 }
 
 impl Default for EnvLog {
@@ -278,6 +280,7 @@ impl EnvLog {
             retention,
             trouble_cap,
             allowed_cap,
+            audit: std::sync::OnceLock::new(),
         }
     }
 
@@ -286,7 +289,27 @@ impl EnvLog {
         self.record_at(environment, event, Timestamp::now());
     }
 
+    /// Counts every attempt on the audit trail too, from now on: `access.allowed`,
+    /// `access.refused`, `access.failed`, per environment, subject, kind and reason and hour.
+    /// An allowed secret read or token is left to the trail's own kinds of them.
+    pub fn count_on(&self, audit: std::sync::Arc<crate::audit::Audit>) {
+        let _ = self.audit.set(audit);
+    }
+
     pub fn record_at(&self, environment: &EnvironmentId, event: Event, now: Timestamp) {
+        if let Some(audit) = self.audit.get() {
+            let counted_elsewhere = event.outcome == Outcome::Allowed
+                && matches!(event.what, What::Secret | What::Gcp | What::Jwt);
+            if !counted_elsewhere {
+                audit.count(
+                    &format!("access.{}", event.outcome.as_str()),
+                    environment,
+                    &event.subject.to_string(),
+                    serde_json::json!({ "what": event.what.as_str(), "reason": event.reason }),
+                    now,
+                );
+            }
+        }
         let mut logs = self.lock();
         let log = logs.entry(environment.clone()).or_default();
         log.forget_older_than(now - self.retention);
@@ -594,6 +617,91 @@ mod tests {
 
     fn host(name: &str, port: Option<u16>) -> Subject {
         Subject::host(DomainName::parse(name).unwrap(), port)
+    }
+
+    #[test]
+    fn attempts_are_counted_on_the_audit_trail_without_their_examples() {
+        let store = std::sync::Arc::new(mondenkind_store::Store::open_in_memory().unwrap());
+        let audit = std::sync::Arc::new(crate::audit::Audit::new(store.clone()));
+        let log = EnvLog::new();
+        let dev = env("dev");
+        // Before it is connected, nothing reaches the trail.
+        log.record_at(
+            &dev,
+            Event::allowed(What::Http, host("early.example", None)),
+            at(0),
+        );
+        log.count_on(audit.clone());
+        for _ in 0..3 {
+            log.record_at(
+                &dev,
+                Event::allowed(What::Http, host("api.example.org", None))
+                    .example("GET /private/path?token=x"),
+                at(10),
+            );
+        }
+        log.record_at(
+            &dev,
+            Event::refused(
+                What::Connect,
+                host("db.example.org", Some(5432)),
+                "not granted",
+            ),
+            at(20),
+        );
+        // An allowed secret read is the trail's own `secret.read`; a refusal of one is here.
+        let secret: mondenkind_core::SecretRef = "user:alice/token".parse().unwrap();
+        log.record_at(
+            &dev,
+            Event::allowed(What::Secret, Subject::Secret(secret.clone())),
+            at(30),
+        );
+        log.record_at(
+            &dev,
+            Event::refused(What::Secret, Subject::Secret(secret), "not granted"),
+            at(31),
+        );
+        audit.flush().unwrap();
+        let trail = store.audit_since(at(-60), None).unwrap();
+        let seen: Vec<(String, String, u64, String)> = trail
+            .iter()
+            .map(|e| {
+                (
+                    e.kind.clone(),
+                    e.subject.clone().unwrap(),
+                    e.count,
+                    e.detail["what"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    "access.allowed".into(),
+                    "api.example.org".into(),
+                    3,
+                    "http".into()
+                ),
+                (
+                    "access.refused".into(),
+                    "db.example.org:5432".into(),
+                    1,
+                    "connect".into()
+                ),
+                (
+                    "access.refused".into(),
+                    "user:alice/token".into(),
+                    1,
+                    "secret".into()
+                ),
+            ]
+        );
+        assert_eq!(trail[1].detail["reason"], "not granted");
+        assert!(
+            !format!("{trail:?}").contains("/private/path"),
+            "no example on the trail"
+        );
     }
 
     #[test]

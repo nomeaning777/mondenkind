@@ -188,6 +188,27 @@ const MIGRATIONS: &[&str] = &[
      );
      INSERT INTO kubernetes_principals SELECT namespace, principal_kind, principal_id FROM kubernetes_namespaces;
      DROP TABLE kubernetes_namespaces;",
+    // 17: the audit trail: events of its own (definitions applied, secrets injected, tokens
+    // issued), frequent ones counted per hour (`bucket`) and per detail (the host a secret went
+    // to); and through what a request's step came
+    "CREATE TABLE audit_events (
+         seq INTEGER PRIMARY KEY AUTOINCREMENT,
+         at_ms INTEGER NOT NULL,
+         kind TEXT NOT NULL,
+         environment_id TEXT,
+         actor TEXT,
+         via TEXT,
+         subject TEXT,
+         detail TEXT NOT NULL DEFAULT 'null',
+         count INTEGER NOT NULL DEFAULT 1,
+         last_ms INTEGER,
+         bucket INTEGER
+     );
+     CREATE INDEX audit_events_by_time ON audit_events (at_ms);
+     CREATE UNIQUE INDEX audit_events_counted
+         ON audit_events (kind, environment_id, subject, detail, bucket)
+         WHERE bucket IS NOT NULL;
+     ALTER TABLE request_events ADD COLUMN via TEXT;",
 ];
 
 /// The schema version this build writes.

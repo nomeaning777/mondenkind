@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use jiff::Timestamp;
 use mondenkind_core::{PermissionRequest, Policy, PolicyError, RequestId, RequestLimits, UserId};
-use mondenkind_store::{Definitions, Store, StoreError};
+use mondenkind_store::{AuditEvent, Definitions, Store, StoreError, Via};
 use tracing::{error, info, warn};
 
 /// Shared, updatable policy. Approvals change it while the components keep reading it.
@@ -83,6 +83,8 @@ pub struct PersistentPolicy {
     /// What the policy was built from, kept for what the policy does not model: contacts.
     definitions: Definitions,
     store: Arc<Store>,
+    /// The audit trail's counts, which the proxies and the API add to.
+    audit: Arc<crate::audit::Audit>,
 }
 
 impl Deref for PersistentPolicy {
@@ -98,8 +100,14 @@ impl PersistentPolicy {
         Self {
             policy,
             definitions,
+            audit: Arc::new(crate::audit::Audit::new(store.clone())),
             store,
         }
+    }
+
+    /// The audit trail's counts.
+    pub fn audit(&self) -> &Arc<crate::audit::Audit> {
+        &self.audit
     }
 
     /// The policy as the store describes it, with every recorded request put back.
@@ -144,7 +152,12 @@ impl PersistentPolicy {
 
     /// Replaces every definition: the new set is validated and stored first, then the policy
     /// is rebuilt around it with the requests carried over. A store failure changes nothing.
-    pub fn replace_definitions(&mut self, definitions: Definitions) -> Result<(), WriteError> {
+    pub fn replace_definitions(
+        &mut self,
+        definitions: Definitions,
+        via: Via,
+        actor: Option<&UserId>,
+    ) -> Result<(), WriteError> {
         definitions.policy()?;
         definitions.check_scopes()?;
         definitions.check_mcp_servers()?;
@@ -152,6 +165,14 @@ impl PersistentPolicy {
         crate::definitions::log_set_changes(
             &self.definitions.permission_sets,
             &definitions.permission_sets,
+        );
+        record_definitions(
+            &self.store,
+            &self.definitions,
+            &definitions,
+            via,
+            actor,
+            Timestamp::now(),
         );
         let requests = self.policy.requests().cloned().collect();
         self.policy = build(&definitions, self.policy.request_limits(), requests);
@@ -164,33 +185,38 @@ impl PersistentPolicy {
         Ok(())
     }
 
-    /// Records the request `id` as it now stands, at `now`.
-    fn record(&self, id: &RequestId, now: Timestamp) -> Result<(), WriteError> {
+    /// Records the request `id` as it now stands, at `now`, and through what it got there.
+    fn record(&self, id: &RequestId, now: Timestamp, via: Via) -> Result<(), WriteError> {
         let request = self
             .policy
             .request(id)
             .expect("recorded right after a change");
-        self.store.record_request(request, now).map_err(|e| {
-            error!(request = %id, error = %e, "could not save the request");
-            WriteError::Store(e)
-        })
+        self.store
+            .record_request_via(request, now, Some(via))
+            .map_err(|e| {
+                error!(request = %id, error = %e, "could not save the request");
+                WriteError::Store(e)
+            })
     }
 
+    /// Takes a request from an environment.
     pub fn submit_request(&mut self, request: PermissionRequest) -> Result<(), WriteError> {
         let (id, at) = (request.id.clone(), request.requested_at);
         self.policy.submit_request(request)?;
-        self.record(&id, at)
+        self.record(&id, at, Via::Environment)
     }
 
+    /// Approves a request, as `by` through `via`.
     pub fn approve_request(
         &mut self,
         id: &RequestId,
         by: &UserId,
         at: Timestamp,
         expires_at: Option<Timestamp>,
+        via: Via,
     ) -> Result<(), WriteError> {
         self.policy.approve_request(id, by, at, expires_at)?;
-        self.record(id, at)
+        self.record(id, at, via)
     }
 
     pub fn deny_request(
@@ -199,9 +225,10 @@ impl PersistentPolicy {
         by: &UserId,
         at: Timestamp,
         reason: Option<String>,
+        via: Via,
     ) -> Result<(), WriteError> {
         self.policy.deny_request(id, by, at, reason)?;
-        self.record(id, at)
+        self.record(id, at, via)
     }
 
     pub fn revoke_request(
@@ -209,9 +236,10 @@ impl PersistentPolicy {
         id: &RequestId,
         by: &UserId,
         at: Timestamp,
+        via: Via,
     ) -> Result<(), WriteError> {
         self.policy.revoke_request(id, by, at)?;
-        self.record(id, at)
+        self.record(id, at, via)
     }
 
     /// Expires every overdue request; all of them expire in memory even when recording one
@@ -223,13 +251,49 @@ impl PersistentPolicy {
         let expired = self.policy.expire_overdue_requests(now);
         let mut outcome = Ok(());
         for id in &expired {
-            if let Err(error) = self.record(id, now)
+            if let Err(error) = self.record(id, now, Via::System)
                 && outcome.is_ok()
             {
                 outcome = Err(error);
             }
         }
         (expired, outcome)
+    }
+}
+
+/// Puts an application of the definitions on the audit trail: how many of what, and what
+/// each kept set gained or lost. A store failure is logged; the definitions stand.
+pub fn record_definitions(
+    store: &Store,
+    before: &Definitions,
+    after: &Definitions,
+    via: Via,
+    actor: Option<&UserId>,
+    now: Timestamp,
+) {
+    let changes: Vec<serde_json::Value> =
+        crate::definitions::set_changes(&before.permission_sets, &after.permission_sets)
+            .into_iter()
+            .map(|change| {
+                serde_json::json!({
+                    "set": change.set,
+                    "added": change.added,
+                    "removed": change.removed,
+                })
+            })
+            .collect();
+    let mut event = AuditEvent::new("definitions.applied", now).via(via);
+    if let Some(actor) = actor {
+        event = event.actor(actor);
+    }
+    let event = event.detail(serde_json::json!({
+        "permission_sets": after.permission_sets.len(),
+        "principals": after.attachments.len(),
+        "environments": after.environments.len(),
+        "changes": changes,
+    }));
+    if let Err(error) = store.record_audit(&event) {
+        error!(%error, "could not put the definitions' application on the audit trail");
     }
 }
 
@@ -329,6 +393,7 @@ mod tests {
                 &alice(),
                 at("2026-11-06T10:01:00Z"),
                 None,
+                Via::Slack,
             )
             .unwrap();
         persistent
@@ -379,6 +444,7 @@ mod tests {
                 &alice(),
                 at("2026-11-06T10:01:00Z"),
                 None,
+                Via::Slack,
             )
             .unwrap_err();
         assert!(matches!(
@@ -447,7 +513,9 @@ mod tests {
         // Inconsistent definitions change nothing, in memory or in the store.
         let mut broken = definitions();
         broken.permission_sets.clear();
-        let error = persistent.replace_definitions(broken).unwrap_err();
+        let error = persistent
+            .replace_definitions(broken, Via::AdminApi, None)
+            .unwrap_err();
         assert!(matches!(error, WriteError::Policy(_)), "{error}");
         assert_eq!(persistent.contact(&alice(), "slack"), Some("U0ALICE"));
         assert!(store.definitions().unwrap().environments.is_empty());
@@ -465,7 +533,9 @@ mod tests {
             EnvironmentId::new("dev2").unwrap(),
             Principal::User(alice()),
         ));
-        persistent.replace_definitions(next).unwrap();
+        persistent
+            .replace_definitions(next, Via::AdminApi, None)
+            .unwrap();
 
         assert_eq!(persistent.contact(&alice(), "slack"), None);
         assert_eq!(

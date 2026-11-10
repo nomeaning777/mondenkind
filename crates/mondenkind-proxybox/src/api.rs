@@ -28,7 +28,9 @@ use crate::secrets::{self, SecretError};
 use crate::state::{PersistentPolicy, SharedPolicy, WriteError};
 pub(crate) use crate::state::{read, write};
 use crate::tailnet::Nodes;
-use mondenkind_store::SecretKind;
+use mondenkind_store::{SecretKind, Via};
+
+use crate::admin::AdminCaller;
 
 /// What every handler works with.
 #[derive(Clone)]
@@ -113,6 +115,7 @@ pub fn admin_router(state: ApiState) -> Router {
         .route("/v1/requests/{id}/deny", post(deny))
         .route("/v1/requests/{id}/revoke", post(revoke))
         .route("/v1/definitions", put(put_definitions))
+        .route("/v1/audit", get(audit_trail))
         .with_state(state)
 }
 
@@ -711,6 +714,9 @@ async fn gcp_token(
         )
     })?;
     info!(environment = %environment.id, %peer, %role, "gcp token issued");
+    policy
+        .audit()
+        .token_issued(&environment.id, &format!("gcp:{role}"), "api");
     Ok(Json(api::GcpToken {
         token: issued.token,
         expires_at: issued.expires_at,
@@ -885,6 +891,9 @@ async fn jwt_token(
         Event::allowed(What::Jwt, Subject::Jwt(audience.clone())),
     );
     info!(environment = %environment.id, %peer, %audience, sets = ?identity.sets, "jwt issued");
+    policy
+        .audit()
+        .token_issued(&environment.id, &format!("jwt:{audience}"), "api");
     Ok(Json(api::JwtToken {
         token: issued.token,
         expires_at: issued.expires_at,
@@ -1180,11 +1189,12 @@ async fn approve(
         notifications,
         ..
     }): State<ApiState>,
+    caller: Option<axum::Extension<AdminCaller>>,
     Path(id): Path<String>,
     Json(body): Json<api::ApproveRequest>,
 ) -> ApiResult<api::PermissionRequest> {
     let id = request_id(&id)?;
-    let by = user_id(&body.by)?;
+    let (by, via) = admin_decider(caller.as_deref(), body.by.as_deref())?;
     let now = Timestamp::now();
     let expires_at = body
         .expires_in
@@ -1192,7 +1202,7 @@ async fn approve(
         .transpose()?
         .map(|duration| now + duration);
     let mut policy = write(&policy);
-    policy.approve_request(&id, &by, now, expires_at)?;
+    policy.approve_request(&id, &by, now, expires_at, via)?;
     info!(request = %id, %by, ?expires_at, "permission request approved");
     notifications.changed(&id);
     Ok(Json(request_view(
@@ -1207,13 +1217,14 @@ async fn deny(
         notifications,
         ..
     }): State<ApiState>,
+    caller: Option<axum::Extension<AdminCaller>>,
     Path(id): Path<String>,
     Json(body): Json<api::DenyRequest>,
 ) -> ApiResult<api::PermissionRequest> {
     let id = request_id(&id)?;
-    let by = user_id(&body.by)?;
+    let (by, via) = admin_decider(caller.as_deref(), body.by.as_deref())?;
     let mut policy = write(&policy);
-    policy.deny_request(&id, &by, Timestamp::now(), body.reason)?;
+    policy.deny_request(&id, &by, Timestamp::now(), body.reason, via)?;
     info!(request = %id, %by, "permission request denied");
     notifications.changed(&id);
     Ok(Json(request_view(
@@ -1228,13 +1239,14 @@ async fn revoke(
         notifications,
         ..
     }): State<ApiState>,
+    caller: Option<axum::Extension<AdminCaller>>,
     Path(id): Path<String>,
     Json(body): Json<api::RevokeRequest>,
 ) -> ApiResult<api::PermissionRequest> {
     let id = request_id(&id)?;
-    let by = user_id(&body.by)?;
+    let (by, via) = admin_decider(caller.as_deref(), body.by.as_deref())?;
     let mut policy = write(&policy);
-    policy.revoke_request(&id, &by, Timestamp::now())?;
+    policy.revoke_request(&id, &by, Timestamp::now(), via)?;
     info!(request = %id, %by, "permission request revoked");
     notifications.changed(&id);
     Ok(Json(request_view(
@@ -1245,16 +1257,71 @@ async fn revoke(
 
 /// Replaces every definition with the definitions file in the body (TOML, as written for
 /// `mondenkind-proxybox apply`). The environments' tailnet nodes follow in the background.
+/// What `GET /v1/audit` takes.
+#[derive(Debug, Deserialize)]
+pub(crate) struct AuditQuery {
+    /// Only events last seen within this long, such as `24h`; a day when absent.
+    pub(crate) since: Option<String>,
+    /// Only one environment's.
+    pub(crate) environment: Option<String>,
+}
+
+/// The audit trail, oldest first: decisions, definitions applied, secrets read and put into
+/// requests, tokens issued. Counts not yet written are written first, so that it is current.
+async fn audit_trail(
+    State(ApiState { policy, .. }): State<ApiState>,
+    Query(query): Query<AuditQuery>,
+) -> ApiResult<Vec<mondenkind_store::AuditEvent>> {
+    let now = Timestamp::now();
+    let span: jiff::Span = query
+        .since
+        .as_deref()
+        .unwrap_or("24h")
+        .parse()
+        .map_err(|error| ApiError::invalid(format!("since: {error}")))?;
+    let duration = crate::duration::span_to_duration(span)
+        .map_err(|error| ApiError::invalid(format!("since: {error}")))?;
+    let environment = query
+        .environment
+        .as_deref()
+        .map(mondenkind_core::EnvironmentId::new)
+        .transpose()
+        .map_err(|error| ApiError::invalid(format!("environment: {error}")))?;
+    let (audit, store) = {
+        let policy = read(&policy);
+        (policy.audit().clone(), policy.store().clone())
+    };
+    if let Err(error) = audit.flush() {
+        warn!(%error, "could not write the audit trail's counts before reading it");
+    }
+    let events = store
+        .audit_since(now - duration, environment.as_ref())
+        .map_err(|error| {
+            warn!(%error, "could not read the audit trail");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                api::ErrorCode::Internal,
+                "the audit trail could not be read",
+            )
+        })?;
+    Ok(Json(events))
+}
+
 async fn put_definitions(
     State(ApiState { policy, nodes, .. }): State<ApiState>,
+    caller: Option<axum::Extension<AdminCaller>>,
     body: String,
 ) -> ApiResult<api::DefinitionsSummary> {
+    let (via, actor) = match caller.as_deref() {
+        Some(AdminCaller::Person(user)) => (Via::AdminApi, Some(user.clone())),
+        Some(AdminCaller::Operator) | None => (Via::AdminOperator, None),
+    };
     let definitions = DefinitionsFile::parse(&body)
         .map_err(|e| ApiError::invalid(e.to_string()))?
         .into_definitions()
         .map_err(|e| ApiError::invalid(e.to_string()))?;
     let mut policy = write(&policy);
-    policy.replace_definitions(definitions)?;
+    policy.replace_definitions(definitions, via, actor.as_ref())?;
     let definitions = policy.definitions();
     let (users, groups) =
         definitions
@@ -1289,6 +1356,34 @@ async fn put_definitions(
 
 pub(crate) fn request_id(value: &str) -> Result<RequestId, ApiError> {
     RequestId::new(value).map_err(|_| ApiError::unknown_request(value))
+}
+
+/// Who decides over the admin API, and through what: a person's own token decides as that
+/// person, and a `by` naming someone else is refused; the operator's token decides as the
+/// `by` given, which nothing checks and the audit trail says so (`admin-operator`). A router
+/// without the guard (tests) is the operator's.
+fn admin_decider(
+    caller: Option<&AdminCaller>,
+    by: Option<&str>,
+) -> Result<(UserId, Via), ApiError> {
+    match caller {
+        Some(AdminCaller::Person(user)) => match by {
+            Some(by) if by != user.as_str() => Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                api::ErrorCode::Unauthorized,
+                format!(
+                    "this token is {user}'s and decides as {user}; leave `by` out or name {user}"
+                ),
+            )),
+            _ => Ok((user.clone(), Via::AdminApi)),
+        },
+        Some(AdminCaller::Operator) | None => {
+            let by = by.ok_or_else(|| {
+                ApiError::invalid("by: the operator's token decides as the user named in `by`")
+            })?;
+            Ok((user_id(by)?, Via::AdminOperator))
+        }
+    }
 }
 
 fn user_id(value: &str) -> Result<UserId, ApiError> {
@@ -2556,6 +2651,38 @@ addresses = ["10.0.0.7/32"]
         // A stranger gets nothing.
         let (status, _) = env(&policy, STRANGER_IP, "GET", "/v1/env", None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn a_persons_token_decides_as_them_and_the_operators_as_it_says() {
+        let alice = UserId::new("alice").unwrap();
+        let person = AdminCaller::Person(alice.clone());
+        assert_eq!(
+            admin_decider(Some(&person), None).unwrap(),
+            (alice.clone(), Via::AdminApi)
+        );
+        assert_eq!(
+            admin_decider(Some(&person), Some("alice")).unwrap(),
+            (alice.clone(), Via::AdminApi)
+        );
+        let refused = admin_decider(Some(&person), Some("bob")).unwrap_err();
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert!(
+            refused.body.message.contains("alice's"),
+            "{}",
+            refused.body.message
+        );
+        // The operator's token names whom it decides as, and the trail says it was claimed.
+        for caller in [Some(&AdminCaller::Operator), None] {
+            assert_eq!(
+                admin_decider(caller, Some("bob")).unwrap(),
+                (UserId::new("bob").unwrap(), Via::AdminOperator)
+            );
+            assert_eq!(
+                admin_decider(caller, None).unwrap_err().status,
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
     }
 
     #[tokio::test]

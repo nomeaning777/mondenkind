@@ -82,7 +82,7 @@ fn state_row(
     }
 }
 
-fn timestamp(table: &'static str, value: &str) -> Result<Timestamp, StoreError> {
+pub(crate) fn timestamp(table: &'static str, value: &str) -> Result<Timestamp, StoreError> {
     value
         .parse()
         .map_err(|e| corrupt(table, format!("timestamp {value:?}: {e}")))
@@ -194,6 +194,7 @@ pub(crate) fn record(
     transaction: &Transaction<'_>,
     request: &PermissionRequest,
     now: Timestamp,
+    via: Option<crate::Via>,
 ) -> Result<(), StoreError> {
     let (state, decided_by, decided_at, expires_at, denial_reason) = state_row(&request.state);
     let existed: bool = transaction
@@ -245,14 +246,15 @@ pub(crate) fn record(
     };
     let detail = expires_at.as_deref().or(denial_reason);
     transaction.execute(
-        "INSERT INTO request_events (request_id, kind, recorded_at, actor, detail)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO request_events (request_id, kind, recorded_at, actor, detail, via)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             request.id.as_str(),
             kind,
             now.to_string(),
             decided_by,
-            detail
+            detail,
+            via.map(crate::Via::as_str)
         ],
     )?;
     Ok(())

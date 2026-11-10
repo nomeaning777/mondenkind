@@ -81,7 +81,8 @@ admin_token_file` says otherwise). The sidecar mounts that volume read-only to r
 does `mondenkind-proxybox apply` run with `kubectl exec`; by hand it is
 `Authorization: Bearer $(cat /var/lib/mondenkind/admin.token)`. Whoever holds the token decides
 for anyone, so `kubectl exec` into the pod remains the operator's credential. To change it,
-delete the file and restart the pod.
+delete the file and restart the pod. People can have tokens of their own (`[api.admin_users]`), whose
+decisions the audit trail names them for (`docs/audit.md`).
 
 ## Environments
 

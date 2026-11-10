@@ -106,6 +106,17 @@ enum Command {
     /// Print the permission sets this ProxyBox brings itself, which definitions name as
     /// `builtin:<name>` (docs/builtin-sets.md).
     Builtin,
+    /// Print the audit trail of the running ProxyBox, one JSON object per line, oldest first:
+    /// decisions, definitions applied, secrets read and put into requests, tokens issued
+    /// (docs/audit.md). Asks the admin API, with its token.
+    Audit {
+        /// Events last seen within this long, such as `24h` or `7d`.
+        #[arg(long, default_value = "24h")]
+        since: String,
+        /// Only this environment's.
+        #[arg(long)]
+        environment: Option<String>,
+    },
     /// GCP through Workload Identity Federation ([gcp]).
     #[command(subcommand)]
     Gcp(GcpCommand),
@@ -195,6 +206,8 @@ enum Error {
     #[error(transparent)]
     Admin(#[from] admin::AdminError),
     #[error(transparent)]
+    AdminTokens(#[from] admin::AdminTokensError),
+    #[error(transparent)]
     Kubernetes(#[from] kubernetes::KubernetesError),
     #[error("there is no [kubernetes] section in the configuration")]
     NoKubernetes,
@@ -223,6 +236,7 @@ struct Servers {
     admin_token_file: PathBuf,
     ca_dir: PathBuf,
     limits: mondenkind_core::RequestLimits,
+    audit_retention: jiff::SignedDuration,
 }
 
 /// The Slack section, with the tokens already read.
@@ -248,6 +262,7 @@ fn main() -> ExitCode {
         Command::Issuer(_)
             | Command::Gcp(_)
             | Command::Builtin
+            | Command::Audit { .. }
             | Command::Kubernetes { print: true, .. }
     );
     let writer = if prints {
@@ -279,6 +294,9 @@ fn main() -> ExitCode {
             print!("{}", mondenkind_proxybox::builtin::SOURCE);
             Ok(())
         }
+        Command::Audit { since, environment } => tokio::runtime::Runtime::new()
+            .expect("tokio runtime")
+            .block_on(audit(&cli.config, &since, environment.as_deref())),
         Command::Gcp(GcpCommand::Jwks) => issuer_jwks(&cli.config, true),
     };
     match result {
@@ -304,6 +322,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
     config.check_tcp().map_err(config_error)?;
     let issuer = config.check_issuer().map_err(config_error)?;
     let limits = config.request_limits().map_err(config_error)?;
+    let audit_retention = config.audit_retention().map_err(config_error)?;
     let slack = config
         .slack
         .as_ref()
@@ -338,6 +357,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
         state: config.state.path,
         ca_dir: config.tls.ca_dir,
         limits,
+        audit_retention,
     })
 }
 
@@ -361,14 +381,20 @@ fn read_definitions(file: &Path) -> Result<(String, Definitions), Error> {
 /// Writes a definitions file straight into the store.
 fn apply_offline(store: &Store, file: &Path) -> Result<(), Error> {
     let (_, definitions) = read_definitions(file)?;
-    let before = store.definitions().ok();
+    let before = store.definitions().unwrap_or_default();
     store.replace_definitions(&definitions)?;
-    if let Some(before) = before {
-        mondenkind_proxybox::definitions::log_set_changes(
-            &before.permission_sets,
-            &definitions.permission_sets,
-        );
-    }
+    mondenkind_proxybox::definitions::log_set_changes(
+        &before.permission_sets,
+        &definitions.permission_sets,
+    );
+    mondenkind_proxybox::state::record_definitions(
+        store,
+        &before,
+        &definitions,
+        mondenkind_store::Via::Startup,
+        None,
+        jiff::Timestamp::now(),
+    );
     info!(
         file = %file.display(),
         permission_sets = definitions.permission_sets.len(),
@@ -391,6 +417,17 @@ async fn apply_online(admin: &admin::AdminApi, file: &Path) -> Result<(), Error>
         environments = summary.environments,
         "definitions applied"
     );
+    Ok(())
+}
+
+/// The `audit` subcommand: the trail from the admin API, as JSON lines.
+async fn audit(config: &Path, since: &str, environment: Option<&str>) -> Result<(), Error> {
+    let servers = load(config)?;
+    let address = *servers.api.admin_listen.first().ok_or(Error::NoAdminApi)?;
+    let admin = admin::AdminApi::with_token_file(address, &servers.admin_token_file)?;
+    for event in admin::get_audit(&admin, since, environment).await? {
+        println!("{event}");
+    }
     Ok(())
 }
 
@@ -595,6 +632,7 @@ async fn run(
 
     // What becomes of each environment's attempts, for the agent inside it to read.
     let env_log = Arc::new(EnvLog::new());
+    env_log.count_on(mondenkind_proxybox::state::read(&policy).audit().clone());
     let mut query_handler = PolicyQueryHandler::new(policy.clone(), resolver.clone())
         .with_tcp_addresses(tcp_addresses.clone())
         .with_env_log(env_log.clone());
@@ -753,11 +791,22 @@ async fn run(
             tcp_addresses: servers.tcp.addresses.to_string(),
         },
     };
-    // The admin API's token, made on the first start; `apply` and `kubernetes` read it.
-    let admin_token = if servers.api.admin_listen.is_empty() {
-        String::new()
+    // The audit trail's counts go to the store every minute; the old trail goes once a day.
+    tokio::spawn(
+        mondenkind_proxybox::state::read(&policy)
+            .audit()
+            .clone()
+            .run(Some(servers.audit_retention)),
+    );
+    // The admin API's tokens: the operator's, made on the first start (`apply` and
+    // `kubernetes` read it), and people's own, which the operator gives them.
+    let admin_tokens = if servers.api.admin_listen.is_empty() {
+        admin::AdminTokens::operator(String::new())
     } else {
-        admin::token_or_create(&servers.admin_token_file)?
+        admin::AdminTokens::new(
+            admin::token_or_create(&servers.admin_token_file)?,
+            admin::people_tokens(&servers.api.admin_users)?,
+        )?
     };
     let mut api_servers = tokio::task::JoinSet::new();
     for (addresses, router, what) in [
@@ -768,7 +817,7 @@ async fn run(
         ),
         (
             &servers.api.admin_listen,
-            admin::guarded(api::admin_router(api_state), admin_token.clone()),
+            admin::guarded(api::admin_router(api_state), admin_tokens.clone()),
             "admin API",
         ),
     ] {

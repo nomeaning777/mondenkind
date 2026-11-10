@@ -13,12 +13,14 @@ use std::sync::Mutex;
 
 use rusqlite::{Connection, OpenFlags};
 
+pub mod audit;
 mod definitions;
 pub mod github;
 mod requests;
 mod schema;
 mod secrets;
 
+pub use audit::{AuditEvent, CountKey, Via};
 pub use definitions::{
     Contacts, Definitions, Forward, McpServerSpec, NodeSpec, ScopeProblem, Secrets,
     UnknownMcpServer,
@@ -152,12 +154,56 @@ impl Store {
         request: &mondenkind_core::PermissionRequest,
         now: jiff::Timestamp,
     ) -> Result<(), StoreError> {
+        self.record_request_via(request, now, None)
+    }
+
+    /// Like [`record_request`](Self::record_request), saying through what the step came.
+    pub fn record_request_via(
+        &self,
+        request: &mondenkind_core::PermissionRequest,
+        now: jiff::Timestamp,
+        via: Option<Via>,
+    ) -> Result<(), StoreError> {
         self.with(|connection| {
             let transaction = connection.transaction()?;
-            requests::record(&transaction, request, now)?;
+            requests::record(&transaction, request, now, via)?;
             transaction.commit()?;
             Ok(())
         })
+    }
+
+    /// Adds an event to the audit trail.
+    pub fn record_audit(&self, event: &AuditEvent) -> Result<(), StoreError> {
+        self.with(|connection| audit::record(connection, event))
+    }
+
+    /// Adds counted sightings to the audit trail, each to its hour's row.
+    pub fn add_audit_counts(
+        &self,
+        counts: &[(CountKey, u64, jiff::Timestamp, jiff::Timestamp)],
+    ) -> Result<(), StoreError> {
+        self.with(|connection| {
+            let transaction = connection.transaction()?;
+            for (key, count, first, last) in counts {
+                audit::add_count(&transaction, key, *count, *first, *last)?;
+            }
+            transaction.commit()?;
+            Ok(())
+        })
+    }
+
+    /// The audit trail since `since`, oldest first, for one environment or all.
+    pub fn audit_since(
+        &self,
+        since: jiff::Timestamp,
+        environment: Option<&mondenkind_core::EnvironmentId>,
+    ) -> Result<Vec<AuditEvent>, StoreError> {
+        self.with(|connection| audit::since(connection, since, environment.map(|e| e.as_str())))
+    }
+
+    /// Forgets the audit trail last seen before `before`; how many events went.
+    pub fn prune_audit(&self, before: jiff::Timestamp) -> Result<usize, StoreError> {
+        self.with(|connection| audit::prune(connection, before))
     }
 
     /// The history of one request, oldest first.
