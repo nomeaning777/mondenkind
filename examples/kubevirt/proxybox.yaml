@@ -141,6 +141,8 @@ spec:
             limits: { memory: 128Mi }
           volumeMounts:
             - { name: config, mountPath: /etc/mondenkind, readOnly: true }
+            # For the admin API's token (admin.token), which ProxyBox makes there.
+            - { name: state, mountPath: /var/lib/mondenkind, readOnly: true }
       volumes:
         - name: config
           configMap:

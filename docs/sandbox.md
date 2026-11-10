@@ -169,7 +169,9 @@ curl -s https://httpbin.org/headers | jq .headers.Authorization   # "Bearer demo
 ## Decide
 
 Without Slack, decide from the host through the `admin` sidecar, which shares ProxyBox's
-network namespace and so reaches the admin API on its loopback. The sandbox cannot.
+network namespace and so reaches the admin API on its loopback, and reads the API's token from
+the state volume as ProxyBox's user (`admin.token`, which ProxyBox makes there). The sandbox
+can do neither.
 
 ```sh
 docker compose run --rm admin http://127.0.0.1:9090/v1/requests?state=pending

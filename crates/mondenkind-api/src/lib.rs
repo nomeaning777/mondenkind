@@ -605,6 +605,8 @@ pub enum ErrorCode {
     InvalidRequest,
     /// The caller's address belongs to no environment.
     UnknownEnvironment,
+    /// The admin API was called without its token, or with another.
+    Unauthorized,
     /// The caller's device belongs to no user: nobody's, tagged, or a login the definitions
     /// do not name.
     UnknownPerson,

@@ -17,7 +17,8 @@
 //!
 //! [api]
 //! listen = ["0.0.0.0:8080"]          # for environments
-//! admin_listen = ["127.0.0.1:9090"]  # for approvers; no authentication yet
+//! admin_listen = ["127.0.0.1:9090"]  # for the operator; takes the token of admin_token_file
+//! # admin_token_file = "/var/lib/mondenkind/admin.token"  # default: beside the state database
 //! dist_dir = "/usr/share/mondenkind/dist"  # CLI binaries served to environments, as <os>-<arch>/mondenkind
 //!
 //! [slack]                            # optional: approvals over Slack
@@ -241,10 +242,14 @@ pub struct ApiConfig {
     /// Addresses environments reach the API on. Empty disables it.
     #[serde(default = "default_api_listen")]
     pub listen: Vec<SocketAddr>,
-    /// Addresses approvers reach the API on. There is no authentication yet, so keep these
-    /// private. Empty disables it.
+    /// Addresses the operator reaches the admin API on, which takes the token of
+    /// `admin_token_file`. It is plain HTTP: keep these private. Empty disables it.
     #[serde(default = "default_admin_listen")]
     pub admin_listen: Vec<SocketAddr>,
+    /// The admin API's token, made there when missing (mode 0600). By default `admin.token`
+    /// beside the state database; `apply` and `kubernetes` read it from there too.
+    #[serde(default)]
+    pub admin_token_file: Option<PathBuf>,
     /// Where the CLI binaries served to environments are, one per `<os>-<arch>/mondenkind`.
     /// A directory that is missing, or has no build for the asked target, answers 404.
     #[serde(default = "default_dist_dir")]
@@ -268,6 +273,7 @@ impl Default for ApiConfig {
         Self {
             listen: default_api_listen(),
             admin_listen: default_admin_listen(),
+            admin_token_file: None,
             dist_dir: default_dist_dir(),
         }
     }
@@ -574,6 +580,18 @@ impl Default for TlsConfig {
 }
 
 impl Config {
+    /// Where the admin API's token is: `[api] admin_token_file`, else `admin.token` beside
+    /// the state database.
+    pub fn admin_token_file(&self) -> PathBuf {
+        self.api.admin_token_file.clone().unwrap_or_else(|| {
+            self.state
+                .path
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("admin.token")
+        })
+    }
+
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let table: toml::Table = toml::from_str(text)?;
         if let Some(section) = DEFINITION_SECTIONS

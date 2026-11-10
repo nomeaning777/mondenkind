@@ -98,13 +98,22 @@ services:
     restart: "no"
     command: ["ip", "route", "replace", "default", "via", "10.90.0.2"]
 
-  # Reaches the admin API on ProxyBox's loopback, which the sandbox cannot:
+  # Reaches the admin API on ProxyBox's loopback, which the sandbox cannot, with the token
+  # ProxyBox keeps in the state volume (as ProxyBox's user, the only one that may read it):
   #   docker compose run --rm admin http://127.0.0.1:9090/v1/requests
   admin:
     image: curlimages/curl:8.17.0
     network_mode: "service:proxybox"
     profiles: ["tools"]
-    entrypoint: ["curl", "-sS", "-H", "content-type: application/json"]
+    user: "10001"
+    volumes:
+      - state:/var/lib/mondenkind:ro
+    entrypoint:
+      - sh
+      - -c
+      - |
+        exec curl -sS -H 'content-type: application/json' -H "Authorization: Bearer $$(cat /var/lib/mondenkind/admin.token)" "$$@"
+      - admin
 
 volumes:
   # Requests and their approvals survive restarts here.

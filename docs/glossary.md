@@ -71,7 +71,8 @@ intercepted, as the grants decide.
 **Environment API** — Plain HTTP on the isolated network (`/v1/...`), where the environment
 is known by its address: status, requests, secrets, variables, git configuration, MCP
 relay, skills, the CLI itself. The **user API** is the same program's face to people, on
-ProxyBox's tailnet node; the **admin API** stays on the pod's loopback.
+ProxyBox's tailnet node; the **admin API** stays on the pod's loopback and takes the token
+ProxyBox keeps in its state (`admin.token`).
 
 **CLI** (`mondenkind`) — What environments run: `status`, `env-log`, `request`, `env`,
 `gitconfig`, `secret`, `mcp`, `gcp`, `jwt`, `skill`, `ca`, `relay`, `watch`, `setup`. `mondenkind setup`

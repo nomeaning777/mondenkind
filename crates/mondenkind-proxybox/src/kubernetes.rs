@@ -34,7 +34,7 @@ use kube::runtime::{WatchStreamExt, watcher as watch};
 use mondenkind_core::{GroupId, Principal};
 use tracing::{debug, info, warn};
 
-use crate::admin::{AdminError, put_definitions};
+use crate::admin::{AdminApi, AdminError, put_definitions};
 use crate::config::KubernetesConfig;
 use crate::definitions::{DefinitionsError, DefinitionsFile};
 use crate::duration::{DurationError, span_to_duration};
@@ -529,7 +529,7 @@ pub enum KubernetesError {
 /// Keeps ProxyBox's definitions in step with the file and the cluster until it fails.
 pub async fn run(
     config: &KubernetesConfig,
-    admin: SocketAddr,
+    admin: &AdminApi,
     options: Options,
 ) -> Result<(), KubernetesError> {
     mondenkind_tailnet::ensure_crypto_provider();
@@ -591,7 +591,7 @@ fn report(compiled: &Compiled) {
     );
 }
 
-async fn apply(admin: SocketAddr, compiled: &Compiled) -> Result<(), AdminError> {
+async fn apply(admin: &AdminApi, compiled: &Compiled) -> Result<(), AdminError> {
     let summary = put_definitions(admin, compiled.text.clone()).await?;
     info!(
         environments = summary.environments,
@@ -603,7 +603,7 @@ async fn apply(admin: SocketAddr, compiled: &Compiled) -> Result<(), AdminError>
 }
 
 /// Applies, waiting for ProxyBox when it does not answer yet (it may still be starting).
-async fn apply_patiently(admin: SocketAddr, compiled: &Compiled) -> Result<(), AdminError> {
+async fn apply_patiently(admin: &AdminApi, compiled: &Compiled) -> Result<(), AdminError> {
     loop {
         match apply(admin, compiled).await {
             Err(error) if error.is_transport() => {
@@ -619,7 +619,7 @@ async fn apply_patiently(admin: SocketAddr, compiled: &Compiled) -> Result<(), A
 /// has passed; the caller then starts over from the file.
 async fn follow(
     client: &Client,
-    admin: SocketAddr,
+    admin: &AdminApi,
     file: &Path,
     modified: Option<SystemTime>,
     resync: Duration,

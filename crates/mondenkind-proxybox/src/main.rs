@@ -220,6 +220,7 @@ struct Servers {
     tailscale: Option<Tailscale>,
     issuer: Option<IssuerSettings>,
     state: PathBuf,
+    admin_token_file: PathBuf,
     ca_dir: PathBuf,
     limits: mondenkind_core::RequestLimits,
 }
@@ -324,6 +325,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
             })
         })
         .transpose()?;
+    let admin_token_file = config.admin_token_file();
     Ok(Servers {
         dns: config.dns,
         http: config.http,
@@ -332,6 +334,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
         slack,
         tailscale,
         issuer,
+        admin_token_file,
         state: config.state.path,
         ca_dir: config.tls.ca_dir,
         limits,
@@ -377,9 +380,9 @@ fn apply_offline(store: &Store, file: &Path) -> Result<(), Error> {
 }
 
 /// Sends a definitions file to the running ProxyBox's admin API.
-async fn apply_online(address: SocketAddr, file: &Path) -> Result<(), Error> {
+async fn apply_online(admin: &admin::AdminApi, file: &Path) -> Result<(), Error> {
     let (text, _) = read_definitions(file)?;
-    let summary = admin::put_definitions(address, text).await?;
+    let summary = admin::put_definitions(admin, text).await?;
     info!(
         file = %file.display(),
         permission_sets = summary.permission_sets,
@@ -401,11 +404,18 @@ async fn kubernetes_command(config: &Path, once: bool, print: bool) -> Result<()
         path: config.to_owned(),
         source: Box::new(source),
     })?;
+    let token_file = config.admin_token_file();
     let kubernetes = config.kubernetes.ok_or(Error::NoKubernetes)?;
-    let admin = *config.api.admin_listen.first().ok_or(Error::NoAdminApi)?;
+    let address = *config.api.admin_listen.first().ok_or(Error::NoAdminApi)?;
+    // Printing needs no ProxyBox, nor its token.
+    let admin = if print {
+        admin::AdminApi::new(address, String::new())
+    } else {
+        admin::AdminApi::with_token_file(address, &token_file)?
+    };
     kubernetes::run(
         &kubernetes,
-        admin,
+        &admin,
         kubernetes::Options {
             once: once || print,
             print,
@@ -422,7 +432,8 @@ async fn apply(config: &Path, file: &Path, offline: bool) -> Result<(), Error> {
         return apply_offline(&store, file);
     }
     let address = *servers.api.admin_listen.first().ok_or(Error::NoAdminApi)?;
-    apply_online(address, file).await
+    let admin = admin::AdminApi::with_token_file(address, &servers.admin_token_file)?;
+    apply_online(&admin, file).await
 }
 
 /// Reads a token file, ignoring surrounding whitespace.
@@ -742,6 +753,12 @@ async fn run(
             tcp_addresses: servers.tcp.addresses.to_string(),
         },
     };
+    // The admin API's token, made on the first start; `apply` and `kubernetes` read it.
+    let admin_token = if servers.api.admin_listen.is_empty() {
+        String::new()
+    } else {
+        admin::token_or_create(&servers.admin_token_file)?
+    };
     let mut api_servers = tokio::task::JoinSet::new();
     for (addresses, router, what) in [
         (
@@ -751,7 +768,7 @@ async fn run(
         ),
         (
             &servers.api.admin_listen,
-            api::admin_router(api_state),
+            admin::guarded(api::admin_router(api_state), admin_token.clone()),
             "admin API",
         ),
     ] {

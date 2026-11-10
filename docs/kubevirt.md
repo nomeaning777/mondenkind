@@ -75,8 +75,13 @@ ports: ProxyBox's node and nine environments.
    `--from-file=slack-app-token=...`; secrets with `file = "/etc/mondenkind/secrets/<name>"`
    in the definitions go in the same way.
 
-The admin API stays on the pod's loopback: `kubectl exec` into the pod is the operator's
-credential, as the console is on a single host.
+The admin API stays on the pod's loopback and takes a token, which ProxyBox makes on its first
+start in the state volume (`/var/lib/mondenkind/admin.token`, mode 0600; `[api]
+admin_token_file` says otherwise). The sidecar mounts that volume read-only to read it, and so
+does `mondenkind-proxybox apply` run with `kubectl exec`; by hand it is
+`Authorization: Bearer $(cat /var/lib/mondenkind/admin.token)`. Whoever holds the token decides
+for anyone, so `kubectl exec` into the pod remains the operator's credential. To change it,
+delete the file and restart the pod.
 
 ## Environments
 
