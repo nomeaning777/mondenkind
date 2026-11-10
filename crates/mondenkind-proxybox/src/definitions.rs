@@ -48,6 +48,12 @@
 //! tcp = [{ domain = "db.example.com", ports = [5432, "6000-6010"] }]
 //! gcp = ["deploy"] # roles towards GCP, for the tokens of workload identity federation
 //! gcp_hosts = ["*.googleapis.com", "*.pkg.dev"] # Google's hosts, credentials pinned to those tokens
+//! # tokens ProxyBox signs that say who the environment is, for a program that checks them:
+//! # the audience it expects, what the set adds (a text, or a list that adds up with other
+//! # sets'), and where the proxy puts a fresh token into requests (one table, or a list)
+//! jwt = [
+//!   { audience = "notes-mcp", claims = { roles = ["reader"] }, inject = { domain = "notes.internal.example", header = "Authorization", format = "Bearer {value}" } },
+//! ]
 //!
 //! [users.alice]
 //! permission_sets = ["nodejs"]
@@ -254,6 +260,32 @@ pub enum DefinitionsError {
     },
     #[error(transparent)]
     Scope(#[from] Box<ScopeProblem>),
+    #[error("permission set {set}: jwt {audience:?}: {source}")]
+    Jwt {
+        set: String,
+        audience: String,
+        #[source]
+        source: mondenkind_core::JwtError,
+    },
+    #[error("permission set {set}: jwt {audience:?}: inject into {domain:?}: {source}")]
+    JwtInject {
+        set: String,
+        audience: String,
+        domain: String,
+        #[source]
+        source: Box<mondenkind_core::InjectionError>,
+    },
+    #[error(
+        "permission set {set}: jwt {audience:?}: the claim {claim:?} is said twice with different texts{}; \
+         a list adds up, a text does not",
+        included.as_ref().map(|i| format!(", once by {i}, which it includes")).unwrap_or_default()
+    )]
+    JwtClaim {
+        set: String,
+        audience: String,
+        claim: String,
+        included: Option<String>,
+    },
     #[error("permission set {set}: env {name:?} is not an environment variable name")]
     EnvName { set: String, name: String },
     #[error("permission set {set}: env {name}: secret {secret:?} is not among the set's secrets")]
@@ -383,6 +415,9 @@ pub struct PermissionSetConfig {
     /// is looked at, and credentials brought in from elsewhere are refused.
     #[serde(default)]
     pub gcp_hosts: Vec<String>,
+    /// Tokens ProxyBox signs that say who the environment is, each for an audience.
+    #[serde(default)]
+    pub jwt: Vec<JwtRuleConfig>,
     /// Secrets of the principal the set is bound to, by name, with an optional scope.
     #[serde(default)]
     pub secrets: Vec<SecretEntry>,
@@ -468,6 +503,61 @@ pub struct InjectConfig {
     pub paths: Option<Vec<String>>,
     /// `placeholder` (the default): only requests whose header carries `mondenkind-injected`
     /// get the secret; `always`: every request, for clients that cannot send a header.
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+/// Tokens for one audience: what the set adds to what they say, and the requests the proxy
+/// puts a fresh one into.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JwtRuleConfig {
+    /// The `aud` the program checking the token expects.
+    pub audience: String,
+    /// Claims the set adds: a text, or a list of texts, which adds up with other sets'.
+    #[serde(default)]
+    pub claims: BTreeMap<String, ClaimConfig>,
+    /// Where the proxy puts the token into requests: one place, or several.
+    #[serde(default)]
+    pub inject: JwtInjectEntries,
+}
+
+/// What a set says in a claim.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum ClaimConfig {
+    Text(String),
+    List(Vec<String>),
+}
+
+/// `inject` of a `jwt` entry: a table, or a list of them.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum JwtInjectEntries {
+    One(JwtInjectConfig),
+    Many(Vec<JwtInjectConfig>),
+}
+
+impl Default for JwtInjectEntries {
+    fn default() -> Self {
+        Self::Many(Vec::new())
+    }
+}
+
+/// A fresh token goes into one header of requests to the hosts `domain` matches.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct JwtInjectConfig {
+    pub domain: String,
+    pub header: String,
+    /// `{value}` (the default), or text around it, such as `Bearer {value}`.
+    #[serde(default)]
+    pub format: Option<String>,
+    /// Only requests for these paths; every path when omitted.
+    #[serde(default)]
+    pub paths: Option<Vec<String>>,
+    /// `placeholder` (the default): only requests whose header carries `mondenkind-injected`
+    /// get the token; `always`: every request.
     #[serde(default)]
     pub when: Option<String>,
 }
@@ -907,6 +997,7 @@ fn resolve_set(
                 set.permissions.push(permission.clone());
             }
         }
+        jwt_claims_agree(name, &set.permissions, Some(included))?;
         for parameter in &other.secrets {
             match set.secrets.iter_mut().find(|p| p.name == parameter.name) {
                 None => set.secrets.push(parameter.clone()),
@@ -988,6 +1079,29 @@ fn resolve_set(
     Ok(())
 }
 
+/// A set's tokens for one audience say one thing: the claims of its `jwt` entries for the
+/// audience must add up. `included` names the set whose entries were just folded in.
+fn jwt_claims_agree(
+    set: &str,
+    permissions: &[Permission],
+    included: Option<&str>,
+) -> Result<(), DefinitionsError> {
+    let mut said: BTreeMap<&mondenkind_core::JwtAudience, mondenkind_core::Claims> =
+        BTreeMap::new();
+    for access in permissions.iter().filter_map(Permission::jwt) {
+        let claims = said.entry(&access.audience).or_default();
+        mondenkind_core::merge_claims(claims, access.claims()).map_err(|claim| {
+            DefinitionsError::JwtClaim {
+                set: set.to_owned(),
+                audience: access.audience.to_string(),
+                claim,
+                included: included.map(str::to_owned),
+            }
+        })?;
+    }
+    Ok(())
+}
+
 fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet, DefinitionsError> {
     let id = PermissionSetId::new(name)
         .map_err(|e| DefinitionsError::PermissionSetId(name.to_owned(), e))?;
@@ -1043,6 +1157,59 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
     for entry in &set.gcp_hosts {
         permissions.push(Permission::GcpHost(domain_matcher(name, entry)?));
     }
+    for rule in &set.jwt {
+        let jwt_error = |source| DefinitionsError::Jwt {
+            set: name.to_owned(),
+            audience: rule.audience.clone(),
+            source,
+        };
+        let audience =
+            mondenkind_core::JwtAudience::new(rule.audience.as_str()).map_err(jwt_error)?;
+        let claims = rule
+            .claims
+            .iter()
+            .map(|(claim, value)| {
+                let value = match value {
+                    ClaimConfig::Text(text) => mondenkind_core::ClaimValue::Text(text.clone()),
+                    ClaimConfig::List(items) => {
+                        mondenkind_core::ClaimValue::List(items.iter().cloned().collect())
+                    }
+                };
+                (claim.clone(), value)
+            })
+            .collect();
+        let entries = match &rule.inject {
+            JwtInjectEntries::One(entry) => std::slice::from_ref(entry),
+            JwtInjectEntries::Many(entries) => entries.as_slice(),
+        };
+        let inject = entries
+            .iter()
+            .map(|entry| {
+                mondenkind_core::Injection::from_parts_on(
+                    &entry.domain,
+                    &entry.header,
+                    entry.format.as_deref(),
+                    entry.paths.as_deref(),
+                )
+                .and_then(|injection| {
+                    Ok(match &entry.when {
+                        Some(when) => injection.with_when(when.parse()?),
+                        None => injection,
+                    })
+                })
+                .map_err(|source| DefinitionsError::JwtInject {
+                    set: name.to_owned(),
+                    audience: rule.audience.clone(),
+                    domain: entry.domain.clone(),
+                    source: Box::new(source),
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let access =
+            mondenkind_core::JwtAccess::new(audience, claims, inject).map_err(jwt_error)?;
+        permissions.push(Permission::Jwt(access));
+    }
+    jwt_claims_agree(name, &permissions, None)?;
     let mut permission_set = PermissionSet::new(id, permissions);
     permission_set.description = set.description;
     permission_set.secrets = set
@@ -1652,6 +1819,135 @@ addresses = ["10.1.0.0/16"]
             .into_definitions()
             .unwrap_err();
         assert!(matches!(error, DefinitionsError::GcpRole { .. }), "{error}");
+    }
+
+    #[test]
+    fn jwt_rules_name_an_audience_claims_and_where_the_token_goes() {
+        let definitions = DefinitionsFile::parse(
+            r#"
+[permission_sets.notes]
+jwt = [
+  { audience = "notes-mcp", claims = { team = "docs", roles = ["reader", "writer"] }, inject = { domain = "notes.internal.example", header = "Authorization", format = "Bearer {value}" } },
+  { audience = "https://wiki.internal.example", inject = [
+    { domain = "wiki.internal.example", header = "X-Identity", when = "always", paths = ["/api/**"] },
+    { domain = "wiki.internal.example", header = "Authorization", format = "Bearer {value}" },
+  ] },
+  { audience = "plain" },
+]
+"#,
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let tokens: Vec<_> = definitions.permission_sets[0]
+            .permissions
+            .iter()
+            .filter_map(Permission::jwt)
+            .collect();
+        assert_eq!(tokens.len(), 3);
+        assert_eq!(tokens[0].audience.as_str(), "notes-mcp");
+        assert_eq!(
+            tokens[0].claims()["team"],
+            mondenkind_core::ClaimValue::Text("docs".into())
+        );
+        assert_eq!(
+            tokens[0].claims()["roles"],
+            mondenkind_core::ClaimValue::List(["reader".to_owned(), "writer".to_owned()].into())
+        );
+        assert_eq!(tokens[0].inject.len(), 1);
+        assert_eq!(tokens[0].inject[0].header(), "Authorization");
+        assert_eq!(
+            tokens[0].inject[0].when(),
+            mondenkind_core::InjectWhen::Placeholder
+        );
+        assert_eq!(tokens[1].inject.len(), 2);
+        assert_eq!(
+            tokens[1].inject[0].when(),
+            mondenkind_core::InjectWhen::Always
+        );
+        assert!(tokens[1].inject[0].is_path_scoped());
+        assert!(tokens[2].inject.is_empty() && tokens[2].claims().is_empty());
+
+        let refused = |text: &str| {
+            DefinitionsFile::parse(text)
+                .unwrap()
+                .into_definitions()
+                .unwrap_err()
+        };
+        // Who the environment is, is not a set's to say; nor is GCP's audience a set's to use.
+        let error = refused(
+            "[permission_sets.a]\njwt = [{ audience = \"x\", claims = { owner = \"user:root\" } }]\n",
+        );
+        assert!(matches!(error, DefinitionsError::Jwt { .. }), "{error}");
+        let error = refused(
+            "[permission_sets.a]\njwt = [{ audience = \"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x\" }]\n",
+        );
+        assert!(matches!(error, DefinitionsError::Jwt { .. }), "{error}");
+        let error = refused(
+            "[permission_sets.a]\njwt = [{ audience = \"x\", inject = { domain = \"x.example\", header = \"bad header\" } }]\n",
+        );
+        assert!(
+            matches!(error, DefinitionsError::JwtInject { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_sets_tokens_for_an_audience_say_one_thing() {
+        // Lists add up, in one set and across the sets it includes.
+        let definitions = DefinitionsFile::parse(
+            r#"
+[permission_sets.reader]
+jwt = [{ audience = "notes", claims = { roles = ["reader"], team = "docs" } }]
+[permission_sets.writer]
+includes = ["reader"]
+jwt = [{ audience = "notes", claims = { roles = ["writer"], team = "docs" } }]
+"#,
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let writer = definitions
+            .permission_sets
+            .iter()
+            .find(|set| set.id.as_str() == "writer")
+            .unwrap();
+        assert_eq!(
+            writer
+                .permissions
+                .iter()
+                .filter_map(Permission::jwt)
+                .count(),
+            2
+        );
+
+        // A text said differently is refused where it is written, not when a token is asked for.
+        let error = DefinitionsFile::parse(
+            r#"
+[permission_sets.reader]
+jwt = [{ audience = "notes", claims = { team = "docs" } }]
+[permission_sets.writer]
+includes = ["reader"]
+jwt = [{ audience = "notes", claims = { team = "eng" } }]
+"#,
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::JwtClaim { ref set, ref claim, ref included, .. } if set == "writer" && claim == "team" && included.as_deref() == Some("reader")),
+            "{error}"
+        );
+        let error = DefinitionsFile::parse(
+            "[permission_sets.a]\njwt = [{ audience = \"x\", claims = { team = \"a\" } }, { audience = \"x\", claims = { team = \"b\" } }]\n",
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::JwtClaim { ref included, .. } if included.is_none()),
+            "{error}"
+        );
     }
 
     #[test]

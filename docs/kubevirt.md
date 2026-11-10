@@ -66,7 +66,7 @@ ports: ProxyBox's node and nine environments.
    kubectl -n mondenkind create secret generic proxybox-secrets \
      --from-file=tailscale-oauth-secret=/path/to/oauth-client-secret
      # plus --from-file=github-app.pem=... and --from-file=gcp-issuer.p8=... as docs/secrets.md
-     # and docs/gcp.md say, when those are used
+     # and docs/gcp.md say, when those are used (the latter is the [issuer] key, docs/jwt.md)
    kubectl -n mondenkind rollout status deploy/proxybox
    kubectl -n mondenkind logs deploy/proxybox
    ```

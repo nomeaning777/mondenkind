@@ -10,7 +10,10 @@ use std::time::Duration;
 use base64::Engine;
 use http::header::{HeaderName, HeaderValue};
 use jiff::Timestamp;
-use mondenkind_core::{DomainName, EnvironmentId, InjectWhen, Injected, Principal, SecretRef};
+use mondenkind_core::{
+    DomainName, EnvironmentId, InjectWhen, Injected, Injection, JwtAudience, JwtDenied,
+    JwtIdentity, JwtInjected, Principal, SecretRef,
+};
 use mondenkind_dns::Resolver;
 use mondenkind_http::{
     ConnectHandler, Connection, DialFuture, Inspection, Interception, OriginDialer, Rejection,
@@ -32,6 +35,7 @@ use mondenkind_dns::ResponseCode;
 
 use crate::env_log::{EnvLog, Event, Subject, What};
 use crate::gcp::{Gcp, Pinning};
+use crate::jwt::Jwt;
 use crate::private_names::PrivateNames;
 use crate::resolve::{ResolveError, resolve_public};
 use crate::secrets;
@@ -103,6 +107,8 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     env_log: Arc<EnvLog>,
     /// Google's credentials, pinned on the hosts the grants name.
     pinning: Arc<Pinning>,
+    /// Signs the tokens `jwt` grants put into requests; none when ProxyBox issues none.
+    jwt: Option<Arc<Jwt>>,
 }
 
 /// How ProxyBox reaches origins by name: the safeguarded resolver and the host's network for
@@ -230,6 +236,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             tcp_addresses: None,
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
+            jwt: None,
         }
     }
 
@@ -259,6 +266,13 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     /// Lets the tokens `gcp` issues be exchanged on the pinned hosts.
     pub fn with_gcp(mut self, gcp: Arc<Gcp>) -> Self {
         self.pinning = Arc::new(Pinning::new(Some(gcp)));
+        self
+    }
+
+    /// Has `jwt` sign the tokens that `jwt` grants put into requests. Before
+    /// [`with_tls`](Self::with_tls), which is where requests are looked into.
+    pub fn with_jwt(mut self, jwt: Arc<Jwt>) -> Self {
+        self.jwt = Some(jwt);
         self
     }
 
@@ -317,6 +331,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 github,
                 env_log: self.env_log.clone(),
                 pinning: self.pinning.clone(),
+                jwt: self.jwt.clone(),
             }),
         });
         self
@@ -626,6 +641,8 @@ pub struct PolicyRequestHandler {
     env_log: Arc<EnvLog>,
     /// Google's credentials, pinned on the hosts the grants name.
     pinning: Arc<Pinning>,
+    /// Signs the tokens `jwt` grants put into requests; none when ProxyBox issues none.
+    jwt: Option<Arc<Jwt>>,
 }
 
 /// How one injected secret's value is to be obtained for a request: decided under the
@@ -648,6 +665,7 @@ impl PolicyRequestHandler {
             github,
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
+            jwt: None,
         }
     }
 
@@ -660,6 +678,12 @@ impl PolicyRequestHandler {
     /// Lets the tokens `gcp` issues be exchanged on the pinned hosts.
     pub fn with_gcp(mut self, gcp: Arc<Gcp>) -> Self {
         self.pinning = Arc::new(Pinning::new(Some(gcp)));
+        self
+    }
+
+    /// Has `jwt` sign the tokens that `jwt` grants put into requests.
+    pub fn with_jwt(mut self, jwt: Arc<Jwt>) -> Self {
+        self.jwt = Some(jwt);
         self
     }
 
@@ -698,11 +722,20 @@ impl PolicyRequestHandler {
         );
     }
 
-    /// Puts every secret the grants inject into requests to `name` onto `request`, replacing
-    /// headers the client set. Names the secrets used.
-    /// Puts the secrets the policy injects for `name` into `request`. An injection that
-    /// applies on the placeholder only is skipped when the request does not carry it, unless
-    /// `relay` says the request is ProxyBox's own (the MCP relay), which always asks.
+    /// Notes that a token a grant puts into requests could not be made.
+    fn token_failed(&self, environment: &EnvironmentId, audience: &JwtAudience, reason: &str) {
+        self.env_log.record(
+            environment,
+            Event::failed(What::Jwt, Subject::Jwt(audience.clone()), reason)
+                .advice("tell the owner; ProxyBox's log has the details"),
+        );
+    }
+
+    /// Puts the credentials the policy injects for `name` into `request`, replacing headers
+    /// the client set: the secrets, and fresh tokens for the audiences of `jwt` grants. An
+    /// injection that applies on the placeholder only is skipped when the request does not
+    /// carry it, unless `relay` says the request is ProxyBox's own (the MCP relay), which
+    /// always asks. Names what was used: the secrets, and `jwt:` with the audience.
     pub(crate) async fn inject(
         &self,
         peer: SocketAddr,
@@ -710,19 +743,29 @@ impl PolicyRequestHandler {
         name: &DomainName,
         request: &mut http::request::Parts,
         relay: bool,
-    ) -> Result<Vec<SecretRef>, Rejection> {
+    ) -> Result<Vec<String>, Rejection> {
         // Decided under the lock, without IO; the lock is not held while GitHub is asked.
+        let now = Timestamp::now();
         let mut unserved: Vec<String> = Vec::new();
-        let chosen: Vec<(Injected, Plan, Vec<String>)> = {
+        type Secrets = Vec<(Injected, Plan, Vec<String>)>;
+        type Tokens = Vec<(JwtInjected, JwtIdentity)>;
+        let (chosen, tokens): (Secrets, Tokens) = {
             let policy = self
                 .policy
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let path = request.uri.path();
-            let all = policy.injections(environment, name, Timestamp::now());
-            if all.is_empty() {
+            let all = policy.injections(environment, name, now);
+            let all_tokens = policy.jwt_injections(environment, name, now);
+            if all.is_empty() && all_tokens.is_empty() {
                 return Ok(Vec::new());
             }
+            // Every header ProxyBox fills here, with a secret or with a token.
+            let every: Vec<&Injection> = all
+                .iter()
+                .map(|injected| &injected.injection)
+                .chain(all_tokens.iter().map(|token| &token.injection))
+                .collect();
             // A host ProxyBox holds credentials for is used with those and no others: a
             // request bringing a credential of its own (in a header some injection fills, or
             // in the usual credential headers) is refused, unless an injection applying to
@@ -733,8 +776,8 @@ impl PolicyRequestHandler {
                     .iter()
                     .map(|header| (*header).to_owned())
                     .collect();
-                for injected in &all {
-                    let header = injected.injection.header().to_ascii_lowercase();
+                for injection in &every {
+                    let header = injection.header().to_ascii_lowercase();
                     if !credential_headers.contains(&header) {
                         credential_headers.push(header);
                     }
@@ -753,14 +796,14 @@ impl PolicyRequestHandler {
                     // placeholder (every value of it goes), or always; any other header
                     // that carries a credential has nothing to replace it, so it is refused
                     // whatever it says.
-                    let filled_here = all.iter().any(|injected| {
-                        injected.injection.header().eq_ignore_ascii_case(&header)
-                            && injected.injection.covers_path(path)
+                    let filled_here = every.iter().any(|injection| {
+                        injection.header().eq_ignore_ascii_case(&header)
+                            && injection.covers_path(path)
                     });
-                    let replaced_anyway = all.iter().any(|injected| {
-                        injected.injection.when() == InjectWhen::Always
-                            && injected.injection.header().eq_ignore_ascii_case(&header)
-                            && injected.injection.covers_path(path)
+                    let replaced_anyway = every.iter().any(|injection| {
+                        injection.when() == InjectWhen::Always
+                            && injection.header().eq_ignore_ascii_case(&header)
+                            && injection.covers_path(path)
                     });
                     let asks = filled_here
                         && request
@@ -796,7 +839,11 @@ impl PolicyRequestHandler {
                 .into_iter()
                 .filter(|injected| injected.injection.covers_path(path))
                 .collect();
-            if found.is_empty() {
+            let mut found_tokens: Vec<_> = all_tokens
+                .into_iter()
+                .filter(|token| token.injection.covers_path(path))
+                .collect();
+            if found.is_empty() && found_tokens.is_empty() {
                 return Ok(Vec::new());
             }
             let owner = policy.environment(environment).map(|env| env.owner.clone());
@@ -850,7 +897,7 @@ impl PolicyRequestHandler {
                 }
                 asked
             });
-            choose_injections(&applicable, owner.as_ref())
+            let mut secrets: Secrets = choose_injections(&applicable, owner.as_ref())
                 .into_iter()
                 .map(|((injected, plan), others)| {
                     (
@@ -859,7 +906,74 @@ impl PolicyRequestHandler {
                         others.iter().map(|i| i.secret.to_string()).collect(),
                     )
                 })
-                .collect()
+                .collect();
+            // Tokens go by the same rule: only where the request asks, unless always.
+            found_tokens.retain(|token| {
+                let asked = relay
+                    || token.injection.when() == InjectWhen::Always
+                    || carries_placeholder(request.headers.get(token.injection.header()));
+                if !asked {
+                    debug!(%environment, %name, header = token.injection.header(), audience = %token.audience, "not injected: the request carries no placeholder");
+                }
+                asked
+            });
+            let mut tokens: Tokens = Vec::new();
+            for (token, others) in choose_tokens(found_tokens) {
+                if !others.is_empty() {
+                    warn!(
+                        %environment,
+                        %name,
+                        header = token.injection.header(),
+                        audience = %token.audience,
+                        instead_of = others.join(","),
+                        "tokens for several audiences want the same header; using the one limited to paths, else the first by name"
+                    );
+                }
+                // A header a secret wants too: what is limited to paths wins, and the
+                // secret when both or neither are.
+                let rival = secrets.iter().position(|(injected, _, _)| {
+                    injected
+                        .injection
+                        .header()
+                        .eq_ignore_ascii_case(token.injection.header())
+                });
+                if let Some(rival) = rival {
+                    let secret = &secrets[rival].0;
+                    let token_wins =
+                        token.injection.is_path_scoped() && !secret.injection.is_path_scoped();
+                    warn!(
+                        %environment,
+                        %name,
+                        header = token.injection.header(),
+                        audience = %token.audience,
+                        secret = %secret.secret,
+                        using = if token_wins { "the token" } else { "the secret" },
+                        "a secret and a token want the same header"
+                    );
+                    if !token_wins {
+                        continue;
+                    }
+                    secrets.remove(rival);
+                }
+                match policy.jwt_identity(environment, &token.audience, now) {
+                    Ok(identity) => tokens.push((token, identity)),
+                    Err(JwtDenied::Conflict { claim }) => {
+                        warn!(%environment, %name, audience = %token.audience, claim, "rejected: the sets held say different things in a claim of the token");
+                        self.token_failed(
+                            environment,
+                            &token.audience,
+                            &format!("the sets held say different things in the claim {claim}"),
+                        );
+                        return Err(bad_gateway(format!(
+                            "a token for {} cannot be made: the permission sets held say different things in the claim {claim}",
+                            token.audience
+                        )));
+                    }
+                    // The grant was there a moment ago, under this same lock.
+                    Err(JwtDenied::NotHeld | JwtDenied::UnknownEnvironment) => {}
+                }
+            }
+            (secrets, tokens)
         };
         let mut used = Vec::new();
         for (injected, plan, others) in chosen {
@@ -917,7 +1031,35 @@ impl PolicyRequestHandler {
             if request.headers.insert(header, value).is_some() {
                 debug!(%environment, %name, header = injected.injection.header(), "replaced the client's header");
             }
-            used.push(injected.secret.clone());
+            used.push(injected.secret.to_string());
+        }
+        for (token, identity) in tokens {
+            let audience = &token.audience;
+            let Some(jwt) = &self.jwt else {
+                warn!(%environment, %peer, %name, %audience, "rejected: a token is to be injected, but ProxyBox issues none; [issuer] is not configured");
+                self.token_failed(environment, audience, "ProxyBox issues no tokens");
+                return Err(bad_gateway(format!(
+                    "a token for {audience} cannot be made: ProxyBox issues no tokens ([issuer] is not configured)"
+                )));
+            };
+            let issued = jwt.token(&identity, now).map_err(|error| {
+                warn!(%environment, %peer, %name, %audience, %error, "rejected: a token could not be made");
+                self.token_failed(environment, audience, "token could not be made");
+                bad_gateway(format!("a token for {audience} cannot be made: {error}"))
+            })?;
+            let header = HeaderName::from_bytes(token.injection.header().as_bytes())
+                .map_err(|_| bad_gateway(format!("{}: invalid header name", token.injection)))?;
+            let mut value =
+                HeaderValue::from_str(&token.injection.render(&issued.token)).map_err(|_| {
+                    bad_gateway(format!(
+                        "a token for {audience} cannot be sent as a header value"
+                    ))
+                })?;
+            value.set_sensitive(true);
+            if request.headers.insert(header, value).is_some() {
+                debug!(%environment, %name, header = token.injection.header(), "replaced the client's header");
+            }
+            used.push(format!("jwt:{audience}"));
         }
         // A placeholder left in a header no secret filled would reach the origin as a bad
         // credential; without it the request at least goes as an anonymous one.
@@ -1003,6 +1145,32 @@ fn choose_injections<'a, T>(
         .collect()
 }
 
+/// One token per header: one limited to paths over one for every path, then the first by
+/// audience; with the audiences passed over. The same audience offered twice counts once.
+fn choose_tokens(found: Vec<JwtInjected>) -> Vec<(JwtInjected, Vec<String>)> {
+    let mut by_header: std::collections::BTreeMap<String, Vec<JwtInjected>> =
+        std::collections::BTreeMap::new();
+    for token in found {
+        by_header
+            .entry(token.injection.header().to_ascii_lowercase())
+            .or_default()
+            .push(token);
+    }
+    by_header
+        .into_values()
+        .map(|mut candidates| {
+            candidates.sort_by(|a, b| {
+                (!a.injection.is_path_scoped(), &a.audience)
+                    .cmp(&(!b.injection.is_path_scoped(), &b.audience))
+            });
+            candidates.dedup_by(|a, b| a.audience == b.audience);
+            let mut candidates = candidates.into_iter();
+            let chosen = candidates.next().expect("a header with a candidate");
+            (chosen, candidates.map(|t| t.audience.to_string()).collect())
+        })
+        .collect()
+}
+
 #[async_trait::async_trait]
 impl RequestHandler for PolicyRequestHandler {
     async fn inspect(
@@ -1040,7 +1208,6 @@ impl RequestHandler for PolicyRequestHandler {
                     &access.environment,
                     Event::allowed(What::Http, Subject::host(access.name.clone(), None)),
                 );
-                let injected: Vec<String> = injected.iter().map(ToString::to_string).collect();
                 info!(
                     environment = %access.environment,
                     %peer,
@@ -1472,6 +1639,7 @@ mod tests {
             github: minter(),
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
+            jwt: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -1500,6 +1668,249 @@ mod tests {
         );
     }
 
+    /// alice's `dev` holds sets that put tokens into requests: `notes` for the audience
+    /// `notes-mcp` on `notes.example.org` (on request, and always under `/hook/**` in a
+    /// header of its own), `mixed` where a secret wants the header a token wants too, and,
+    /// when `contradicting`, a second set that says another `team` for `notes-mcp`.
+    fn token_policy(contradicting: bool) -> (SharedPolicy, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "mondenkind-token-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("key");
+        std::fs::write(&key, "s3cret\n").unwrap();
+        let held = if contradicting {
+            r#"["notes", "mixed", "other-team"]"#
+        } else {
+            r#"["notes", "mixed"]"#
+        };
+        let text = format!(
+            r#"
+[permission_sets.notes]
+http = [{{ domain = "notes.example.org", methods = ["GET", "POST"] }}]
+jwt = [{{ audience = "notes-mcp", claims = {{ team = "docs", roles = ["reader"] }}, inject = [
+  {{ domain = "notes.example.org", header = "Authorization", format = "Bearer {{value}}" }},
+  {{ domain = "notes.example.org", header = "X-Identity", when = "always", paths = ["/hook/**"] }},
+] }}]
+
+[permission_sets.other-team]
+jwt = [{{ audience = "notes-mcp", claims = {{ team = "eng" }} }}]
+
+[permission_sets.mixed]
+http = [{{ domain = "mixed.example.org", methods = ["GET"] }}]
+secrets = ["key"]
+inject = [{{ secret = "key", domain = "mixed.example.org", header = "Authorization", format = "Key {{value}}" }}]
+jwt = [{{ audience = "mixed", inject = [
+  {{ domain = "mixed.example.org", header = "Authorization", format = "Bearer {{value}}" }},
+  {{ domain = "mixed.example.org", header = "Authorization", format = "Scoped {{value}}", paths = ["/token/**"] }},
+] }}]
+
+[users.alice]
+permission_sets = {held}
+
+[users.alice.secrets.key]
+file = "{key}"
+
+[groups.docs]
+members = ["alice"]
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["{DEV_IP}/32"]
+additional_groups = ["docs"]
+"#,
+            key = key.display(),
+        );
+        let definitions = crate::definitions::DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let policy = definitions.policy().unwrap();
+        (
+            crate::state::shared_in_memory_with(policy, definitions),
+            dir,
+        )
+    }
+
+    fn token_issuer(dir: &std::path::Path) -> Arc<Jwt> {
+        Arc::new(Jwt::new(
+            Arc::new(
+                crate::oidc::Issuer::open(&dir.join("issuer.p8"), "https://proxybox.example")
+                    .unwrap(),
+            ),
+            jiff::SignedDuration::from_mins(10),
+            None,
+        ))
+    }
+
+    #[tokio::test]
+    async fn intercepted_requests_get_tokens_that_say_who_asks() {
+        let (policy, dir) = token_policy(false);
+        let jwt = token_issuer(&dir);
+        let env_log = Arc::new(EnvLog::new());
+        let handler = PolicyRequestHandler::new(policy.clone(), minter())
+            .with_env_log(env_log.clone())
+            .with_jwt(jwt.clone());
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let claims_of = |request: &http::request::Parts, header: &str, prefix: &str| {
+            let value = request.headers.get(header).unwrap();
+            assert!(value.is_sensitive());
+            let token = value.to_str().unwrap().strip_prefix(prefix).unwrap();
+            jwt.issuer().verify(token, Timestamp::now()).unwrap()
+        };
+
+        // A request that asks gets a fresh token for the audience, saying who the
+        // environment is and what the set adds.
+        let mut request = parts("POST", "/mcp");
+        request.headers.insert(
+            "authorization",
+            "Bearer mondenkind-injected".parse().unwrap(),
+        );
+        handler
+            .inspect(peer, "notes.example.org", &mut request)
+            .await
+            .unwrap();
+        let claims = claims_of(&request, "authorization", "Bearer ");
+        assert_eq!(claims["aud"], "notes-mcp");
+        assert_eq!(claims["sub"], "dev");
+        assert_eq!(claims["owner"], "user:alice");
+        assert_eq!(claims["groups"], serde_json::json!(["docs"]));
+        assert_eq!(claims["sets"], serde_json::json!(["notes"]));
+        assert_eq!(claims["team"], "docs");
+        assert_eq!(claims["roles"], serde_json::json!(["reader"]));
+        assert!(request.headers.get("x-identity").is_none());
+
+        // One that does not ask goes as it is; under the paths of the `always` injection
+        // the token is there without asking.
+        let mut request = parts("GET", "/mcp");
+        handler
+            .inspect(peer, "notes.example.org", &mut request)
+            .await
+            .unwrap();
+        assert!(request.headers.is_empty());
+        let mut request = parts("POST", "/hook/push");
+        handler
+            .inspect(peer, "notes.example.org", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(claims_of(&request, "x-identity", "")["aud"], "notes-mcp");
+        assert!(request.headers.get("authorization").is_none());
+
+        // A token of the environment's own making is not let through to a host ProxyBox
+        // speaks for it on.
+        let mut request = parts("GET", "/mcp");
+        request
+            .headers
+            .insert("authorization", "Bearer forged".parse().unwrap());
+        let rejection = handler
+            .inspect(peer, "notes.example.org", &mut request)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        assert!(
+            rejection.reason.contains("credential of its own"),
+            "{}",
+            rejection.reason
+        );
+        let mut request = parts("GET", "/mcp");
+        request
+            .headers
+            .insert("x-identity", "forged".parse().unwrap());
+        let rejection = handler
+            .inspect(peer, "notes.example.org", &mut request)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+
+        // A header a secret wants too is the secret's, unless the token is limited to the
+        // path and the secret is not.
+        let ask = |path: &str| {
+            let mut request = parts("GET", path);
+            request.headers.insert(
+                "authorization",
+                "Bearer mondenkind-injected".parse().unwrap(),
+            );
+            request
+        };
+        let mut request = ask("/items");
+        handler
+            .inspect(peer, "mixed.example.org", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(request.headers.get("authorization").unwrap(), "Key s3cret");
+        let mut request = ask("/token/new");
+        handler
+            .inspect(peer, "mixed.example.org", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            claims_of(&request, "authorization", "Scoped ")["aud"],
+            "mixed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_that_cannot_be_made_stops_the_request() {
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let ask = || {
+            let mut request = parts("POST", "/mcp");
+            request.headers.insert(
+                "authorization",
+                "Bearer mondenkind-injected".parse().unwrap(),
+            );
+            request
+        };
+        let failures = |log: &EnvLog| -> Vec<(String, String)> {
+            log.entries(&EnvironmentId::new("dev").unwrap(), None)
+                .into_iter()
+                .filter(|entry| entry.what == What::Jwt)
+                .map(|entry| (entry.target, entry.reason))
+                .collect()
+        };
+
+        // No issuer: the placeholder must not reach the origin as if it were a credential.
+        let (policy, _dir) = token_policy(false);
+        let env_log = Arc::new(EnvLog::new());
+        let handler =
+            PolicyRequestHandler::new(policy.clone(), minter()).with_env_log(env_log.clone());
+        let rejection = handler
+            .inspect(peer, "notes.example.org", &mut ask())
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert!(
+            rejection.reason.contains("[issuer]"),
+            "{}",
+            rejection.reason
+        );
+        assert_eq!(
+            failures(&env_log),
+            [(
+                "notes-mcp".to_owned(),
+                "ProxyBox issues no tokens".to_owned()
+            )]
+        );
+
+        // Sets that contradict one another: no token says both.
+        let (policy, dir) = token_policy(true);
+        let env_log = Arc::new(EnvLog::new());
+        let handler = PolicyRequestHandler::new(policy.clone(), minter())
+            .with_env_log(env_log.clone())
+            .with_jwt(token_issuer(&dir));
+        let rejection = handler
+            .inspect(peer, "notes.example.org", &mut ask())
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert!(rejection.reason.contains("team"), "{}", rejection.reason);
+        assert_eq!(failures(&env_log).len(), 1);
+    }
+
     #[tokio::test]
     async fn intercepted_requests_get_their_secrets_injected() {
         let (policy, dir) = injecting_policy();
@@ -1508,6 +1919,7 @@ mod tests {
             github: minter(),
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
+            jwt: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -1699,6 +2111,7 @@ mod tests {
             github: Arc::new(crate::github::tests::test_minter().with_api_base(base)),
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
+            jwt: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -1787,6 +2200,7 @@ mod tests {
             github: Arc::new(crate::github::tests::test_minter().with_api_base(base)),
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
+            jwt: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -1853,6 +2267,7 @@ mod tests {
             github: minter(),
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
+            jwt: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         handler

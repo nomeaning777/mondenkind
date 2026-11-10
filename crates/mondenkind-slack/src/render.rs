@@ -221,6 +221,9 @@ fn item(item: &RequestedItem) -> String {
         RequestedItem::Permission(Permission::GcpHost { domain }) => {
             format!("• gcp host `{domain}` (credentials pinned)")
         }
+        RequestedItem::Permission(Permission::Jwt { audience }) => {
+            format!("• jwt for `{audience}` (a token saying who the environment is)")
+        }
     }
 }
 

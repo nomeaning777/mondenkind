@@ -17,7 +17,7 @@ use crate::oidc::{Issuer, OidcError, Token};
 
 /// The issuer, as configured for one pool's provider.
 pub struct Gcp {
-    issuer: Issuer,
+    issuer: Arc<Issuer>,
     audience: String,
     lifetime: SignedDuration,
 }
@@ -30,7 +30,7 @@ pub struct Issued {
 }
 
 impl Gcp {
-    pub fn new(issuer: Issuer, audience: String, lifetime: SignedDuration) -> Self {
+    pub fn new(issuer: Arc<Issuer>, audience: String, lifetime: SignedDuration) -> Self {
         Self {
             issuer,
             audience,
@@ -294,6 +294,14 @@ impl Pinning {
             reason: "an exchange of a token ProxyBox did not issue",
             advice: ADVICE_USE_OWN,
         })?;
+        // The issuer signs for programs inside too; only a token made for the pool is one
+        // to exchange there.
+        if claims.get("aud").and_then(serde_json::Value::as_str) != Some(gcp.audience()) {
+            return Err(PinRefusal {
+                reason: "an exchange of a token made for something else",
+                advice: ADVICE_USE_OWN,
+            });
+        }
         if claims.get("sub").and_then(serde_json::Value::as_str) != Some(environment.as_str()) {
             return Err(PinRefusal {
                 reason: "an exchange of another environment's token",
@@ -395,7 +403,7 @@ mod tests {
             .join("issuer.p8");
         let issuer = Issuer::open(&key, "https://proxybox.example").unwrap();
         let gcp = Gcp::new(
-            issuer,
+            Arc::new(issuer),
             "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x"
                 .into(),
             SignedDuration::from_mins(10),
@@ -435,7 +443,7 @@ mod tests {
                 .join(format!("mondenkind-pin-{}", uuid::Uuid::new_v4()))
                 .join("issuer.p8");
             Arc::new(Gcp::new(
-                Issuer::open(&key, "https://proxybox.example").unwrap(),
+                Arc::new(Issuer::open(&key, "https://proxybox.example").unwrap()),
                 "aud".into(),
                 SignedDuration::from_mins(10),
             ))
@@ -564,6 +572,26 @@ mod tests {
                     .unwrap_err()
                     .reason,
                 "an exchange of a token ProxyBox did not issue"
+            );
+            // A token the same key signed for a program inside is not one for the pool.
+            let inside = gcp
+                .issuer()
+                .issue(
+                    &Token {
+                        subject: "dev".into(),
+                        audience: "notes-mcp".into(),
+                        lifetime: SignedDuration::from_mins(10),
+                        claims: Map::new(),
+                    },
+                    now,
+                )
+                .unwrap();
+            assert_eq!(
+                pinning
+                    .check_exchange(&dev.id, &form(&inside), now)
+                    .unwrap_err()
+                    .reason,
+                "an exchange of a token made for something else"
             );
             assert_eq!(
                 pinning

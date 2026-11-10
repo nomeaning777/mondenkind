@@ -9,6 +9,7 @@ mondenkind provides:
   - Transparent mode and proxy mode
   - Auth secret injection
 - Identity server to identify agents and their callers
+  - Signed tokens (JWT) that tell internal services which environment calls ([docs/jwt.md](docs/jwt.md))
 - Secret provider for LLM agents
   - Gives secrets directly to agents when injection is not possible.
     We recommend auth secret injection whenever possible.

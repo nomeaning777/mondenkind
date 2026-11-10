@@ -26,9 +26,12 @@ default_max_duration = "2h"
 [state]
 path = "/var/lib/mondenkind/proxybox.db"
 
-# GCP through workload identity federation (docs/gcp.md). `issuer` is the provider's issuer
-# URI, a name nothing is served at; `audience` is the provider's resource name.
-[gcp]
-issuer = "https://proxybox.example.internal"
-audience = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/mondenkind/providers/proxybox"
+# GCP through workload identity federation (docs/gcp.md). The issuer's `url` is the
+# provider's issuer URI, a name nothing is served at; `audience` is the provider's resource
+# name.
+[issuer]
+url = "https://proxybox.example.internal"
 key_file = "/run/secrets/gcp-issuer"
+
+[gcp]
+audience = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/mondenkind/providers/proxybox"

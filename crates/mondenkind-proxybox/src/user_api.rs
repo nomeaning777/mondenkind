@@ -10,6 +10,7 @@ use std::sync::Arc;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use jiff::Timestamp;
@@ -37,6 +38,8 @@ pub struct UserApiState {
     pub notifications: Notifications,
     /// The environments' tailnet nodes.
     pub nodes: Option<Arc<Nodes>>,
+    /// The issuer of the tokens programs inside check, whose public keys are read here.
+    pub jwt: Option<Arc<crate::jwt::Jwt>>,
 }
 
 /// Routes for people. Serve with `into_make_service_with_connect_info::<TailnetPeer>()`.
@@ -49,6 +52,8 @@ pub fn user_router(state: UserApiState) -> Router {
         .route("/v1/requests/{id}/approve", post(approve))
         .route("/v1/requests/{id}/deny", post(deny))
         .route("/v1/requests/{id}/revoke", post(revoke))
+        .route(crate::jwt::JWKS_PATH, get(issuer_jwks))
+        .route(crate::jwt::DISCOVERY_PATH, get(issuer_discovery))
         .with_state(state)
 }
 
@@ -103,6 +108,16 @@ fn visible_request<'a>(
         .filter(|environment| approves_for(policy, &person.user, environment))
         .map(|_| request)
         .ok_or_else(|| ApiError::unknown_request(id))
+}
+
+/// The issuer's public keys, for the programs on the tailnet that check its tokens. They
+/// are read without saying who asks: a service is not a person, and the keys are public.
+async fn issuer_jwks(State(UserApiState { jwt, .. }): State<UserApiState>) -> Response {
+    crate::jwt::jwks_response(jwt.as_deref())
+}
+
+async fn issuer_discovery(State(UserApiState { jwt, .. }): State<UserApiState>) -> Response {
+    crate::jwt::discovery_response(jwt.as_deref())
 }
 
 async fn me(person: Person) -> ApiResult<api::Me> {
@@ -270,6 +285,10 @@ mod tests {
     /// request `prod` (1h at most). On the tailnet: alice's laptop, a tagged server she
     /// added, a device of a login no user carries, and bob's laptop.
     async fn router() -> (Router, SharedPolicy) {
+        router_with(None).await
+    }
+
+    async fn router_with(jwt: Option<Arc<crate::jwt::Jwt>>) -> (Router, SharedPolicy) {
         let user = |name: &str| Principal::User(UserId::new(name).unwrap());
         let ops = GroupId::new("ops").unwrap();
         let mut prod = PermissionSet::new(
@@ -346,8 +365,44 @@ mod tests {
             identity: Arc::new(Identity::new(policy.clone(), node)),
             notifications: Notifications::none(),
             nodes: None,
+            jwt,
         });
         (router, policy)
+    }
+
+    #[tokio::test]
+    async fn the_issuers_keys_are_read_by_anyone_on_the_tailnet() {
+        // A program checking tokens is a tagged machine, or a device of nobody ProxyBox
+        // knows: the keys are public, and asking for them says nothing of who asks.
+        let key = std::env::temp_dir()
+            .join(format!("mondenkind-user-api-{}", uuid::Uuid::new_v4()))
+            .join("issuer.p8");
+        let jwt = Arc::new(crate::jwt::Jwt::new(
+            Arc::new(crate::oidc::Issuer::open(&key, "https://proxybox.example").unwrap()),
+            SignedDuration::from_mins(10),
+            None,
+        ));
+        let (router, _policy) = router_with(Some(jwt.clone())).await;
+        for peer in [LAPTOP, SERVER, UNMAPPED, NOBODY] {
+            let (status, json) = get(&router, peer, crate::jwt::JWKS_PATH).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json, jwt.issuer().jwks());
+            let (status, json) = get(&router, peer, crate::jwt::DISCOVERY_PATH).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["issuer"], "https://proxybox.example");
+            assert_eq!(
+                json["jwks_uri"],
+                "https://proxybox.example/.well-known/jwks.json"
+            );
+        }
+        // Everything else still asks who it is.
+        let (status, _) = get(&router, NOBODY, "/v1/me").await;
+        assert_ne!(status, StatusCode::OK);
+
+        // Without an issuer there is nothing to read.
+        let (router, _policy) = router_with(None).await;
+        let (status, _) = get(&router, LAPTOP, crate::jwt::JWKS_PATH).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     /// Submits a request for `prod` from `environment`, as the environment API would.

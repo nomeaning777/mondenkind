@@ -21,8 +21,8 @@ environments). An environment's principals are its owner and its additional grou
 **Permission** — One thing an environment may do: resolve and reach a host (`domains`), make
 some requests to a host (`http`: methods and path patterns, intercepted and checked), reach
 a host on raw TCP ports (`tcp`), call tools of a relayed MCP server (`mcp`), hold a GCP role
-(`gcp`), use Google's hosts with pinned credentials (`gcp_hosts`), or use a principal's
-secret (`secrets`).
+(`gcp`), use Google's hosts with pinned credentials (`gcp_hosts`), be named in tokens for
+an audience (`jwt`), or use a principal's secret (`secrets`).
 
 **Permission set** (`PermissionSet`) — A named template of permissions, secrets, environment
 variables (`env`), git configuration (`gitconfig`) and a request limit
@@ -72,7 +72,7 @@ relay, skills, the CLI itself. The **user API** is the same program's face to pe
 ProxyBox's tailnet node; the **admin API** stays on the pod's loopback.
 
 **CLI** (`mondenkind`) — What environments run: `status`, `env-log`, `request`, `env`,
-`gitconfig`, `secret`, `mcp`, `gcp`, `skill`, `ca`, `relay`, `setup`. `mondenkind setup`
+`gitconfig`, `secret`, `mcp`, `gcp`, `jwt`, `skill`, `ca`, `relay`, `setup`. `mondenkind setup`
 makes a machine an environment from one bootstrap line.
 
 **Env-log** — ProxyBox's per-environment record of what it refused, what was allowed but
@@ -100,3 +100,11 @@ network cannot.
 **GCP role** — A claim in the OIDC tokens ProxyBox issues for a GCP workload identity pool;
 a set grants roles, and the pool maps each to what it may do. **Pinning** keeps Google's
 hosts usable only with credentials derived from those tokens.
+
+**Issuer** — ProxyBox as a signer of tokens (`[issuer]`): one name (`iss`) and one key, for
+the tokens of GCP roles and for those of audiences.
+
+**Audience** (`jwt`) — A program inside with authentication of its own, as the tokens made
+for it name it (`aud`). A set holding an audience lets an environment have tokens that say
+who it is (`sub`, `owner`, `groups`) and what the sets add (`claims`); ProxyBox puts them
+into requests like secrets, and the program checks them with the issuer's public key.

@@ -63,12 +63,20 @@ What stays: the Google tokens live in the environment for an hour, as they do on
 ## Configuring ProxyBox
 
 ```toml
+[issuer]
+url = "https://proxybox.example.internal" # the iss claim; a name, nothing is served there
+key_file = "/var/lib/mondenkind/issuer.p8" # PKCS#8, DER or PEM; made at first start when missing
+
 [gcp]
-issuer = "https://proxybox.example.internal" # the iss claim; a name, nothing is served there
 audience = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/mondenkind/providers/proxybox"
-key_file = "/var/lib/mondenkind/gcp-issuer.p8" # PKCS#8, DER or PEM; made at first start when missing
 token_lifetime = "10m" # a minute to an hour
 ```
+
+`[issuer]` is ProxyBox as a signer of tokens, shared with the tokens for programs inside
+(`docs/jwt.md`): one name, one key, and the audience tells the tokens apart. Before it
+existed, `issuer` and `key_file` were written under `[gcp]`; ProxyBox does not start with them
+there and says where they go. Keep the key the pool was given: name its file in `[issuer]`
+(`/var/lib/mondenkind/gcp-issuer.p8` was the default).
 
 The key is an ES256 (P-256) key in PKCS#8, as DER or PEM. It is ProxyBox's identity towards
 the pool: the JWKS the provider is given is derived from it, so it must outlive restarts and
@@ -76,7 +84,7 @@ redeployments. Two ways to have one:
 
 - **Made by ProxyBox**, when the file is missing: fine for a trial such as the compose
   example, where it lands in the state volume. Print the JWKS with
-  `mondenkind-proxybox --config proxybox.toml gcp jwks > jwks.json` (which also makes the key
+  `mondenkind-proxybox --config proxybox.toml issuer jwks > jwks.json` (which also makes the key
   when run against a configuration whose `key_file` does not exist yet).
 - **Made outside and handed in as a secret**: the right way for a deployment, next to the
   GitHub App key and the Tailscale OAuth secret, so that it is kept and rotated like them
@@ -106,6 +114,11 @@ redeployments. Two ways to have one:
 To rotate, replace the key and give the provider the new JWKS; in between, tokens fail to
 exchange. (A JWKS may hold several keys; a smoother rotation is a matter of listing the old
 and the new key together before the switch.)
+
+Leave the provider's allowed audiences at the default, its own resource name. The key also
+signs the tokens of `docs/jwt.md`, for audiences the definitions and the environments'
+owners choose; ProxyBox makes none of those for the provider's name, and a provider that
+took another audience would take such a token as if it carried a role.
 
 ## Setting up GCP
 
@@ -183,7 +196,7 @@ exchange at STS; the Google tokens that come out of it live an hour, as they alw
 ## Trying it in the compose sandbox
 
 `examples/compose/compose.gcp.yaml` adds the issuer to the sandbox: put the key in
-`examples/compose/secrets/gcp-issuer.p8`, set the pool's `issuer` and `audience` in
+`examples/compose/secrets/gcp-issuer.p8`, set the issuer's `url` and the pool's `audience` in
 `proxybox.gcp.toml`, and start with both files. The definitions grant `alice` the role
 `reader` and let her ask for `writer`; bind them in the pool (a bucket's `objectViewer` and
 `objectCreator`, say; federated identities need uniform bucket-level access on the bucket) and,

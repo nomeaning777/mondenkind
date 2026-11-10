@@ -7,6 +7,7 @@
 //! SQLite today, in one file. Nothing of SQLite shows in the API, so that another database
 //! can take its place behind the same methods.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -338,7 +339,11 @@ pub(crate) fn gitconfig_from_value(
 }
 
 pub(crate) fn injections_value(injections: &[mondenkind_core::Injection]) -> String {
-    let values: Vec<InjectionValue> = injections
+    serde_json::to_string(&injection_values(injections)).expect("plain data")
+}
+
+fn injection_values(injections: &[mondenkind_core::Injection]) -> Vec<InjectionValue> {
+    injections
         .iter()
         .map(|injection| InjectionValue {
             domain: injection.domain.to_string(),
@@ -348,8 +353,7 @@ pub(crate) fn injections_value(injections: &[mondenkind_core::Injection]) -> Str
             when: (injection.when() == mondenkind_core::InjectWhen::Always)
                 .then(|| injection.when().as_str().to_owned()),
         })
-        .collect();
-    serde_json::to_string(&values).expect("plain data")
+        .collect()
 }
 
 pub(crate) fn injections_from_value(
@@ -358,6 +362,14 @@ pub(crate) fn injections_from_value(
 ) -> Result<Vec<mondenkind_core::Injection>, StoreError> {
     let parsed: Vec<InjectionValue> = serde_json::from_str(value)
         .map_err(|e| corrupt(table, format!("inject {value:?}: {e}")))?;
+    injections_from_values(table, value, &parsed)
+}
+
+fn injections_from_values(
+    table: &'static str,
+    value: &str,
+    parsed: &[InjectionValue],
+) -> Result<Vec<mondenkind_core::Injection>, StoreError> {
     parsed
         .iter()
         .map(|injection| {
@@ -438,6 +450,70 @@ pub(crate) struct McpValue {
     pub(crate) server: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) tools: Option<Vec<String>>,
+}
+
+/// A `jwt` permission as stored: `{"audience": "notes-mcp", "claims": {"role": "reader",
+/// "scopes": ["read", "list"]}, "inject": [...]}`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct JwtValue {
+    audience: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    claims: BTreeMap<String, ClaimJson>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inject: Vec<InjectionValue>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum ClaimJson {
+    Text(String),
+    List(std::collections::BTreeSet<String>),
+}
+
+pub(crate) fn jwt_value(access: &mondenkind_core::JwtAccess) -> String {
+    use mondenkind_core::ClaimValue;
+    let claims = access
+        .claims()
+        .iter()
+        .map(|(name, value)| {
+            let value = match value {
+                ClaimValue::Text(text) => ClaimJson::Text(text.clone()),
+                ClaimValue::List(items) => ClaimJson::List(items.clone()),
+            };
+            (name.clone(), value)
+        })
+        .collect();
+    serde_json::to_string(&JwtValue {
+        audience: access.audience.to_string(),
+        claims,
+        inject: injection_values(&access.inject),
+    })
+    .expect("plain data")
+}
+
+pub(crate) fn jwt_from_value(
+    table: &'static str,
+    value: &str,
+) -> Result<mondenkind_core::Permission, StoreError> {
+    use mondenkind_core::ClaimValue;
+    let bad = |e: &dyn std::fmt::Display| corrupt(table, format!("jwt {value:?}: {e}"));
+    let parsed: JwtValue = serde_json::from_str(value).map_err(|e| bad(&e))?;
+    let audience = mondenkind_core::JwtAudience::new(parsed.audience).map_err(|e| bad(&e))?;
+    let claims = parsed
+        .claims
+        .into_iter()
+        .map(|(name, value)| {
+            let value = match value {
+                ClaimJson::Text(text) => ClaimValue::Text(text),
+                ClaimJson::List(items) => ClaimValue::List(items),
+            };
+            (name, value)
+        })
+        .collect();
+    let inject = injections_from_values(table, value, &parsed.inject)?;
+    mondenkind_core::JwtAccess::new(audience, claims, inject)
+        .map(mondenkind_core::Permission::Jwt)
+        .map_err(|e| bad(&e))
 }
 
 pub(crate) fn mcp_value(access: &mondenkind_core::McpAccess) -> String {

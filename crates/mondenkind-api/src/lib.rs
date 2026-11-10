@@ -56,6 +56,10 @@ pub enum Permission {
     /// Google's hosts, reached with the credentials pinned to the environment's own GCP
     /// tokens: exact, `*.` for a suffix, or `regex:`.
     GcpHost { domain: String },
+    /// Tokens ProxyBox signs for a program inside that checks them, for its audience
+    /// (`docs/jwt.md`). Asked for on its own, the tokens say who the environment is and no
+    /// more; what a set adds to them is the set's to say.
+    Jwt { audience: String },
 }
 
 /// One thing a request asks for.
@@ -168,6 +172,8 @@ pub enum LogWhat {
     Secret,
     /// A token for GCP's workload identity federation, in a role.
     Gcp,
+    /// A token ProxyBox signs for a program inside, for an audience.
+    Jwt,
 }
 
 impl LogWhat {
@@ -179,6 +185,7 @@ impl LogWhat {
             Self::Mcp => "mcp",
             Self::Secret => "secret",
             Self::Gcp => "gcp",
+            Self::Jwt => "jwt",
         }
     }
 }
@@ -230,6 +237,52 @@ pub struct GcpToken {
     pub expires_at: Timestamp,
     /// The role it carries.
     pub role: String,
+}
+
+/// The tokens ProxyBox signs for programs inside, from `GET /v1/jwt`: who signs them, and
+/// the audiences the environment holds now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Jwt {
+    /// The `iss` of the tokens; the keys are at `{issuer}/.well-known/jwks.json` wherever
+    /// the issuer is served, and at ProxyBox's own APIs.
+    pub issuer: String,
+    /// In name order.
+    pub audiences: Vec<JwtAudience>,
+}
+
+/// One audience the environment may have tokens for, and what they would say.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JwtAudience {
+    pub audience: String,
+    /// What the sets held add to the token: a text or a list of texts under each name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub claims: BTreeMap<String, ClaimValue>,
+    /// The sets the audience comes from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sets: Vec<String>,
+    /// Hosts a fresh token is put into requests to, by ProxyBox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inject: Vec<InjectionTarget>,
+    /// Why no token can be made now, when the sets held contradict one another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// A claim a set adds to a token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ClaimValue {
+    Text(String),
+    List(Vec<String>),
+}
+
+/// A token from `GET /v1/jwt/token`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JwtToken {
+    pub token: String,
+    pub expires_at: Timestamp,
+    /// Whom it is for.
+    pub audience: String,
 }
 
 /// The application default credentials file (`external_account`) that has Google's

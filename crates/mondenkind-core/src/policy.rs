@@ -7,10 +7,10 @@ use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::{
-    DomainName, EnvironmentId, GcpRole, Grant, GroupId, Injection, IsolatedEnvironment,
-    McpServerId, Permission, PermissionRequest, PermissionSet, PermissionSetId, Principal,
-    Provenance, RequestError, RequestId, RequestState, RequestedItem, Scope, SecretName, SecretRef,
-    Tools, UserId,
+    Claims, DomainName, EnvironmentId, GcpRole, Grant, GroupId, Injection, IsolatedEnvironment,
+    JwtAudience, McpServerId, Permission, PermissionRequest, PermissionSet, PermissionSetId,
+    Principal, Provenance, RequestError, RequestId, RequestState, RequestedItem, Scope, SecretName,
+    SecretRef, Tools, UserId, merge_claims,
 };
 
 /// The permission sets a principal uses.
@@ -448,7 +448,8 @@ impl Policy {
                     | Permission::Mcp(_)
                     | Permission::Tcp(_)
                     | Permission::Gcp(_)
-                    | Permission::GcpHost(_),
+                    | Permission::GcpHost(_)
+                    | Permission::Jwt(_),
                 ) => {}
             }
         }
@@ -876,6 +877,109 @@ impl Policy {
             .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
     }
 
+    /// The audiences `environment` may have tokens signed for now, in name order.
+    pub fn jwt_audiences(
+        &self,
+        environment: &IsolatedEnvironment,
+        now: Timestamp,
+    ) -> BTreeSet<JwtAudience> {
+        self.effective_grants(environment, now)
+            .filter_map(|grant| grant.permission.jwt().map(|access| access.audience.clone()))
+            .collect()
+    }
+
+    /// The effective grants of `environment` that give it tokens for some audience.
+    pub fn jwt_grants<'a>(
+        &'a self,
+        environment: &'a IsolatedEnvironment,
+        now: Timestamp,
+    ) -> impl Iterator<Item = Grant> + 'a {
+        self.effective_grants(environment, now)
+            .filter(|grant| grant.permission.jwt().is_some())
+    }
+
+    /// What a token for `audience` says about `environment` now: the claims of every grant
+    /// that gives the audience, put together, and the sets they came from. Lists add up; a
+    /// text two grants say differently is a conflict, and no token is made.
+    pub fn jwt_identity(
+        &self,
+        environment: &EnvironmentId,
+        audience: &JwtAudience,
+        now: Timestamp,
+    ) -> Result<JwtIdentity, JwtDenied> {
+        let environment = self
+            .environment(environment)
+            .ok_or(JwtDenied::UnknownEnvironment)?;
+        let mut identity = JwtIdentity {
+            environment: environment.id.clone(),
+            owner: environment.owner.clone(),
+            groups: environment.additional_groups.clone(),
+            audience: audience.clone(),
+            claims: Claims::new(),
+            sets: BTreeSet::new(),
+            expires_at: None,
+        };
+        let mut held = false;
+        for grant in self.effective_grants(environment, now) {
+            let Some(access) = grant.permission.jwt() else {
+                continue;
+            };
+            if access.audience != *audience {
+                continue;
+            }
+            held = true;
+            merge_claims(&mut identity.claims, access.claims())
+                .map_err(|claim| JwtDenied::Conflict { claim })?;
+            match &grant.provenance {
+                Provenance::Static { permission_set, .. } => {
+                    identity.sets.insert(permission_set.clone());
+                }
+                Provenance::Approved {
+                    expires_at,
+                    permission_set,
+                    ..
+                } => {
+                    identity.sets.extend(permission_set.clone());
+                    if let Some(expiry) = expires_at {
+                        identity.expires_at =
+                            Some(identity.expires_at.map_or(*expiry, |e| e.min(*expiry)));
+                    }
+                }
+            }
+        }
+        if held {
+            Ok(identity)
+        } else {
+            Err(JwtDenied::NotHeld)
+        }
+    }
+
+    /// Every token some effective grant puts into requests from `environment` to `name`, in
+    /// the order of the grants.
+    pub fn jwt_injections(
+        &self,
+        environment: &EnvironmentId,
+        name: &DomainName,
+        now: Timestamp,
+    ) -> Vec<JwtInjected> {
+        let Some(environment) = self.environment(environment) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for grant in self.effective_grants(environment, now) {
+            let Some(access) = grant.permission.jwt() else {
+                continue;
+            };
+            for injection in access.inject.iter().filter(|i| i.covers_host(name)) {
+                found.push(JwtInjected {
+                    audience: access.audience.clone(),
+                    injection: injection.clone(),
+                });
+            }
+        }
+        found
+    }
+
     /// The relayed MCP servers `environment` may use, with the tools allowed on each: the
     /// union over its grants.
     pub fn mcp_servers(
@@ -963,6 +1067,14 @@ impl Policy {
                 }
                 Permission::Secret { inject, .. }
                     if inject.iter().any(|injection| injection.covers_host(name)) =>
+                {
+                    injected = true;
+                }
+                Permission::Jwt(access)
+                    if access
+                        .inject
+                        .iter()
+                        .any(|injection| injection.covers_host(name)) =>
                 {
                     injected = true;
                 }
@@ -1069,6 +1181,40 @@ pub struct Injected {
     pub scope: Scope,
     pub injection: Injection,
     pub provenance: Provenance,
+}
+
+/// A token some grant puts into requests to a host: for which audience, and where.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JwtInjected {
+    pub audience: JwtAudience,
+    pub injection: Injection,
+}
+
+/// What a token says about an environment, besides who signed it and when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JwtIdentity {
+    pub environment: EnvironmentId,
+    pub owner: Principal,
+    pub groups: BTreeSet<GroupId>,
+    pub audience: JwtAudience,
+    /// What the sets add, put together.
+    pub claims: Claims,
+    /// The sets the audience came from, by name; a permission approved on its own names none.
+    pub sets: BTreeSet<PermissionSetId>,
+    /// When the first of the approvals behind the token ends, if any does: the token must
+    /// not outlive it.
+    pub expires_at: Option<Timestamp>,
+}
+
+/// Why no token is made.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum JwtDenied {
+    #[error("the environment is not known")]
+    UnknownEnvironment,
+    #[error("no grant gives this audience")]
+    NotHeld,
+    #[error("the sets held say different things in the claim {claim:?}")]
+    Conflict { claim: String },
 }
 
 /// How the proxy handles a connection to a host.
@@ -2091,6 +2237,219 @@ mod tests {
         assert!(
             !policy
                 .check_gcp_role(&dev.id, &role("deploy"), now())
+                .is_allowed()
+        );
+    }
+
+    #[test]
+    fn a_token_says_what_the_sets_held_add_up_to() {
+        use crate::{ClaimValue, JwtAccess};
+        let audience = |value: &str| JwtAudience::new(value).unwrap();
+        let text = |value: &str| ClaimValue::Text(value.to_owned());
+        let list =
+            |values: &[&str]| ClaimValue::List(values.iter().map(|v| (*v).to_owned()).collect());
+        let jwt = |id: &str, aud: &str, claims: &[(&str, ClaimValue)], inject: Vec<Injection>| {
+            let claims = claims
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), value.clone()))
+                .collect();
+            PermissionSet::new(
+                set_id(id),
+                vec![Permission::Jwt(
+                    JwtAccess::new(audience(aud), claims, inject).unwrap(),
+                )],
+            )
+        };
+        let to_notes = Injection::from_parts(
+            "notes.internal.example",
+            "Authorization",
+            Some("Bearer {value}"),
+        )
+        .unwrap();
+        let mut policy = Policy::new(
+            vec![
+                jwt(
+                    "notes-read",
+                    "notes",
+                    &[("team", text("docs")), ("roles", list(&["reader"]))],
+                    vec![to_notes.clone()],
+                ),
+                jwt(
+                    "notes-write",
+                    "notes",
+                    &[("roles", list(&["writer"]))],
+                    vec![],
+                ),
+                jwt(
+                    "notes-other-team",
+                    "notes",
+                    &[("team", text("ops"))],
+                    vec![],
+                ),
+                jwt("wiki", "wiki", &[], vec![]),
+            ],
+            BTreeMap::from([
+                (
+                    user("alice"),
+                    Attachment {
+                        granted: vec![set_id("notes-read")],
+                        requestable: vec![set_id("notes-write"), set_id("notes-other-team")],
+                    },
+                ),
+                (user("bob"), granted(&[])),
+                (group("docs"), granted(&[])),
+            ]),
+            vec![
+                environment("dev", user("alice"), &["docs"]),
+                environment("other", user("bob"), &[]),
+            ],
+        )
+        .unwrap();
+        let dev = policy.environment(&env_id("dev")).unwrap().clone();
+
+        assert_eq!(
+            policy.jwt_audiences(&dev, now()),
+            BTreeSet::from([audience("notes")])
+        );
+        let identity = policy
+            .jwt_identity(&dev.id, &audience("notes"), now())
+            .unwrap();
+        assert_eq!(identity.environment, env_id("dev"));
+        assert_eq!(identity.owner, user("alice"));
+        assert_eq!(
+            identity.groups,
+            BTreeSet::from([GroupId::new("docs").unwrap()])
+        );
+        assert_eq!(identity.claims["team"], text("docs"));
+        assert_eq!(identity.claims["roles"], list(&["reader"]));
+        assert_eq!(identity.sets, BTreeSet::from([set_id("notes-read")]));
+        assert_eq!(identity.expires_at, None);
+        // An audience not held, and an environment that holds nothing.
+        assert_eq!(
+            policy.jwt_identity(&dev.id, &audience("wiki"), now()),
+            Err(JwtDenied::NotHeld)
+        );
+        assert_eq!(
+            policy.jwt_identity(&env_id("other"), &audience("notes"), now()),
+            Err(JwtDenied::NotHeld)
+        );
+        assert_eq!(
+            policy.jwt_identity(&env_id("ghost"), &audience("notes"), now()),
+            Err(JwtDenied::UnknownEnvironment)
+        );
+        // The token goes into requests to the host the grant names, and nowhere else; a host
+        // with a token to inject is looked into.
+        let injected = policy.jwt_injections(&dev.id, &name("notes.internal.example"), now());
+        assert_eq!(injected.len(), 1);
+        assert_eq!(injected[0].audience, audience("notes"));
+        assert_eq!(injected[0].injection, to_notes);
+        assert!(
+            policy
+                .jwt_injections(&dev.id, &name("example.com"), now())
+                .is_empty()
+        );
+
+        // A set approved for a while adds its roles, and the token ends with the approval.
+        policy
+            .submit_request(request(
+                "r1",
+                "dev",
+                vec![RequestedItem::Set(set_id("notes-write"))],
+            ))
+            .unwrap();
+        let until = at("2026-11-05T12:05:00Z");
+        policy
+            .approve_request(&request_id("r1"), &alice(), now(), Some(until))
+            .unwrap();
+        let identity = policy
+            .jwt_identity(&dev.id, &audience("notes"), now())
+            .unwrap();
+        assert_eq!(identity.claims["roles"], list(&["reader", "writer"]));
+        assert_eq!(
+            identity.sets,
+            BTreeSet::from([set_id("notes-read"), set_id("notes-write")])
+        );
+        assert_eq!(identity.expires_at, Some(until));
+        let later = policy
+            .jwt_identity(&dev.id, &audience("notes"), until)
+            .unwrap();
+        assert_eq!(later.claims["roles"], list(&["reader"]));
+        assert_eq!(later.expires_at, None);
+
+        // Two sets that say different things in one claim: no token, rather than a guess.
+        policy
+            .submit_request(request(
+                "r2",
+                "dev",
+                vec![RequestedItem::Set(set_id("notes-other-team"))],
+            ))
+            .unwrap();
+        policy
+            .approve_request(&request_id("r2"), &alice(), now(), None)
+            .unwrap();
+        assert_eq!(
+            policy.jwt_identity(&dev.id, &audience("notes"), now()),
+            Err(JwtDenied::Conflict {
+                claim: "team".to_owned()
+            })
+        );
+
+        // An audience asked for on its own says who the environment is, and names no set.
+        policy
+            .submit_request(request(
+                "r3",
+                "dev",
+                vec![RequestedItem::Permission(Permission::Jwt(
+                    JwtAccess::plain(audience("wiki")),
+                ))],
+            ))
+            .unwrap();
+        policy
+            .approve_request(&request_id("r3"), &alice(), now(), None)
+            .unwrap();
+        let identity = policy
+            .jwt_identity(&dev.id, &audience("wiki"), now())
+            .unwrap();
+        assert!(identity.claims.is_empty());
+        assert!(identity.sets.is_empty());
+    }
+
+    #[test]
+    fn a_host_a_token_goes_to_is_looked_into() {
+        use crate::JwtAccess;
+        let to_notes = Injection::from_parts(
+            "notes.internal.example",
+            "Authorization",
+            Some("Bearer {value}"),
+        )
+        .unwrap();
+        let policy = Policy::new(
+            vec![PermissionSet::new(
+                set_id("notes"),
+                vec![
+                    exact("notes.internal.example"),
+                    Permission::Jwt(
+                        JwtAccess::new(
+                            JwtAudience::new("notes").unwrap(),
+                            Claims::new(),
+                            vec![to_notes],
+                        )
+                        .unwrap(),
+                    ),
+                ],
+            )],
+            BTreeMap::from([(user("alice"), granted(&["notes"]))]),
+            vec![environment("dev", user("alice"), &[])],
+        )
+        .unwrap();
+        assert!(matches!(
+            policy.access_mode(&env_id("dev"), &name("notes.internal.example"), now()),
+            AccessMode::Intercept(_)
+        ));
+        // The token grants no reach of its own.
+        assert!(
+            !policy
+                .check_domain(&env_id("dev"), &name("other.internal.example"), now())
                 .is_allowed()
         );
     }

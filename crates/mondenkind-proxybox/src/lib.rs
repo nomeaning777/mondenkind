@@ -17,6 +17,7 @@ pub mod gcp;
 pub mod github;
 pub mod http;
 pub mod identity;
+pub mod jwt;
 pub mod kubernetes;
 pub mod mcp;
 mod net;

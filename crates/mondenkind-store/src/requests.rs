@@ -10,8 +10,8 @@ use mondenkind_core::{
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::{
-    StoreError, corrupt, http_from_value, http_value, mcp_from_value, mcp_value, secret_from_value,
-    secret_value, tcp_from_value, tcp_value,
+    StoreError, corrupt, http_from_value, http_value, jwt_from_value, jwt_value, mcp_from_value,
+    mcp_value, secret_from_value, secret_value, tcp_from_value, tcp_value,
 };
 
 /// One entry of a request's history: the state it entered, and when that was recorded.
@@ -43,6 +43,7 @@ const ITEM_MCP: &str = "mcp";
 const ITEM_TCP: &str = "tcp";
 const ITEM_GCP: &str = "gcp";
 const ITEM_GCP_HOST: &str = "gcp-host";
+const ITEM_JWT: &str = "jwt";
 
 /// The row of a state: name, decider, time, expiry, denial reason.
 fn state_row(
@@ -153,6 +154,7 @@ fn item_row(item: &RequestedItem) -> (&'static str, String) {
         RequestedItem::Permission(Permission::GcpHost(domain)) => {
             (ITEM_GCP_HOST, domain.to_string())
         }
+        RequestedItem::Permission(Permission::Jwt(access)) => (ITEM_JWT, jwt_value(access)),
     }
 }
 
@@ -178,6 +180,7 @@ fn item_from_row(kind: &str, value: &str) -> Result<RequestedItem, StoreError> {
             .parse::<DomainMatcher>()
             .map(|domain| RequestedItem::Permission(Permission::GcpHost(domain)))
             .map_err(|e| corrupt("request_items", format!("gcp host {value:?}: {e}"))),
+        ITEM_JWT => jwt_from_value("request_items", value).map(RequestedItem::Permission),
         other => Err(corrupt(
             "request_items",
             format!("unknown item kind {other:?}"),
@@ -426,6 +429,9 @@ mod tests {
             EnvironmentId::new("dev").unwrap(),
             vec![
                 RequestedItem::Set(PermissionSetId::new("prod").unwrap()),
+                RequestedItem::Permission(Permission::Jwt(mondenkind_core::JwtAccess::plain(
+                    mondenkind_core::JwtAudience::new("notes-mcp").unwrap(),
+                ))),
                 RequestedItem::Permission(Permission::domain(DomainMatcher::Suffix(
                     DomainName::parse("example.net").unwrap(),
                 ))),

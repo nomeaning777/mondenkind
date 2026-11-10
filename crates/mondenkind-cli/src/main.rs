@@ -73,6 +73,14 @@ enum Command {
     /// and the ADC file that makes gcloud and Google's libraries use them.
     #[command(subcommand)]
     Gcp(GcpCommand),
+    /// Tokens ProxyBox signs that say who this environment is, for programs with
+    /// authentication of their own (an MCP server inside, say). Lists the audiences held
+    /// without a subcommand; where a permission set says so, ProxyBox puts the token into
+    /// the requests itself and nothing here is needed.
+    Jwt {
+        #[command(subcommand)]
+        command: Option<JwtCommand>,
+    },
     /// Skills ProxyBox hands out to agents (Agent Skills format), and their installation.
     #[command(subcommand)]
     Skill(SkillCommand),
@@ -121,6 +129,11 @@ struct RequestArgs {
     /// roles you hold.
     #[arg(long = "gcp", value_name = "ROLE", group = "items")]
     gcp: Vec<String>,
+    /// An audience to have tokens for, the name the program checking them expects;
+    /// repeatable. Such a token says who this environment is and nothing a set adds. See
+    /// `mondenkind jwt` for the audiences you hold.
+    #[arg(long = "jwt", value_name = "AUDIENCE", group = "items")]
+    jwt: Vec<String>,
     /// Limit every requested secret to this, as `key=value`; repeatable. The keys depend on
     /// the secret's kind, such as `repositories` for a GitHub App.
     #[arg(long = "scope", value_name = "KEY=VALUE", requires = "secrets")]
@@ -174,6 +187,17 @@ enum GcpCommand {
         /// Where to write the file.
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum JwtCommand {
+    /// Print a token for an audience you hold. It is good for minutes: get a new one
+    /// rather than keeping it.
+    Token {
+        /// Whom the token is for.
+        #[arg(long, value_name = "AUDIENCE")]
+        audience: String,
     },
 }
 
@@ -433,6 +457,24 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             }
         }
         Command::Gcp(command) => return gcp(&client, command, cli.json).await,
+        Command::Jwt { command: None } => {
+            let jwt = client.jwt().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&jwt)?);
+            } else {
+                print!("{}", render_jwt(&jwt));
+            }
+        }
+        Command::Jwt {
+            command: Some(JwtCommand::Token { audience }),
+        } => {
+            let token = client.jwt_token(&audience).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&token)?);
+            } else {
+                println!("{}", token.token);
+            }
+        }
         Command::Setup(args) => {
             let report = setup::run(&client, &args).await?;
             if cli.json {
@@ -844,6 +886,11 @@ fn submission(args: &RequestArgs) -> Result<api::SubmitRequest, Error> {
             .chain(args.gcp.iter().map(|role| {
                 api::RequestedItem::Permission(api::Permission::Gcp { role: role.clone() })
             }))
+            .chain(args.jwt.iter().map(|audience| {
+                api::RequestedItem::Permission(api::Permission::Jwt {
+                    audience: audience.clone(),
+                })
+            }))
             .collect();
     Ok(api::SubmitRequest {
         items,
@@ -1049,8 +1096,47 @@ fn render_items(items: &[api::RequestedItem]) -> Vec<String> {
             api::RequestedItem::Permission(api::Permission::GcpHost { domain }) => {
                 format!("gcp host {domain}")
             }
+            api::RequestedItem::Permission(api::Permission::Jwt { audience }) => {
+                format!("jwt {audience}")
+            }
         })
         .collect()
+}
+
+/// The audiences held and what a token for each says, for people.
+fn render_jwt(jwt: &api::Jwt) -> String {
+    let mut out = format!("issuer  {}\n", jwt.issuer);
+    if jwt.audiences.is_empty() {
+        out.push_str("no audiences; ask with `mondenkind request --jwt <audience>` or for a set\n");
+        return out;
+    }
+    for audience in &jwt.audiences {
+        out.push_str(&format!("{}\n", audience.audience));
+        if !audience.sets.is_empty() {
+            out.push_str(&format!("  from    {}\n", audience.sets.join(", ")));
+        }
+        for (name, value) in &audience.claims {
+            let value = match value {
+                api::ClaimValue::Text(text) => text.clone(),
+                api::ClaimValue::List(items) => format!("[{}]", items.join(", ")),
+            };
+            out.push_str(&format!("  claim   {name} = {value}\n"));
+        }
+        for target in &audience.inject {
+            let mut text = format!("{} {}", target.domain, target.header);
+            if let Some(paths) = &target.paths {
+                text.push_str(&format!(" on {}", paths.join(", ")));
+            }
+            if target.always {
+                text.push_str(" always");
+            }
+            out.push_str(&format!("  inject  {text}\n"));
+        }
+        if let Some(problem) = &audience.problem {
+            out.push_str(&format!("  problem {problem}\n"));
+        }
+    }
+    out
 }
 
 fn render_state(state: &api::RequestState) -> String {
@@ -1299,6 +1385,7 @@ mod tests {
             mcp: vec![],
             tcp: Vec::new(),
             gcp: vec![],
+            jwt: vec![],
             scope: vec!["repositories=nomeaning777/tot".into()],
             reason: "deploy".into(),
             requested_for: Some("2h".parse().unwrap()),
@@ -1388,6 +1475,66 @@ mod tests {
     }
 
     #[test]
+    fn audiences_are_rendered_with_their_claims_and_where_tokens_go() {
+        let mut jwt = api::Jwt {
+            issuer: "https://proxybox.example".into(),
+            audiences: vec![],
+        };
+        assert_eq!(
+            render_jwt(&jwt),
+            "issuer  https://proxybox.example\n\
+             no audiences; ask with `mondenkind request --jwt <audience>` or for a set\n"
+        );
+        jwt.audiences = vec![
+            api::JwtAudience {
+                audience: "notes-mcp".into(),
+                claims: std::collections::BTreeMap::from([
+                    (
+                        "roles".to_owned(),
+                        api::ClaimValue::List(vec!["reader".into(), "writer".into()]),
+                    ),
+                    ("team".to_owned(), api::ClaimValue::Text("docs".into())),
+                ]),
+                sets: vec!["notes".into(), "notes-writer".into()],
+                inject: vec![
+                    api::InjectionTarget {
+                        domain: "notes.example.org".into(),
+                        header: "Authorization".into(),
+                        paths: None,
+                        always: false,
+                    },
+                    api::InjectionTarget {
+                        domain: "notes.example.org".into(),
+                        header: "X-Identity".into(),
+                        paths: Some(vec!["/hook/**".into()]),
+                        always: true,
+                    },
+                ],
+                problem: None,
+            },
+            api::JwtAudience {
+                audience: "wiki".into(),
+                claims: Default::default(),
+                sets: vec![],
+                inject: vec![],
+                problem: Some("the sets disagree on the claim \"team\"".into()),
+            },
+        ];
+        assert_eq!(
+            render_jwt(&jwt),
+            "issuer  https://proxybox.example\n\
+             notes-mcp\n\
+            \x20 from    notes, notes-writer\n\
+            \x20 claim   roles = [reader, writer]\n\
+            \x20 claim   team = docs\n\
+            \x20 inject  notes.example.org Authorization\n\
+            \x20 inject  notes.example.org X-Identity on /hook/** always\n\
+             wiki\n\
+            \x20 problem the sets disagree on the claim \"team\"\n"
+        );
+    }
+
+    #[test]
     fn mcp_arguments_name_a_server_and_optionally_tools() {
         let args = RequestArgs {
             sets: vec![],
@@ -1396,6 +1543,7 @@ mod tests {
             mcp: vec!["context7".into(), "github:list_issues,get_issue".into()],
             tcp: Vec::new(),
             gcp: vec![],
+            jwt: vec![],
             scope: vec![],
             reason: "docs".into(),
             requested_for: None,

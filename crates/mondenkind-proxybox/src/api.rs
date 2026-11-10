@@ -52,6 +52,8 @@ pub struct ApiState {
     pub env_log: std::sync::Arc<crate::env_log::EnvLog>,
     /// Tokens for GCP's workload identity federation, when `[gcp]` is configured.
     pub gcp: Option<std::sync::Arc<crate::gcp::Gcp>>,
+    /// Tokens for programs inside that check them, when `[issuer]` is configured.
+    pub jwt: Option<std::sync::Arc<crate::jwt::Jwt>>,
     /// ProxyBox's listeners, for `GET /v1/setup`.
     pub listeners: Listeners,
 }
@@ -79,6 +81,10 @@ pub fn environment_router(state: ApiState) -> Router {
         .route("/v1/log", get(environment_log))
         .route("/v1/gcp", get(gcp_status))
         .route("/v1/gcp/token", get(gcp_token))
+        .route("/v1/jwt", get(jwt_status))
+        .route("/v1/jwt/token", get(jwt_token))
+        .route(crate::jwt::JWKS_PATH, get(issuer_jwks))
+        .route(crate::jwt::DISCOVERY_PATH, get(issuer_discovery))
         .route("/v1/requests", get(list_own_requests).post(submit_request))
         .route("/v1/requests/{id}", get(get_own_request))
         .route("/v1/secrets", get(list_secrets))
@@ -525,6 +531,7 @@ fn log_view(
             What::Mcp => api::LogWhat::Mcp,
             What::Secret => api::LogWhat::Secret,
             What::Gcp => api::LogWhat::Gcp,
+            What::Jwt => api::LogWhat::Jwt,
         },
         target: entry.target.clone(),
         reason: entry.reason.clone(),
@@ -639,6 +646,190 @@ async fn gcp_token(
 }
 
 /// The CA certificate, PEM encoded, for any caller that can reach the environment API.
+#[derive(Debug, Deserialize)]
+pub(crate) struct JwtTokenQuery {
+    /// Whom the token is for.
+    pub(crate) audience: Option<String>,
+}
+
+fn jwt_not_configured() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        api::ErrorCode::Internal,
+        "this ProxyBox issues no tokens; [issuer] is not configured",
+    )
+}
+
+fn injection_target(injection: &mondenkind_core::Injection) -> api::InjectionTarget {
+    api::InjectionTarget {
+        domain: injection.domain.to_string(),
+        header: injection.header().to_owned(),
+        paths: injection.paths(),
+        always: injection.when() == mondenkind_core::InjectWhen::Always,
+    }
+}
+
+/// Who signs the tokens, and the audiences the environment holds now with what a token for
+/// each would say.
+async fn jwt_status(
+    State(ApiState { policy, jwt, .. }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> ApiResult<api::Jwt> {
+    let jwt = jwt.ok_or_else(jwt_not_configured)?;
+    let now = Timestamp::now();
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let audiences = policy
+        .jwt_audiences(environment, now)
+        .into_iter()
+        .map(|audience| {
+            let mut inject: Vec<api::InjectionTarget> = Vec::new();
+            for grant in policy.jwt_grants(environment, now) {
+                let Some(access) = grant.permission.jwt() else {
+                    continue;
+                };
+                if access.audience != audience {
+                    continue;
+                }
+                for target in access.inject.iter().map(injection_target) {
+                    if !inject.contains(&target) {
+                        inject.push(target);
+                    }
+                }
+            }
+            let mut view = api::JwtAudience {
+                audience: audience.to_string(),
+                claims: std::collections::BTreeMap::new(),
+                sets: Vec::new(),
+                inject,
+                problem: None,
+            };
+            match policy.jwt_identity(&environment.id, &audience, now) {
+                Ok(identity) => {
+                    view.claims = identity
+                        .claims
+                        .iter()
+                        .map(|(name, value)| {
+                            let value = match value {
+                                mondenkind_core::ClaimValue::Text(text) => {
+                                    api::ClaimValue::Text(text.clone())
+                                }
+                                mondenkind_core::ClaimValue::List(items) => {
+                                    api::ClaimValue::List(items.iter().cloned().collect())
+                                }
+                            };
+                            (name.clone(), value)
+                        })
+                        .collect();
+                    view.sets = identity.sets.iter().map(ToString::to_string).collect();
+                }
+                Err(denied) => view.problem = Some(denied.to_string()),
+            }
+            view
+        })
+        .collect();
+    Ok(Json(api::Jwt {
+        issuer: jwt.issuer().issuer().to_owned(),
+        audiences,
+    }))
+}
+
+/// A token saying who the environment is, for an audience it holds.
+async fn jwt_token(
+    State(ApiState {
+        policy,
+        jwt,
+        env_log,
+        ..
+    }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Query(query): Query<JwtTokenQuery>,
+) -> ApiResult<api::JwtToken> {
+    use crate::env_log::{Event, Subject, What};
+    use mondenkind_core::JwtDenied;
+
+    let jwt = jwt.ok_or_else(jwt_not_configured)?;
+    let now = Timestamp::now();
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let name = query
+        .audience
+        .as_deref()
+        .ok_or_else(|| ApiError::invalid("audience is required: ?audience=<audience>"))?;
+    let audience = mondenkind_core::JwtAudience::new(name)
+        .map_err(|e| ApiError::invalid(format!("jwt: {e}")))?;
+    let identity = match policy.jwt_identity(&environment.id, &audience, now) {
+        Ok(identity) => identity,
+        Err(JwtDenied::Conflict { claim }) => {
+            warn!(environment = %environment.id, %peer, %audience, claim, "rejected: the sets held say different things in a claim of the token");
+            env_log.record(
+                &environment.id,
+                Event::failed(
+                    What::Jwt,
+                    Subject::Jwt(audience.clone()),
+                    format!("the sets held say different things in the claim {claim}"),
+                )
+                .advice("tell the owner: the permission sets contradict one another"),
+            );
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                api::ErrorCode::Internal,
+                format!(
+                    "a token for {audience} cannot be made: the permission sets held say different things in the claim {claim}"
+                ),
+            ));
+        }
+        Err(JwtDenied::NotHeld | JwtDenied::UnknownEnvironment) => {
+            info!(environment = %environment.id, %peer, %audience, "rejected: jwt audience not held");
+            env_log.record(
+                &environment.id,
+                Event::refused(What::Jwt, Subject::Jwt(audience.clone()), "not granted"),
+            );
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                api::ErrorCode::NotRequestable,
+                format!("this environment holds no tokens for the audience {audience}"),
+            ));
+        }
+    };
+    let issued = jwt.token(&identity, now).map_err(|error| match error {
+        crate::jwt::JwtError::GcpAudience => ApiError::new(
+            StatusCode::FORBIDDEN,
+            api::ErrorCode::NotRequestable,
+            format!("no token is made for {audience}: {error}"),
+        ),
+        error => {
+            warn!(environment = %environment.id, %error, "the issuer failed");
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                api::ErrorCode::Internal,
+                "the token could not be issued",
+            )
+        }
+    })?;
+    env_log.record(
+        &environment.id,
+        Event::allowed(What::Jwt, Subject::Jwt(audience.clone())),
+    );
+    info!(environment = %environment.id, %peer, %audience, sets = ?identity.sets, "jwt issued");
+    Ok(Json(api::JwtToken {
+        token: issued.token,
+        expires_at: issued.expires_at,
+        audience: audience.to_string(),
+    }))
+}
+
+/// The issuer's public keys, for whoever checks its tokens. Nobody needs to be anyone to
+/// read them: they are public, and say nothing about any environment.
+async fn issuer_jwks(State(ApiState { jwt, .. }): State<ApiState>) -> Response {
+    crate::jwt::jwks_response(jwt.as_deref())
+}
+
+/// The issuer's OpenID Connect discovery document.
+async fn issuer_discovery(State(ApiState { jwt, .. }): State<ApiState>) -> Response {
+    crate::jwt::discovery_response(jwt.as_deref())
+}
+
 async fn get_ca(State(ApiState { authority, .. }): State<ApiState>) -> Response {
     match authority {
         Some(authority) => (
@@ -709,12 +900,7 @@ async fn list_secrets(
                     .permission
                     .injections()
                     .iter()
-                    .map(|injection| api::InjectionTarget {
-                        domain: injection.domain.to_string(),
-                        header: injection.header().to_owned(),
-                        paths: injection.paths(),
-                        always: injection.when() == mondenkind_core::InjectWhen::Always,
-                    })
+                    .map(injection_target)
                     .collect(),
             })
         })
@@ -1131,6 +1317,11 @@ fn requested_item(
                 .map_err(|e| ApiError::invalid(format!("gcp host {domain:?}: {e}")))?;
             RequestedItem::Permission(Permission::GcpHost(domain))
         }
+        api::RequestedItem::Permission(api::Permission::Jwt { audience }) => {
+            let audience = mondenkind_core::JwtAudience::new(audience.as_str())
+                .map_err(|e| ApiError::invalid(format!("jwt: {e}")))?;
+            RequestedItem::Permission(Permission::Jwt(mondenkind_core::JwtAccess::plain(audience)))
+        }
     })
 }
 
@@ -1165,6 +1356,11 @@ fn item_view(item: &RequestedItem) -> api::RequestedItem {
         RequestedItem::Permission(Permission::GcpHost(domain)) => {
             api::RequestedItem::Permission(api::Permission::GcpHost {
                 domain: domain.to_string(),
+            })
+        }
+        RequestedItem::Permission(Permission::Jwt(access)) => {
+            api::RequestedItem::Permission(api::Permission::Jwt {
+                audience: access.audience.to_string(),
             })
         }
         RequestedItem::Permission(Permission::Secret { secret, scope, .. }) => {
@@ -1435,6 +1631,7 @@ mod tests {
             dist_dir: std::path::PathBuf::from("/nonexistent"),
             env_log: std::sync::Arc::new(crate::env_log::EnvLog::new()),
             gcp: None,
+            jwt: None,
             listeners: Listeners::default(),
         }
     }
@@ -1597,6 +1794,301 @@ mod tests {
         assert!(script.contains("mondenkind setup \"$@\""), "{script}");
     }
 
+    /// alice's `dev` holds `notes` (tokens for `notes-mcp`, put into requests to
+    /// `notes.example.org`) and may ask for more; bob's `other` holds nothing.
+    fn token_state() -> (ApiState, std::sync::Arc<crate::jwt::Jwt>) {
+        let text = format!(
+            r#"
+[permission_sets.notes]
+jwt = [{{ audience = "notes-mcp", claims = {{ team = "docs", roles = ["reader"] }}, inject = {{ domain = "notes.example.org", header = "Authorization", format = "Bearer {{value}}" }} }}]
+
+[permission_sets.notes-writer]
+jwt = [{{ audience = "notes-mcp", claims = {{ roles = ["writer"] }} }}]
+
+[permission_sets.notes-eng]
+jwt = [{{ audience = "notes-mcp", claims = {{ team = "eng" }} }}]
+
+[users.alice]
+permission_sets = ["notes"]
+requestable_permission_sets = ["notes-writer", "notes-eng"]
+
+[users.bob]
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["{DEV_IP}/32"]
+
+[environments.other]
+owner = "user:bob"
+addresses = ["10.0.0.7/32"]
+"#
+        );
+        let definitions = crate::definitions::DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let policy = definitions.policy().unwrap();
+        let policy = crate::state::shared_in_memory_with(policy, definitions);
+        let key = std::env::temp_dir()
+            .join(format!("mondenkind-jwt-api-{}", uuid::Uuid::new_v4()))
+            .join("issuer.p8");
+        let jwt = std::sync::Arc::new(crate::jwt::Jwt::new(
+            std::sync::Arc::new(
+                crate::oidc::Issuer::open(&key, "https://proxybox.example").unwrap(),
+            ),
+            SignedDuration::from_mins(10),
+            Some("//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x".to_owned()),
+        ));
+        (
+            ApiState {
+                jwt: Some(jwt.clone()),
+                ..state(&policy)
+            },
+            jwt,
+        )
+    }
+
+    /// Asks for `items` from `dev` and has alice approve them for `expires_in`.
+    async fn ask_and_approve(state: &ApiState, items: Value, expires_in: &str) {
+        let (status, json) = call(
+            environment_router(state.clone()),
+            DEV_IP,
+            "POST",
+            "/v1/requests",
+            Some(json!({"items": items, "reason": "test"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{json}");
+        let id = json["id"].as_str().unwrap();
+        let (status, json) = call(
+            admin_router(state.clone()),
+            Ipv4Addr::LOCALHOST,
+            "POST",
+            &format!("/v1/requests/{id}/approve"),
+            Some(json!({"by": "alice", "expires_in": expires_in})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+    }
+
+    #[tokio::test]
+    async fn jwt_tokens_say_who_the_environment_is_for_the_audiences_it_holds() {
+        let (state, jwt) = token_state();
+        let get = |peer: Ipv4Addr, path: &'static str| {
+            call(environment_router(state.clone()), peer, "GET", path, None)
+        };
+
+        let (status, json) = get(DEV_IP, "/v1/jwt").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["issuer"], "https://proxybox.example");
+        assert_eq!(
+            json["audiences"],
+            json!([{
+                "audience": "notes-mcp",
+                "claims": {"roles": ["reader"], "team": "docs"},
+                "sets": ["notes"],
+                "inject": [{"domain": "notes.example.org", "header": "Authorization"}],
+            }])
+        );
+
+        let (status, json) = get(DEV_IP, "/v1/jwt/token?audience=notes-mcp").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["audience"], "notes-mcp");
+        let claims = jwt
+            .issuer()
+            .verify(json["token"].as_str().unwrap(), Timestamp::now())
+            .unwrap();
+        assert_eq!(claims["iss"], "https://proxybox.example");
+        assert_eq!(claims["aud"], "notes-mcp");
+        assert_eq!(claims["sub"], "dev");
+        assert_eq!(claims["environment"], "dev");
+        assert_eq!(claims["owner"], "user:alice");
+        assert_eq!(claims["sets"], json!(["notes"]));
+        assert_eq!(claims["roles"], json!(["reader"]));
+        assert_eq!(claims["team"], "docs");
+        let expires_at: Timestamp = json["expires_at"].as_str().unwrap().parse().unwrap();
+        assert_eq!(claims["exp"], expires_at.as_second());
+
+        // Not for an audience it does not hold, not for GCP's, not without saying which,
+        // and not for an environment that holds none; a stranger is nobody.
+        for (peer, path, status, code) in [
+            (
+                DEV_IP,
+                "/v1/jwt/token?audience=wiki",
+                StatusCode::FORBIDDEN,
+                "not_requestable",
+            ),
+            (
+                DEV_IP,
+                "/v1/jwt/token?audience=//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_request",
+            ),
+            (
+                DEV_IP,
+                "/v1/jwt/token?audience=a%20b",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_request",
+            ),
+            (
+                DEV_IP,
+                "/v1/jwt/token",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_request",
+            ),
+            (
+                "10.0.0.7".parse().unwrap(),
+                "/v1/jwt/token?audience=notes-mcp",
+                StatusCode::FORBIDDEN,
+                "not_requestable",
+            ),
+            (
+                STRANGER_IP,
+                "/v1/jwt/token?audience=notes-mcp",
+                StatusCode::FORBIDDEN,
+                "unknown_environment",
+            ),
+        ] {
+            let (got, json) = get(peer, path).await;
+            assert_eq!(got, status, "{path}: {json}");
+            assert_eq!(json["code"], code, "{path}: {json}");
+        }
+        let (_, json) = get("10.0.0.7".parse().unwrap(), "/v1/jwt").await;
+        assert_eq!(json["audiences"], json!([]));
+
+        // What became of each is in the environment's log, by audience.
+        let log = state
+            .env_log
+            .entries(&EnvironmentId::new("dev").unwrap(), None);
+        let noted: Vec<(String, crate::env_log::Outcome)> = log
+            .iter()
+            .filter(|entry| entry.what == crate::env_log::What::Jwt)
+            .map(|entry| (entry.target.clone(), entry.outcome))
+            .collect();
+        assert!(
+            noted.contains(&("notes-mcp".to_owned(), crate::env_log::Outcome::Allowed)),
+            "{noted:?}"
+        );
+        assert!(
+            noted.contains(&("wiki".to_owned(), crate::env_log::Outcome::Refused)),
+            "{noted:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn approved_requests_add_audiences_and_claims_while_they_last() {
+        let (state, jwt) = token_state();
+        let token = |audience: &'static str| {
+            let state = state.clone();
+            async move {
+                call(
+                    environment_router(state),
+                    DEV_IP,
+                    "GET",
+                    &format!("/v1/jwt/token?audience={audience}"),
+                    None,
+                )
+                .await
+            }
+        };
+
+        // An audience asked for on its own: who the environment is, and nothing a set says.
+        ask_and_approve(
+            &state,
+            json!([{"permission": {"jwt": {"audience": "wiki"}}}]),
+            "5m",
+        )
+        .await;
+        let (status, json) = token("wiki").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let claims = jwt
+            .issuer()
+            .verify(json["token"].as_str().unwrap(), Timestamp::now())
+            .unwrap();
+        assert_eq!(claims["aud"], "wiki");
+        assert_eq!(claims["owner"], "user:alice");
+        assert_eq!(claims["sets"], json!([]));
+        assert!(claims.get("roles").is_none());
+        // The token does not outlast the approval behind it.
+        let left = claims["exp"].as_i64().unwrap() - Timestamp::now().as_second();
+        assert!((1..=300).contains(&left), "{left}");
+
+        // A set asked for adds to what the tokens say.
+        ask_and_approve(&state, json!([{"set": "notes-writer"}]), "30m").await;
+        let (status, json) = token("notes-mcp").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let claims = jwt
+            .issuer()
+            .verify(json["token"].as_str().unwrap(), Timestamp::now())
+            .unwrap();
+        assert_eq!(claims["roles"], json!(["reader", "writer"]));
+        assert_eq!(claims["sets"], json!(["notes", "notes-writer"]));
+
+        // Sets that contradict one another: no token says both, and the status says why.
+        ask_and_approve(&state, json!([{"set": "notes-eng"}]), "30m").await;
+        let (status, json) = token("notes-mcp").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert!(json["message"].as_str().unwrap().contains("team"), "{json}");
+        let (_, json) = call(
+            environment_router(state.clone()),
+            DEV_IP,
+            "GET",
+            "/v1/jwt",
+            None,
+        )
+        .await;
+        let notes = json["audiences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|audience| audience["audience"] == "notes-mcp")
+            .unwrap();
+        assert!(
+            notes["problem"].as_str().unwrap().contains("team"),
+            "{json}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_issuers_keys_are_read_without_saying_who_asks() {
+        let (state, jwt) = token_state();
+        for peer in [DEV_IP, STRANGER_IP] {
+            let (status, json) = call(
+                environment_router(state.clone()),
+                peer,
+                "GET",
+                "/.well-known/jwks.json",
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json, jwt.issuer().jwks());
+            let (status, json) = call(
+                environment_router(state.clone()),
+                peer,
+                "GET",
+                "/.well-known/openid-configuration",
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(
+                json["jwks_uri"],
+                "https://proxybox.example/.well-known/jwks.json"
+            );
+        }
+        // Without an issuer there is nothing to read, and no token to be had.
+        let policy = policy();
+        for path in [
+            "/.well-known/jwks.json",
+            "/v1/jwt",
+            "/v1/jwt/token?audience=x",
+        ] {
+            let (status, _) = env(&policy, DEV_IP, "GET", path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
     #[tokio::test]
     async fn gcp_tokens_carry_the_roles_an_environment_holds_and_no_other() {
         use base64::Engine;
@@ -1636,7 +2128,9 @@ mod tests {
             "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/x";
         let state = ApiState {
             gcp: Some(std::sync::Arc::new(crate::gcp::Gcp::new(
-                crate::oidc::Issuer::open(&key, "https://proxybox.example").unwrap(),
+                std::sync::Arc::new(
+                    crate::oidc::Issuer::open(&key, "https://proxybox.example").unwrap(),
+                ),
                 audience.to_owned(),
                 SignedDuration::from_mins(10),
             ))),

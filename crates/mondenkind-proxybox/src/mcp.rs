@@ -693,6 +693,7 @@ pub(crate) mod tests {
             dist_dir: std::path::PathBuf::from("/nonexistent"),
             env_log: Arc::new(crate::env_log::EnvLog::new()),
             gcp: None,
+            jwt: None,
             listeners: Default::default(),
         }
     }
@@ -867,6 +868,80 @@ pub(crate) mod tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         std::fs::remove_file(key).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_checks_tokens_is_told_who_calls() {
+        let (seen, port) = fake_server().await;
+        let text = format!(
+            r#"
+[mcp_servers.notes]
+url = "http://localhost:{port}/mcp"
+
+[permission_sets.notes]
+mcp = [{{ server = "notes" }}]
+jwt = [{{ audience = "notes-mcp", claims = {{ roles = ["reader"] }}, inject = {{ domain = "localhost", header = "X-Api-Key", format = "Bearer {{value}}" }} }}]
+
+[users.alice]
+permission_sets = ["notes"]
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["{DEV_IP}/32"]
+"#
+        );
+        let definitions = crate::definitions::DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let policy = definitions.policy().unwrap();
+        let policy = crate::state::shared_in_memory_with(policy, definitions);
+        let key = std::env::temp_dir()
+            .join(format!("mondenkind-mcp-jwt-{}", uuid::Uuid::new_v4()))
+            .join("issuer.p8");
+        let jwt = Arc::new(crate::jwt::Jwt::new(
+            Arc::new(crate::oidc::Issuer::open(&key, "https://proxybox.example").unwrap()),
+            jiff::SignedDuration::from_mins(10),
+            None,
+        ));
+        let github = Arc::new(crate::github::tests::test_minter());
+        let state = ApiState {
+            injector: Arc::new(
+                crate::http::PolicyRequestHandler::new(policy.clone(), github)
+                    .with_jwt(jwt.clone()),
+            ),
+            jwt: Some(jwt.clone()),
+            ..state(policy)
+        };
+
+        // The relay speaks for the environment: no placeholder is asked of it.
+        let mut request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/mcp/notes")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                rpc(1, "tools/call", json!({"name": "search", "arguments": {}})).to_string(),
+            ))
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((DEV_IP, 40000))));
+        let response = environment_router(state).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let posts = seen.posts.lock().unwrap();
+        let sent = posts[0].1.as_deref().unwrap();
+        let claims = jwt
+            .issuer()
+            .verify(
+                sent.strip_prefix("Bearer ").unwrap(),
+                jiff::Timestamp::now(),
+            )
+            .unwrap();
+        assert_eq!(claims["aud"], "notes-mcp");
+        assert_eq!(claims["sub"], "dev");
+        assert_eq!(claims["owner"], "user:alice");
+        assert_eq!(claims["roles"], json!(["reader"]));
     }
 
     #[tokio::test]

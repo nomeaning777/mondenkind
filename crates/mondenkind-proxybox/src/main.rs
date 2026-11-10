@@ -17,7 +17,8 @@ use mondenkind_proxybox::admin;
 use mondenkind_proxybox::api;
 use mondenkind_proxybox::approval::PolicyDecisionHandler;
 use mondenkind_proxybox::config::{
-    ApiConfig, Config, ConfigError, DnsConfig, GcpConfig, HttpConfig, TailscaleConfig, TcpConfig,
+    ApiConfig, Config, ConfigError, DnsConfig, FORMER_ISSUER_KEY_FILE, HttpConfig, IssuerSettings,
+    TailscaleConfig, TcpConfig,
 };
 use mondenkind_proxybox::definitions::{DefinitionsError, DefinitionsFile};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
@@ -99,16 +100,27 @@ enum Command {
         #[arg(long)]
         print: bool,
     },
+    /// The issuer of the tokens ProxyBox signs ([issuer]).
+    #[command(subcommand)]
+    Issuer(IssuerCommand),
     /// GCP through Workload Identity Federation ([gcp]).
     #[command(subcommand)]
     Gcp(GcpCommand),
 }
 
 #[derive(Debug, Subcommand)]
+enum IssuerCommand {
+    /// Print the JSON Web Key Set the issuer's tokens are checked with: for a program that
+    /// is given the keys as a file, and for GCP's provider. The key is made if there is
+    /// none yet.
+    Jwks,
+}
+
+#[derive(Debug, Subcommand)]
 enum GcpCommand {
     /// Print the JSON Web Key Set the workload identity pool's provider is to be given
     /// (`gcloud iam workload-identity-pools providers update-oidc --jwk-json-path`). The key
-    /// is made if there is none yet.
+    /// is made if there is none yet. The same as `issuer jwks`.
     Jwks,
 }
 
@@ -126,8 +138,15 @@ enum Error {
         #[source]
         source: Box<ConfigError>,
     },
+    #[error("[issuer] is not configured")]
+    NoIssuer,
     #[error("[gcp] is not configured")]
     NoGcp,
+    #[error(
+        "the issuer's key is now kept at {wanted}, and there is none there, while {former} holds the key made before: \
+         rename it, or say `key_file = \"{former}\"` in [issuer]. A new key would not be the one verifiers were given"
+    )]
+    FormerKey { wanted: PathBuf, former: PathBuf },
     #[error("the OIDC issuer: {0}")]
     Oidc(#[from] mondenkind_proxybox::oidc::OidcError),
     #[error("dns.upstream must list at least one resolver")]
@@ -196,16 +215,10 @@ struct Servers {
     api: ApiConfig,
     slack: Option<Slack>,
     tailscale: Option<Tailscale>,
-    gcp: Option<Gcp>,
+    issuer: Option<IssuerSettings>,
     state: PathBuf,
     ca_dir: PathBuf,
     limits: mondenkind_core::RequestLimits,
-}
-
-/// The GCP section, with the token lifetime as a duration.
-struct Gcp {
-    config: GcpConfig,
-    token_lifetime: jiff::SignedDuration,
 }
 
 /// The Slack section, with the tokens already read.
@@ -223,11 +236,23 @@ struct Tailscale {
 }
 
 fn main() -> ExitCode {
+    let cli = Cli::parse();
+    // A command whose output is its result (`issuer jwks > jwks.json`) keeps the log out
+    // of it.
+    let prints = matches!(
+        cli.command,
+        Command::Issuer(_) | Command::Gcp(_) | Command::Kubernetes { print: true, .. }
+    );
+    let writer = if prints {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr)
+    } else {
+        tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stdout)
+    };
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_writer(writer)
         .init();
 
-    let cli = Cli::parse();
     let result = match cli.command {
         Command::Check => check(&cli.config),
         Command::Apply { file, offline } => tokio::runtime::Runtime::new()
@@ -242,7 +267,8 @@ fn main() -> ExitCode {
         Command::Kubernetes { once, print } => tokio::runtime::Runtime::new()
             .expect("tokio runtime")
             .block_on(kubernetes_command(&cli.config, once, print)),
-        Command::Gcp(GcpCommand::Jwks) => gcp_jwks(&cli.config),
+        Command::Issuer(IssuerCommand::Jwks) => issuer_jwks(&cli.config, false),
+        Command::Gcp(GcpCommand::Jwks) => issuer_jwks(&cli.config, true),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -265,14 +291,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
     let config = Config::parse(&text).map_err(config_error)?;
     config.check_tailscale().map_err(config_error)?;
     config.check_tcp().map_err(config_error)?;
-    let gcp = config
-        .check_gcp()
-        .map_err(config_error)?
-        .zip(config.gcp.clone())
-        .map(|(token_lifetime, config)| Gcp {
-            config,
-            token_lifetime,
-        });
+    let issuer = config.check_issuer().map_err(config_error)?;
     let limits = config.request_limits().map_err(config_error)?;
     let slack = config
         .slack
@@ -302,7 +321,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
         api: config.api,
         slack,
         tailscale,
-        gcp,
+        issuer,
         state: config.state.path,
         ca_dir: config.tls.ca_dir,
         limits,
@@ -409,12 +428,36 @@ fn read_secret(path: &Path) -> Result<String, Error> {
     Ok(secret.to_owned())
 }
 
-/// Prints the issuer's JWKS, for the pool's provider.
-fn gcp_jwks(path: &Path) -> Result<(), Error> {
+/// Opens the issuer's key, making it if there is none. A key that would be made at the
+/// default place while the one made before the place changed is still there is refused:
+/// the tokens would be signed with a key no verifier was given.
+fn open_issuer(settings: &IssuerSettings) -> Result<mondenkind_proxybox::oidc::Issuer, Error> {
+    let former = Path::new(FORMER_ISSUER_KEY_FILE);
+    if settings.key_file_is_default && !settings.key_file.exists() && former.exists() {
+        return Err(Error::FormerKey {
+            wanted: settings.key_file.clone(),
+            former: former.to_owned(),
+        });
+    }
+    Ok(mondenkind_proxybox::oidc::Issuer::open(
+        &settings.key_file,
+        settings.url.clone(),
+    )?)
+}
+
+/// Prints the issuer's JWKS, for verifiers that are given the keys; `for_gcp` when it is
+/// the pool's provider that is asked about.
+fn issuer_jwks(path: &Path, for_gcp: bool) -> Result<(), Error> {
     let servers = load(path)?;
-    let gcp = servers.gcp.as_ref().ok_or(Error::NoGcp)?;
-    let issuer =
-        mondenkind_proxybox::oidc::Issuer::open(&gcp.config.key_file, gcp.config.issuer.clone())?;
+    let settings = servers.issuer.as_ref().ok_or(if for_gcp {
+        Error::NoGcp
+    } else {
+        Error::NoIssuer
+    })?;
+    if for_gcp && settings.gcp.is_none() {
+        return Err(Error::NoGcp);
+    }
+    let issuer = open_issuer(settings)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&issuer.jwks()).expect("plain data")
@@ -437,28 +480,38 @@ async fn run(
     advertise_hosts: Vec<std::net::IpAddr>,
 ) -> Result<(), Error> {
     let servers = load(path)?;
-    // The OIDC issuer for GCP's workload identity federation, when configured; the tokens
-    // are handed out by the environment API.
-    let gcp = match &servers.gcp {
-        Some(gcp) => {
-            let issuer = mondenkind_proxybox::oidc::Issuer::open(
-                &gcp.config.key_file,
-                gcp.config.issuer.clone(),
-            )?;
+    // The issuer, when configured: one key signs the tokens programs inside check and the
+    // ones for GCP's workload identity federation. The environment API hands them out, and
+    // the proxies put the former into requests.
+    let (jwt, gcp) = match &servers.issuer {
+        Some(settings) => {
+            let issuer = Arc::new(open_issuer(settings)?);
             info!(
                 issuer = %issuer.issuer(),
                 kid = %issuer.kid(),
-                audience = %gcp.config.audience,
-                lifetime = %gcp.token_lifetime,
-                "issuing OIDC tokens for GCP's workload identity federation"
+                lifetime = %settings.jwt_lifetime,
+                "issuing tokens for programs that check them"
             );
-            Some(Arc::new(mondenkind_proxybox::gcp::Gcp::new(
+            let gcp = settings.gcp.as_ref().map(|gcp| {
+                info!(
+                    audience = %gcp.audience,
+                    lifetime = %gcp.token_lifetime,
+                    "issuing OIDC tokens for GCP's workload identity federation"
+                );
+                Arc::new(mondenkind_proxybox::gcp::Gcp::new(
+                    issuer.clone(),
+                    gcp.audience.clone(),
+                    gcp.token_lifetime,
+                ))
+            });
+            let jwt = Arc::new(mondenkind_proxybox::jwt::Jwt::new(
                 issuer,
-                gcp.config.audience.clone(),
-                gcp.token_lifetime,
-            )))
+                settings.jwt_lifetime,
+                settings.gcp.as_ref().map(|gcp| gcp.audience.clone()),
+            ));
+            (Some(jwt), gcp)
         }
-        None => None,
+        None => (None, None),
     };
     if servers.dns.upstream.is_empty() {
         return Err(Error::NoUpstream);
@@ -548,6 +601,9 @@ async fn run(
         if let Some(gcp) = &gcp {
             handler = handler.with_gcp(gcp.clone());
         }
+        if let Some(jwt) = &jwt {
+            handler = handler.with_jwt(jwt.clone());
+        }
         handler
             .with_tls(tls, github.clone())
             .with_tcp_addresses(tcp_addresses.clone())
@@ -635,16 +691,24 @@ async fn run(
         policy: policy.clone(),
         notifications: notifications.clone(),
         authority: Some(authority.clone()),
-        injector: Arc::new(
-            mondenkind_proxybox::http::PolicyRequestHandler::new(policy.clone(), github.clone())
-                .with_env_log(env_log.clone()),
-        ),
+        injector: Arc::new({
+            let injector = mondenkind_proxybox::http::PolicyRequestHandler::new(
+                policy.clone(),
+                github.clone(),
+            )
+            .with_env_log(env_log.clone());
+            match &jwt {
+                Some(jwt) => injector.with_jwt(jwt.clone()),
+                None => injector,
+            }
+        }),
         github,
         mcp: Arc::new(mondenkind_proxybox::mcp::Relay::new()?),
         nodes: nodes.clone(),
         dist_dir: servers.api.dist_dir.clone(),
         env_log: env_log.clone(),
         gcp,
+        jwt: jwt.clone(),
         listeners: api::Listeners {
             forward_proxy: servers.http.listen.first().map(|a| a.port()),
             transparent_tls: servers
@@ -710,6 +774,7 @@ async fn run(
                 identity,
                 notifications: notifications.clone(),
                 nodes: Some(nodes),
+                jwt: jwt.clone(),
             })
             .into_make_service_with_connect_info::<TailnetPeer>();
             let serve = async move { axum::serve(listener, service).await };

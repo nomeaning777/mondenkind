@@ -15,8 +15,8 @@ use rusqlite::{Connection, Transaction, params};
 use crate::{
     SecretKind, SecretSource, SecretSpec, StoreError, corrupt, env_from_value, env_value,
     gitconfig_from_value, gitconfig_value, http_from_value, http_value, injections_from_value,
-    injections_value, mcp_from_value, mcp_value, secret_from_value, secret_value, tcp_from_value,
-    tcp_value,
+    injections_value, jwt_from_value, jwt_value, mcp_from_value, mcp_value, secret_from_value,
+    secret_value, tcp_from_value, tcp_value,
 };
 
 /// Where a user can be reached, per channel: `slack` → `U0…`.
@@ -169,6 +169,7 @@ const KIND_MCP: &str = "mcp";
 const KIND_TCP: &str = "tcp";
 const KIND_GCP: &str = "gcp";
 const KIND_GCP_HOST: &str = "gcp-host";
+const KIND_JWT: &str = "jwt";
 const SOURCE_FILE: &str = "file";
 const MODE_GRANTED: &str = "granted";
 const MODE_REQUESTABLE: &str = "requestable";
@@ -205,6 +206,7 @@ fn permission_row(permission: &Permission) -> (&'static str, String) {
         Permission::Tcp(access) => (KIND_TCP, tcp_value(access)),
         Permission::Gcp(role) => (KIND_GCP, role.to_string()),
         Permission::GcpHost(domain) => (KIND_GCP_HOST, domain.to_string()),
+        Permission::Jwt(access) => (KIND_JWT, jwt_value(access)),
     }
 }
 
@@ -226,6 +228,7 @@ fn permission_from_row(kind: &str, value: &str) -> Result<Permission, StoreError
             .parse::<DomainMatcher>()
             .map(Permission::GcpHost)
             .map_err(|e| corrupt("permissions", format!("gcp host {value:?}: {e}"))),
+        KIND_JWT => jwt_from_value("permissions", value),
         other => Err(corrupt(
             "permissions",
             format!("unknown permission kind {other:?}"),
@@ -881,6 +884,34 @@ mod tests {
         ));
         web.permissions.push(mondenkind_core::Permission::GcpHost(
             "*.googleapis.com".parse().unwrap(),
+        ));
+        web.permissions.push(mondenkind_core::Permission::Jwt(
+            mondenkind_core::JwtAccess::new(
+                mondenkind_core::JwtAudience::new("notes-mcp").unwrap(),
+                BTreeMap::from([
+                    (
+                        "team".to_owned(),
+                        mondenkind_core::ClaimValue::Text("docs".to_owned()),
+                    ),
+                    (
+                        "roles".to_owned(),
+                        mondenkind_core::ClaimValue::List(
+                            ["reader".to_owned(), "lister".to_owned()].into(),
+                        ),
+                    ),
+                ]),
+                vec![
+                    mondenkind_core::Injection::from_parts_on(
+                        "notes.internal.example",
+                        "Authorization",
+                        Some("Bearer {value}"),
+                        Some(&["/mcp/**".to_owned()]),
+                    )
+                    .unwrap()
+                    .with_when(mondenkind_core::InjectWhen::Always),
+                ],
+            )
+            .unwrap(),
         ));
         let mut definitions = Definitions {
             mcp_servers: BTreeMap::from([(

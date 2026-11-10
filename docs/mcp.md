@@ -35,6 +35,9 @@ file = "/etc/mondenkind/secrets/alice/context7-key"
   set carries the secret, the principal using the set supplies its own, and ProxyBox puts
   it on the requests it makes to the server. The environment never sees it. A server that
   needs an OAuth flow is not supported yet.
+- A server of your own can do without a secret: a `jwt` entry injects a token ProxyBox
+  signs, saying which environment calls and whose it is, and the server checks it with
+  ProxyBox's public key (`docs/jwt.md`).
 - The `http` and `domains` of a set do not apply here: the environment never connects to
   the server, ProxyBox does.
 

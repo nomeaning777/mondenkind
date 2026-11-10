@@ -96,6 +96,21 @@ impl Client {
             .await
     }
 
+    /// The tokens ProxyBox signs for programs inside: the issuer and the audiences held.
+    pub async fn jwt(&self) -> Result<api::Jwt, ClientError> {
+        self.call(Method::GET, "/jwt", None::<&()>).await
+    }
+
+    /// A token saying who this environment is, for `audience`.
+    pub async fn jwt_token(&self, audience: &str) -> Result<api::JwtToken, ClientError> {
+        self.call(
+            Method::GET,
+            &format!("/jwt/token?audience={audience}"),
+            None::<&()>,
+        )
+        .await
+    }
+
     /// What became of the environment's attempts within `since`, an ISO 8601 duration.
     pub async fn env_log(&self, since: &str) -> Result<Vec<api::LogEntry>, ClientError> {
         self.call(Method::GET, &format!("/log?since={since}"), None::<&()>)

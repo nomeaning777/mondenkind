@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use jiff::{SignedDuration, Timestamp};
 use mondenkind_core::{
-    DomainName, EnvironmentId, GcpRole, IsolatedEnvironment, McpServerId, Permission,
+    DomainName, EnvironmentId, GcpRole, IsolatedEnvironment, JwtAudience, McpServerId, Permission,
     PermissionSetId, Policy, RequestId, RequestState, RequestedItem, SecretRef,
 };
 
@@ -57,6 +57,8 @@ pub enum What {
     Secret,
     /// A token for GCP's workload identity federation, in a role.
     Gcp,
+    /// A token ProxyBox signs for a program inside, for an audience.
+    Jwt,
 }
 
 impl What {
@@ -68,6 +70,7 @@ impl What {
             What::Mcp => "mcp",
             What::Secret => "secret",
             What::Gcp => "gcp",
+            What::Jwt => "jwt",
         }
     }
 }
@@ -94,6 +97,8 @@ pub enum Subject {
     Secret(SecretRef),
     /// A role towards GCP.
     Gcp(GcpRole),
+    /// An audience ProxyBox signs tokens for.
+    Jwt(JwtAudience),
 }
 
 impl Subject {
@@ -141,6 +146,7 @@ impl std::fmt::Display for Subject {
             } => write!(f, "{server}:{tool}"),
             Subject::Secret(secret) => write!(f, "{secret}"),
             Subject::Gcp(role) => write!(f, "{role}"),
+            Subject::Jwt(audience) => write!(f, "{audience}"),
         }
     }
 }
@@ -482,6 +488,7 @@ pub fn judge(
             tool: Some(tool),
         } => Now::Ask(format!("--mcp {server}:{tool}")),
         Subject::Gcp(role) => Now::Ask(format!("--gcp {role}")),
+        Subject::Jwt(audience) => Now::Ask(format!("--jwt {audience}")),
         Subject::Secret(secret) if secret.owner == environment.owner => {
             Now::Ask(format!("--secret {}", secret.name))
         }
@@ -533,6 +540,7 @@ fn granted_now(
         Subject::Gcp(role) => policy
             .check_gcp_role(&environment.id, role, now)
             .is_allowed(),
+        Subject::Jwt(audience) => policy.jwt_audiences(environment, now).contains(audience),
         Subject::Secret(secret) => policy
             .secret_grants(environment, now)
             .any(|grant| grant.permission.secret().is_some_and(|(s, _)| s == secret)),
@@ -549,13 +557,19 @@ fn covers(permission: &Permission, subject: &Subject) -> bool {
                 None => access.covers_host(name),
             },
             Permission::GcpHost(domain) => Subject::is_http_port(*port) && domain.matches(name),
-            Permission::Secret { .. } | Permission::Mcp(_) | Permission::Gcp(_) => false,
+            Permission::Secret { .. }
+            | Permission::Mcp(_)
+            | Permission::Gcp(_)
+            | Permission::Jwt(_) => false,
         },
         Subject::Address { .. } => false,
         Subject::Mcp { server, tool } => permission.mcp().is_some_and(|access| {
             access.server == *server && tool.as_deref().is_none_or(|tool| access.tools.allows(tool))
         }),
         Subject::Gcp(role) => permission.gcp() == Some(role),
+        Subject::Jwt(audience) => permission
+            .jwt()
+            .is_some_and(|access| access.audience == *audience),
         Subject::Secret(secret) => permission
             .secret()
             .is_some_and(|(granted, _)| granted == secret),

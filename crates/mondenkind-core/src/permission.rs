@@ -3,8 +3,8 @@
 use std::fmt;
 
 use crate::{
-    DomainMatcher, DomainName, GcpRole, HttpAccess, Injection, McpAccess, Scope, SecretRef,
-    TcpAccess, display_scope,
+    DomainMatcher, DomainName, GcpRole, HttpAccess, Injection, JwtAccess, McpAccess, Scope,
+    SecretRef, TcpAccess, display_scope,
 };
 
 /// One rule allowing something. mondenkind denies everything that no permission allows.
@@ -37,6 +37,10 @@ pub enum Permission {
     /// tokens are let through, so that the hosts cannot be used with credentials brought in
     /// from elsewhere. Wins over an unrestricted `Http` grant for the same host.
     GcpHost(DomainMatcher),
+    /// Have ProxyBox sign tokens that say who the environment is, for one audience: a program
+    /// inside that checks them (an MCP server with authentication of its own, say). Nothing
+    /// is reached through it; the hosts are granted as any other.
+    Jwt(JwtAccess),
 }
 
 impl Permission {
@@ -55,7 +59,7 @@ impl Permission {
             Self::Http(access) => access.covers_host(name),
             Self::Tcp(access) => access.covers_host(name),
             Self::GcpHost(domain) => domain.matches(name),
-            Self::Secret { .. } | Self::Mcp(_) | Self::Gcp(_) => false,
+            Self::Secret { .. } | Self::Mcp(_) | Self::Gcp(_) | Self::Jwt(_) => false,
         }
     }
 
@@ -63,25 +67,35 @@ impl Permission {
     pub fn http(&self) -> Option<&HttpAccess> {
         match self {
             Self::Http(access) => Some(access),
-            Self::Secret { .. } | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) | Self::GcpHost(_) => {
-                None
-            }
+            Self::Secret { .. }
+            | Self::Mcp(_)
+            | Self::Tcp(_)
+            | Self::Gcp(_)
+            | Self::GcpHost(_)
+            | Self::Jwt(_) => None,
         }
     }
 
     /// The secret this permission grants, if it is one.
     pub fn secret(&self) -> Option<(&SecretRef, &Scope)> {
         match self {
-            Self::Http(_) | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) | Self::GcpHost(_) => None,
+            Self::Http(_)
+            | Self::Mcp(_)
+            | Self::Tcp(_)
+            | Self::Gcp(_)
+            | Self::GcpHost(_)
+            | Self::Jwt(_) => None,
             Self::Secret { secret, scope, .. } => Some((secret, scope)),
         }
     }
 
-    /// Where this permission injects its secret; empty for anything but an injected secret.
+    /// Where this permission has the proxy put a credential into requests: a secret's value,
+    /// or a token for a `jwt` audience; empty for anything else.
     pub fn injections(&self) -> &[Injection] {
         match self {
             Self::Http(_) | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) | Self::GcpHost(_) => &[],
             Self::Secret { inject, .. } => inject,
+            Self::Jwt(access) => &access.inject,
         }
     }
 
@@ -93,7 +107,8 @@ impl Permission {
             | Self::Secret { .. }
             | Self::Tcp(_)
             | Self::Gcp(_)
-            | Self::GcpHost(_) => None,
+            | Self::GcpHost(_)
+            | Self::Jwt(_) => None,
         }
     }
 
@@ -105,7 +120,8 @@ impl Permission {
             | Self::Secret { .. }
             | Self::Mcp(_)
             | Self::Gcp(_)
-            | Self::GcpHost(_) => None,
+            | Self::GcpHost(_)
+            | Self::Jwt(_) => None,
         }
     }
 
@@ -117,7 +133,8 @@ impl Permission {
             | Self::Secret { .. }
             | Self::Mcp(_)
             | Self::Tcp(_)
-            | Self::GcpHost(_) => None,
+            | Self::GcpHost(_)
+            | Self::Jwt(_) => None,
         }
     }
 
@@ -125,9 +142,25 @@ impl Permission {
     pub fn gcp_host(&self) -> Option<&DomainMatcher> {
         match self {
             Self::GcpHost(domain) => Some(domain),
-            Self::Http(_) | Self::Secret { .. } | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) => {
-                None
-            }
+            Self::Http(_)
+            | Self::Secret { .. }
+            | Self::Mcp(_)
+            | Self::Tcp(_)
+            | Self::Gcp(_)
+            | Self::Jwt(_) => None,
+        }
+    }
+
+    /// The tokens this permission has ProxyBox sign, if it is one.
+    pub fn jwt(&self) -> Option<&JwtAccess> {
+        match self {
+            Self::Jwt(access) => Some(access),
+            Self::Http(_)
+            | Self::Secret { .. }
+            | Self::Mcp(_)
+            | Self::Tcp(_)
+            | Self::Gcp(_)
+            | Self::GcpHost(_) => None,
         }
     }
 }
@@ -140,6 +173,7 @@ impl fmt::Display for Permission {
             Self::Tcp(access) => write!(f, "{access}"),
             Self::Gcp(role) => write!(f, "gcp {role}"),
             Self::GcpHost(domain) => write!(f, "gcp host {domain}"),
+            Self::Jwt(access) => write!(f, "{access}"),
             Self::Secret {
                 secret,
                 scope,

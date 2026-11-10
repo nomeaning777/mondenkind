@@ -92,6 +92,13 @@ never by address. On Google's hosts only credentials from your roles work: a tok
 anywhere else, another Google login, or an anonymous write is refused with a 403 that
 `env-log` explains; use `mondenkind gcp adc` rather than bringing credentials in.
 
+Internal services that check who calls (an MCP server of the organisation, say) take
+**tokens ProxyBox signs**: `mondenkind jwt` lists the audiences you hold and where ProxyBox
+puts the token itself; there, send the placeholder (`Authorization: Bearer
+mondenkind-injected`) and never a token of your own. `mondenkind jwt token --audience <name>`
+prints one for a tool that must be handed it. Ask for an audience you lack with `mondenkind
+request --jwt <audience>` or for the set `env-log` names.
+
 A secret that ProxyBox puts into your requests itself is exported as the placeholder
 `mondenkind-injected`; keep it, tools work with it. If a GitHub request that names no
 repository (GraphQL) must go to a particular account, set
