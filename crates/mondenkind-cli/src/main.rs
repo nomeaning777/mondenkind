@@ -17,6 +17,7 @@ mod endpoint;
 mod relay;
 mod setup;
 mod skill;
+mod watch;
 
 use client::{Client, ClientError};
 use relay::RelayArgs;
@@ -102,6 +103,13 @@ enum Command {
     /// stopped; for environments whose network cannot lead such connections to ProxyBox
     /// itself. Logs at the level RUST_LOG says (info by default).
     Relay(RelayArgs),
+    /// Keep what the permission sets declare in files, so that shells read them without
+    /// asking ProxyBox: the variables in /run/mondenkind/<uid>/env.sh, which every new shell
+    /// and every prompt loads when it changed, the same in .../env for systemd services
+    /// (`EnvironmentFile=-/run/mondenkind/%U/env`), and the git configuration. Runs until stopped,
+    /// as the user it writes for (`mondenkind setup --user` makes it a service). Logs at the
+    /// level RUST_LOG says (info by default).
+    Watch(watch::WatchArgs),
     /// Set this machine up as an environment of ProxyBox's, as root: the CLI kept at
     /// ProxyBox's version, its CA in the system store, the variables every process needs,
     /// the redirects and the relay as services, the git configuration and the skills for the
@@ -293,6 +301,8 @@ enum Error {
     Relay(#[from] relay::RelayError),
     #[error(transparent)]
     Setup(#[from] setup::SetupError),
+    #[error(transparent)]
+    Watch(#[from] watch::WatchError),
     #[error("--timeout {0:#} is not a positive duration")]
     Timeout(Span),
     #[error(transparent)]
@@ -348,8 +358,18 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         return Ok(ExitCode::SUCCESS);
     }
     let client = Client::new(endpoint.clone());
+    if let Command::Watch(args) = &cli.command {
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            )
+            .init();
+        watch::run(&client, args).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
     match cli.command {
-        Command::Relay(_) => unreachable!("handled above"),
+        Command::Relay(_) | Command::Watch(_) => unreachable!("handled above"),
         Command::Env(args) => {
             let variables = env_variables(&client, &endpoint, &args).await?;
             if cli.json {
@@ -832,6 +852,10 @@ async fn request(client: &Client, args: RequestArgs, json: bool) -> Result<ExitC
             tokio::time::sleep(POLL_INTERVAL).await;
             request = client.request(&request.id).await?;
         }
+    }
+    if matches!(request.state, api::RequestState::Approved { .. }) {
+        // What the approval adds to the variables, at the shells' next prompt.
+        watch::refresh_now(client).await;
     }
     if json {
         println!("{}", serde_json::to_string_pretty(&request)?);

@@ -75,9 +75,9 @@ eval "$(mondenkind env)"        # CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY, 
 claude -p "say hello"
 ```
 
-`mondenkind setup` makes login shells run `mondenkind env`, so on a VM the variables are
-there already; a service or a non-login shell has to run it (or `mondenkind env --dotenv`)
-itself. Without the variable Claude Code stops at "Not logged in" before calling the API,
+On a VM `mondenkind setup` has every bash and zsh load the variables (`mondenkind watch`
+keeps them), so they are there already; a systemd service of the user's takes them with
+`EnvironmentFile=-/run/mondenkind/%U/env`, and anything else with `mondenkind env --dotenv`. Without the variable Claude Code stops at "Not logged in" before calling the API,
 and `/login` cannot complete, since the sign-in hosts are not allowed: no token ever comes
 to exist inside the environment, which is the point. With any other value in the variable,
 ProxyBox refuses the requests as bringing a credential of their own.

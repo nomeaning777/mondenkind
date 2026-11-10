@@ -273,9 +273,17 @@ mondenkind env --dotenv > ~/.hermes/.env   # NAME='value' lines for a .env file
 mondenkind gitconfig > ~/.config/mondenkind/gitconfig   # the sets' entries, in git's format
 ```
 
-`mondenkind setup` has `~/.gitconfig` include that file and makes login shells run both
-commands, so a VM follows the sets at each login; after a request is approved, run them by
-hand. The API behind them is `GET /v1/env` and `GET /v1/gitconfig`.
+`mondenkind setup` has `~/.gitconfig` include that file, and runs `mondenkind watch` as
+the user, which keeps both current: the variables in `/run/mondenkind/<uid>/env.sh`, which
+every bash and zsh loads at start and again at a prompt after they changed, and in
+`/run/mondenkind/<uid>/env` for systemd services that name it
+(`EnvironmentFile=-/run/mondenkind/%U/env`; read when the service starts), and the git
+configuration, which git reads at every run. Both files are the user's alone (mode 0600,
+on tmpfs). It asks with the `ETag` of the last answer and
+reads a secret again only when that changed (a secret kept in a file counts, through a
+keyed hash ProxyBox puts in the tag) or a token is about to expire, so the reads ProxyBox
+records stay those that matter. `mondenkind request --wait` refreshes the files itself on
+an approval. The API behind them is `GET /v1/env` and `GET /v1/gitconfig`.
 
 ## Using them from an environment
 

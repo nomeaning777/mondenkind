@@ -58,7 +58,7 @@ access with the `mondenkind` command:
 
    | exit | meaning                                | what to do                                                                                            |
    | ---- | -------------------------------------- | ----------------------------------------------------------------------------------------------------- |
-   | 0    | approved                               | retry the command that failed                                                                         |
+   | 0    | approved                               | retry the command that failed; a variable the grant adds needs `eval "$(mondenkind env)"` first       |
    | 3    | denied or revoked                      | read the reason in the output, do not ask again for the same thing; find another way or tell the user |
    | 4    | expired undecided                      | nobody answered in time; tell the user                                                                |
    | 5    | still pending when `--timeout` ran out | the request is still open; check later with `mondenkind requests`                                     |

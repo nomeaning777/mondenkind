@@ -72,7 +72,7 @@ relay, skills, the CLI itself. The **user API** is the same program's face to pe
 ProxyBox's tailnet node; the **admin API** stays on the pod's loopback.
 
 **CLI** (`mondenkind`) — What environments run: `status`, `env-log`, `request`, `env`,
-`gitconfig`, `secret`, `mcp`, `gcp`, `jwt`, `skill`, `ca`, `relay`, `setup`. `mondenkind setup`
+`gitconfig`, `secret`, `mcp`, `gcp`, `jwt`, `skill`, `ca`, `relay`, `watch`, `setup`. `mondenkind setup`
 makes a machine an environment from one bootstrap line.
 
 **Env-log** — ProxyBox's per-environment record of what it refused, what was allowed but

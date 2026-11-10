@@ -382,12 +382,76 @@ async fn setup(
 /// The environment variables the sets the environment holds declare, for `mondenkind env`.
 /// A variable that stands for a secret names it; the value is read separately, so that
 /// handing it out is recorded.
+///
+/// The answer carries an `ETag` that changes when the variables do, or the value of a secret
+/// kept in a file that one of them stands for: `mondenkind watch` asks with `If-None-Match`
+/// and reads the secrets again only when it changed. A minted token is not in it; its
+/// expiry says when to read it again.
 async fn environment_env(
     State(ApiState { policy, .. }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
-) -> ApiResult<Vec<api::EnvVariable>> {
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
     let policy = read(&policy);
     let environment = identify(&policy, peer.ip())?;
+    let variables = declared_env(&policy, environment);
+    let tag = env_tag(&policy, &variables);
+    let unchanged = headers
+        .get_all(axum::http::header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|candidate| candidate.trim() == tag);
+    let etag = [(axum::http::header::ETAG, tag)];
+    if unchanged {
+        return Ok((StatusCode::NOT_MODIFIED, etag).into_response());
+    }
+    Ok((etag, Json(variables)).into_response())
+}
+
+/// The `ETag` of `GET /v1/env`: a keyed hash of the variables and of the values of the secrets
+/// in files they stand for. The key is ProxyBox's own and made at start, so the tag says
+/// nothing about a value, and changes when ProxyBox restarts.
+fn env_tag(policy: &PersistentPolicy, variables: &[api::EnvVariable]) -> String {
+    use ring::hmac;
+    use std::sync::OnceLock;
+
+    static KEY: OnceLock<hmac::Key> = OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
+            .expect("system randomness")
+    });
+    let mut context = hmac::Context::with_key(key);
+    context.update(&serde_json::to_vec(variables).expect("plain data"));
+    for secret in variables.iter().filter_map(|v| v.secret.as_deref()) {
+        let value = secret.parse::<SecretRef>().ok().and_then(|secret| {
+            let spec = secrets::spec(policy, &secret).ok()?;
+            match spec.kind {
+                SecretKind::GithubApp(_) => None,
+                _ => secrets::read_value(&secret, spec).ok(),
+            }
+        });
+        context.update(&[0]);
+        if let Some(value) = value {
+            context.update(&[1]);
+            context.update(value.expose().as_bytes());
+        }
+    }
+    let tag = context.sign();
+    format!(
+        "\"{}\"",
+        tag.as_ref()[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    )
+}
+
+/// What the sets the environment holds declare as variables.
+fn declared_env(
+    policy: &PersistentPolicy,
+    environment: &IsolatedEnvironment,
+) -> Vec<api::EnvVariable> {
     let mut variables = Vec::new();
     for (set, principal) in policy.held_sets(environment, Timestamp::now()) {
         for (name, value) in &set.env {
@@ -415,7 +479,7 @@ async fn environment_env(
             });
         }
     }
-    Ok(Json(variables))
+    variables
 }
 
 /// The git configuration the sets the environment holds declare, for `mondenkind gitconfig`.
@@ -2483,6 +2547,49 @@ addresses = ["10.0.0.7/32"]
         // A stranger gets nothing.
         let (status, _) = env(&policy, STRANGER_IP, "GET", "/v1/env", None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_variables_carry_a_tag_that_follows_them_and_the_secrets_in_files() {
+        let (policy, dir) = policy_with_secrets();
+        let ask = |tag: Option<String>| {
+            let policy = policy.clone();
+            async move {
+                let mut request = Request::builder().uri("/v1/env");
+                if let Some(tag) = tag {
+                    request = request.header(header::IF_NONE_MATCH, tag);
+                }
+                let mut request = request.body(Body::empty()).unwrap();
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo(SocketAddr::from((DEV_IP, 40000))));
+                let response = environment_router(state(&policy))
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                let tag = response
+                    .headers()
+                    .get(header::ETAG)
+                    .map(|v| v.to_str().unwrap().to_owned());
+                (response.status(), tag)
+            }
+        };
+        let (status, tag) = ask(None).await;
+        assert_eq!(status, StatusCode::OK);
+        let tag = tag.expect("an ETag");
+        assert!(tag.starts_with('"') && tag.ends_with('"'), "{tag}");
+        assert!(!tag.contains("ghp_secret"));
+        // The same answer: not modified, with the tag again.
+        let (status, again) = ask(Some(tag.clone())).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert_eq!(again.as_deref(), Some(tag.as_str()));
+        let (status, _) = ask(Some(format!("\"other\", {tag}"))).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        // A secret's file rewritten: a new tag, though the variables read the same.
+        std::fs::write(dir.join("token"), "ghp_rotated\n").unwrap();
+        let (status, rotated) = ask(Some(tag.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(rotated.as_deref(), Some(tag.as_str()));
     }
 
     #[tokio::test]

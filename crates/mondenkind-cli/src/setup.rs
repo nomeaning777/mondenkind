@@ -7,14 +7,18 @@
 //! - `ca`: ProxyBox's CA into `/etc/mondenkind` and the system store.
 //! - `env`: `/etc/environment` for every process (where ProxyBox is, the trust variables,
 //!   `GIT_TERMINAL_PROMPT=0`; the proxy variables only where ports 80 and 443 are not
-//!   redirected), and `/etc/profile.d/mondenkind.sh` for login shells, which
-//!   runs `mondenkind env` and `mondenkind gitconfig` so that what the permission sets
-//!   declare is fresh at each login.
+//!   redirected), and the shells' hook, `/etc/mondenkind/shell.sh`: bash (login shells
+//!   through `/etc/profile.d`, the others through `/etc/bash.bashrc`) and zsh (`zshrc`) load
+//!   the variables `mondenkind watch` keeps when a shell starts and at each prompt when they
+//!   changed, without asking ProxyBox. A login shell asks it, as `mondenkind env`, only where
+//!   nothing keeps them.
 //! - `redirect`: nft rules leading ports 80 and 443, and the raw TCP range, to ProxyBox, as a
 //!   systemd unit; skipped where there is no `nft`.
 //! - `relay`: `mondenkind relay` as a systemd unit, for the raw TCP range.
 //! - `git`: the git configuration the permission sets declare, into
 //!   `~/.config/mondenkind/gitconfig` of `--user`, included from their `~/.gitconfig`.
+//! - `watch`: `mondenkind watch` as a systemd unit running as `--user`, keeping the sets'
+//!   variables in `/run/mondenkind/<uid>` and the git configuration current.
 //! - `skills`: the skills into the agents' directories of `--user`.
 //! - `boot`: a systemd unit running `mondenkind setup --refresh` at every boot.
 
@@ -36,6 +40,7 @@ pub enum Step {
     Redirect,
     Relay,
     Git,
+    Watch,
     Skills,
     Boot,
 }
@@ -49,6 +54,7 @@ impl Step {
             Step::Redirect => "redirect",
             Step::Relay => "relay",
             Step::Git => "git",
+            Step::Watch => "watch",
             Step::Skills => "skills",
             Step::Boot => "boot",
         }
@@ -161,15 +167,32 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
         let variables = environment_variables(&api, &setup, installed.as_ref(), !redirected);
         write_environment(&root.join("etc/environment"), &variables)?;
         write(
+            &root.join(SHELL_HOOK.trim_start_matches('/')),
+            SHELL_SCRIPT,
+            0o644,
+        )?;
+        write(
             &root.join("etc/profile.d/mondenkind.sh"),
             &profile_script(),
             0o644,
         )?;
+        let mut written = vec!["/etc/environment".to_owned(), SHELL_HOOK.to_owned()];
+        written.push("/etc/profile.d/mondenkind.sh".to_owned());
+        for (rc, block) in [(bash_rc(root), BASH_BLOCK), (zsh_rc(root), ZSH_BLOCK)] {
+            if let Some(rc) = rc {
+                managed_block(&rc, block)?;
+                written.push(format!(
+                    "/{}",
+                    rc.strip_prefix(root).unwrap_or(&rc).display()
+                ));
+            }
+        }
         let proxy = variables.iter().any(|(name, _)| name == "HTTPS_PROXY");
         report.note(
             Step::Env,
             format!(
-                "/etc/environment{}, /etc/profile.d/mondenkind.sh",
+                "{}{}",
+                written.join(", "),
                 if proxy {
                     " (with the proxy variables: ports 80 and 443 are not redirected)"
                 } else {
@@ -180,6 +203,27 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
     }
     if let Some(error) = redirect_failure {
         return Err(error);
+    }
+    if wanted(Step::Watch) {
+        match account_of(args.user.as_deref(), root)? {
+            Some((user, uid)) => {
+                write(
+                    &root.join("etc/systemd/system/mondenkind-watch.service"),
+                    &watch_unit(&api, &user, uid),
+                    0o644,
+                )?;
+                enable(root, "mondenkind-watch.service")?;
+                if root_is_system(root) {
+                    // Running already, it would keep the binary and the unit it started with.
+                    run_command("systemctl", &["restart", "mondenkind-watch.service"])?;
+                }
+                report.note(
+                    Step::Watch,
+                    format!("mondenkind watch as a service, for {user}"),
+                );
+            }
+            None => report.note(Step::Watch, "skipped: no user to keep the variables for"),
+        }
     }
     if wanted(Step::Relay) {
         write(
@@ -431,11 +475,126 @@ fn write_environment(path: &Path, variables: &[(String, String)]) -> Result<(), 
 /// Where the user's git configuration from the sets goes, as `~/.gitconfig` includes it.
 const GITCONFIG_INCLUDE: &str = "~/.config/mondenkind/gitconfig";
 
-/// For login shells: what the permission sets declare, as ProxyBox says at that moment: the
-/// variables, and the git configuration (replaced whole, only when it was fetched).
+/// Where the shells' hook is.
+const SHELL_HOOK: &str = "/etc/mondenkind/shell.sh";
+
+/// The shells' hook, for bash and sh, and for zsh in sh emulation: loads `env.sh` when
+/// `generation` differs from what this shell last loaded, first unsetting the variables the
+/// version loaded before had. It records the generation `env.sh` itself carries, not the one
+/// `generation` said: a write interrupted between the two files then means loading again at
+/// the next prompt, never keeping variables the files no longer say. Reads two small files and starts no process (bash and zsh know
+/// `UID`), so it may run at every prompt. The marks are exported: a shell started from one
+/// that loaded the variables has them, and loads only what changed since.
+const SHELL_SCRIPT: &str = r#"# Written by `mondenkind setup`: loads the variables this environment's permission sets
+# declare, as `mondenkind watch` keeps them, when they changed since this shell last did.
+__mondenkind_load() {
+  __mondenkind_dir="/run/mondenkind/${UID:-$(id -u)}"
+  __mondenkind_generation=
+  { read -r __mondenkind_generation < "$__mondenkind_dir/generation"; } 2>/dev/null || return 0
+  [ "$__mondenkind_generation" = "${__mondenkind_loaded-}" ] && return 0
+  for __mondenkind_name in ${__mondenkind_names-}; do
+    unset "$__mondenkind_name"
+  done
+  __mondenkind_written=
+  if . "$__mondenkind_dir/env.sh"; then
+    __mondenkind_loaded=$__mondenkind_written
+    export __mondenkind_loaded __mondenkind_names
+  fi
+  return 0
+}
+__mondenkind_load
+"#;
+
+/// Appended to bash's file for interactive shells: the hook, and again at every prompt.
+const BASH_BLOCK: &str = r#"[ -r /etc/mondenkind/shell.sh ] && . /etc/mondenkind/shell.sh && case ";${PROMPT_COMMAND-};" in
+  *";__mondenkind_load;"*) ;;
+  *) PROMPT_COMMAND="__mondenkind_load${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+esac
+"#;
+
+/// Appended to zsh's file for interactive shells: the hook in sh emulation (which its
+/// function keeps), and again at every prompt.
+const ZSH_BLOCK: &str = r#"if [[ -r /etc/mondenkind/shell.sh ]]; then
+  emulate sh -c '. /etc/mondenkind/shell.sh'
+  (( ${precmd_functions[(I)__mondenkind_load]} )) || precmd_functions+=(__mondenkind_load)
+fi
+"#;
+
+/// bash's file for interactive shells that are not login shells: Debian's, else Fedora's.
+fn bash_rc(root: &Path) -> Option<PathBuf> {
+    ["etc/bash.bashrc", "etc/bashrc"]
+        .into_iter()
+        .map(|path| root.join(path))
+        .find(|path| path.is_file())
+}
+
+/// zsh's file for interactive shells, where zsh is: Debian's `/etc/zsh`, else `/etc`.
+fn zsh_rc(root: &Path) -> Option<PathBuf> {
+    if root.join("etc/zsh").is_dir() {
+        return Some(root.join("etc/zsh/zshrc"));
+    }
+    let rc = root.join("etc/zshrc");
+    (rc.is_file() || (root_is_system(root) && which("zsh").is_some())).then_some(rc)
+}
+
+/// Puts `block` at the end of `path` between markers, in place of an earlier one; the rest
+/// of the file stays.
+fn managed_block(path: &Path, block: &str) -> Result<(), SetupError> {
+    const BEGIN: &str = "# mondenkind: begin (written by `mondenkind setup`)";
+    const END: &str = "# mondenkind: end";
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut lines = Vec::new();
+    let mut inside = false;
+    for line in existing.lines() {
+        if line == BEGIN {
+            inside = true;
+        } else if line == END && inside {
+            inside = false;
+        } else if !inside {
+            lines.push(line);
+        }
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str(&format!("{BEGIN}\n{block}{END}\n"));
+    write(path, &text, 0o644)
+}
+
+/// `mondenkind watch` for `user`, with the directory of `env.sh` made for them.
+fn watch_unit(api: &str, user: &str, uid: u32) -> String {
+    format!(
+        "[Unit]\n\
+Description=Keep what mondenkind's permission sets declare in files for {user}'s shells\n\
+After=network-online.target\n\
+Wants=network-online.target\n\
+\n\
+[Service]\n\
+User={user}\n\
+Environment=MONDENKIND_API={api}\n\
+RuntimeDirectory=mondenkind/{uid}\n\
+RuntimeDirectoryMode=0700\n\
+RuntimeDirectoryPreserve=restart\n\
+ExecStart=/usr/local/bin/mondenkind watch\n\
+Restart=always\n\
+RestartSec=10\n\
+\n\
+[Install]\n\
+WantedBy=multi-user.target\n"
+    )
+}
+
+/// For login shells: the hook; and where nothing keeps the variables (no `mondenkind watch`
+/// for this user), what ProxyBox says at that moment: the variables, and the git
+/// configuration (replaced whole, only when it was fetched).
 fn profile_script() -> String {
-    "# mondenkind: what this environment's permission sets declare, fresh at each login.\n\
-     if command -v mondenkind >/dev/null 2>&1; then\n  eval \"$(mondenkind env 2>/dev/null)\"\n  \
+    "# mondenkind: what this environment's permission sets declare.\n\
+     [ -r /etc/mondenkind/shell.sh ] && . /etc/mondenkind/shell.sh\n\
+     if [ -z \"${__mondenkind_loaded-}\" ] && command -v mondenkind >/dev/null 2>&1; then\n  eval \"$(mondenkind env 2>/dev/null)\"\n  \
      if mkdir -p \"$HOME/.config/mondenkind\" 2>/dev/null \\\n     && mondenkind gitconfig > \"$HOME/.config/mondenkind/gitconfig.new\" 2>/dev/null; then\n    \
      mv \"$HOME/.config/mondenkind/gitconfig.new\" \"$HOME/.config/mondenkind/gitconfig\"\n  fi\nfi\n"
         .to_owned()
@@ -635,6 +794,28 @@ fn include_gitconfig(path: &Path, include: &str) -> Result<(), SetupError> {
     write(path, &text, 0o644)
 }
 
+/// The user to keep the variables for, and their uid: `--user`, else uid 1000.
+fn account_of(user: Option<&str>, root: &Path) -> Result<Option<(String, u32)>, SetupError> {
+    let passwd = std::fs::read_to_string(root.join("etc/passwd")).unwrap_or_default();
+    for line in passwd.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() < 7 {
+            continue;
+        }
+        let matches = match user {
+            Some(name) => fields[0] == name,
+            None => fields[2] == "1000",
+        };
+        if let (true, Ok(uid)) = (matches, fields[2].parse()) {
+            return Ok(Some((fields[0].to_owned(), uid)));
+        }
+    }
+    match user {
+        Some(name) => Err(SetupError::NoUser(name.to_owned())),
+        None => Ok(None),
+    }
+}
+
 /// The user to install the skills for, and their home: `--user`, else uid 1000.
 fn home_of(user: Option<&str>, root: &Path) -> Result<Option<(String, PathBuf)>, SetupError> {
     let passwd = std::fs::read_to_string(root.join("etc/passwd")).unwrap_or_default();
@@ -797,6 +978,146 @@ mod tests {
         );
         assert_eq!(resolve("10.43.0.53").unwrap(), "10.43.0.53");
         assert_eq!(resolve("localhost").unwrap(), "127.0.0.1");
+    }
+
+    #[test]
+    fn the_shells_get_the_hook_in_a_block_of_their_own() {
+        let dir = std::env::temp_dir().join(format!("mondenkind-setup-{}", uuid::Uuid::new_v4()));
+        // Debian's layout: bash.bashrc and /etc/zsh, each with lines of its own.
+        write(
+            &dir.join("etc/bash.bashrc"),
+            "[ -z \"$PS1\" ] && return\nalias ll='ls -l'\n",
+            0o644,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("etc/zsh")).unwrap();
+        assert_eq!(bash_rc(&dir), Some(dir.join("etc/bash.bashrc")));
+        assert_eq!(zsh_rc(&dir), Some(dir.join("etc/zsh/zshrc")));
+        let rc = dir.join("etc/bash.bashrc");
+        managed_block(&rc, BASH_BLOCK).unwrap();
+        let once = std::fs::read_to_string(&rc).unwrap();
+        assert!(
+            once.starts_with("[ -z \"$PS1\" ] && return\nalias ll='ls -l'\n\n# mondenkind: begin"),
+            "{once}"
+        );
+        assert!(once.ends_with("# mondenkind: end\n"), "{once}");
+        // Again: the same file, one block.
+        managed_block(&rc, BASH_BLOCK).unwrap();
+        assert_eq!(std::fs::read_to_string(&rc).unwrap(), once);
+        // A changed block replaces the earlier one, wherever it was.
+        std::fs::write(&rc, format!("{once}export AFTER=1\n")).unwrap();
+        managed_block(&rc, "# new\n").unwrap();
+        let text = std::fs::read_to_string(&rc).unwrap();
+        assert_eq!(text.matches("# mondenkind: begin").count(), 1, "{text}");
+        assert!(
+            text.contains("export AFTER=1\n\n# mondenkind: begin"),
+            "{text}"
+        );
+        assert!(!text.contains("PROMPT_COMMAND"), "{text}");
+        // Without zsh, nothing for it.
+        let bare = dir.join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        assert_eq!(zsh_rc(&bare), None);
+        assert_eq!(bash_rc(&bare), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The hook itself, in `sh`, against files as the watcher writes them: a shell keeps what
+    /// the files say, also after a write interrupted between `env.sh` and `generation`.
+    #[test]
+    fn the_hook_loads_what_the_files_say_after_an_interrupted_write() {
+        let dir = std::env::temp_dir().join(format!("mondenkind-hook-{}", uuid::Uuid::new_v4()));
+        let run = dir.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let version = |value: &str| crate::watch::env_script(&[("A".into(), value.into())]);
+        let (a, b) = (version("1"), version("2"));
+        let generation = |text: &str| crate::watch::written_generation(text).unwrap();
+        for (name, text) in [
+            ("a.sh", a.clone()),
+            ("b.sh", b.clone()),
+            ("a.gen", format!("{}\n", generation(&a))),
+            ("b.gen", format!("{}\n", generation(&b))),
+        ] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let hook = SHELL_SCRIPT.replace(
+            "/run/mondenkind/${UID:-$(id -u)}",
+            &run.display().to_string(),
+        );
+        std::fs::write(dir.join("hook.sh"), hook).unwrap();
+        let d = dir.display();
+        let script = format!(
+            r#"publish() {{ cp "{d}/$1.sh" "{d}/run/env.sh"; cp "{d}/$2.gen" "{d}/run/generation"; }}
+publish a a
+. "{d}/hook.sh"; echo "start A=$A"
+publish b a
+__mondenkind_load; echo "interrupted, this shell A=$A"
+unset A __mondenkind_loaded __mondenkind_names
+__mondenkind_load; echo "interrupted, a new shell A=$A"
+publish a a
+__mondenkind_load; echo "restored A=$A"
+publish b b
+__mondenkind_load; echo "changed A=$A"
+__mondenkind_load; echo "unchanged A=$A"
+"#
+        );
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&script)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            stdout,
+            "start A=1\n\
+             interrupted, this shell A=1\n\
+             interrupted, a new shell A=2\n\
+             restored A=1\n\
+             changed A=2\n\
+             unchanged A=2\n",
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_watcher_runs_as_the_user_with_a_directory_of_theirs() {
+        let unit = watch_unit("http://10.43.0.53:8080", "alice", 1001);
+        for line in [
+            "User=alice\n",
+            "Environment=MONDENKIND_API=http://10.43.0.53:8080\n",
+            "RuntimeDirectory=mondenkind/1001\n",
+            "RuntimeDirectoryMode=0700\n",
+            "ExecStart=/usr/local/bin/mondenkind watch\n",
+        ] {
+            assert!(unit.contains(line), "{line}: {unit}");
+        }
+        // The hook and the watcher agree on where the files are.
+        assert!(SHELL_SCRIPT.contains("/run/mondenkind/${UID:-$(id -u)}"));
+        // A login shell asks ProxyBox only when nothing was loaded.
+        let profile = profile_script();
+        assert!(
+            profile.contains(". /etc/mondenkind/shell.sh\nif [ -z \"${__mondenkind_loaded-}\" ]"),
+            "{profile}"
+        );
+        let dir = std::env::temp_dir().join(format!("mondenkind-setup-{}", uuid::Uuid::new_v4()));
+        write(
+            &dir.join("etc/passwd"),
+            "root:x:0:0:root:/root:/bin/bash\nubuntu:x:1000:1000::/home/ubuntu:/bin/zsh\nalice:x:1001:1001::/home/alice:/bin/bash\n",
+            0o644,
+        )
+        .unwrap();
+        assert_eq!(
+            account_of(None, &dir).unwrap(),
+            Some(("ubuntu".to_owned(), 1000))
+        );
+        assert_eq!(
+            account_of(Some("alice"), &dir).unwrap(),
+            Some(("alice".to_owned(), 1001))
+        );
+        assert!(account_of(Some("bob"), &dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

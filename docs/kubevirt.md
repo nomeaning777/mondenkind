@@ -139,9 +139,24 @@ and idempotently:
   gcloud, Python requests), and `GIT_TERMINAL_PROMPT=0`. No proxy variables: ports 80 and
   443 are redirected, so tools just connect, all of them the same way. Where the redirect
   cannot be put in place (no `nft`, `--skip redirect`), the proxy variables are written
-  instead, and a later run that can redirect removes them; **`/etc/profile.d/
-  mondenkind.sh`** exports the secrets' variables at each login, as ProxyBox hands them out then
-  (`GH_TOKEN=mondenkind-injected` and the like).
+  instead, and a later run that can redirect removes them.
+- **The sets' variables** (`GH_TOKEN=mondenkind-injected` and the like) come from
+  `mondenkind watch`, a service running as the user (`mondenkind-watch`). It asks ProxyBox
+  every 30 seconds whether they changed and keeps them in `/run/mondenkind/<uid>/env.sh`, a
+  file of the user's alone, reading a secret again only when it changed or a token is about
+  to expire. bash and zsh load the file when a shell starts (tmux windows included) and, at
+  each prompt, again when it changed: what an approval adds is there at the next prompt, and
+  what ends is unset. The hook is `/etc/mondenkind/shell.sh`, sourced from
+  `/etc/profile.d/mondenkind.sh`, `/etc/bash.bashrc` and `/etc/zsh/zshrc`; it reads two small
+  files and asks ProxyBox nothing. Where no watcher runs (another user, `--skip watch`), a
+  login shell asks ProxyBox itself, as before. A systemd service of the user's that needs them
+  says so in its unit, and has them as they were when it started (restart it after an
+  approval):
+
+  ```ini
+  [Service]
+  EnvironmentFile=-/run/mondenkind/%U/env
+  ```
 - **Ports 80 and 443.** A small nftables table (`/etc/mondenkind/redirect.nft`, the
   `mondenkind-redirect` service) leads them to ProxyBox's transparent proxy, from the VM and
   from containers inside it, so that tools need no proxy settings. This is a convenience, not
@@ -156,13 +171,14 @@ and idempotently:
   the port. `docs/tcp.md` has the whole picture.
 - **git** has what the permission sets declare (`gitconfig`, such as SSH remotes rewritten
   to HTTPS, since HTTPS is what passes through ProxyBox and gets the tokens): the user's
-  `~/.gitconfig` includes `~/.config/mondenkind/gitconfig`, written now and at each login.
+  `~/.gitconfig` includes `~/.config/mondenkind/gitconfig`, written now and kept current by
+  `mondenkind watch`; git reads it at every run.
 - **The skills** go into the user's `~/.claude/skills`, `~/.agents/skills` and
   `~/.hermes/skills` (`docs/agent-skill.md`).
 - **At every boot** the `mondenkind-setup` service runs `mondenkind setup --refresh`, so the
   CLI, the CA and the skills follow ProxyBox. `--skip <step>` leaves a step out (`cli`, `ca`,
-  `env`, `redirect`, `relay`, `git`, `skills`, `boot`); `mondenkind setup --json` says what was
-  done.
+  `env`, `redirect`, `relay`, `git`, `watch`, `skills`, `boot`); `mondenkind setup --json` says
+  what was done.
 - **SSH.** `ssh_authorized_keys` is whoever may log in once the forward lets them through.
 
 The user data is a Secret in the VM's namespace (key `userdata`) that the VM names in

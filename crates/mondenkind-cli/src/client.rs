@@ -188,6 +188,58 @@ impl Client {
         self.call(Method::GET, "/env", None::<&()>).await
     }
 
+    /// The variables, unless they are still those of `tag` (`None` then), with the tag of the
+    /// answer.
+    pub async fn env_if_changed(
+        &self,
+        tag: Option<&str>,
+    ) -> Result<Option<(Vec<api::EnvVariable>, Option<String>)>, ClientError> {
+        let uri = format!(
+            "{}{}/env",
+            self.endpoint.to_string().trim_end_matches('/'),
+            api::VERSION_PREFIX
+        );
+        let mut request = Request::get(uri);
+        if let Some(tag) = tag {
+            request = request.header(http::header::IF_NONE_MATCH, tag);
+        }
+        let request = request
+            .body(Full::new(Bytes::new()))
+            .map_err(ClientError::Request)?;
+        let response =
+            self.http
+                .request(request)
+                .await
+                .map_err(|source| ClientError::Transport {
+                    endpoint: self.endpoint.clone(),
+                    source: Box::new(source),
+                })?;
+        let status = response.status();
+        if status == StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        let tag = response
+            .headers()
+            .get(http::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(ClientError::Body)?
+            .to_bytes();
+        if !status.is_success() {
+            return Err(match serde_json::from_slice::<api::Error>(&bytes) {
+                Ok(error) => ClientError::Api { status, error },
+                Err(_) => ClientError::Unexpected { status },
+            });
+        }
+        let variables =
+            serde_json::from_slice(&bytes).map_err(|_| ClientError::Unexpected { status })?;
+        Ok(Some((variables, tag)))
+    }
+
     /// The git configuration the sets this environment holds declare.
     pub async fn gitconfig(&self) -> Result<Vec<api::GitConfigEntry>, ClientError> {
         self.call(Method::GET, "/gitconfig", None::<&()>).await
