@@ -3,7 +3,9 @@
 //! every boot (`--refresh`), so that the CLI, the CA and the skills follow ProxyBox.
 //!
 //! The steps, each one skippable:
-//! - `cli`: the binary at `/usr/local/bin/mondenkind` follows ProxyBox's version.
+//! - `cli`: the binary at `/usr/local/bin/mondenkind` is the build ProxyBox hands out,
+//!   compared by SHA-256 (the version stays the same across builds); when it was replaced,
+//!   setup starts again with the new binary, so that the other steps are the new build's.
 //! - `ca`: ProxyBox's CA into `/etc/mondenkind` and the system store.
 //! - `env`: `/etc/environment` for every process (where ProxyBox is, the trust variables,
 //!   `GIT_TERMINAL_PROMPT=0`; the proxy variables only where ports 80 and 443 are not
@@ -128,7 +130,17 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
     let wanted = |step: Step| !args.skip.contains(&step);
 
     if wanted(Step::Cli) {
-        report.note(Step::Cli, update_cli(client, &setup, root).await?);
+        match std::env::var(REPLACED) {
+            // Started again by the run that replaced the binary: say what that run did.
+            Ok(note) => report.note(Step::Cli, note),
+            Err(_) => {
+                let (note, replaced) = update_cli(client, &setup, root).await?;
+                if replaced && root_is_system(root) {
+                    return Err(start_again(&root.join("usr/local/bin/mondenkind"), &note));
+                }
+                report.note(Step::Cli, note);
+            }
+        }
     }
     let installed = if wanted(Step::Ca) {
         let pem = client.ca().await?;
@@ -293,31 +305,96 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
 }
 
 /// Replaces the binary when ProxyBox's version differs from this one's.
+/// Set for the run that replaced the binary starts again, to what it did.
+const REPLACED: &str = "MONDENKIND_SETUP_REPLACED";
+
+/// Puts ProxyBox's build at `/usr/local/bin/mondenkind` unless it is there already: what
+/// was done, and whether the binary was replaced. A ProxyBox that says no digests is
+/// compared by version, as before.
 async fn update_cli(
     client: &Client,
     setup: &api::Setup,
     root: &Path,
-) -> Result<String, SetupError> {
+) -> Result<(String, bool), SetupError> {
     let path = root.join("usr/local/bin/mondenkind");
-    if setup.version == env!("CARGO_PKG_VERSION") {
-        return Ok(format!(
-            "{} is ProxyBox's version",
-            env!("CARGO_PKG_VERSION")
-        ));
-    }
     let arch = std::env::consts::ARCH;
+    let wanted = setup.cli_sha256.get(&format!("linux/{arch}"));
+    match wanted {
+        Some(wanted) if sha256_of_file(&path).as_ref() == Some(wanted) => {
+            return Ok((
+                format!("ProxyBox's build ({}) is installed", short(wanted)),
+                false,
+            ));
+        }
+        None if setup.version == env!("CARGO_PKG_VERSION") => {
+            return Ok((
+                format!("{} is ProxyBox's version", env!("CARGO_PKG_VERSION")),
+                false,
+            ));
+        }
+        _ => {}
+    }
     let bytes = client.cli_binary("linux", arch).await?;
+    if let Some(wanted) = wanted {
+        let got = sha256_hex(&bytes);
+        if &got != wanted {
+            return Err(SetupError::Command {
+                command: format!("GET /v1/cli/linux/{arch}"),
+                detail: format!(
+                    "the binary's SHA-256 is {}, not the {} ProxyBox says; nothing replaced",
+                    short(&got),
+                    short(wanted)
+                ),
+            });
+        }
+    }
     let fresh = path.with_extension("new");
     write_bytes(&fresh, &bytes, 0o755)?;
     std::fs::rename(&fresh, &path).map_err(|source| SetupError::Write {
         path: path.clone(),
         source,
     })?;
-    Ok(format!(
-        "{} replaced by ProxyBox's {}",
-        env!("CARGO_PKG_VERSION"),
-        setup.version
-    ))
+    let what = match wanted {
+        Some(wanted) => format!("replaced by ProxyBox's build ({})", short(wanted)),
+        None => format!(
+            "{} replaced by ProxyBox's {}",
+            env!("CARGO_PKG_VERSION"),
+            setup.version
+        ),
+    };
+    Ok((what, true))
+}
+
+/// Runs setup again, with the same arguments, as the binary at `path`; returns only when that
+/// cannot be done.
+fn start_again(path: &Path, note: &str) -> SetupError {
+    use std::os::unix::process::CommandExt;
+
+    let error = Command::new(path)
+        .args(std::env::args_os().skip(1))
+        .env(REPLACED, note)
+        .exec();
+    SetupError::Command {
+        command: format!("{} setup", path.display()),
+        detail: format!("the new binary could not be started: {error}"),
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn sha256_of_file(path: &Path) -> Option<String> {
+    std::fs::read(path).ok().map(|bytes| sha256_hex(&bytes))
+}
+
+/// The first twelve hex digits, for people.
+fn short(digest: &str) -> &str {
+    &digest[..digest.len().min(12)]
 }
 
 /// The proxy variables. `setup` writes them only where ports 80 and 443 are not redirected,
@@ -928,6 +1005,7 @@ mod tests {
     fn setup() -> api::Setup {
         api::Setup {
             version: "0.1.0".into(),
+            cli_sha256: Default::default(),
             host: "10.43.0.53".into(),
             api_port: 8080,
             forward_proxy_port: Some(3128),
@@ -936,6 +1014,83 @@ mod tests {
             tcp_addresses: "198.18.0.0/16".into(),
             tcp_transparent_port: None,
         }
+    }
+
+    /// A ProxyBox that hands out `binary` as the CLI, counting the downloads.
+    async fn cli_server(
+        binary: &'static [u8],
+    ) -> (Client, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let downloads = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = downloads.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 4096];
+                let _ = stream.read(&mut request).await.unwrap();
+                counted.fetch_add(1, Ordering::SeqCst);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    binary.len()
+                );
+                stream.write_all(head.as_bytes()).await.unwrap();
+                stream.write_all(binary).await.unwrap();
+            }
+        });
+        (
+            Client::new(format!("http://{address}").parse().unwrap()),
+            downloads,
+        )
+    }
+
+    #[tokio::test]
+    async fn the_cli_is_compared_by_its_digest_not_its_version() {
+        use std::sync::atomic::Ordering;
+
+        let dir = std::env::temp_dir().join(format!("mondenkind-setup-{}", uuid::Uuid::new_v4()));
+        let installed = dir.join("usr/local/bin/mondenkind");
+        write(&installed, "old build", 0o755).unwrap();
+        let (client, downloads) = cli_server(b"new build").await;
+        let target = format!("linux/{}", std::env::consts::ARCH);
+        let mut setup = setup();
+        setup.version = env!("CARGO_PKG_VERSION").into();
+
+        // The same version, another build: replaced, and checked against the digest.
+        setup
+            .cli_sha256
+            .insert(target.clone(), sha256_hex(b"new build"));
+        let (note, replaced) = update_cli(&client, &setup, &dir).await.unwrap();
+        assert!(replaced, "{note}");
+        assert_eq!(std::fs::read(&installed).unwrap(), b"new build");
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+        // Now the same build: nothing downloaded.
+        let (note, replaced) = update_cli(&client, &setup, &dir).await.unwrap();
+        assert!(!replaced, "{note}");
+        assert!(note.contains(&sha256_hex(b"new build")[..12]), "{note}");
+        assert_eq!(downloads.load(Ordering::SeqCst), 1);
+
+        // A download that is not what ProxyBox says: refused, the binary left as it was.
+        write(&installed, "old build", 0o755).unwrap();
+        setup
+            .cli_sha256
+            .insert(target.clone(), sha256_hex(b"other"));
+        let error = update_cli(&client, &setup, &dir).await.unwrap_err();
+        assert!(error.to_string().contains("nothing replaced"), "{error}");
+        assert_eq!(std::fs::read(&installed).unwrap(), b"old build");
+
+        // A ProxyBox without digests: the version, as before.
+        setup.cli_sha256.clear();
+        let (note, replaced) = update_cli(&client, &setup, &dir).await.unwrap();
+        assert!(!replaced, "{note}");
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -358,17 +358,26 @@ fn reached_at(headers: &axum::http::HeaderMap) -> Result<(String, u16), ApiError
 /// principals declare).
 async fn setup(
     State(ApiState {
-        policy, listeners, ..
+        policy,
+        listeners,
+        dist_dir,
+        ..
     }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult<api::Setup> {
     let (host, api_port) = reached_at(&headers)?;
-    let policy = read(&policy);
-    let environment = identify(&policy, peer.ip())?;
-    let _ = environment;
+    {
+        let policy = read(&policy);
+        identify(&policy, peer.ip())?;
+    }
+    // A few megabytes per build, read at each machine's setup (at boot, mostly).
+    let cli_sha256 = tokio::task::spawn_blocking(move || crate::dist::digests(&dist_dir))
+        .await
+        .unwrap_or_default();
     Ok(Json(api::Setup {
         version: env!("CARGO_PKG_VERSION").to_owned(),
+        cli_sha256,
         host,
         api_port,
         forward_proxy_port: listeners.forward_proxy,

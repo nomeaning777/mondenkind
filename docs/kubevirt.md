@@ -176,7 +176,8 @@ and idempotently:
 - **The skills** go into the user's `~/.claude/skills`, `~/.agents/skills` and
   `~/.hermes/skills` (`docs/agent-skill.md`).
 - **At every boot** the `mondenkind-setup` service runs `mondenkind setup --refresh`, so the
-  CLI, the CA and the skills follow ProxyBox. `--skip <step>` leaves a step out (`cli`, `ca`,
+  CLI, the CA and the skills follow ProxyBox. The CLI is compared with ProxyBox's build by
+  SHA-256, not by version, and a replaced CLI runs the rest of the setup itself. `--skip <step>` leaves a step out (`cli`, `ca`,
   `env`, `redirect`, `relay`, `git`, `watch`, `skills`, `boot`); `mondenkind setup --json` says
   what was done.
 - **SSH.** `ssh_authorized_keys` is whoever may log in once the forward lets them through.

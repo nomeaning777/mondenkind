@@ -197,6 +197,11 @@ impl LogWhat {
 pub struct Setup {
     /// ProxyBox's version, which the CLI should match.
     pub version: String,
+    /// The SHA-256 (hex) of each CLI build ProxyBox hands out, by `<os>/<arch>`: what
+    /// `mondenkind setup` compares the installed CLI with, since the version alone stays the
+    /// same across builds.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cli_sha256: std::collections::BTreeMap<String, String>,
     /// ProxyBox's address as the caller reached it: the host of the request.
     pub host: String,
     /// The environment API's port, likewise.

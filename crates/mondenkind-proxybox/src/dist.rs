@@ -34,6 +34,25 @@ pub fn targets(dist_dir: &Path) -> Vec<String> {
     targets
 }
 
+/// The SHA-256 (hex) of each build under `dist_dir`, by `<os>/<arch>`; a build that cannot be
+/// read is left out.
+pub fn digests(dist_dir: &Path) -> std::collections::BTreeMap<String, String> {
+    targets(dist_dir)
+        .into_iter()
+        .filter_map(|target| {
+            let (os, arch) = target.split_once('/')?;
+            let bytes = std::fs::read(binary_path(dist_dir, os, arch)?).ok()?;
+            let digest = ring::digest::digest(&ring::digest::SHA256, &bytes);
+            let hex = digest
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            Some((target, hex))
+        })
+        .collect()
+}
+
 /// A plain lower-case token, as `uname -s` and `uname -m` produce; nothing a path could be
 /// built from.
 fn token(value: &str) -> bool {
@@ -116,6 +135,18 @@ mod tests {
         std::fs::create_dir_all(dir.join("linux-aarch64")).unwrap(); // no binary in it
         std::fs::create_dir_all(dir.join("junk")).unwrap();
         dir
+    }
+
+    #[test]
+    fn each_build_has_its_digest() {
+        let dir = dist();
+        let digests = digests(&dir);
+        assert_eq!(digests.keys().collect::<Vec<_>>(), ["linux/x86_64"]);
+        // What `printf '\177ELF fake' | sha256sum` says.
+        let expected = "05067a1051ea4cc87d8f81a8f7144608987d36d97fb47ce6a6fc3a3568b0ccf3";
+        assert_eq!(digests["linux/x86_64"], expected);
+        assert_eq!(expected.len(), 64);
+        assert!(super::digests(Path::new("/nonexistent")).is_empty());
     }
 
     #[test]
