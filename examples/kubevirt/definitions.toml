@@ -127,6 +127,28 @@ http = [
   ] },
 ]
 
+[permission_sets.bazel]
+description = "Bazel: the Central Registry, its mirror, and Bazel's releases"
+max_request_duration = "8h"
+http = [
+  { domain = "bcr.bazel.build", methods = ["GET", "HEAD"] }, # the Bazel Central Registry
+  { domain = "mirror.bazel.build", methods = ["GET", "HEAD"] }, # copies of the archives modules fetch
+  { domain = "releases.bazel.build", methods = ["GET", "HEAD"] }, # Bazel itself, as bazelisk downloads it
+]
+
+[permission_sets.mise]
+description = "mise: its site and the versions of the tools it installs"
+max_request_duration = "8h"
+http = [
+  { domain = "mise.en.dev", methods = ["GET", "HEAD"] },
+  { domain = "mise-versions.jdx.dev", methods = ["GET", "HEAD"] }, # the versions each tool has
+]
+
+[permission_sets.dprint]
+description = "dprint: its plugins"
+max_request_duration = "8h"
+http = [{ domain = "plugins.dprint.dev", methods = ["GET"] }]
+
 # Package mirrors are plain HTTP (port 80), which ProxyBox checks the same way.
 [permission_sets.debian]
 description = "Debian's package mirrors, for apt"
@@ -277,6 +299,9 @@ requestable_permission_sets = [
   "python",
   "go",
   "ruby",
+  "bazel",
+  "dprint",
+  "mise",
   "debian",
   "ubuntu",
   "github-read",
