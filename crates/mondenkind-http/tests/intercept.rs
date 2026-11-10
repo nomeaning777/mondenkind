@@ -31,6 +31,8 @@ struct Checker {
     /// The request bodies shown to it, and the responses, as (status, body).
     bodies: Mutex<Vec<String>>,
     responses: Mutex<Vec<(u16, String)>>,
+    /// Why a response whose body it asked for was not shown.
+    unread: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -88,6 +90,17 @@ impl RequestHandler for Checker {
             .lock()
             .unwrap()
             .push((status.as_u16(), String::from_utf8_lossy(body).into_owned()));
+    }
+
+    async fn response_unread(
+        &self,
+        _peer: SocketAddr,
+        _host: &str,
+        _request: &http::request::Parts,
+        _status: StatusCode,
+        reason: &str,
+    ) {
+        self.unread.lock().unwrap().push(reason.to_owned());
     }
 }
 
@@ -165,6 +178,13 @@ async fn start_origin(authority: &Arc<Authority>) -> SocketAddr {
                         .get("authorization")
                         .map(|h| h.to_str().unwrap().to_owned())
                         .unwrap_or_default();
+                    let accept_encoding = request
+                        .headers()
+                        .get("accept-encoding")
+                        .map(|h| h.to_str().unwrap().to_owned())
+                        .unwrap_or_default();
+                    // An origin that codes its answer whatever it is asked.
+                    let coded = uri.starts_with("/coded");
                     if uri == "/trailers" {
                         // A gRPC-like answer: data, then trailers, which only HTTP/2 carries.
                         let frames: Vec<
@@ -193,12 +213,15 @@ async fn start_origin(authority: &Arc<Authority>) -> SocketAddr {
                     }
                     let body = request.into_body().collect().await.unwrap().to_bytes();
                     let text = format!(
-                        "{method} {uri} host={host} auth={auth} body={} version={version:?} host_header={host_header}",
+                        "{method} {uri} host={host} auth={auth} body={} version={version:?} host_header={host_header} accept_encoding={accept_encoding}",
                         String::from_utf8_lossy(&body)
                     );
+                    let mut response = hyper::Response::builder().header("x-origin", "yes");
+                    if coded {
+                        response = response.header("content-encoding", "gzip");
+                    }
                     Ok::<_, std::convert::Infallible>(
-                        hyper::Response::builder()
-                            .header("x-origin", "yes")
+                        response
                             .body(Full::new(bytes::Bytes::from(text)).boxed())
                             .unwrap(),
                     )
@@ -241,6 +264,7 @@ async fn setup() -> Setup {
         seen: Mutex::new(Vec::new()),
         bodies: Mutex::new(Vec::new()),
         responses: Mutex::new(Vec::new()),
+        unread: Mutex::new(Vec::new()),
     });
     let interception = Interception {
         tls: proxy_ca.server_config().unwrap(),
@@ -450,14 +474,17 @@ async fn bodies_are_shown_to_the_handler_when_it_asks() {
         stream,
         &setup.proxy_ca,
         &[
-            // Shown to the handler and sent on whole; the answer is shown too.
-            "PUT /a HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 5\r\n\r\nhello",
+            // Shown to the handler and sent on whole; the answer is shown too, asked for
+            // without a content coding, whatever the client accepts.
+            "PUT /a HTTP/1.1\r\nHost: origin.test\r\nAccept-Encoding: gzip, deflate\r\nContent-Length: 5\r\n\r\nhello",
+            // An origin that codes it anyway: the client gets it, the handler hears why not.
+            "PUT /coded HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 2\r\n\r\nhi",
             // The handler refuses on what it reads.
             "PUT /b HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 9\r\n\r\nforbidden",
             // Over the size the handler asked for.
             "PUT /c HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 20\r\n\r\n12345678901234567890",
-            // A POST is not looked into, and goes through as it comes.
-            "POST /d HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi",
+            // A POST is not looked into, and goes through as it comes, codings included.
+            "POST /d HTTP/1.1\r\nHost: origin.test\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi",
         ],
     )
     .await;
@@ -472,21 +499,39 @@ async fn bodies_are_shown_to_the_handler_when_it_asks() {
         "{}",
         responses[0]
     );
-    assert!(responses[1].starts_with("HTTP/1.1 403"), "{}", responses[1]);
-    assert!(responses[2].starts_with("HTTP/1.1 413"), "{}", responses[2]);
     assert!(
-        responses[3].contains("POST /d") && responses[3].contains("body=hi"),
+        responses[0].contains("accept_encoding=identity"),
         "{}",
-        responses[3]
+        responses[0]
+    );
+    assert!(
+        responses[1].starts_with("HTTP/1.1 200 OK")
+            && responses[1]
+                .to_ascii_lowercase()
+                .contains("content-encoding: gzip"),
+        "{}",
+        responses[1]
+    );
+    assert!(responses[2].starts_with("HTTP/1.1 403"), "{}", responses[2]);
+    assert!(responses[3].starts_with("HTTP/1.1 413"), "{}", responses[3]);
+    assert!(
+        responses[4].contains("POST /d")
+            && responses[4].contains("body=hi")
+            && responses[4].contains("accept_encoding=gzip, deflate"),
+        "{}",
+        responses[4]
     );
     assert_eq!(
         *setup.checker.bodies.lock().unwrap(),
-        vec!["hello".to_owned(), "forbidden".to_owned()]
+        vec!["hello".to_owned(), "hi".to_owned(), "forbidden".to_owned()]
     );
     let seen = setup.checker.responses.lock().unwrap();
-    assert_eq!(seen.len(), 1);
+    assert_eq!(seen.len(), 1, "{seen:?}");
     assert_eq!(seen[0].0, 200);
     assert!(seen[0].1.contains("body=hello"), "{}", seen[0].1);
+    let unread = setup.checker.unread.lock().unwrap();
+    assert_eq!(unread.len(), 1, "{unread:?}");
+    assert!(unread[0].contains("gzip"), "{}", unread[0]);
 }
 
 #[tokio::test]
@@ -536,7 +581,7 @@ async fn connect_tunnels_are_intercepted_checked_and_forwarded_over_tls() {
     );
     assert!(
         responses[0].ends_with(
-            "POST /items?x=1 host=origin.test auth=Bearer injected body=hi version=HTTP/2.0 host_header=false"
+            "POST /items?x=1 host=origin.test auth=Bearer injected body=hi version=HTTP/2.0 host_header=false accept_encoding="
         ),
         "{}",
         responses[0]
@@ -550,7 +595,7 @@ async fn connect_tunnels_are_intercepted_checked_and_forwarded_over_tls() {
     // The connection survived the rejection: a later request still goes through.
     assert!(
         responses[2]
-            .ends_with("GET /again host=origin.test auth=Bearer injected body= version=HTTP/2.0 host_header=false"),
+            .ends_with("GET /again host=origin.test auth=Bearer injected body= version=HTTP/2.0 host_header=false accept_encoding="),
         "{}",
         responses[2]
     );
@@ -596,7 +641,11 @@ async fn redirected_tls_connections_are_intercepted_the_same_way() {
     let responses = https_over(
         stream,
         &setup.proxy_ca,
-        &["GET /path HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n"],
+        &[
+            "GET /path HTTP/1.1\r\nHost: origin.test\r\nAccept-Encoding: gzip\r\n\r\n",
+            // Its answer read by the handler: asked for without a content coding.
+            "PUT /read HTTP/1.1\r\nHost: origin.test\r\nAccept-Encoding: gzip\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+        ],
     )
     .await;
     assert!(
@@ -606,11 +655,17 @@ async fn redirected_tls_connections_are_intercepted_the_same_way() {
     );
     assert!(
         responses[0]
-            .ends_with("GET /path host=origin.test auth=Bearer injected body= version=HTTP/1.1 host_header=true"),
+            .ends_with("GET /path host=origin.test auth=Bearer injected body= version=HTTP/1.1 host_header=true accept_encoding=gzip"),
         "{}",
         responses[0]
     );
-    assert_eq!(setup.checker.seen.lock().unwrap().len(), 1);
+    assert!(
+        responses[1].ends_with("accept_encoding=identity"),
+        "{}",
+        responses[1]
+    );
+    assert_eq!(setup.checker.seen.lock().unwrap().len(), 2);
+    assert_eq!(setup.checker.responses.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

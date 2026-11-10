@@ -77,6 +77,16 @@ impl Gcp {
     }
 }
 
+/// What an exchange's answer taught: a credential, nothing (it failed), or a successful
+/// answer whose credential could not be read, which the environment then holds and ProxyBox
+/// refuses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Learned {
+    Credential,
+    Nothing,
+    Unreadable,
+}
+
 /// Pinning Google's credentials on the hosts a `gcp_hosts` grant names: only credentials that
 /// came out of this environment's own tokens are let through, so that Google's hosts cannot
 /// carry data out under a credential brought in from elsewhere. ProxyBox learns the
@@ -313,25 +323,26 @@ impl Pinning {
 
     /// Learns the credential in the answer of an exchange, if there is one: STS's
     /// `access_token` with `expires_in`, IAM Credentials' `accessToken` with `expireTime` or
-    /// `token`, a registry's `token` or `access_token`.
+    /// `token`, a registry's `token` or `access_token`. Whether a successful answer held
+    /// none that could be read: a credential the environment has and ProxyBox will refuse.
     pub fn learn(
         &self,
         environment: &EnvironmentId,
         status: http::StatusCode,
         body: &[u8],
         now: Timestamp,
-    ) {
+    ) -> Learned {
         if !status.is_success() {
-            return;
+            return Learned::Nothing;
         }
         let Ok(answer) = serde_json::from_slice::<serde_json::Value>(body) else {
-            return;
+            return Learned::Unreadable;
         };
         let token = ["access_token", "accessToken", "token"]
             .iter()
             .find_map(|key| answer.get(*key).and_then(serde_json::Value::as_str));
         let Some(token) = token else {
-            return;
+            return Learned::Unreadable;
         };
         let expires_at = answer
             .get("expires_in")
@@ -345,6 +356,7 @@ impl Pinning {
             })
             .unwrap_or(now + DEFAULT_CREDENTIAL_LIFETIME);
         self.remember(environment, token, expires_at, now);
+        Learned::Credential
     }
 
     pub fn remember(
@@ -680,13 +692,40 @@ mod tests {
             );
             assert!(pinning.knows(&dev.id, "registry.jwt", now));
             // A failed exchange teaches nothing.
-            pinning.learn(
-                &dev.id,
-                http::StatusCode::UNAUTHORIZED,
-                br#"{"access_token":"never"}"#,
-                now,
+            assert_eq!(
+                pinning.learn(
+                    &dev.id,
+                    http::StatusCode::UNAUTHORIZED,
+                    br#"{"access_token":"never"}"#,
+                    now,
+                ),
+                Learned::Nothing
             );
             assert!(!pinning.knows(&dev.id, "never", now));
+            // A successful answer that cannot be read (gzip, say) is said to be, since the
+            // credential in it will be refused.
+            assert_eq!(
+                pinning.learn(
+                    &dev.id,
+                    http::StatusCode::OK,
+                    b"\x1f\x8b\x08\x00compressed",
+                    now
+                ),
+                Learned::Unreadable
+            );
+            assert_eq!(
+                pinning.learn(&dev.id, http::StatusCode::OK, br#"{"other":1}"#, now),
+                Learned::Unreadable
+            );
+            assert_eq!(
+                pinning.learn(
+                    &dev.id,
+                    http::StatusCode::OK,
+                    br#"{"access_token":"ya29.read"}"#,
+                    now
+                ),
+                Learned::Credential
+            );
         }
     }
 }

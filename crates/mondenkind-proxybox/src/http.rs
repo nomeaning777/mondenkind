@@ -659,6 +659,21 @@ enum Plan {
 }
 
 impl PolicyRequestHandler {
+    /// A successful exchange of Google's credentials whose credential ProxyBox did not learn:
+    /// the environment has it, and its next request with it will be refused. Said in the log
+    /// and the environment's, so that the refusal is not a riddle.
+    fn credential_unlearned(&self, environment: &EnvironmentId, host: &str, reason: &str) {
+        warn!(%environment, %host, %reason, "a credential exchanged through ProxyBox was not learned");
+        if let Ok(name) = DomainName::parse(host) {
+            self.env_log.record(
+                environment,
+                Event::failed(What::Http, Subject::host(name, None), reason.to_owned()).advice(
+                    "requests with the credential it made will be refused; ProxyBox's log has the details, tell the owner",
+                ),
+            );
+        }
+    }
+
     pub fn new(policy: SharedPolicy, github: Arc<Minter>) -> Self {
         Self {
             policy,
@@ -1287,8 +1302,32 @@ impl RequestHandler for PolicyRequestHandler {
             return;
         };
         let now = Timestamp::now();
-        self.pinning.learn(&environment, status, body, now);
-        debug!(%environment, %host, %status, "watched an exchange of Google's credentials");
+        match self.pinning.learn(&environment, status, body, now) {
+            crate::gcp::Learned::Unreadable => self.credential_unlearned(
+                &environment,
+                host,
+                "the answer held no credential ProxyBox could read",
+            ),
+            _ => {
+                debug!(%environment, %host, %status, "watched an exchange of Google's credentials")
+            }
+        }
+    }
+
+    async fn response_unread(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        _request: &http::request::Parts,
+        status: StatusCode,
+        reason: &str,
+    ) {
+        let Some(environment) = read(&self.policy).identify(peer.ip()).map(|e| e.id.clone()) else {
+            return;
+        };
+        if status.is_success() {
+            self.credential_unlearned(&environment, host, reason);
+        }
     }
 
     async fn failed(&self, peer: SocketAddr, host: &str, _port: u16, failure: &UpstreamFailure) {

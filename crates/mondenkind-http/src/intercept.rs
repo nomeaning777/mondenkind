@@ -421,6 +421,7 @@ impl<H: ConnectHandler> Session<H> {
             inspection,
         )
         .await?;
+        ask_uncoded(&mut parts.headers, inspection);
         // What was sent, for the handler to place the response by.
         let sent = parts.clone();
 
@@ -502,8 +503,31 @@ pub(crate) async fn request_body(
     Ok(full(bytes))
 }
 
+/// When the handler is to read the response body: asks the origin for it without a content
+/// coding. Every client takes that; a body ProxyBox cannot read is one it learns nothing from.
+pub(crate) fn ask_uncoded(headers: &mut http::HeaderMap, inspection: Inspection) {
+    if inspection.response_body.is_some() {
+        headers.insert(
+            header::ACCEPT_ENCODING,
+            http::HeaderValue::from_static("identity"),
+        );
+    }
+}
+
+/// The content coding of a response, when it has one other than `identity`.
+fn coding(headers: &http::HeaderMap) -> Option<String> {
+    let codings: Vec<String> = headers
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .flat_map(|value| value.to_str().unwrap_or("?").split(','))
+        .map(|coding| coding.trim().to_ascii_lowercase())
+        .filter(|coding| !coding.is_empty() && coding != "identity")
+        .collect();
+    (!codings.is_empty()).then(|| codings.join(", "))
+}
+
 /// The response as the client gets it: read whole and shown to the handler when it asked,
-/// else as it comes.
+/// else as it comes. A body coded against the request is not shown; the handler hears why.
 pub(crate) async fn response_body(
     requests: &dyn RequestHandler,
     peer: SocketAddr,
@@ -528,9 +552,19 @@ pub(crate) async fn response_body(
                 format!("the answer is looked at and must be under {limit} bytes"),
             ),
         })?;
-    requests
-        .response(peer, host, sent, parts.status, &bytes)
-        .await;
+    match coding(&parts.headers) {
+        None => {
+            requests
+                .response(peer, host, sent, parts.status, &bytes)
+                .await
+        }
+        Some(coding) => {
+            let reason = format!("the answer came coded ({coding}) though asked for none");
+            requests
+                .response_unread(peer, host, sent, parts.status, &reason)
+                .await
+        }
+    }
     Ok(Response::from_parts(parts, full(bytes)))
 }
 

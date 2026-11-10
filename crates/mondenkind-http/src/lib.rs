@@ -126,8 +126,9 @@ pub trait RequestHandler: Send + Sync + 'static {
     }
 
     /// The response to a request, when [`inspect`](Self::inspect) asked for its body: the
-    /// status and the body, before the client gets them. Nothing, unless the handler says
-    /// otherwise.
+    /// status and the body, before the client gets them. The request went out asking for no
+    /// content coding (`Accept-Encoding: identity`), so the body is as the origin meant it.
+    /// Nothing, unless the handler says otherwise.
     async fn response(
         &self,
         peer: SocketAddr,
@@ -137,6 +138,20 @@ pub trait RequestHandler: Send + Sync + 'static {
         body: &[u8],
     ) {
         let _ = (peer, host, request, status, body);
+    }
+
+    /// The response to a request whose body [`inspect`](Self::inspect) asked for, when the
+    /// body could not be shown: the origin coded it (gzip, say) although asked not to. The
+    /// client gets it as it came. Nothing, unless the handler says otherwise.
+    async fn response_unread(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        status: StatusCode,
+        reason: &str,
+    ) {
+        let _ = (peer, host, request, status, reason);
     }
 
     /// Told when a request that [`inspect`](Self::inspect) let through got no answer from

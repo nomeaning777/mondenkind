@@ -316,6 +316,7 @@ pub(crate) async fn forward_to<H: ConnectHandler>(
                 inspection,
             )
             .await?;
+            crate::intercept::ask_uncoded(&mut parts.headers, inspection);
             let sent = parts.clone();
             let host = target.host.clone();
             let upstream = handler.dial(&target.host, target.port).await?;
