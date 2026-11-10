@@ -55,9 +55,11 @@ enum Command {
         since: Span,
     },
     /// Print the environment variables this environment should have, for
-    /// `eval "$(mondenkind env)"`: the ones that point tools at ProxyBox, and the ones the
-    /// permission sets it holds declare (a placeholder such as `mondenkind-injected` for a
-    /// token ProxyBox puts into requests itself, a model's URL, a secret's value).
+    /// `eval "$(mondenkind env)"`: where ProxyBox's API is, the trust variables, and the ones
+    /// the permission sets it holds declare (a placeholder such as `mondenkind-injected` for a
+    /// token ProxyBox puts into requests itself, a model's URL, a secret's value). The proxy
+    /// variables only with `--proxy`: where ports 80 and 443 are redirected to ProxyBox,
+    /// tools just connect.
     Env(EnvArgs),
     /// Print the git configuration the permission sets this environment holds declare, in
     /// git's own format; `mondenkind setup` has `~/.gitconfig` include it from
@@ -252,11 +254,16 @@ enum CaCommand {
 
 #[derive(Debug, Args)]
 struct EnvArgs {
+    /// Also print HTTP_PROXY, HTTPS_PROXY and NO_PROXY (and their lower-case forms), pointing
+    /// at ProxyBox's forward proxy: for an environment whose ports 80 and 443 are not
+    /// redirected to ProxyBox, or for a tool that must reach a port other than those two.
+    #[arg(long)]
+    proxy: bool,
     /// Port of the HTTP(S) proxy on ProxyBox.
-    #[arg(long, value_name = "PORT", default_value_t = DEFAULT_PROXY_PORT)]
+    #[arg(long, value_name = "PORT", default_value_t = DEFAULT_PROXY_PORT, requires = "proxy")]
     proxy_port: u16,
-    /// Host name or address of ProxyBox, if not the one the API was found at.
-    #[arg(long, value_name = "HOST")]
+    /// Host name or address of ProxyBox's forward proxy, if not the one the API was found at.
+    #[arg(long, value_name = "HOST", requires = "proxy")]
     host: Option<String>,
     /// Print `NAME='value'` lines for a `.env` file instead of `export` lines for a shell.
     #[arg(long)]
@@ -925,26 +932,20 @@ fn wait_duration(span: Span) -> Result<Duration, Error> {
     Ok(Duration::from_secs_f64(seconds))
 }
 
-/// The variables an environment's tools need, in the order they are printed.
+/// The variables an environment's tools need, in the order they are printed: the proxy
+/// variables when asked for, then where the API is.
 fn environment_variables(
-    host: &str,
-    proxy_port: u16,
+    proxy: Option<(&str, u16)>,
     api: &http::Uri,
 ) -> Vec<(&'static str, String)> {
-    let proxy = format!("http://{host}:{proxy_port}");
-    let no_proxy = format!("{host},localhost,127.0.0.1");
-    vec![
-        ("HTTP_PROXY", proxy.clone()),
-        ("HTTPS_PROXY", proxy.clone()),
-        ("http_proxy", proxy.clone()),
-        ("https_proxy", proxy),
-        ("NO_PROXY", no_proxy.clone()),
-        ("no_proxy", no_proxy),
-        (
-            endpoint::API_ENV,
-            api.to_string().trim_end_matches('/').to_owned(),
-        ),
-    ]
+    let mut variables = proxy
+        .map(|(host, port)| setup::proxy_variables(host, port))
+        .unwrap_or_default();
+    variables.push((
+        endpoint::API_ENV,
+        api.to_string().trim_end_matches('/').to_owned(),
+    ));
+    variables
 }
 
 /// Everything `mondenkind env` prints: where ProxyBox is, the trust variables when the CA is
@@ -956,18 +957,21 @@ async fn env_variables(
     endpoint: &http::Uri,
     args: &EnvArgs,
 ) -> Result<Vec<(String, String)>, Error> {
-    let host = match &args.host {
-        Some(host) => host.clone(),
-        None => endpoint
-            .host()
-            .ok_or_else(|| Error::NoHost(endpoint.clone()))?
-            .to_owned(),
+    let host = match (&args.host, args.proxy) {
+        (_, false) => None,
+        (Some(host), true) => Some(host.clone()),
+        (None, true) => Some(
+            endpoint
+                .host()
+                .ok_or_else(|| Error::NoHost(endpoint.clone()))?
+                .to_owned(),
+        ),
     };
-    let mut variables: Vec<(String, String)> =
-        environment_variables(&host, args.proxy_port, endpoint)
-            .into_iter()
-            .map(|(name, value)| (name.to_owned(), value))
-            .collect();
+    let proxy = host.as_deref().map(|host| (host, args.proxy_port));
+    let mut variables: Vec<(String, String)> = environment_variables(proxy, endpoint)
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value))
+        .collect();
     if let Some(installed) = ca::locate() {
         variables.extend(
             ca::variables(&installed)
@@ -1354,9 +1358,13 @@ mod tests {
     }
 
     #[test]
-    fn env_prints_proxy_settings_for_the_api_host() {
-        let variables =
-            environment_variables("proxybox", 3128, &"http://proxybox:8080/".parse().unwrap());
+    fn env_prints_proxy_settings_only_when_asked() {
+        let api = "http://proxybox:8080/".parse().unwrap();
+        assert_eq!(
+            render_exports(&environment_variables(None, &api)),
+            "export MONDENKIND_API='http://proxybox:8080'\n"
+        );
+        let variables = environment_variables(Some(("proxybox", 3128)), &api);
         assert_eq!(
             render_exports(&variables),
             "export HTTP_PROXY='http://proxybox:3128'\n\

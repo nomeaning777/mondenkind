@@ -6,7 +6,8 @@
 //! - `cli`: the binary at `/usr/local/bin/mondenkind` follows ProxyBox's version.
 //! - `ca`: ProxyBox's CA into `/etc/mondenkind` and the system store.
 //! - `env`: `/etc/environment` for every process (where ProxyBox is, the trust variables,
-//!   `GIT_TERMINAL_PROMPT=0`), and `/etc/profile.d/mondenkind.sh` for login shells, which
+//!   `GIT_TERMINAL_PROMPT=0`; the proxy variables only where ports 80 and 443 are not
+//!   redirected), and `/etc/profile.d/mondenkind.sh` for login shells, which
 //!   runs `mondenkind env` and `mondenkind gitconfig` so that what the permission sets
 //!   declare is fresh at each login.
 //! - `redirect`: nft rules leading ports 80 and 443, and the raw TCP range, to ProxyBox, as a
@@ -142,39 +143,43 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
     } else {
         ca::locate()
     };
+    // The redirect first: whether ports 80 and 443 lead to ProxyBox decides whether the
+    // environment file needs the proxy variables, and only a redirect seen in place counts.
+    // A failure here still lets the file get them before setup reports it.
+    let mut redirect_failure = None;
+    let mut redirected = false;
+    if wanted(Step::Redirect) {
+        match redirect(&setup, root) {
+            Ok((done, web)) => {
+                redirected = web;
+                report.note(Step::Redirect, done);
+            }
+            Err(error) => redirect_failure = Some(error),
+        }
+    }
     if wanted(Step::Env) {
-        let variables = environment_variables(&api, &setup, installed.as_ref());
+        let variables = environment_variables(&api, &setup, installed.as_ref(), !redirected);
         write_environment(&root.join("etc/environment"), &variables)?;
         write(
             &root.join("etc/profile.d/mondenkind.sh"),
             &profile_script(),
             0o644,
         )?;
-        report.note(Step::Env, "/etc/environment, /etc/profile.d/mondenkind.sh");
-    }
-    if wanted(Step::Redirect) {
-        // nft takes addresses, not names; ProxyBox's name is resolved once, here.
-        let address = resolve(&setup.host)?;
-        match redirect_rules(&setup, &address) {
-            Some(rules) if which("nft").is_some() || !root_is_system(root) => {
-                write(&root.join("etc/mondenkind/redirect.nft"), &rules, 0o644)?;
-                write(
-                    &root.join("etc/systemd/system/mondenkind-redirect.service"),
-                    REDIRECT_UNIT,
-                    0o644,
-                )?;
-                enable(root, "mondenkind-redirect.service")?;
-                report.note(
-                    Step::Redirect,
-                    "ports 80 and 443 and the raw TCP range lead to ProxyBox",
-                );
-            }
-            Some(_) => report.note(Step::Redirect, "skipped: no nft on this machine"),
-            None => report.note(
-                Step::Redirect,
-                "skipped: ProxyBox has no transparent listeners",
+        let proxy = variables.iter().any(|(name, _)| name == "HTTPS_PROXY");
+        report.note(
+            Step::Env,
+            format!(
+                "/etc/environment{}, /etc/profile.d/mondenkind.sh",
+                if proxy {
+                    " (with the proxy variables: ports 80 and 443 are not redirected)"
+                } else {
+                    ""
+                }
             ),
-        }
+        );
+    }
+    if let Some(error) = redirect_failure {
+        return Err(error);
     }
     if wanted(Step::Relay) {
         write(
@@ -271,12 +276,86 @@ async fn update_cli(
     ))
 }
 
-/// What every process needs: where ProxyBox is, the trust variables, and git kept from
-/// prompting (it never has credentials to give; ProxyBox adds them).
+/// The proxy variables. `setup` writes them only where ports 80 and 443 are not redirected,
+/// and removes them otherwise.
+pub const PROXY_VARIABLES: [&str; 6] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+/// The redirect step: what it did, and whether ports 80 and 443 now lead to ProxyBox, which
+/// counts only once the rules are seen loaded.
+fn redirect(setup: &api::Setup, root: &Path) -> Result<(String, bool), SetupError> {
+    // nft takes addresses, not names; ProxyBox's name is resolved once, here.
+    let address = resolve(&setup.host)?;
+    let system = root_is_system(root);
+    match redirect_rules(setup, &address) {
+        Some(rules) if which("nft").is_some() || !system => {
+            write(&root.join("etc/mondenkind/redirect.nft"), &rules, 0o644)?;
+            write(
+                &root.join("etc/systemd/system/mondenkind-redirect.service"),
+                REDIRECT_UNIT,
+                0o644,
+            )?;
+            enable(root, "mondenkind-redirect.service")?;
+            if system {
+                run_command("nft", &["list", "table", "ip", "mondenkind"])?;
+            }
+            let web = web_is_redirected(setup);
+            Ok((
+                if web {
+                    "ports 80 and 443 and the raw TCP range lead to ProxyBox"
+                } else {
+                    "the raw TCP range leads to ProxyBox; ports 80 and 443 do not (no transparent listeners)"
+                }
+                .to_owned(),
+                web,
+            ))
+        }
+        Some(_) => Ok(("skipped: no nft on this machine".to_owned(), false)),
+        None => Ok((
+            "skipped: ProxyBox has no transparent listeners".to_owned(),
+            false,
+        )),
+    }
+}
+
+/// The proxy variables pointing at the forward proxy on `host`, which they leave ProxyBox
+/// itself out of.
+pub fn proxy_variables(host: &str, port: u16) -> Vec<(&'static str, String)> {
+    let proxy = format!("http://{host}:{port}");
+    let no_proxy = format!("{host},localhost,127.0.0.1");
+    PROXY_VARIABLES
+        .into_iter()
+        .map(|name| {
+            let value = if name.eq_ignore_ascii_case("no_proxy") {
+                no_proxy.clone()
+            } else {
+                proxy.clone()
+            };
+            (name, value)
+        })
+        .collect()
+}
+
+/// Whether ProxyBox takes ports 80 and 443 redirected to it, so that the redirect step can
+/// lead both there.
+pub fn web_is_redirected(setup: &api::Setup) -> bool {
+    setup.transparent_tls_port.is_some() && setup.transparent_http_port.is_some()
+}
+
+/// What every process needs: where ProxyBox is, the trust variables, git kept from
+/// prompting (it never has credentials to give; ProxyBox adds them), and, with `proxy`, the
+/// proxy variables.
 pub fn environment_variables(
     api: &str,
     setup: &api::Setup,
     installed: Option<&ca::Installed>,
+    proxy: bool,
 ) -> Vec<(String, String)> {
     let mut variables = vec![(crate::endpoint::API_ENV.to_owned(), api.to_owned())];
     if let Some(installed) = installed {
@@ -286,15 +365,13 @@ pub fn environment_variables(
                 .map(|(name, value)| (name.to_owned(), value)),
         );
     }
-    if let Some(port) = setup.forward_proxy_port {
-        // Tools that speak to a proxy may; the redirects catch the rest.
-        let proxy = format!("http://{}:{port}", setup.host);
-        for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-            variables.push((name.to_owned(), proxy.clone()));
-        }
-        let no_proxy = format!("{},localhost,127.0.0.1", setup.host);
-        variables.push(("NO_PROXY".to_owned(), no_proxy.clone()));
-        variables.push(("no_proxy".to_owned(), no_proxy));
+    if let Some(port) = setup.forward_proxy_port.filter(|_| proxy) {
+        // Without the redirects, the forward proxy is the only way out for HTTP(S).
+        variables.extend(
+            proxy_variables(&setup.host, port)
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value)),
+        );
     }
     variables.push(("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned()));
     variables
@@ -303,8 +380,13 @@ pub fn environment_variables(
 /// Rewrites `/etc/environment`: lines for our names replaced, the rest kept.
 fn write_environment(path: &Path, variables: &[(String, String)]) -> Result<(), SetupError> {
     let existing = std::fs::read_to_string(path).unwrap_or_default();
-    let ours: std::collections::BTreeSet<&str> =
-        variables.iter().map(|(name, _)| name.as_str()).collect();
+    // The proxy variables are ours whether written this time or not: an earlier run may have
+    // written them, before the redirects were there.
+    let ours: std::collections::BTreeSet<&str> = variables
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .chain(PROXY_VARIABLES)
+        .collect();
     let mut lines: Vec<String> = existing
         .lines()
         .filter(|line| {
@@ -710,7 +792,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mondenkind-setup-{}", uuid::Uuid::new_v4()));
         let path = dir.join("environment");
         write(&path, "PATH=/usr/bin\nMONDENKIND_API=http://old:1\n", 0o644).unwrap();
-        let variables = environment_variables("http://10.43.0.53:8080", &setup(), None);
+        let variables = environment_variables("http://10.43.0.53:8080", &setup(), None, true);
         write_environment(&path, &variables).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("PATH=/usr/bin\n"), "{text}");
@@ -738,6 +820,51 @@ mod tests {
             text.starts_with("[user]\n  name = alice\n[include]"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_proxy_variables_are_written_only_where_the_web_is_not_redirected() {
+        let dir = std::env::temp_dir().join(format!("mondenkind-setup-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("environment");
+        assert!(web_is_redirected(&setup()));
+        // Without the redirects: the forward proxy, and ProxyBox itself left out of it.
+        let with = environment_variables("http://10.43.0.53:8080", &setup(), None, true);
+        write_environment(&path, &with).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for name in PROXY_VARIABLES {
+            assert_eq!(
+                text.matches(&format!("\n{name}=")).count(),
+                1,
+                "{name}: {text}"
+            );
+        }
+        assert!(
+            text.contains("NO_PROXY=10.43.0.53,localhost,127.0.0.1\n"),
+            "{text}"
+        );
+        // Redirected, on a later run: an earlier run's proxy variables go, the rest stays.
+        let without = environment_variables("http://10.43.0.53:8080", &setup(), None, false);
+        write_environment(&path, &without).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.to_ascii_lowercase().contains("_proxy="), "{text}");
+        assert!(
+            text.contains("MONDENKIND_API=http://10.43.0.53:8080\n"),
+            "{text}"
+        );
+        assert!(text.contains("GIT_TERMINAL_PROMPT=0\n"), "{text}");
+        // Only one of the two transparent listeners: the other port has no way but the proxy.
+        let mut tls_only = setup();
+        tls_only.transparent_http_port = None;
+        assert!(!web_is_redirected(&tls_only));
+        // The redirect step says whether the web leads to ProxyBox (into a root that is not
+        // the system's, nothing is loaded and there is nothing to see).
+        let root = dir.join("root");
+        let (_, web) = redirect(&setup(), &root).unwrap();
+        assert!(web);
+        assert!(root.join("etc/mondenkind/redirect.nft").is_file());
+        let (done, web) = redirect(&tls_only, &root).unwrap();
+        assert!(!web, "{done}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

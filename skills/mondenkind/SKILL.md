@@ -130,5 +130,10 @@ host and the port. Where it does not, go through the proxy's `CONNECT`:
 `ssh -o ProxyCommand='nc -X connect -x <proxybox>:3128 %h %p' <host>`. Connect by name; an
 address is refused, and a port the grant does not name is refused with a message saying so.
 
-If `mondenkind` cannot find ProxyBox, run `eval "$(mondenkind env --host <proxybox>)"` with
-the gateway's name or address, or set `MONDENKIND_API`.
+HTTP(S) needs no proxy variables: ports 80 and 443 are led to ProxyBox. A tool that must
+reach HTTPS on another port, or an environment without that redirect, goes through the
+forward proxy: `HTTPS_PROXY=http://<proxybox>:3128` for that one command, or
+`eval "$(mondenkind env --proxy)"` for the shell.
+
+If `mondenkind` cannot find ProxyBox, set `MONDENKIND_API=http://<proxybox>:8080` with the
+gateway's name or address.

@@ -20,8 +20,9 @@ sandbox 10.90.0.10 ─────────────►│ proxybox │─
 Two one-shot services set this up with `NET_ADMIN` so that the images that keep running
 need no privileges: `netfilter` adds the redirect rules in ProxyBox's network namespace,
 `sandbox-route` sets the default route in the sandbox's. The sandbox has no proxy
-variables; tools just connect. (`eval "$(mondenkind env)"` would point them at the forward
-proxy on port 3128 instead, which works the same way.)
+variables; tools just connect. (`eval "$(mondenkind env --proxy)"` would point the tools
+that read them at the forward proxy on port 3128 instead; that is for environments without
+the redirects, or for a port other than 80 and 443.)
 
 ## Start it
 

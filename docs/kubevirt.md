@@ -135,8 +135,11 @@ and idempotently:
   hosts a secret is injected into, and Google's hosts with pinned credentials are intercepted
   with certificates from it.
 - **`/etc/environment`** gets `MONDENKIND_API` (the CLI cannot find ProxyBox as the default
-  gateway here), the proxy variables, the trust variables for tools with roots of their own
-  (Node, Deno, pip, gcloud, Python requests), and `GIT_TERMINAL_PROMPT=0`; **`/etc/profile.d/
+  gateway here), the trust variables for tools with roots of their own (Node, Deno, pip,
+  gcloud, Python requests), and `GIT_TERMINAL_PROMPT=0`. No proxy variables: ports 80 and
+  443 are redirected, so tools just connect, all of them the same way. Where the redirect
+  cannot be put in place (no `nft`, `--skip redirect`), the proxy variables are written
+  instead, and a later run that can redirect removes them; **`/etc/profile.d/
   mondenkind.sh`** exports the secrets' variables at each login, as ProxyBox hands them out then
   (`GH_TOKEN=mondenkind-injected` and the like).
 - **Ports 80 and 443.** A small nftables table (`/etc/mondenkind/redirect.nft`, the

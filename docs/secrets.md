@@ -268,7 +268,7 @@ env = { AWS_SECRET_ACCESS_KEY = { secret = "aws-key" }, AWS_REGION = "ap-northea
 In the environment:
 
 ```sh
-eval "$(mondenkind env)"               # ProxyBox's variables, then the sets': export lines
+eval "$(mondenkind env)"               # ProxyBox's API and CA, then the sets': export lines
 mondenkind env --dotenv > ~/.hermes/.env   # NAME='value' lines for a .env file
 mondenkind gitconfig > ~/.config/mondenkind/gitconfig   # the sets' entries, in git's format
 ```
