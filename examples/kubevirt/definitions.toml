@@ -21,6 +21,10 @@ inject = [
   { secret = "github-app", domain = "raw.githubusercontent.com", header = "Authorization", format = "Bearer {value}" },
   { secret = "github-app", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}" },
 ]
+# `gh` wants a token in the environment: a placeholder, which ProxyBox replaces (or drops,
+# when no installation applies). SSH remotes become HTTPS, which is what carries the tokens.
+env = { GH_TOKEN = "mondenkind-injected" }
+gitconfig = { "url.https://github.com/.insteadOf" = "git@github.com:" }
 
 # Claude Code signed in with a Claude subscription: the API, and the host the sign-in's code
 # is exchanged at (the browser part of the sign-in runs on your own device, not in the VM).
@@ -224,6 +228,9 @@ inject = [
   ] },
   { secret = "llm-key", domain = "llm.example.com", header = "Authorization", format = "Bearer {value}" },
 ]
+# What Hermes reads from ~/.hermes/.env (`mondenkind env --dotenv` writes it): placeholders for
+# the tokens ProxyBox injects, and where the model is.
+env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_APP_TOKEN = "mondenkind-injected", OPENAI_API_KEY = "mondenkind-injected", OPENAI_BASE_URL = "https://llm.example.com/v1" }
 
 # Raw TCP, for what is not HTTP(S): the host and the ports, nothing inside checked. Such hosts
 # resolve to addresses in 198.18.0.0/16, which the VM's nftables rules lead to the relay the
@@ -266,20 +273,18 @@ installations = [
 ]
 default = "alice"
 
-# Hermes's tokens, from the same Secret (`--from-file=slack-bot=...` and so on).
+# Hermes's tokens, from the same Secret (`--from-file=slack-bot=...` and so on); how Hermes
+# sees them is the `hermes` set's `env`.
 [users.alice.secrets.slack-bot]
 file = "/etc/mondenkind/secrets/slack-bot"
-env = "SLACK_BOT_TOKEN"
 description = "Hermes's Slack bot token (xoxb-)"
 
 [users.alice.secrets.slack-app]
 file = "/etc/mondenkind/secrets/slack-app"
-env = "SLACK_APP_TOKEN"
 description = "Hermes's Slack app-level token (xapp-), for Socket Mode"
 
 [users.alice.secrets.llm-key]
 file = "/etc/mondenkind/secrets/llm-key"
-env = "OPENAI_API_KEY"
 description = "the model endpoint's key"
 
 # Environments come from the VMs (environment.yaml): one in dev-env labelled

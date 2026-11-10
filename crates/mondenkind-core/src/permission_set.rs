@@ -1,9 +1,12 @@
 //! Permission sets: reusable templates of permissions.
 
+use std::collections::BTreeMap;
+
 use jiff::SignedDuration;
 
 use crate::{
-    Grant, Permission, PermissionSetId, Principal, Provenance, SecretParameter, SecretRef,
+    Grant, Permission, PermissionSetId, Principal, Provenance, SecretName, SecretParameter,
+    SecretRef,
 };
 
 /// A named list of permissions declared in the configuration.
@@ -25,6 +28,22 @@ pub struct PermissionSet {
     pub permissions: Vec<Permission>,
     /// Secrets of the principal the set is bound to, by name.
     pub secrets: Vec<SecretParameter>,
+    /// Environment variables an environment holding the set should have: how the tools in
+    /// it are to see what the set allows (`GH_TOKEN` set to a placeholder for a token ProxyBox
+    /// injects, `OPENAI_BASE_URL`), as literals or as one of the set's secrets.
+    pub env: BTreeMap<String, EnvValue>,
+    /// git configuration such an environment should have, as `key = value` entries
+    /// (`url.https://ghe.example.com/.insteadOf = git@ghe.example.com:`).
+    pub gitconfig: BTreeMap<String, String>,
+}
+
+/// What an environment variable a permission set declares is set to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnvValue {
+    /// The text as written.
+    Literal(String),
+    /// The value of the bound principal's secret of this name, one of the set's `secrets`.
+    Secret(SecretName),
 }
 
 impl PermissionSet {
@@ -35,6 +54,8 @@ impl PermissionSet {
             max_request_duration: None,
             permissions,
             secrets: Vec::new(),
+            env: BTreeMap::new(),
+            gitconfig: BTreeMap::new(),
         }
     }
 

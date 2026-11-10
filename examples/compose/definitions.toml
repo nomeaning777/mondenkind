@@ -130,6 +130,7 @@ description = "A sample secret, handed out and injected"
 http = [{ domain = "httpbin.org", methods = ["GET"], paths = ["/headers", "/get"] }]
 secrets = ["demo-token"]
 inject = [{ secret = "demo-token", domain = "httpbin.org", header = "Authorization", format = "Bearer {value}" }]
+env = { DEMO_TOKEN = { secret = "demo-token" } } # the value itself, for `mondenkind env`
 
 # GCP through workload identity federation (compose.gcp.yaml, docs/gcp.md): roles the pool
 # maps to what they may do; here, reading and writing one bucket. `gcp_hosts` are Google's
@@ -240,6 +241,9 @@ inject = [
   ] },
   { secret = "llm-key", domain = "llm.example.com", header = "Authorization", format = "Bearer {value}" },
 ]
+# What Hermes reads from ~/.hermes/.env (`mondenkind env --dotenv` writes it): placeholders for
+# the tokens ProxyBox injects, and where the model is.
+env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_APP_TOKEN = "mondenkind-injected", OPENAI_API_KEY = "mondenkind-injected", OPENAI_BASE_URL = "https://llm.example.com/v1" }
 
 [users.alice]
 permission_sets = ["web", "github-api", "demo-secret", "gcp-reader"]
@@ -264,23 +268,19 @@ requestable_permission_sets = [
 # A sample value, mounted from demo-secrets/; real ones belong in files only ProxyBox reads.
 [users.alice.secrets.demo-token]
 file = "/etc/mondenkind/secrets/demo-token"
-env = "DEMO_TOKEN"
 description = "sample token"
 
-# Hermes's tokens, sample values here; the env names are what Hermes reads from ~/.hermes/.env.
+# Hermes's tokens, sample values here (how Hermes sees them is the set's `env`, above).
 [users.alice.secrets.slack-bot]
 file = "/etc/mondenkind/secrets/slack-bot"
-env = "SLACK_BOT_TOKEN"
 description = "Hermes's Slack bot token (xoxb-)"
 
 [users.alice.secrets.slack-app]
 file = "/etc/mondenkind/secrets/slack-app"
-env = "SLACK_APP_TOKEN"
 description = "Hermes's Slack app-level token (xapp-), for Socket Mode"
 
 [users.alice.secrets.llm-key]
 file = "/etc/mondenkind/secrets/llm-key"
-env = "OPENAI_API_KEY"
 description = "the model endpoint's key"
 
 [environments.sandbox]

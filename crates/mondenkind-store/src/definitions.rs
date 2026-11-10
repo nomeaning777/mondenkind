@@ -13,9 +13,10 @@ use mondenkind_core::{
 use rusqlite::{Connection, Transaction, params};
 
 use crate::{
-    SecretKind, SecretSource, SecretSpec, StoreError, corrupt, http_from_value, http_value,
-    injections_from_value, injections_value, mcp_from_value, mcp_value, secret_from_value,
-    secret_value, tcp_from_value, tcp_value,
+    SecretKind, SecretSource, SecretSpec, StoreError, corrupt, env_from_value, env_value,
+    gitconfig_from_value, gitconfig_value, http_from_value, http_value, injections_from_value,
+    injections_value, mcp_from_value, mcp_value, secret_from_value, secret_value, tcp_from_value,
+    tcp_value,
 };
 
 /// Where a user can be reached, per channel: `slack` → `U0…`.
@@ -278,12 +279,14 @@ pub(crate) fn replace(
 
     for set in &definitions.permission_sets {
         transaction.execute(
-            "INSERT INTO permission_sets (id, description, max_request_duration_secs)
-             VALUES (?1, ?2, ?3)",
+            "INSERT INTO permission_sets (id, description, max_request_duration_secs, env, gitconfig)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 set.id.as_str(),
                 set.description,
                 set.max_request_duration.map(|d| d.as_secs()),
+                env_value(&set.env),
+                gitconfig_value(&set.gitconfig),
             ],
         )?;
         for (position, permission) in set.permissions.iter().enumerate() {
@@ -363,8 +366,8 @@ pub(crate) fn replace(
             };
             let (kind, config) = spec.kind.to_parts();
             transaction.execute(
-                "INSERT INTO secrets (owner_kind, owner_id, name, kind, config, source_kind, source, env, description)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO secrets (owner_kind, owner_id, name, kind, config, source_kind, source, description)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     owner_kind,
                     owner_id,
@@ -373,7 +376,6 @@ pub(crate) fn replace(
                     config,
                     source_kind,
                     source,
-                    spec.env,
                     spec.description,
                 ],
             )?;
@@ -450,23 +452,28 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
     let mut sets: BTreeMap<String, PermissionSet> = BTreeMap::new();
     {
         let mut statement = transaction.prepare(
-            "SELECT id, description, max_request_duration_secs FROM permission_sets ORDER BY id",
+            "SELECT id, description, max_request_duration_secs, env, gitconfig FROM permission_sets
+             ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<i64>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })?;
         for row in rows {
-            let (set_id, description, max_secs) = row?;
+            let (set_id, description, max_secs, env, gitconfig) = row?;
             let mut set = PermissionSet::new(
                 id::<PermissionSetId>("permission_sets", &set_id)?,
                 Vec::new(),
             );
             set.description = description;
             set.max_request_duration = max_secs.map(SignedDuration::from_secs);
+            set.env = env_from_value("permission_sets", &env)?;
+            set.gitconfig = gitconfig_from_value("permission_sets", &gitconfig)?;
             sets.insert(set_id, set);
         }
         let mut statement = transaction
@@ -590,7 +597,7 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 .insert(channel, external_id);
         }
         let mut statement = transaction.prepare(
-            "SELECT owner_kind, owner_id, name, kind, config, source_kind, source, env, description
+            "SELECT owner_kind, owner_id, name, kind, config, source_kind, source, description
              FROM secrets ORDER BY owner_kind, owner_id, name",
         )?;
         let rows = statement.query_map([], |row| {
@@ -602,13 +609,11 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, String>(8)?,
+                row.get::<_, String>(7)?,
             ))
         })?;
         for row in rows {
-            let (owner_kind, owner_id, name, kind, config, source_kind, source, env, description) =
-                row?;
+            let (owner_kind, owner_id, name, kind, config, source_kind, source, description) = row?;
             let owner = principal_from_row("secrets", &owner_kind, &owner_id)?;
             let kind = SecretKind::from_parts(&kind, &config)
                 .map_err(|e| corrupt("secrets", format!("{e}")))?;
@@ -623,7 +628,6 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 SecretSpec {
                     kind,
                     source,
-                    env,
                     description,
                 },
             );
@@ -925,7 +929,6 @@ mod tests {
                         SecretSpec {
                             kind: SecretKind::GithubToken,
                             source: SecretSource::File("/run/secrets/infra-github".into()),
-                            env: None,
                             description: "deploy bot".into(),
                         },
                     ),
@@ -938,7 +941,6 @@ mod tests {
                             )
                             .unwrap(),
                             source: SecretSource::File("/run/secrets/infra-app.pem".into()),
-                            env: Some("APP_KEY".into()),
                             description: String::new(),
                         },
                     ),

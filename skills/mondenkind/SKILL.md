@@ -70,8 +70,8 @@ Credentials work the same way. Never ask the user to paste a token; check what t
 environment already holds and ask for the rest:
 
 ```sh
-mondenkind secret list                    # what you may use, with its variable name
-eval "$(mondenkind secret env)"           # export GITHUB_TOKEN='...' and the like
+mondenkind secret list                    # what you may use
+eval "$(mondenkind env)"                  # the variables your grants say to set (GH_TOKEN='...' and the like)
 mondenkind secret get github-token        # one value, for tools that take it on the command line
 ```
 

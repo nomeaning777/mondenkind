@@ -168,6 +168,16 @@ impl Client {
         self.call(Method::GET, "/secrets", None::<&()>).await
     }
 
+    /// The environment variables the sets this environment holds declare.
+    pub async fn env(&self) -> Result<Vec<api::EnvVariable>, ClientError> {
+        self.call(Method::GET, "/env", None::<&()>).await
+    }
+
+    /// The git configuration the sets this environment holds declare.
+    pub async fn gitconfig(&self) -> Result<Vec<api::GitConfigEntry>, ClientError> {
+        self.call(Method::GET, "/gitconfig", None::<&()>).await
+    }
+
     pub async fn mcp_servers(&self) -> Result<Vec<api::McpServer>, ClientError> {
         self.call(Method::GET, "/mcp", None::<&()>).await
     }

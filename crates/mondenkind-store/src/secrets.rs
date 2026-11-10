@@ -37,17 +37,6 @@ impl SecretKind {
         }
     }
 
-    /// The environment variable tools of this kind expect, if there is a convention: what
-    /// `gh` reads for github.com, or for any other host.
-    pub fn default_env(&self) -> Option<&'static str> {
-        match self {
-            SecretKind::Opaque => None,
-            SecretKind::GithubToken => Some("GITHUB_TOKEN"),
-            SecretKind::GithubApp(app) if app.is_github_com() => Some("GITHUB_TOKEN"),
-            SecretKind::GithubApp(_) => Some("GH_ENTERPRISE_TOKEN"),
-        }
-    }
-
     /// A kind from its name and its stored configuration (JSON; `{}` for kinds without one).
     pub fn from_parts(name: &str, config: &str) -> Result<Self, KindError> {
         match name {
@@ -116,9 +105,6 @@ pub enum SecretSource {
 pub struct SecretSpec {
     pub kind: SecretKind,
     pub source: SecretSource,
-    /// The environment variable to hand the value over in; [`SecretKind::default_env`]
-    /// unless the definition says otherwise.
-    pub env: Option<String>,
     /// Shown to approvers and to the environment.
     pub description: String,
 }
@@ -154,8 +140,6 @@ mod tests {
             SecretKind::from_parts("github-app", "nope").unwrap_err(),
             KindError::Config(_)
         ));
-        assert_eq!(SecretKind::GithubToken.default_env(), Some("GITHUB_TOKEN"));
-        assert_eq!(SecretKind::Opaque.default_env(), None);
     }
 
     #[test]

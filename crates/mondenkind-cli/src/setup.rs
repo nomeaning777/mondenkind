@@ -7,12 +7,13 @@
 //! - `ca`: ProxyBox's CA into `/etc/mondenkind` and the system store.
 //! - `env`: `/etc/environment` for every process (where ProxyBox is, the trust variables,
 //!   `GIT_TERMINAL_PROMPT=0`), and `/etc/profile.d/mondenkind.sh` for login shells, which
-//!   exports the secrets' variables as ProxyBox hands them out then.
+//!   runs `mondenkind env` and `mondenkind gitconfig` so that what the permission sets
+//!   declare is fresh at each login.
 //! - `redirect`: nft rules leading ports 80 and 443, and the raw TCP range, to ProxyBox, as a
 //!   systemd unit; skipped where there is no `nft`.
 //! - `relay`: `mondenkind relay` as a systemd unit, for the raw TCP range.
-//! - `git`: SSH remotes of github.com and the GitHub Enterprise Servers rewritten to HTTPS,
-//!   through `/etc/gitconfig` including `/etc/mondenkind/gitconfig`.
+//! - `git`: the git configuration the permission sets declare, into
+//!   `~/.config/mondenkind/gitconfig` of `--user`, included from their `~/.gitconfig`.
 //! - `skills`: the skills into the agents' directories of `--user`.
 //! - `boot`: a systemd unit running `mondenkind setup --refresh` at every boot.
 
@@ -185,19 +186,24 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
         report.note(Step::Relay, "mondenkind relay as a service");
     }
     if wanted(Step::Git) {
-        write(
-            &root.join("etc/mondenkind/gitconfig"),
-            &gitconfig(&setup.git_hosts),
-            0o644,
-        )?;
-        include_gitconfig(&root.join("etc/gitconfig"))?;
-        report.note(
-            Step::Git,
-            format!(
-                "SSH remotes rewritten to HTTPS for {}",
-                setup.git_hosts.join(", ")
-            ),
-        );
+        match home_of(args.user.as_deref(), root)? {
+            Some((user, home)) => {
+                let entries = client.gitconfig().await?;
+                let config_dir = home.join(".config");
+                let had_config_dir = config_dir.exists();
+                let path = config_dir.join("mondenkind").join("gitconfig");
+                write(&path, &gitconfig(&entries), 0o644)?;
+                let global = home.join(".gitconfig");
+                include_gitconfig(&global, GITCONFIG_INCLUDE)?;
+                chown_tree(&user, &global)?;
+                chown_tree(&user, path.parent().unwrap_or(&path))?;
+                if !had_config_dir {
+                    chown_tree(&user, &config_dir)?;
+                }
+                report.note(Step::Git, format!("{} entries for {user}", entries.len()));
+            }
+            None => report.note(Step::Git, "skipped: no user to write for"),
+        }
     }
     if wanted(Step::Skills) {
         match home_of(args.user.as_deref(), root)? {
@@ -313,10 +319,16 @@ fn write_environment(path: &Path, variables: &[(String, String)]) -> Result<(), 
     write(path, &format!("{}\n", lines.join("\n")), 0o644)
 }
 
-/// For login shells: the secrets' variables, as ProxyBox hands them out at that moment.
+/// Where the user's git configuration from the sets goes, as `~/.gitconfig` includes it.
+const GITCONFIG_INCLUDE: &str = "~/.config/mondenkind/gitconfig";
+
+/// For login shells: what the permission sets declare, as ProxyBox says at that moment: the
+/// variables, and the git configuration (replaced whole, only when it was fetched).
 fn profile_script() -> String {
-    "# mondenkind: the secrets this environment may use, as variables, fresh at each login.\n\
-     if command -v mondenkind >/dev/null 2>&1; then\n  eval \"$(mondenkind secret env 2>/dev/null)\"\nfi\n"
+    "# mondenkind: what this environment's permission sets declare, fresh at each login.\n\
+     if command -v mondenkind >/dev/null 2>&1; then\n  eval \"$(mondenkind env 2>/dev/null)\"\n  \
+     if mkdir -p \"$HOME/.config/mondenkind\" 2>/dev/null \\\n     && mondenkind gitconfig > \"$HOME/.config/mondenkind/gitconfig.new\" 2>/dev/null; then\n    \
+     mv \"$HOME/.config/mondenkind/gitconfig.new\" \"$HOME/.config/mondenkind/gitconfig\"\n  fi\nfi\n"
         .to_owned()
 }
 
@@ -454,31 +466,63 @@ WantedBy=multi-user.target\n",
     )
 }
 
-/// git's rewrite of SSH remotes to HTTPS for `hosts`, as ProxyBox carries only HTTPS and adds
-/// the credentials there.
-pub fn gitconfig(hosts: &[String]) -> String {
+/// A section and its subsection, as a git configuration file heads them.
+type Heading = (String, Option<String>);
+
+/// The entries the sets declare, as a git configuration file: `section.key` and
+/// `section.subsection.key` keys grouped under their sections, in the order given.
+pub fn gitconfig(entries: &[api::GitConfigEntry]) -> String {
+    let mut sections: Vec<(Heading, Vec<(String, String)>)> = Vec::new();
+    for entry in entries {
+        let first = entry.key.find('.').unwrap_or(0);
+        let last = entry.key.rfind('.').unwrap_or(first);
+        let section = entry.key[..first].to_owned();
+        let subsection = (first != last).then(|| entry.key[first + 1..last].to_owned());
+        let name = entry.key[last + 1..].to_owned();
+        let heading = (section, subsection);
+        match sections.iter_mut().find(|(h, _)| *h == heading) {
+            Some((_, keys)) => keys.push((name, entry.value.clone())),
+            None => sections.push((heading, vec![(name, entry.value.clone())])),
+        }
+    }
     let mut text = String::from(
-        "# Written by `mondenkind setup`: SSH remotes go over HTTPS, through ProxyBox.\n",
+        "# What this environment's permission sets declare; written by `mondenkind gitconfig`.\n",
     );
-    for host in hosts {
-        text.push_str(&format!(
-            "[url \"https://{host}/\"]\n  insteadOf = git@{host}:\n  insteadOf = ssh://git@{host}/\n"
-        ));
+    for ((section, subsection), keys) in sections {
+        match subsection {
+            Some(subsection) => text.push_str(&format!(
+                "[{section} \"{}\"]\n",
+                subsection.replace('\\', "\\\\").replace('"', "\\\"")
+            )),
+            None => text.push_str(&format!("[{section}]\n")),
+        }
+        for (name, value) in keys {
+            let value = if value.is_empty()
+                || value.starts_with(' ')
+                || value.ends_with(' ')
+                || value.contains([';', '#'])
+            {
+                format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                value
+            };
+            text.push_str(&format!("\t{name} = {value}\n"));
+        }
     }
     text
 }
 
-/// Has `/etc/gitconfig` include ours, once.
-fn include_gitconfig(path: &Path) -> Result<(), SetupError> {
+/// Has the git configuration at `path` include `include`, once.
+fn include_gitconfig(path: &Path, include: &str) -> Result<(), SetupError> {
     let existing = std::fs::read_to_string(path).unwrap_or_default();
-    if existing.contains("/etc/mondenkind/gitconfig") {
+    if existing.contains(include) {
         return Ok(());
     }
     let mut text = existing;
     if !text.is_empty() && !text.ends_with('\n') {
         text.push('\n');
     }
-    text.push_str("[include]\n  path = /etc/mondenkind/gitconfig\n");
+    text.push_str(&format!("[include]\n\tpath = {include}\n"));
     write(path, &text, 0o644)
 }
 
@@ -596,7 +640,6 @@ mod tests {
             transparent_http_port: Some(3080),
             tcp_addresses: "198.18.0.0/16".into(),
             tcp_transparent_port: None,
-            git_hosts: vec!["ghe.example.com".into(), "github.com".into()],
         }
     }
 
@@ -637,11 +680,27 @@ mod tests {
     }
 
     #[test]
-    fn git_remotes_are_rewritten_for_every_host() {
-        let config = gitconfig(&setup().git_hosts);
-        assert!(config.contains("[url \"https://github.com/\"]\n  insteadOf = git@github.com:\n  insteadOf = ssh://git@github.com/"), "{config}");
+    fn gitconfig_entries_are_grouped_by_section() {
+        let entry = |key: &str, value: &str| api::GitConfigEntry {
+            key: key.into(),
+            value: value.into(),
+            from: "set:github".into(),
+        };
+        let config = gitconfig(&[
+            entry("url.https://github.com/.insteadOf", "git@github.com:"),
+            entry("core.autocrlf", "input"),
+            entry("url.https://github.com/.insteadOf", "ssh://git@github.com/"),
+            entry("credential.helper", "store --file ~/.x"),
+        ]);
         assert!(
-            config.contains("[url \"https://ghe.example.com/\"]"),
+            config.contains(
+                "[url \"https://github.com/\"]\n\tinsteadOf = git@github.com:\n\tinsteadOf = ssh://git@github.com/\n"
+            ),
+            "{config}"
+        );
+        assert!(config.contains("[core]\n\tautocrlf = input\n"), "{config}");
+        assert!(
+            config.contains("[credential]\n\thelper = store --file ~/.x\n"),
             "{config}"
         );
     }
@@ -671,14 +730,10 @@ mod tests {
 
         let git = dir.join("gitconfig");
         write(&git, "[user]\n  name = alice", 0o644).unwrap();
-        include_gitconfig(&git).unwrap();
-        include_gitconfig(&git).unwrap();
+        include_gitconfig(&git, GITCONFIG_INCLUDE).unwrap();
+        include_gitconfig(&git, GITCONFIG_INCLUDE).unwrap();
         let text = std::fs::read_to_string(&git).unwrap();
-        assert_eq!(
-            text.matches("/etc/mondenkind/gitconfig").count(),
-            1,
-            "{text}"
-        );
+        assert_eq!(text.matches(GITCONFIG_INCLUDE).count(), 1, "{text}");
         assert!(
             text.starts_with("[user]\n  name = alice\n[include]"),
             "{text}"

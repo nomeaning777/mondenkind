@@ -12,21 +12,21 @@ Secrets belong to a principal and are declared in the definitions file:
 [users.alice.secrets.github-token]
 kind = "github-token" # opaque (the default) or github-token
 file = "/etc/mondenkind/secrets/alice/github-token"
-env = "GITHUB_TOKEN" # optional; the kind's convention when omitted
 description = "personal access token, repo scope"
 
 [groups.infra.secrets.aws-key]
 file = "/etc/mondenkind/secrets/infra/aws-key"
-env = "AWS_SECRET_ACCESS_KEY"
 ```
 
-- `kind` says what the secret is, which decides how it is used: the environment variable
-  it is usually handed over in and what a scope means for it. `opaque` has no convention;
-  `github-token` and `github-app` default to `GITHUB_TOKEN`.
+- `kind` says what the secret is, which decides how it is used: what a scope means for it,
+  and how ProxyBox derives or injects it. `opaque` is a plain value.
 - `file` is read when the secret is used; surrounding whitespace is ignored. Put the file
   where only ProxyBox can read it (a Docker secret, a mount from a secret manager, a file
   owned by ProxyBox's user). Rotating a secret is replacing the file.
-- `env` names the variable `mondenkind secret env` exports the value in.
+
+A secret says what the value is. How tools in an environment see it (which variable, or a
+placeholder for a value ProxyBox injects) is the permission set's business: see
+[Environment variables and git configuration](#environment-variables-and-git-configuration).
 
 Secrets have the same name rules as other identifiers: lowercase letters, digits and `-`.
 
@@ -144,18 +144,18 @@ inject = [
 ]
 ```
 
-For `gh`, the kind's default variable is `GH_ENTERPRISE_TOKEN` rather than `GITHUB_TOKEN`
-(what `gh` reads for hosts other than github.com), so `mondenkind secret env` exports the
-placeholder as `GH_ENTERPRISE_TOKEN='mondenkind-injected'`; `gh` also needs `GH_HOST=<host>`,
-or a repository whose remote is on the server.
+`gh` reads `GH_ENTERPRISE_TOKEN` for hosts other than github.com and wants `GH_HOST=<host>`
+(or a repository whose remote is on the server), so the set declares them:
+`env = { GH_ENTERPRISE_TOKEN = "mondenkind-injected", GH_HOST = "ghe.example.com" }`.
 
 The environment never needs the key, and with injection it never sees a token. Tools that
-insist on having one, `gh` among them, get a placeholder: `mondenkind secret env` exports
-`GITHUB_TOKEN='mondenkind-injected'` for an injected secret, and ProxyBox replaces it in the
-request, whether the client sent it as `Bearer` or as `token`, the way `gh` does. To steer
-requests that name no account, append the account: `GH_TOKEN=mondenkind-injected:acme`.
-When no token applies, the placeholder is removed and the request goes on without
-credentials, rather than carrying `mondenkind-injected` to GitHub as a bad one.
+insist on having one, `gh` among them, get a placeholder from the set's `env`
+(`GH_TOKEN = "mondenkind-injected"`), and ProxyBox replaces it in the request, whether the
+client sent it as `Bearer` or as `token`, the way `gh` does. To steer requests that name no
+account, append the account: `GH_TOKEN = "mondenkind-injected:acme"`. When no token
+applies, the placeholder is removed and the request goes on without credentials, rather
+than carrying `mondenkind-injected` to GitHub as a bad one; any other placeholder would be
+sent as it is and refused there.
 
 ## Injecting them into requests
 
@@ -217,20 +217,56 @@ Injection also serves relayed MCP servers: the requests ProxyBox makes to a serv
 get the same headers ([mcp.md](mcp.md)).
 
 `mondenkind secret list` shows where each secret is injected, as `-> api.github.com
-Authorization`. For an injected secret, `secret env` exports the placeholder
-`mondenkind-injected` rather than the value, so that tools which insist on a token have one
-while the value stays in ProxyBox; `secret get` still returns the value itself.
+Authorization`. `secret get` returns the value itself even then; what tools should be told
+instead is the set's `env`, below.
 
 If the value cannot be read when a request comes in, the request fails with `502` and the
 reason, rather than reaching the origin without credentials.
+
+## Environment variables and git configuration
+
+A set says how the environments holding it should see what it allows: the variables to set,
+and git configuration to have. Values are literals, or one of the set's secrets:
+
+```toml
+[permission_sets.github]
+secrets = ["github-token"]
+inject = [
+  { secret = "github-token", domain = "api.github.com", header = "Authorization", format = "Bearer {value}" },
+]
+env = { GH_TOKEN = "mondenkind-injected" } # a placeholder: the token itself never arrives
+gitconfig = { "url.https://github.com/.insteadOf" = "git@github.com:" } # SSH remotes over HTTPS
+
+[permission_sets.aws]
+secrets = ["aws-key"]
+env = { AWS_SECRET_ACCESS_KEY = { secret = "aws-key" }, AWS_REGION = "ap-northeast-1" }
+```
+
+- `env` is a table of variable names. A string is the value; `{ secret = "name" }` is the
+  value of the set's secret of that name, read when `mondenkind env` runs (and recorded, as
+  any read).
+- `gitconfig` is a table of `section.key` or `section.subsection.key` entries, as `git
+  config` names them.
+- A set that `includes` others has their entries too; its own win where they meet, and two
+  included sets disagreeing on one entry is an error.
+
+In the environment:
+
+```sh
+eval "$(mondenkind env)"               # ProxyBox's variables, then the sets': export lines
+mondenkind env --dotenv > ~/.hermes/.env   # NAME='value' lines for a .env file
+mondenkind gitconfig > ~/.config/mondenkind/gitconfig   # the sets' entries, in git's format
+```
+
+`mondenkind setup` has `~/.gitconfig` include that file and makes login shells run both
+commands, so a VM follows the sets at each login; after a request is approved, run them by
+hand. The API behind them is `GET /v1/env` and `GET /v1/gitconfig`.
 
 ## Using them from an environment
 
 ```sh
 mondenkind secret list                 # every secret the environment may read, with its source
 mondenkind secret get github-token     # the value
-eval "$(mondenkind secret env)"        # export lines for every secret that has an env name
-mondenkind secret env --dotenv > ~/.hermes/.env   # NAME='value' lines for a .env file
 ```
 
 The API behind this is `GET /v1/secrets` and `GET /v1/secrets/{name}`.

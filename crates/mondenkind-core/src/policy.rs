@@ -772,6 +772,47 @@ impl Policy {
             .filter(move |grant| grant.is_active_at(now))
     }
 
+    /// The permission sets `environment` holds at `now`, each once: the ones attached to its
+    /// principals, with the principal, then the ones approved on request. What a set declares
+    /// beyond permissions (environment variables, git configuration) applies through these.
+    pub fn held_sets<'a>(
+        &'a self,
+        environment: &'a IsolatedEnvironment,
+        now: Timestamp,
+    ) -> Vec<(&'a PermissionSet, Option<Principal>)> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut held = Vec::new();
+        for principal in environment.principals() {
+            let Some(attachment) = self.attachments.get(&principal) else {
+                continue;
+            };
+            for id in &attachment.granted {
+                if let Some(set) = self.permission_sets.get(id)
+                    && seen.insert(id.clone())
+                {
+                    held.push((set, Some(principal.clone())));
+                }
+            }
+        }
+        for request in self.requests_of(&environment.id) {
+            let RequestState::Approved { expires_at, .. } = &request.state else {
+                continue;
+            };
+            if expires_at.is_some_and(|expiry| expiry <= now) {
+                continue;
+            }
+            for item in &request.items {
+                if let RequestedItem::Set(id) = item
+                    && let Some(set) = self.permission_sets.get(id)
+                    && seen.insert(id.clone())
+                {
+                    held.push((set, None));
+                }
+            }
+        }
+        held
+    }
+
     /// Whether `environment` may resolve and reach `name` at `now`.
     pub fn check_domain(
         &self,

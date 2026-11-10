@@ -16,7 +16,7 @@ use mondenkind_api as api;
 use mondenkind_core::{
     DomainMatcher, IsolatedEnvironment, Permission, PermissionRequest, PermissionSet,
     PermissionSetId, Policy, PolicyError, RequestError, RequestId, RequestState, RequestedItem,
-    SecretLookupError, UserId,
+    SecretLookupError, SecretRef, UserId,
 };
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -73,6 +73,8 @@ pub fn environment_router(state: ApiState) -> Router {
     Router::new()
         .route("/v1/environment", get(environment))
         .route("/v1/setup", get(setup))
+        .route("/v1/env", get(environment_env))
+        .route("/v1/gitconfig", get(environment_gitconfig))
         .route("/v1/bootstrap", get(bootstrap))
         .route("/v1/log", get(environment_log))
         .route("/v1/gcp", get(gcp_status))
@@ -358,17 +360,7 @@ async fn setup(
     let (host, api_port) = reached_at(&headers)?;
     let policy = read(&policy);
     let environment = identify(&policy, peer.ip())?;
-    let mut git_hosts = std::collections::BTreeSet::from(["github.com".to_owned()]);
-    for principal in environment.principals() {
-        for name in policy.declared_secrets(&principal) {
-            if let Some(spec) = policy.definitions().secret(&principal, name)
-                && let SecretKind::GithubApp(app) = &spec.kind
-                && !app.is_github_com()
-            {
-                git_hosts.insert(app.host.clone());
-            }
-        }
-    }
+    let _ = environment;
     Ok(Json(api::Setup {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         host,
@@ -378,8 +370,69 @@ async fn setup(
         transparent_http_port: listeners.transparent_http,
         tcp_addresses: listeners.tcp_addresses.clone(),
         tcp_transparent_port: listeners.tcp_transparent,
-        git_hosts: git_hosts.into_iter().collect(),
     }))
+}
+
+/// The environment variables the sets the environment holds declare, for `mondenkind env`.
+/// A variable that stands for a secret names it; the value is read separately, so that
+/// handing it out is recorded.
+async fn environment_env(
+    State(ApiState { policy, .. }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> ApiResult<Vec<api::EnvVariable>> {
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let mut variables = Vec::new();
+    for (set, principal) in policy.held_sets(environment, Timestamp::now()) {
+        for (name, value) in &set.env {
+            let (value, secret) = match value {
+                mondenkind_core::EnvValue::Literal(text) => (Some(text.clone()), None),
+                mondenkind_core::EnvValue::Secret(secret_name) => {
+                    let secret = match &principal {
+                        Some(principal) => SecretRef::new(principal.clone(), secret_name.clone()),
+                        None => match policy.resolve_declared_secret(environment, secret_name) {
+                            Ok(secret) => secret,
+                            Err(error) => {
+                                warn!(environment = %environment.id, set = %set.id, %name, %error, "env: the secret cannot be named");
+                                continue;
+                            }
+                        },
+                    };
+                    (None, Some(secret.to_string()))
+                }
+            };
+            variables.push(api::EnvVariable {
+                name: name.clone(),
+                value,
+                secret,
+                from: format!("set:{}", set.id),
+            });
+        }
+    }
+    Ok(Json(variables))
+}
+
+/// The git configuration the sets the environment holds declare, for `mondenkind gitconfig`.
+async fn environment_gitconfig(
+    State(ApiState { policy, .. }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> ApiResult<Vec<api::GitConfigEntry>> {
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let entries = policy
+        .held_sets(environment, Timestamp::now())
+        .into_iter()
+        .flat_map(|(set, _)| {
+            set.gitconfig
+                .iter()
+                .map(move |(key, value)| api::GitConfigEntry {
+                    key: key.clone(),
+                    value: value.clone(),
+                    from: format!("set:{}", set.id),
+                })
+        })
+        .collect();
+    Ok(Json(entries))
 }
 
 /// A shell script that installs the CLI from this ProxyBox and runs `mondenkind setup`:
@@ -648,7 +701,6 @@ async fn list_secrets(
             Some(api::SecretGrant {
                 name: secret.to_string(),
                 kind: spec.kind.name().to_owned(),
-                env: spec.env.clone(),
                 description: spec.description.clone(),
                 scope: scope.clone(),
                 source: secrets::source_of(&grant),
@@ -752,7 +804,6 @@ async fn get_secret(
     Ok(Json(api::SecretValue {
         name: secret.to_string(),
         kind: spec.kind.name().to_owned(),
-        env: spec.env.clone(),
         value: value.secret.expose().to_owned(),
         expires_at,
     }))
@@ -1262,6 +1313,22 @@ mod tests {
             let mut set = PermissionSet::new(PermissionSetId::new(id).unwrap(), Vec::new());
             set.secrets
                 .push(SecretParameter::new(SecretName::new(name).unwrap()));
+            if id == "vault" {
+                // What the set says the environment should have: the token as a variable, an
+                // address, and a line of git configuration.
+                set.env.insert(
+                    "VAULT_TOKEN".into(),
+                    mondenkind_core::EnvValue::Secret(SecretName::new(name).unwrap()),
+                );
+                set.env.insert(
+                    "VAULT_ADDR".into(),
+                    mondenkind_core::EnvValue::Literal("https://vault.example.com".into()),
+                );
+                set.gitconfig.insert(
+                    "url.https://github.com/.insteadOf".into(),
+                    "git@github.com:".into(),
+                );
+            }
             set
         };
         let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
@@ -1272,7 +1339,6 @@ mod tests {
             GroupId::new("data").unwrap(),
         ]);
         let spec = |file: &str, kind: SecretKind| SecretSpec {
-            env: kind.default_env().map(str::to_owned),
             kind,
             source: SecretSource::File(dir.join(file)),
             description: format!("{file} secret"),
@@ -1498,7 +1564,6 @@ mod tests {
         assert_eq!(json["transparent_tls_port"], 3443);
         assert!(json.get("tcp_transparent_port").is_none());
         assert_eq!(json["tcp_addresses"], "198.18.0.0/16");
-        assert_eq!(json["git_hosts"], json!(["github.com"]));
 
         let mut request = Request::builder()
             .method("GET")
@@ -1903,6 +1968,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_sets_variables_and_git_configuration_are_served() {
+        let (policy, _dir) = policy_with_secrets();
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/env", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json,
+            json!([
+                { "name": "VAULT_ADDR", "value": "https://vault.example.com", "from": "set:vault" },
+                { "name": "VAULT_TOKEN", "secret": "user:alice/token", "from": "set:vault" },
+            ])
+        );
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/gitconfig", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json,
+            json!([{ "key": "url.https://github.com/.insteadOf", "value": "git@github.com:", "from": "set:vault" }])
+        );
+        // A stranger gets nothing.
+        let (status, _) = env(&policy, STRANGER_IP, "GET", "/v1/env", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
     async fn secrets_are_listed_and_handed_out_with_their_reads_recorded() {
         let (policy, dir) = policy_with_secrets();
         let (status, json) = env(&policy, DEV_IP, "GET", "/v1/secrets", None).await;
@@ -1923,7 +2011,6 @@ mod tests {
             ]
         );
         assert_eq!(json[0]["kind"], "github-token");
-        assert_eq!(json[0]["env"], "GITHUB_TOKEN");
         assert_eq!(json[0]["source"], "set:vault");
         assert!(json[0].get("expires_at").is_none());
 
@@ -1932,7 +2019,6 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["name"], "user:alice/token");
         assert_eq!(json["value"], "ghp_secret");
-        assert_eq!(json["env"], "GITHUB_TOKEN");
         // A qualified name picks one of the groups' secrets.
         let (status, json) = env(
             &policy,

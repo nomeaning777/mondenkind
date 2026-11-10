@@ -209,10 +209,6 @@ pub struct Setup {
     /// gateway, when listening; otherwise `mondenkind relay` takes them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_transparent_port: Option<u16>,
-    /// Hosts whose SSH remotes git should rewrite to HTTPS, which is what passes through
-    /// ProxyBox and gets the tokens: github.com and the GitHub Enterprise Servers the
-    /// environment has Apps for.
-    pub git_hosts: Vec<String>,
 }
 
 /// GCP through workload identity federation, from `GET /v1/gcp`: what the pool is told, and
@@ -424,9 +420,6 @@ pub struct SecretGrant {
     pub name: String,
     /// `opaque`, `github-token`, …
     pub kind: String,
-    /// The environment variable the value is usually handed over in.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env: Option<String>,
     pub description: String,
     /// Kind-specific limits the grant carries; empty for the whole secret.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -440,11 +433,37 @@ pub struct SecretGrant {
     pub inject: Vec<InjectionTarget>,
 }
 
-/// What `mondenkind secret env` exports for a secret ProxyBox injects, instead of the value:
-/// tools that insist on a token get this, and ProxyBox puts the real one into the request.
-/// `mondenkind-injected:<account>` also names the GitHub account to use when the request
-/// itself does not (GraphQL, for one).
+/// The value a permission set's `env` conventionally gives a variable that stands for a
+/// secret ProxyBox injects: tools that insist on a token get this, and ProxyBox puts the real
+/// one into the request, or drops it when none applies. `mondenkind-injected:<account>` also
+/// names the GitHub account to use when the request itself does not (GraphQL, for one).
 pub const INJECTED_PLACEHOLDER: &str = "mondenkind-injected";
+
+/// One environment variable the environment should have, from `GET /v1/env`: what the
+/// permission sets it holds declare.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EnvVariable {
+    pub name: String,
+    /// The value, when the set wrote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// The secret whose value it is instead (`user:alice/aws-key`), to be read with
+    /// `GET /v1/secrets/{name}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// `set:<id>`.
+    pub from: String,
+}
+
+/// One git configuration entry the environment should have, from `GET /v1/gitconfig`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitConfigEntry {
+    /// `section.key` or `section.subsection.key`, as `git config` takes it.
+    pub key: String,
+    pub value: String,
+    /// `set:<id>`.
+    pub from: String,
+}
 
 /// A header ProxyBox fills in on requests to the hosts `domain` matches.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -461,8 +480,6 @@ pub struct InjectionTarget {
 pub struct SecretValue {
     pub name: String,
     pub kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub env: Option<String>,
     pub value: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,

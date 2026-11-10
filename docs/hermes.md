@@ -156,8 +156,8 @@ How the pieces fit:
   `Authorization: Bearer`. A host on the tailnet works too, when ProxyBox has a node
   (`[tailscale]`, [tailscale.md](tailscale.md)): a name under the tailnet's split DNS is
   resolved and connected from the node, and the ACL must let the node's tag reach the host.
-- The `env` names are the variables Hermes reads from `~/.hermes/.env`. The environment
-  gets `mondenkind-injected` in each, which ProxyBox replaces.
+- The set's `env` is what Hermes reads from `~/.hermes/.env`: placeholders for the three
+  tokens, which ProxyBox replaces in the requests, and the model's URL.
 
 ## 3. In the environment
 
@@ -168,7 +168,7 @@ as the user Hermes will run as:
 ```sh
 mondenkind request --set hermes-install --reason "install Hermes" --wait   # if not granted
 curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-interactive
-mondenkind secret env --dotenv > ~/.hermes/.env
+mondenkind env --dotenv > ~/.hermes/.env
 ```
 
 The installer downloads its own Python, Node.js and tools; Node.js needs `libatomic1`

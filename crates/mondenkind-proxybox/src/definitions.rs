@@ -18,6 +18,10 @@
 //! includes = ["nodejs", "github"]      # may nest; cycles are refused
 //! http = [{ domain = "docs.rs", methods = ["GET"] }]
 //! # max_request_duration: the shortest of the included sets' unless given, and never longer
+//! # what environments holding the set should have: variables (literal, or a secret's value)
+//! # and git configuration; `mondenkind env` and `mondenkind gitconfig` print them
+//! env = { GH_TOKEN = "mondenkind-injected", AWS_SECRET_ACCESS_KEY = { secret = "aws-key" } }
+//! gitconfig = { "url.https://github.com/.insteadOf" = "git@github.com:" }
 //!
 //! [mcp_servers.context7]            # a remote MCP server ProxyBox relays to environments
 //! url = "https://mcp.context7.com/mcp"
@@ -54,7 +58,6 @@
 //! [users.alice.secrets.github-token]
 //! kind = "github-token"              # opaque (the default), github-token or github-app
 //! file = "/etc/mondenkind/secrets/alice/github-token"   # read when used; never stored
-//! env = "GITHUB_TOKEN"               # optional; the kind's convention otherwise
 //! description = "personal access token, repo scope"
 //!
 //! [users.alice.secrets.github-app]   # installation tokens minted from the App's key
@@ -97,9 +100,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use mondenkind_core::{
-    Attachment, DomainMatcher, DomainMatcherError, EnvironmentId, GroupId, IsolatedEnvironment,
-    Permission, PermissionSet, PermissionSetId, Principal, Scope, SecretName, SecretParameter,
-    UserId,
+    Attachment, DomainMatcher, DomainMatcherError, EnvValue, EnvironmentId, GroupId,
+    IsolatedEnvironment, Permission, PermissionSet, PermissionSetId, Principal, Scope, SecretName,
+    SecretParameter, UserId,
 };
 use mondenkind_store::{
     Contacts, Definitions, Forward, KindError, McpServerSpec, NodeSpec, ScopeProblem, SecretKind,
@@ -246,11 +249,33 @@ pub enum DefinitionsError {
     },
     #[error(transparent)]
     Scope(#[from] Box<ScopeProblem>),
-    #[error("{owner}: secret {name}: env {env:?} is not an environment variable name")]
-    SecretEnv {
-        owner: String,
+    #[error("permission set {set}: env {name:?} is not an environment variable name")]
+    EnvName { set: String, name: String },
+    #[error("permission set {set}: env {name}: secret {secret:?} is not among the set's secrets")]
+    EnvSecret {
+        set: String,
         name: String,
-        env: String,
+        secret: String,
+    },
+    #[error("permission set {set}: gitconfig key {key:?} must be section.key")]
+    GitconfigKey { set: String, key: String },
+    #[error(
+        "permission set {set}: includes {first} and {second}, which set env {name} to different values"
+    )]
+    IncludeEnv {
+        set: String,
+        first: String,
+        second: String,
+        name: String,
+    },
+    #[error(
+        "permission set {set}: includes {first} and {second}, which set gitconfig {key} to different values"
+    )]
+    IncludeGitconfig {
+        set: String,
+        first: String,
+        second: String,
+        key: String,
     },
     #[error("permission set {set}: secret name {name:?}: {source}")]
     SecretParameter {
@@ -359,6 +384,21 @@ pub struct PermissionSetConfig {
     /// Where the proxy puts the set's secrets into requests.
     #[serde(default)]
     pub inject: Vec<InjectConfig>,
+    /// Environment variables an environment holding the set should have: a literal, or
+    /// `{ secret = "name" }` for the value of one of the set's secrets.
+    #[serde(default)]
+    pub env: BTreeMap<String, EnvValueConfig>,
+    /// git configuration such an environment should have, `"section.key" = "value"`.
+    #[serde(default)]
+    pub gitconfig: BTreeMap<String, String>,
+}
+
+/// A value in a set's `env`: text, or a secret of the set's by name.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum EnvValueConfig {
+    Literal(String),
+    Secret { secret: String },
 }
 
 /// A remote MCP server, by the name permission sets use.
@@ -505,9 +545,6 @@ pub struct SecretConfig {
     /// File holding the value; read when the secret is used. The private key (PEM) for a
     /// GitHub App.
     pub file: PathBuf,
-    /// Environment variable to hand the value over in; the kind's convention otherwise.
-    #[serde(default)]
-    pub env: Option<String>,
     #[serde(default)]
     pub description: String,
     /// `github-app` only.
@@ -779,22 +816,11 @@ fn secret_specs(
                 }
             })?
         };
-        let env = config.env.or_else(|| kind.default_env().map(str::to_owned));
-        if let Some(env) = &env
-            && !is_env_name(env)
-        {
-            return Err(DefinitionsError::SecretEnv {
-                owner: owner.to_string(),
-                name,
-                env: env.clone(),
-            });
-        }
         secrets.insert(
             secret_name,
             SecretSpec {
                 kind,
                 source: SecretSource::File(config.file),
-                env,
                 description: config.description,
             },
         );
@@ -852,6 +878,11 @@ fn resolve_set(
     stack.push(name.to_owned());
     let mut set = own[name].clone();
     let own_limit = set.max_request_duration;
+    let own_env: BTreeSet<String> = set.env.keys().cloned().collect();
+    let own_gitconfig: BTreeSet<String> = set.gitconfig.keys().cloned().collect();
+    // Which included set each inherited entry came from, to name both on a disagreement.
+    let mut env_from: BTreeMap<String, String> = BTreeMap::new();
+    let mut gitconfig_from: BTreeMap<String, String> = BTreeMap::new();
     let mut included_limit: Option<SignedDuration> = None;
     for included in &includes[name] {
         if !own.contains_key(included) {
@@ -883,6 +914,44 @@ fn resolve_set(
                         included: included.clone(),
                         secret: parameter.name.to_string(),
                     });
+                }
+            }
+        }
+        for (variable, value) in &other.env {
+            if own_env.contains(variable) {
+                continue; // the set's own entry stands
+            }
+            match set.env.get(variable) {
+                Some(existing) if existing != value => {
+                    return Err(DefinitionsError::IncludeEnv {
+                        set: name.to_owned(),
+                        first: env_from[variable].clone(),
+                        second: included.clone(),
+                        name: variable.clone(),
+                    });
+                }
+                _ => {
+                    set.env.insert(variable.clone(), value.clone());
+                    env_from.insert(variable.clone(), included.clone());
+                }
+            }
+        }
+        for (key, value) in &other.gitconfig {
+            if own_gitconfig.contains(key) {
+                continue;
+            }
+            match set.gitconfig.get(key) {
+                Some(existing) if existing != value => {
+                    return Err(DefinitionsError::IncludeGitconfig {
+                        set: name.to_owned(),
+                        first: gitconfig_from[key].clone(),
+                        second: included.clone(),
+                        key: key.clone(),
+                    });
+                }
+                _ => {
+                    set.gitconfig.insert(key.clone(), value.clone());
+                    gitconfig_from.insert(key.clone(), included.clone());
                 }
             }
         }
@@ -1020,6 +1089,39 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
             )
         })
         .transpose()?;
+    for (variable, value) in set.env {
+        if !is_env_name(&variable) {
+            return Err(DefinitionsError::EnvName {
+                set: name.to_owned(),
+                name: variable,
+            });
+        }
+        let value = match value {
+            EnvValueConfig::Literal(text) => EnvValue::Literal(text),
+            EnvValueConfig::Secret { secret } => {
+                let parameter = permission_set
+                    .secrets
+                    .iter()
+                    .find(|parameter| parameter.name.as_str() == secret)
+                    .ok_or_else(|| DefinitionsError::EnvSecret {
+                        set: name.to_owned(),
+                        name: variable.clone(),
+                        secret: secret.clone(),
+                    })?;
+                EnvValue::Secret(parameter.name.clone())
+            }
+        };
+        permission_set.env.insert(variable, value);
+    }
+    for (key, value) in set.gitconfig {
+        if !key.contains('.') || key.starts_with('.') || key.ends_with('.') {
+            return Err(DefinitionsError::GitconfigKey {
+                set: name.to_owned(),
+                key,
+            });
+        }
+        permission_set.gitconfig.insert(key, value);
+    }
     Ok(permission_set)
 }
 
@@ -1230,7 +1332,6 @@ description = "PAT"
 [users.alice.secrets.github-app]
 kind = "github-app"
 file = "/run/secrets/alice-app.pem"
-env = "APP_KEY"
 app_id = 42
 installations = [
   { id = 1, repositories = ["nomeaning777/*"], permissions = { contents = "write", pull_requests = "write" } },
@@ -1352,6 +1453,72 @@ addresses = ["10.1.0.0/16"]
             .find(|s| s.id.as_str() == "rust")
             .unwrap();
         assert_eq!(rust.permissions.len(), 1);
+    }
+
+    #[test]
+    fn sets_declare_variables_and_git_configuration() {
+        let parsed = DefinitionsFile::parse(
+            "[permission_sets.github]\nsecrets = [\"token\"]\n\
+             env = { GH_TOKEN = \"mondenkind-injected\", TOKEN = { secret = \"token\" } }\n\
+             gitconfig = { \"url.https://github.com/.insteadOf\" = \"git@github.com:\" }\n\
+             [permission_sets.ghe]\nenv = { GH_HOST = \"ghe.example.com\" }\n\
+             gitconfig = { \"url.https://ghe.example.com/.insteadOf\" = \"git@ghe.example.com:\" }\n\
+             [permission_sets.dev]\nincludes = [\"github\", \"ghe\"]\nenv = { GH_HOST = \"mine.example.com\" }\n",
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let set = |id: &str| {
+            parsed
+                .permission_sets
+                .iter()
+                .find(|s| s.id.as_str() == id)
+                .unwrap()
+                .clone()
+        };
+        let github = set("github");
+        assert_eq!(
+            github.env["GH_TOKEN"],
+            EnvValue::Literal("mondenkind-injected".into())
+        );
+        assert_eq!(
+            github.env["TOKEN"],
+            EnvValue::Secret(SecretName::new("token").unwrap())
+        );
+        assert_eq!(
+            github.gitconfig["url.https://github.com/.insteadOf"],
+            "git@github.com:"
+        );
+        // Included entries are inherited; the set's own wins where they meet.
+        let dev = set("dev");
+        assert_eq!(dev.env.len(), 3);
+        assert_eq!(
+            dev.env["GH_HOST"],
+            EnvValue::Literal("mine.example.com".into())
+        );
+        assert_eq!(dev.gitconfig.len(), 2);
+
+        let unknown_secret =
+            definitions("[permission_sets.k]\nenv = { T = { secret = \"nope\" } }\n").unwrap_err();
+        assert!(
+            matches!(unknown_secret, DefinitionsError::EnvSecret { .. }),
+            "{unknown_secret}"
+        );
+        let bad_key =
+            definitions("[permission_sets.k]\ngitconfig = { nodot = \"x\" }\n").unwrap_err();
+        assert!(
+            matches!(bad_key, DefinitionsError::GitconfigKey { .. }),
+            "{bad_key}"
+        );
+        let clash = definitions(
+            "[permission_sets.a]\nenv = { X = \"1\" }\n[permission_sets.b]\nenv = { X = \"2\" }\n\
+             [permission_sets.c]\nincludes = [\"a\", \"b\"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(clash, DefinitionsError::IncludeEnv { .. }),
+            "{clash}"
+        );
     }
 
     #[test]
@@ -1509,7 +1676,6 @@ addresses = ["10.1.0.0/16"]
         };
         assert_eq!(app.host, "ghe.example.com");
         assert_eq!(app.api_base(), "https://ghe.example.com/api/v3");
-        assert_eq!(spec.env.as_deref(), Some("GH_ENTERPRISE_TOKEN"));
 
         let error = definitions(
             "[users.alice.secrets.t]\nkind = \"github-token\"\nfile = \"/t\"\nhost = \"ghe.example.com\"\n",
@@ -1608,7 +1774,6 @@ addresses = ["10.1.0.0/16"]
             token.source,
             SecretSource::File("/run/secrets/alice-github".into())
         );
-        assert_eq!(token.env.as_deref(), Some("GITHUB_TOKEN"));
         assert_eq!(token.description, "PAT");
         let app = defs
             .secret(&alice, &SecretName::new("github-app").unwrap())
@@ -1620,13 +1785,10 @@ addresses = ["10.1.0.0/16"]
         assert_eq!(app_kind.installations.len(), 2);
         assert_eq!(app_kind.installations[1].owner(), "acme");
         assert_eq!(app_kind.default.as_deref(), Some("nomeaning777"));
-        assert_eq!(app.env.as_deref(), Some("APP_KEY"));
         let infra = Principal::Group(GroupId::new("infra").unwrap());
-        assert_eq!(
+        assert!(
             defs.secret(&infra, &SecretName::new("aws-key").unwrap())
-                .unwrap()
-                .env,
-            None
+                .is_some()
         );
 
         let github = defs
@@ -1855,10 +2017,9 @@ addresses = ["10.1.0.0/16"]
             "{error}"
         );
         assert!(error.to_string().contains("known kinds"), "{error}");
-        let error =
-            definitions("[users.alice.secrets.k]\nfile = \"/x\"\nenv = \"1BAD\"\n").unwrap_err();
+        let error = definitions("[permission_sets.k]\nenv = { 1BAD = \"x\" }\n").unwrap_err();
         assert!(
-            matches!(error, DefinitionsError::SecretEnv { ref env, .. } if env == "1BAD"),
+            matches!(error, DefinitionsError::EnvName { ref name, .. } if name == "1BAD"),
             "{error}"
         );
         let error = definitions("[users.alice.secrets.k]\n").unwrap_err();

@@ -30,7 +30,7 @@ pub use id::{
 };
 pub use mcp::{MAX_TOOL_LEN, McpAccess, McpError, ToolName, Tools};
 pub use permission::Permission;
-pub use permission_set::PermissionSet;
+pub use permission_set::{EnvValue, PermissionSet};
 pub use policy::{
     AccessMode, Attachment, Decision, DenyReason, Injected, Policy, PolicyError, RequestLimits,
     SecretLookupError,

@@ -172,6 +172,12 @@ const MIGRATIONS: &[&str] = &[
          address TEXT PRIMARY KEY,
          name TEXT NOT NULL UNIQUE
      );",
+    // 15: what a set declares beyond permissions: environment variables and git
+    // configuration for the environments holding it; the variable a secret was handed over
+    // in moves there
+    "ALTER TABLE permission_sets ADD COLUMN env TEXT NOT NULL DEFAULT '{}';
+     ALTER TABLE permission_sets ADD COLUMN gitconfig TEXT NOT NULL DEFAULT '{}';
+     ALTER TABLE secrets DROP COLUMN env;",
 ];
 
 /// The schema version this build writes.

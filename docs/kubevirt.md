@@ -133,9 +133,9 @@ and idempotently:
   `mondenkind-relay` service) reads each connection's original destination and asks ProxyBox's
   forward proxy for it; ProxyBox knows the name the address stands for and decides on it and
   the port. `docs/tcp.md` has the whole picture.
-- **git** has SSH remotes of github.com, and of the GitHub Enterprise Servers the environment
-  has Apps for, rewritten to HTTPS (`/etc/gitconfig` includes `/etc/mondenkind/gitconfig`),
-  since HTTPS is what passes through ProxyBox and gets the tokens.
+- **git** has what the permission sets declare (`gitconfig`, such as SSH remotes rewritten
+  to HTTPS, since HTTPS is what passes through ProxyBox and gets the tokens): the user's
+  `~/.gitconfig` includes `~/.config/mondenkind/gitconfig`, written now and at each login.
 - **The skills** go into the user's `~/.claude/skills`, `~/.agents/skills` and
   `~/.hermes/skills` (`docs/agent-skill.md`).
 - **At every boot** the `mondenkind-setup` service runs `mondenkind setup --refresh`, so the
@@ -197,8 +197,9 @@ into each request (`docs/secrets.md`), and GitHub decides what it may do: read a
 repository, write where the App is installed. Create the App's key as a second entry of the
 Secret (`--from-file=github-app.pem=/path/to/key.pem`) and fill in `app_id`, the
 installation and its account in `definitions.toml`. In the VM, `gh` works as is
-(`GH_TOKEN` is the placeholder), `git clone https://github.com/...` and `git push` need no
-credentials, and SSH remotes are rewritten to HTTPS. Commits are the VM's own `user.name`
+(`GH_TOKEN` is the placeholder the `github` set's `env` declares), `git clone
+https://github.com/...` and `git push` need no credentials, and SSH remotes are rewritten to
+HTTPS by the set's `gitconfig`. Commits are the VM's own `user.name`
 and `user.email`; pushes arrive as the App.
 
 From your own device on the tailnet, once ProxyBox has brought the environment's node up:

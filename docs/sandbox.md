@@ -150,7 +150,7 @@ value from `demo-secrets/`). The sandbox can list and read what it holds:
 ```sh
 mondenkind secret list            # ... from set:demo-secret  -> httpbin.org Authorization
 mondenkind secret get demo-token
-eval "$(mondenkind secret env)"   # export DEMO_TOKEN='...'
+eval "$(mondenkind env)"          # ... export DEMO_TOKEN='...', as the set's `env` says
 ```
 
 The set also has ProxyBox put the token into requests to `httpbin.org`, which echoes its

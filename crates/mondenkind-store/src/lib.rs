@@ -267,6 +267,73 @@ pub(crate) struct InjectionValue {
     pub(crate) paths: Option<Vec<String>>,
 }
 
+/// A set's environment variables as stored: `{"GH_TOKEN": "mondenkind-injected",
+/// "AWS_SECRET_ACCESS_KEY": {"secret": "aws-key"}}`.
+pub(crate) fn env_value(
+    env: &std::collections::BTreeMap<String, mondenkind_core::EnvValue>,
+) -> String {
+    let object: serde_json::Map<String, serde_json::Value> = env
+        .iter()
+        .map(|(name, value)| {
+            let value = match value {
+                mondenkind_core::EnvValue::Literal(text) => serde_json::Value::String(text.clone()),
+                mondenkind_core::EnvValue::Secret(secret) => {
+                    serde_json::json!({ "secret": secret.as_str() })
+                }
+            };
+            (name.clone(), value)
+        })
+        .collect();
+    serde_json::Value::Object(object).to_string()
+}
+
+pub(crate) fn env_from_value(
+    table: &'static str,
+    value: &str,
+) -> Result<std::collections::BTreeMap<String, mondenkind_core::EnvValue>, StoreError> {
+    let parsed: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(value).map_err(|e| corrupt(table, format!("env {value:?}: {e}")))?;
+    parsed
+        .into_iter()
+        .map(|(name, value)| {
+            let value = match value {
+                serde_json::Value::String(text) => mondenkind_core::EnvValue::Literal(text),
+                serde_json::Value::Object(object) => match object.get("secret") {
+                    Some(serde_json::Value::String(secret)) => mondenkind_core::EnvValue::Secret(
+                        mondenkind_core::SecretName::new(secret)
+                            .map_err(|e| corrupt(table, format!("env {name}: secret: {e}")))?,
+                    ),
+                    _ => {
+                        return Err(corrupt(
+                            table,
+                            format!("env {name}: not a secret reference"),
+                        ));
+                    }
+                },
+                _ => {
+                    return Err(corrupt(
+                        table,
+                        format!("env {name}: neither text nor a secret"),
+                    ));
+                }
+            };
+            Ok((name, value))
+        })
+        .collect()
+}
+
+/// A set's git configuration as stored: a JSON object of `key: value`.
+pub(crate) fn gitconfig_value(entries: &std::collections::BTreeMap<String, String>) -> String {
+    serde_json::to_string(entries).expect("plain data")
+}
+
+pub(crate) fn gitconfig_from_value(
+    table: &'static str,
+    value: &str,
+) -> Result<std::collections::BTreeMap<String, String>, StoreError> {
+    serde_json::from_str(value).map_err(|e| corrupt(table, format!("gitconfig {value:?}: {e}")))
+}
+
 pub(crate) fn injections_value(injections: &[mondenkind_core::Injection]) -> String {
     let values: Vec<InjectionValue> = injections
         .iter()

@@ -1211,7 +1211,6 @@ mod tests {
         let spec = |file: &str| SecretSpec {
             kind: SecretKind::Opaque,
             source: SecretSource::File(dir.join(file)),
-            env: None,
             description: String::new(),
         };
         let definitions = Definitions {
@@ -1442,7 +1441,6 @@ mod tests {
                     SecretSpec {
                         kind,
                         source: SecretSource::File(key.to_owned()),
-                        env: None,
                         description: String::new(),
                     },
                 )]),

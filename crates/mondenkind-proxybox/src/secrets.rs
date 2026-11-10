@@ -216,7 +216,6 @@ mod tests {
         let spec = SecretSpec {
             kind: mondenkind_store::SecretKind::GithubToken,
             source: SecretSource::File(path.clone()),
-            env: None,
             description: String::new(),
         };
         assert_eq!(read_value(&secret, &spec).unwrap().expose(), "ghp_abc");

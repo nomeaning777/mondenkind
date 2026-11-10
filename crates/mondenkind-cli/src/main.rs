@@ -54,8 +54,15 @@ enum Command {
         #[arg(long, value_name = "DURATION", default_value = "1h")]
         since: Span,
     },
-    /// Print the environment variables that point tools at ProxyBox, for `eval "$(mondenkind env)"`.
+    /// Print the environment variables this environment should have, for
+    /// `eval "$(mondenkind env)"`: the ones that point tools at ProxyBox, and the ones the
+    /// permission sets it holds declare (a placeholder such as `mondenkind-injected` for a
+    /// token ProxyBox puts into requests itself, a model's URL, a secret's value).
     Env(EnvArgs),
+    /// Print the git configuration the permission sets this environment holds declare, in
+    /// git's own format; `mondenkind setup` has `~/.gitconfig` include it from
+    /// `~/.config/mondenkind/gitconfig`.
+    Gitconfig,
     /// Secrets this environment may use.
     #[command(subcommand)]
     Secret(SecretCommand),
@@ -87,8 +94,8 @@ enum Command {
     Relay(RelayArgs),
     /// Set this machine up as an environment of ProxyBox's, as root: the CLI kept at
     /// ProxyBox's version, its CA in the system store, the variables every process needs,
-    /// the redirects and the relay as services, git's SSH remotes rewritten to HTTPS, the
-    /// skills for the user, and a service that does it all again at boot. Idempotent.
+    /// the redirects and the relay as services, the git configuration and the skills for the
+    /// user, and a service that does it all again at boot. Idempotent.
     Setup(setup::SetupArgs),
 }
 
@@ -139,17 +146,6 @@ enum SecretCommand {
     /// Print a secret's value. A bare name means the owner's secret; `group:infra/aws-key`
     /// names one explicitly.
     Get { name: String },
-    /// Print `export` lines for every secret with an environment variable, for
-    /// `eval "$(mondenkind secret env)"`. A secret ProxyBox injects into requests is exported
-    /// as the placeholder `mondenkind-injected`; append `:<account>` to it to name the GitHub
-    /// account for requests that name none, as in `GH_TOKEN=mondenkind-injected:acme`.
-    Env {
-        /// Only these secrets.
-        names: Vec<String>,
-        /// Print `NAME='value'` lines for a `.env` file instead of `export` lines for a shell.
-        #[arg(long)]
-        dotenv: bool,
-    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -238,6 +234,9 @@ struct EnvArgs {
     /// Host name or address of ProxyBox, if not the one the API was found at.
     #[arg(long, value_name = "HOST")]
     host: Option<String>,
+    /// Print `NAME='value'` lines for a `.env` file instead of `export` lines for a shell.
+    #[arg(long)]
+    dotenv: bool,
 }
 
 /// Port the HTTP(S) proxy listens on by default.
@@ -307,29 +306,6 @@ async fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<ExitCode, Error> {
     let endpoint = endpoint::discover(cli.api.as_deref())?;
-    if let Command::Env(args) = &cli.command {
-        let host = match &args.host {
-            Some(host) => host.clone(),
-            None => endpoint
-                .host()
-                .ok_or_else(|| Error::NoHost(endpoint.clone()))?
-                .to_owned(),
-        };
-        let mut variables = environment_variables(&host, args.proxy_port, &endpoint);
-        if let Some(installed) = ca::locate() {
-            variables.extend(ca::variables(&installed));
-        }
-        if cli.json {
-            let object: serde_json::Map<String, serde_json::Value> = variables
-                .into_iter()
-                .map(|(name, value)| (name.to_owned(), value.into()))
-                .collect();
-            println!("{}", serde_json::to_string_pretty(&object)?);
-        } else {
-            print!("{}", render_exports(&variables));
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
     if let Command::Relay(args) = cli.command {
         tracing_subscriber::fmt()
             .with_env_filter(
@@ -340,9 +316,37 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         relay::run(args, &endpoint).await?;
         return Ok(ExitCode::SUCCESS);
     }
-    let client = Client::new(endpoint);
+    let client = Client::new(endpoint.clone());
     match cli.command {
-        Command::Env(_) | Command::Relay(_) => unreachable!("handled above"),
+        Command::Relay(_) => unreachable!("handled above"),
+        Command::Env(args) => {
+            let variables = env_variables(&client, &endpoint, &args).await?;
+            if cli.json {
+                let object: serde_json::Map<String, serde_json::Value> = variables
+                    .into_iter()
+                    .map(|(name, value)| (name, value.into()))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&object)?);
+            } else {
+                let variables: Vec<(&str, String)> = variables
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.clone()))
+                    .collect();
+                if args.dotenv {
+                    print!("{}", render_dotenv(&variables));
+                } else {
+                    print!("{}", render_exports(&variables));
+                }
+            }
+        }
+        Command::Gitconfig => {
+            let entries = client.gitconfig().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+            } else {
+                print!("{}", setup::gitconfig(&entries));
+            }
+        }
         Command::Request(args) => return request(&client, *args, cli.json).await,
         Command::Secret(command) => return secret(&client, command, cli.json).await,
         Command::Mcp(command) => return mcp(&client, command, cli.json).await,
@@ -713,63 +717,8 @@ async fn secret(client: &Client, command: SecretCommand, json: bool) -> Result<E
                 println!("{}", value.value);
             }
         }
-        SecretCommand::Env { names, dotenv } => {
-            let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
-            let mut variables: Vec<(String, String)> = Vec::new();
-            for grant in client.secrets().await? {
-                if !wanted.is_empty() && !wanted.iter().any(|n| secret_matches(&grant, n)) {
-                    continue;
-                }
-                let Some(env) = &grant.env else {
-                    if !wanted.is_empty() {
-                        eprintln!("mondenkind: {} has no environment variable", grant.name);
-                    }
-                    continue;
-                };
-                if variables.iter().any(|(name, _)| name == env) {
-                    eprintln!(
-                        "mondenkind: {env} is set by another secret; skipping {}",
-                        grant.name
-                    );
-                    continue;
-                }
-                // A secret ProxyBox injects stays there: tools get a placeholder instead.
-                let value = if grant.inject.is_empty() {
-                    client.secret(&grant.name).await?.value
-                } else {
-                    api::INJECTED_PLACEHOLDER.to_owned()
-                };
-                variables.push((env.clone(), value));
-            }
-            if json {
-                let object: serde_json::Map<String, serde_json::Value> = variables
-                    .into_iter()
-                    .map(|(name, value)| (name, value.into()))
-                    .collect();
-                println!("{}", serde_json::to_string_pretty(&object)?);
-            } else {
-                let variables: Vec<(&str, String)> = variables
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.clone()))
-                    .collect();
-                if dotenv {
-                    print!("{}", render_dotenv(&variables));
-                } else {
-                    print!("{}", render_exports(&variables));
-                }
-            }
-        }
     }
     Ok(ExitCode::SUCCESS)
-}
-
-/// Whether `name`, bare or qualified, means `grant`.
-fn secret_matches(grant: &api::SecretGrant, name: &str) -> bool {
-    grant.name == name
-        || grant
-            .name
-            .rsplit_once('/')
-            .is_some_and(|(_, bare)| bare == name)
 }
 
 fn render_secret_grants(grants: &[api::SecretGrant]) -> String {
@@ -778,11 +727,8 @@ fn render_secret_grants(grants: &[api::SecretGrant]) -> String {
         .iter()
         .map(|grant| {
             let mut line = format!(
-                "{:width$}  {}  {}  from {}",
-                grant.name,
-                grant.kind,
-                grant.env.as_deref().unwrap_or("-"),
-                grant.source
+                "{:width$}  {}  from {}",
+                grant.name, grant.kind, grant.source
             );
             if let Some(expires_at) = grant.expires_at {
                 line.push_str(&format!(" until {}", time(expires_at)));
@@ -946,6 +892,63 @@ fn environment_variables(
             api.to_string().trim_end_matches('/').to_owned(),
         ),
     ]
+}
+
+/// Everything `mondenkind env` prints: where ProxyBox is, the trust variables when the CA is
+/// installed, then what the environment's permission sets declare. A variable that stands
+/// for a secret is read from ProxyBox, which records the read. The sets' part is left out
+/// with a note when ProxyBox cannot be asked, so that a shell still gets the rest.
+async fn env_variables(
+    client: &Client,
+    endpoint: &http::Uri,
+    args: &EnvArgs,
+) -> Result<Vec<(String, String)>, Error> {
+    let host = match &args.host {
+        Some(host) => host.clone(),
+        None => endpoint
+            .host()
+            .ok_or_else(|| Error::NoHost(endpoint.clone()))?
+            .to_owned(),
+    };
+    let mut variables: Vec<(String, String)> =
+        environment_variables(&host, args.proxy_port, endpoint)
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect();
+    if let Some(installed) = ca::locate() {
+        variables.extend(
+            ca::variables(&installed)
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value)),
+        );
+    }
+    match client.env().await {
+        Ok(declared) => {
+            for variable in declared {
+                if variables.iter().any(|(name, _)| *name == variable.name) {
+                    eprintln!(
+                        "mondenkind: {} is declared twice; keeping the first ({})",
+                        variable.name, variable.from
+                    );
+                    continue;
+                }
+                let value = match (variable.value, variable.secret) {
+                    (Some(value), _) => value,
+                    (None, Some(secret)) => match client.secret(&secret).await {
+                        Ok(value) => value.value,
+                        Err(error) => {
+                            eprintln!("mondenkind: {}: secret {secret}: {error}", variable.name);
+                            continue;
+                        }
+                    },
+                    (None, None) => continue,
+                };
+                variables.push((variable.name, value));
+            }
+        }
+        Err(error) => eprintln!("mondenkind: the sets' variables are unavailable: {error}"),
+    }
+    Ok(variables)
 }
 
 /// `export` lines a POSIX shell can evaluate.
@@ -1324,7 +1327,6 @@ mod tests {
             api::SecretGrant {
                 name: "user:alice/github-token".into(),
                 kind: "github-token".into(),
-                env: Some("GITHUB_TOKEN".into()),
                 description: "PAT".into(),
                 scope: std::collections::BTreeMap::new(),
                 source: "set:github".into(),
@@ -1338,7 +1340,6 @@ mod tests {
             api::SecretGrant {
                 name: "group:infra/app".into(),
                 kind: "opaque".into(),
-                env: None,
                 description: String::new(),
                 scope: std::collections::BTreeMap::from([(
                     "repositories".to_owned(),
@@ -1351,12 +1352,9 @@ mod tests {
         ];
         assert_eq!(
             render_secret_grants(&grants),
-            "user:alice/github-token  github-token  GITHUB_TOKEN  from set:github  -> api.github.com Authorization  PAT\n\
-             group:infra/app          opaque  -  from request:r1 until 2026-11-06T05:00:00Z  {repositories=x/*}\n"
+            "user:alice/github-token  github-token  from set:github  -> api.github.com Authorization  PAT\n\
+             group:infra/app          opaque  from request:r1 until 2026-11-06T05:00:00Z  {repositories=x/*}\n"
         );
-        assert!(secret_matches(&grants[0], "github-token"));
-        assert!(secret_matches(&grants[0], "user:alice/github-token"));
-        assert!(!secret_matches(&grants[0], "token"));
     }
 
     #[test]
