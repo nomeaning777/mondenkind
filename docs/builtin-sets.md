@@ -44,9 +44,24 @@ includes = [
 Only the sets named are taken in, and they appear under these names in `mondenkind status`,
 in requests and in Slack. No set of the definitions' own may start with `builtin:`.
 
-A set that includes built-in ones can say more, and less: entries of its own are added, and a
-`max_request_duration` of its own may be shorter than theirs but not longer (one that names
-none has the shortest of theirs).
+A set that includes built-in ones can say more, and less: entries of its own are added, and
+its `max_request_duration` decides. The built-in sets' limits are defaults: a set may make
+them shorter, longer, or `"unlimited"`, which allows approvals without expiry (one that names
+none has the shortest of theirs). The built-in sets keep their own limit, so the choice is the
+deployment's:
+
+```toml
+# reading GitHub, approved once and kept
+[permission_sets.github-read]
+description = "GitHub, read only"
+includes = ["builtin:github-read"]
+max_request_duration = "unlimited"
+```
+
+Between the definitions' own sets a limit stays a ceiling: a set may not outlast one of them
+that it includes, `"unlimited"` included. Fetch-only sets carry little out, but not nothing: a
+path in a URL to a repository of someone's own can reach its traffic statistics, so which sets
+go without expiry is a decision, not a default.
 
 ## Parameters
 

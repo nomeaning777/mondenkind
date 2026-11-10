@@ -17,7 +17,9 @@
 //! [permission_sets.dev]                # other sets' contents, plus its own
 //! includes = ["nodejs", "github"]      # may nest; cycles are refused
 //! http = [{ domain = "docs.rs", methods = ["GET"] }]
-//! # max_request_duration: the shortest of the included sets' unless given, and never longer
+//! # max_request_duration: a span, or "unlimited" for approvals without expiry; the shortest
+//! # of the included sets' unless given, and never longer than one of the definitions' own
+//! # (a built-in set's is a default, which may be lengthened)
 //! # what environments holding the set should have: variables (literal, or a secret's value)
 //! # and git configuration; `mondenkind env` and `mondenkind gitconfig` print them
 //! env = { GH_TOKEN = "mondenkind-injected", AWS_SECRET_ACCESS_KEY = { secret = "aws-key" } }
@@ -350,9 +352,14 @@ pub enum DefinitionsError {
         secret: String,
     },
     #[error(
-        "permission set {set}: max_request_duration is longer than that of {included}, which it includes"
+        "permission set {set}: max_request_duration is longer than that of {included}, which it includes \
+         (a limit of the definitions' own sets is a ceiling; a built-in set's is a default, which may be lengthened)"
     )]
     IncludeDuration { set: String, included: String },
+    #[error(
+        "permission set {set}: max_request_duration {value:?} is neither a span (\"8h\") nor \"unlimited\""
+    )]
+    Limit { set: String, value: String },
     #[error("permission set {set}: mcp {server:?}: {source}")]
     Mcp {
         set: String,
@@ -467,6 +474,17 @@ pub fn log_set_changes(before: &[PermissionSet], after: &[PermissionSet]) {
     }
 }
 
+/// A set's request limit as written: a span, or the word `unlimited`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum LimitConfig {
+    Span(Span),
+    Word(String),
+}
+
+/// The word that allows approvals without expiry.
+const UNLIMITED: &str = "unlimited";
+
 /// A set another one includes: by name, or a built-in one with its parameters.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
@@ -498,9 +516,12 @@ pub struct PermissionSetConfig {
     /// Parameters, which only built-in sets have (`builtin.rs`); here, an error.
     #[serde(default)]
     pub parameters: BTreeMap<String, toml::Value>,
-    /// Longest approval of a request for this set. Omit to allow approvals without expiry.
+    /// Longest approval of a request for this set, or `"unlimited"` for approvals without
+    /// expiry. Omitted: the shortest of the sets it includes, or without expiry when they
+    /// name none. Longer than a set it includes only when that one is built in, whose limit
+    /// is a default, not a ceiling.
     #[serde(default)]
-    pub max_request_duration: Option<Span>,
+    pub max_request_duration: Option<LimitConfig>,
     /// Hosts reachable without limits.
     #[serde(default)]
     pub domains: Vec<String>,
@@ -1143,13 +1164,32 @@ fn resolve_permission_sets(
         includes.insert(key, names);
     }
     let mut own: BTreeMap<String, PermissionSet> = BTreeMap::new();
+    // The sets that say `unlimited`, which none of their own sets may contradict.
+    let mut unlimited: BTreeSet<String> = BTreeSet::new();
     for (key, (name, set)) in all {
+        match &set.max_request_duration {
+            Some(LimitConfig::Word(word)) if word == UNLIMITED => {
+                unlimited.insert(key.clone());
+            }
+            Some(LimitConfig::Word(word)) => {
+                return Err(DefinitionsError::Limit {
+                    set: name,
+                    value: word.clone(),
+                });
+            }
+            _ => {}
+        }
         own.insert(key, permission_set(&name, set)?);
     }
     let keys: Vec<String> = own.keys().cloned().collect();
     let mut resolved: BTreeMap<String, PermissionSet> = BTreeMap::new();
+    let sets = Sets {
+        includes: &includes,
+        own: &own,
+        unlimited: &unlimited,
+    };
     for key in &keys {
-        resolve_set(key, &includes, &own, &mut resolved, &mut Vec::new())?;
+        resolve_set(key, &sets, &mut resolved, &mut Vec::new())?;
     }
     Ok(resolved
         .into_iter()
@@ -1158,13 +1198,21 @@ fn resolve_permission_sets(
         .collect())
 }
 
+/// The sets as built, before their includes are folded in.
+struct Sets<'a> {
+    includes: &'a BTreeMap<String, Vec<String>>,
+    own: &'a BTreeMap<String, PermissionSet>,
+    /// Those that say `max_request_duration = "unlimited"`.
+    unlimited: &'a BTreeSet<String>,
+}
+
 fn resolve_set(
     name: &str,
-    includes: &BTreeMap<String, Vec<String>>,
-    own: &BTreeMap<String, PermissionSet>,
+    sets: &Sets<'_>,
     resolved: &mut BTreeMap<String, PermissionSet>,
     stack: &mut Vec<String>,
 ) -> Result<(), DefinitionsError> {
+    let (includes, own) = (sets.includes, sets.own);
     if resolved.contains_key(name) {
         return Ok(());
     }
@@ -1183,6 +1231,9 @@ fn resolve_set(
     let mut env_from: BTreeMap<String, String> = BTreeMap::new();
     let mut gitconfig_from: BTreeMap<String, String> = BTreeMap::new();
     let mut included_limit: Option<SignedDuration> = None;
+    let mut default_limit: Option<SignedDuration> = None;
+    let local = !name.starts_with(BUILTIN_PREFIX);
+    let is_default = |included: &str| local && included.starts_with(BUILTIN_PREFIX);
     for included in &includes[name] {
         if !own.contains_key(included) {
             return Err(DefinitionsError::Include {
@@ -1190,7 +1241,7 @@ fn resolve_set(
                 included: included.clone(),
             });
         }
-        resolve_set(included, includes, own, resolved, stack)?;
+        resolve_set(included, sets, resolved, stack)?;
         let other = &resolved[included];
         for permission in &other.permissions {
             if !set.permissions.contains(permission) {
@@ -1256,24 +1307,41 @@ fn resolve_set(
             }
         }
         if let Some(limit) = other.max_request_duration {
-            included_limit = Some(included_limit.map_or(limit, |l| l.min(limit)));
+            // A built-in set's limit is a default for the definitions' own sets that include
+            // it: theirs decide. Between the definitions' own sets, and within the built-in
+            // ones, a set does not outlast what it includes.
+            if is_default(included) {
+                default_limit = Some(default_limit.map_or(limit, |l| l.min(limit)));
+            } else {
+                included_limit = Some(included_limit.map_or(limit, |l| l.min(limit)));
+            }
         }
     }
     stack.pop();
-    set.max_request_duration = match (own_limit, included_limit) {
-        (Some(mine), Some(theirs)) if mine > theirs => {
-            let culprit = includes[name]
-                .iter()
-                .find(|i| resolved[*i].max_request_duration == Some(theirs))
-                .cloned()
-                .unwrap_or_default();
-            return Err(DefinitionsError::IncludeDuration {
-                set: name.to_owned(),
-                included: culprit,
-            });
+    let too_long = |theirs: SignedDuration| {
+        let culprit = includes[name]
+            .iter()
+            .find(|i| !is_default(i) && resolved[*i].max_request_duration == Some(theirs))
+            .cloned()
+            .unwrap_or_default();
+        DefinitionsError::IncludeDuration {
+            set: name.to_owned(),
+            included: culprit,
         }
-        (Some(mine), _) => Some(mine),
-        (None, theirs) => theirs,
+    };
+    set.max_request_duration = match (own_limit, sets.unlimited.contains(name)) {
+        (Some(mine), _) => match included_limit {
+            Some(theirs) if mine > theirs => return Err(too_long(theirs)),
+            _ => Some(mine),
+        },
+        (None, true) => match included_limit {
+            Some(theirs) => return Err(too_long(theirs)),
+            None => None,
+        },
+        (None, false) => match (included_limit, default_limit) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        },
     };
     resolved.insert(name.to_owned(), set);
     Ok(())
@@ -1462,15 +1530,14 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
         })?;
         parameter.inject.push(injection);
     }
-    permission_set.max_request_duration = set
-        .max_request_duration
-        .map(|span| {
-            duration(
-                &format!("permission set {name}: max_request_duration"),
-                span,
-            )
-        })
-        .transpose()?;
+    permission_set.max_request_duration = match set.max_request_duration {
+        Some(LimitConfig::Span(span)) => Some(duration(
+            &format!("permission set {name}: max_request_duration"),
+            span,
+        )?),
+        // `unlimited`, checked by the caller, or nothing written.
+        Some(LimitConfig::Word(_)) | None => None,
+    };
     for (variable, value) in set.env {
         if !is_env_name(&variable) {
             return Err(DefinitionsError::EnvName {
@@ -2177,6 +2244,71 @@ inject = [{{ secret = "token", domain = "api.example.com", header = "Authorizati
     }
 
     #[test]
+    fn a_limit_may_be_unlimited_and_lengthen_a_builtin_sets_but_not_ones_own() {
+        let limit = |text: &str, name: &str| {
+            resolve(text).map(|definitions| set(&definitions, name).max_request_duration)
+        };
+        let hours = |h| Some(SignedDuration::from_hours(h));
+        // A built-in set's limit is a default: kept when nothing is said, else what is said.
+        assert_eq!(
+            limit(
+                "[permission_sets.r]\nincludes = [\"builtin:github-read\"]\n",
+                "r"
+            )
+            .unwrap(),
+            hours(8)
+        );
+        assert_eq!(
+            limit("[permission_sets.r]\nincludes = [\"builtin:github-read\"]\nmax_request_duration = \"unlimited\"\n", "r").unwrap(),
+            None
+        );
+        assert_eq!(
+            limit("[permission_sets.r]\nincludes = [\"builtin:github-read\"]\nmax_request_duration = \"24h\"\n", "r").unwrap(),
+            hours(24)
+        );
+        // The built-in set itself keeps its own.
+        assert_eq!(
+            limit("[permission_sets.r]\nincludes = [\"builtin:github-read\"]\nmax_request_duration = \"unlimited\"\n", "builtin:github-read").unwrap(),
+            hours(8)
+        );
+        // A set of one's own is a ceiling, for a span and for `unlimited` alike.
+        let own = |mine: &str| {
+            format!(
+                "[permission_sets.a]\nmax_request_duration = \"4h\"\n[permission_sets.b]\nincludes = [\"a\", \"builtin:rust\"]\n{mine}"
+            )
+        };
+        for mine in [
+            "max_request_duration = \"8h\"\n",
+            "max_request_duration = \"unlimited\"\n",
+        ] {
+            let error = limit(&own(mine), "b").unwrap_err().to_string();
+            assert!(error.contains("longer than that of a"), "{mine}: {error}");
+        }
+        assert_eq!(
+            limit(&own("max_request_duration = \"1h\"\n"), "b").unwrap(),
+            hours(1)
+        );
+        // Nothing said: the shortest, the built-in set's default included.
+        assert_eq!(limit(&own(""), "b").unwrap(), hours(4));
+        assert_eq!(
+            limit(
+                "[permission_sets.a]\nmax_request_duration = \"unlimited\"\n",
+                "a"
+            )
+            .unwrap(),
+            None
+        );
+        // Only spans and the one word.
+        let error = limit(
+            "[permission_sets.a]\nmax_request_duration = \"forever\"\n",
+            "a",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("neither a span"), "{error}");
+    }
+
+    #[test]
     fn every_builtin_set_is_well_formed() {
         let names = crate::builtin::names();
         assert!(names.contains(&"builtin:rust".to_owned()), "{names:?}");
@@ -2856,9 +2988,10 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
                 "{bad}: {error}"
             );
         }
+        // Neither a span nor the word: said so, by name.
         assert!(matches!(
             policy(&set("soon")).unwrap_err(),
-            DefinitionsError::Toml(_)
+            DefinitionsError::Limit { .. }
         ));
     }
 

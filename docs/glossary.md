@@ -26,7 +26,7 @@ an audience (`jwt`), or use a principal's secret (`secrets`).
 
 **Permission set** (`PermissionSet`) — A named template of permissions, secrets, environment
 variables (`env`), git configuration (`gitconfig`) and a request limit
-(`max_request_duration`), written in the definitions. It belongs to nobody until it is
+(`max_request_duration`, a span or `"unlimited"`), written in the definitions. It belongs to nobody until it is
 **bound** to a principal, which turns its secrets into that principal's. A set may
 **include** others (`includes`) and so be composed. ProxyBox brings **built-in sets** of its
 own, named `builtin:rust` and the like (`docs/builtin-sets.md`), some with parameters
