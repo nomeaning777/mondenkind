@@ -75,12 +75,31 @@ impl std::fmt::Debug for Issuer {
     }
 }
 
+/// The DER inside a PEM `PRIVATE KEY` block, or `bytes` as they are when they are not PEM.
+fn pem_to_der(bytes: &[u8]) -> Result<Vec<u8>, OidcError> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Ok(bytes.to_vec());
+    };
+    let Some(start) = text.find("-----BEGIN ") else {
+        return Ok(bytes.to_vec());
+    };
+    let body = text[start..]
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.starts_with("-----END "))
+        .collect::<String>();
+    base64::engine::general_purpose::STANDARD
+        .decode(body.trim())
+        .map_err(|_| OidcError::Key)
+}
+
 impl Issuer {
-    /// The issuer with the key at `path`, made there (mode 0600) when there is none.
+    /// The issuer with the key at `path`: PKCS#8, as DER or as PEM (`BEGIN PRIVATE KEY`, what
+    /// openssl and Pulumi's tls provider write); made there (mode 0600, DER) when there is none.
     pub fn open(path: &Path, issuer: impl Into<String>) -> Result<Self, OidcError> {
         let shown = path.display().to_string();
         match std::fs::read(path) {
-            Ok(der) => Self::from_pkcs8(&der, issuer),
+            Ok(bytes) => Self::from_pkcs8(&pem_to_der(&bytes)?, issuer),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let rng = SystemRandom::new();
                 let der = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
@@ -260,6 +279,25 @@ mod tests {
         std::env::temp_dir()
             .join(format!("mondenkind-oidc-{}", uuid::Uuid::new_v4()))
             .join("issuer.p8")
+    }
+
+    #[test]
+    fn the_key_file_may_be_pem() {
+        let der_path = temp_key_path();
+        let from_der = Issuer::open(&der_path, "https://proxybox.example").unwrap();
+        let der = std::fs::read(&der_path).unwrap();
+        let body = base64::engine::general_purpose::STANDARD.encode(&der);
+        let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+        for chunk in body.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str("-----END PRIVATE KEY-----\n");
+        let pem_path = der_path.with_extension("pem");
+        std::fs::write(&pem_path, pem).unwrap();
+        let from_pem = Issuer::open(&pem_path, "https://proxybox.example").unwrap();
+        assert_eq!(from_pem.kid(), from_der.kid());
+        assert_eq!(from_pem.jwks(), from_der.jwks());
     }
 
     #[test]

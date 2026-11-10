@@ -66,20 +66,46 @@ What stays: the Google tokens live in the environment for an hour, as they do on
 [gcp]
 issuer = "https://proxybox.example.internal" # the iss claim; a name, nothing is served there
 audience = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/mondenkind/providers/proxybox"
-key_file = "/var/lib/mondenkind/gcp-issuer.p8" # made at first start; keep it
+key_file = "/var/lib/mondenkind/gcp-issuer.p8" # PKCS#8, DER or PEM; made at first start when missing
 token_lifetime = "10m" # a minute to an hour
 ```
 
-The key is an ES256 key, made when missing and kept, so that the JWKS given to the pool stays
-good. Print it with:
+The key is an ES256 (P-256) key in PKCS#8, as DER or PEM. It is ProxyBox's identity towards
+the pool: the JWKS the provider is given is derived from it, so it must outlive restarts and
+redeployments. Two ways to have one:
 
-```sh
-mondenkind-proxybox --config proxybox.toml gcp jwks > jwks.json
-```
+- **Made by ProxyBox**, when the file is missing: fine for a trial such as the compose
+  example, where it lands in the state volume. Print the JWKS with
+  `mondenkind-proxybox --config proxybox.toml gcp jwks > jwks.json` (which also makes the key
+  when run against a configuration whose `key_file` does not exist yet).
+- **Made outside and handed in as a secret**: the right way for a deployment, next to the
+  GitHub App key and the Tailscale OAuth secret, so that it is kept and rotated like them
+  and survives the loss of the state volume. In the KubeVirt example that is the
+  `proxybox-secrets` Secret, with `key_file = "/etc/mondenkind/secrets/gcp-issuer.p8"`.
+  `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out gcp-issuer.p8` makes
+  such a key; so does Pulumi, which can also derive the JWKS and feed the provider:
 
-To rotate, delete the key file, restart, print the new JWKS and give it to the provider again;
-in between, tokens fail to exchange. (A JWKS may hold several keys; a smoother rotation is a
-matter of concatenating the old and the new `keys` before the switch.)
+  ```ts
+  import * as crypto from "node:crypto";
+  import * as tls from "@pulumi/tls";
+
+  const key = new tls.PrivateKey("proxybox-issuer", { algorithm: "ECDSA", ecdsaCurve: "P256" });
+  // The JWKS: the public key as a JWK, with RFC 7638's thumbprint as kid, as ProxyBox names it.
+  const jwks = key.publicKeyPem.apply((pem) => {
+    const jwk = crypto.createPublicKey(pem).export({ format: "jwk" }) as { crv: string; kty: string; x: string; y: string };
+    const kid = crypto
+      .createHash("sha256")
+      .update(JSON.stringify({ crv: jwk.crv, kty: jwk.kty, x: jwk.x, y: jwk.y }))
+      .digest("base64url");
+    return JSON.stringify({ keys: [{ ...jwk, kid, use: "sig", alg: "ES256" }] });
+  });
+  // ... oidc: { issuerUri, jwksJson: jwks } on the provider, and
+  // key.privateKeyPemPkcs8 as `gcp-issuer.p8` in the proxybox-secrets Secret.
+  ```
+
+To rotate, replace the key and give the provider the new JWKS; in between, tokens fail to
+exchange. (A JWKS may hold several keys; a smoother rotation is a matter of listing the old
+and the new key together before the switch.)
 
 ## Setting up GCP
 

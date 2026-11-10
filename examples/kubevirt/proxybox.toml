@@ -61,3 +61,4 @@ path = "/var/lib/mondenkind/proxybox.db"
 # [gcp]
 # issuer = "https://proxybox.example.internal"
 # audience = "//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/mondenkind/providers/proxybox"
+# key_file = "/etc/mondenkind/secrets/gcp-issuer.p8" # from the Secret, like the other keys
