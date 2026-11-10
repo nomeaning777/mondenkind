@@ -117,6 +117,10 @@ description = "Ubuntu's package mirrors, for apt"
 max_request_duration = "8h"
 http = [
   { domain = "archive.ubuntu.com", methods = ["GET", "HEAD"] },
+  { domain = "*.archive.ubuntu.com", methods = [
+    "GET",
+    "HEAD",
+  ] }, # the country mirrors, jp.archive.ubuntu.com and the like
   { domain = "security.ubuntu.com", methods = ["GET", "HEAD"] },
   { domain = "ports.ubuntu.com", methods = ["GET", "HEAD"] },
 ]

@@ -1,6 +1,7 @@
 //! HTTP(S) proxy access control: connects only to the names the policy allows an environment to
 //! reach, at addresses resolved through the same safeguards as the DNS server.
 
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -47,6 +48,10 @@ pub trait Dial: Send + Sync + 'static {
 
 /// How long [`TcpDial`] waits for one address to accept, unless configured.
 pub const DEFAULT_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a pending connection attempt gets to itself before the next address is tried
+/// alongside it.
+pub const ATTEMPT_STAGGER: Duration = Duration::from_millis(300);
 
 /// Connects with [`TcpStream::connect`], giving up on an address after a timeout.
 ///
@@ -499,20 +504,43 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
                 warn!(%name, %error, "rejected: name resolution failed");
                 DialError::Resolution(error)
             })?;
-        let mut last_error = None;
-        for address in addresses {
-            match self.dial.dial(SocketAddr::new(address, port)).await {
-                Ok(stream) => {
-                    debug!(%name, %address, port, "connected");
-                    return Ok(upstream_stream(stream));
-                }
-                Err(error) => {
-                    debug!(%name, %address, %error, "connection attempt failed");
-                    last_error = Some(error);
+        // Attempts overlap (RFC 8305's idea): the next address is tried when the previous
+        // attempt fails, or after a short wait while it is still pending, so that an address
+        // that does not answer costs a moment, not its whole timeout. The first connection
+        // wins; the others are dropped.
+        let mut pending: FuturesUnordered<_> = FuturesUnordered::new();
+        let mut remaining = addresses.into_iter();
+        let mut errors: Vec<String> = Vec::new();
+        let mut start_next = |pending: &mut FuturesUnordered<_>| match remaining.next() {
+            Some(address) => {
+                let target = SocketAddr::new(address, port);
+                pending.push(async move { (target, self.dial.dial(target).await) });
+                true
+            }
+            None => false,
+        };
+        start_next(&mut pending);
+        while !pending.is_empty() {
+            let stagger = tokio::time::sleep(ATTEMPT_STAGGER);
+            tokio::select! {
+                finished = pending.next() => match finished {
+                    Some((target, Ok(stream))) => {
+                        debug!(%name, address = %target.ip(), port, "connected");
+                        return Ok(upstream_stream(stream));
+                    }
+                    Some((target, Err(error))) => {
+                        debug!(%name, address = %target.ip(), %error, "connection attempt failed");
+                        errors.push(format!("{}: {error}", target.ip()));
+                        start_next(&mut pending);
+                    }
+                    None => break,
+                },
+                _ = stagger => {
+                    start_next(&mut pending);
                 }
             }
         }
-        warn!(%name, error = ?last_error, "rejected: could not connect");
+        warn!(%name, port, errors = errors.join("; "), "rejected: could not connect");
         Err(DialError::Unreachable)
     }
 
@@ -1044,6 +1072,8 @@ mod tests {
     struct Redirect {
         to: SocketAddr,
         fail: Vec<IpAddr>,
+        /// Addresses that never answer: the attempt hangs for a long while.
+        hang: Vec<IpAddr>,
         seen: Arc<Mutex<Vec<SocketAddr>>>,
     }
 
@@ -1052,6 +1082,10 @@ mod tests {
             self.seen.lock().unwrap().push(address);
             if self.fail.contains(&address.ip()) {
                 return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+            }
+            if self.hang.contains(&address.ip()) {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
             }
             TcpStream::connect(self.to).await
         }
@@ -1068,11 +1102,20 @@ mod tests {
         a_answer: Result<mondenkind_dns::QueryResponse, Failed>,
         fail: Vec<IpAddr>,
     ) -> Fixture {
+        fixture_with(a_answer, fail, Vec::new()).await
+    }
+
+    async fn fixture_with(
+        a_answer: Result<mondenkind_dns::QueryResponse, Failed>,
+        fail: Vec<IpAddr>,
+        hang: Vec<IpAddr>,
+    ) -> Fixture {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let dialed = Arc::new(Mutex::new(Vec::new()));
         let dial = Redirect {
             to: listener.local_addr().unwrap(),
             fail,
+            hang,
             seen: dialed.clone(),
         };
         let resolver = FakeResolver::new([(RecordType::A, a_answer)]);
@@ -1700,6 +1743,37 @@ mod tests {
                 SocketAddr::from((PUBLIC_2, 443))
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn an_address_that_does_not_answer_is_overtaken_by_the_next() {
+        let f = fixture_with(
+            Ok(answer(vec![
+                a("www.example.com.", PUBLIC),
+                a("www.example.com.", PUBLIC_2),
+            ])),
+            vec![],
+            vec![PUBLIC.into()],
+        )
+        .await;
+        let started = std::time::Instant::now();
+        let accepted = async {
+            let (stream, _) = f.listener.accept().await.unwrap();
+            drop(stream);
+        };
+        let (connected, ()) = tokio::join!(
+            f.handler.connect(target(DEV_IP, "www.example.com", 443)),
+            accepted
+        );
+        connected.unwrap();
+        // The second address was tried while the first still hung, after the stagger only.
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        let dialed: Vec<IpAddr> = f.dialed.lock().unwrap().iter().map(|a| a.ip()).collect();
+        assert_eq!(dialed, vec![IpAddr::from(PUBLIC), IpAddr::from(PUBLIC_2)]);
     }
 
     #[tokio::test]
