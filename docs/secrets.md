@@ -140,7 +140,7 @@ one git takes, which the API accepts as well:
 domains = ["ghe.example.com"]
 secrets = ["ghe-app"]
 inject = [
-  { secret = "ghe-app", domain = "ghe.example.com", header = "Authorization", format = "Basic {basic:x-access-token}" },
+  { secret = "ghe-app", domain = "ghe.example.com", header = "Authorization", format = "Basic {basic:x-access-token}", when = "always" },
 ]
 ```
 
@@ -174,7 +174,7 @@ http = [
 secrets = ["github-token"]
 inject = [
   { secret = "github-token", domain = "api.github.com", header = "Authorization", format = "Bearer {value}" },
-  { secret = "github-token", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}" },
+  { secret = "github-token", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}", when = "always" },
 ]
 
 [permission_sets.context7]
@@ -190,6 +190,22 @@ inject = [
 - `format` is text around exactly one placeholder: `{value}` (the default) for the value as
   it is, or `{basic:<user>}` for the Base64 of `<user>:<value>` that HTTP Basic
   authentication takes. The GitHub lines above cover the REST API and git over HTTPS.
+- `when` says which requests get it. `placeholder`, the default, follows the client: only a
+  request whose header carries `mondenkind-injected` (in the clear, or as the password inside
+  HTTP Basic) is given the secret; a request without the header goes on without one.
+  `always` adds or replaces the header on every request, for clients that cannot send one,
+  such as git. The default keeps a credential from becoming ambient: a request made for
+  other reasons does not acquire one. That matters most for credentials whose use is
+  restricted, such as a subscription's ([claude-code.md](claude-code.md)).
+- A host ProxyBox injects into is used with those credentials and no others: a request that
+  brings a credential of its own is refused (`403`, and the env-log says to send the
+  placeholder), unless an `always` injection replaces that header anyway. That covers the
+  injected headers, where every value must be the placeholder, and the usual credential
+  headers (`Authorization`, `Proxy-Authorization`, `X-Api-Key`, `Api-Key`, `X-Auth-Token`,
+  `X-Access-Token`, `X-Goog-Api-Key`, `X-Amz-Security-Token`), which are refused whatever they
+  say. Otherwise the environment could use the host under another account, which the grant
+  was not given for, and carry data out that way. Credentials in query strings or request
+  bodies are not looked for.
 - `paths` limits an injection to requests for those paths (`*` one segment, `**` any
   number), and on those paths it wins over an injection of the same header without paths.
   That is how two tokens share a host and a header: Slack's app token goes to
@@ -209,9 +225,8 @@ And it takes looking inside the connection: a host that some grant injects into 
 intercepted, even when another grant allows it whole, so tools in the environment must
 trust ProxyBox's CA for those hosts: `mondenkind ca install`, then
 `eval "$(mondenkind ca env)"` ([sandbox.md](sandbox.md) shows how the compose sandbox does
-it at start). A header the client set itself is replaced. When two grants put different
-secrets into the same header of the same host, the environment owner's secret wins, then
-the first by name, and ProxyBox warns.
+it at start). When two grants put different secrets into the same header of the same host,
+the environment owner's secret wins, then the first by name, and ProxyBox warns.
 
 Injection also serves relayed MCP servers: the requests ProxyBox makes to a server's host
 get the same headers ([mcp.md](mcp.md)).

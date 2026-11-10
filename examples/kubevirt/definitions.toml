@@ -17,21 +17,45 @@ domains = ["github.com", "api.github.com", "uploads.github.com", "codeload.githu
 secrets = ["github-app"]
 inject = [
   { secret = "github-app", domain = "api.github.com", header = "Authorization", format = "Bearer {value}" },
-  { secret = "github-app", domain = "uploads.github.com", header = "Authorization", format = "Bearer {value}" },
-  { secret = "github-app", domain = "raw.githubusercontent.com", header = "Authorization", format = "Bearer {value}" },
-  { secret = "github-app", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}" },
+  # `when = "always"`: these clients (git, curl, pip) send no placeholder; gh does, so the API
+  # entry above stays on the default (a credential of the client's own is refused there)
+  { secret = "github-app", domain = "uploads.github.com", header = "Authorization", format = "Bearer {value}", when = "always" },
+  { secret = "github-app", domain = "raw.githubusercontent.com", header = "Authorization", format = "Bearer {value}", when = "always" },
+  { secret = "github-app", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}", when = "always" },
 ]
 # `gh` wants a token in the environment: a placeholder, which ProxyBox replaces (or drops,
 # when no installation applies). SSH remotes become HTTPS, which is what carries the tokens.
 env = { GH_TOKEN = "mondenkind-injected" }
 gitconfig = { "url.https://github.com/.insteadOf" = "git@github.com:" }
 
-# Claude Code signed in with a Claude subscription: the API, and the host the sign-in's code
-# is exchanged at (the browser part of the sign-in runs on your own device, not in the VM).
-# Verified to be all it needs; its telemetry hosts stay refused without harm.
+# Claude Code (docs/claude-code.md): its installer, then two ways in, an API key or a
+# subscription's token from `claude setup-token`. The environment holds placeholders; ProxyBox
+# puts the real value only into requests that carry the placeholder, so another tool's own
+# Anthropic key is left alone. Hold `claude-code` only in an environment that runs Claude Code
+# and nothing else: a subscription's authentication is for Claude Code itself.
+[permission_sets.claude-code-install]
+description = "Claude Code's native installer (npm users have the node set)"
+max_request_duration = "2h"
+http = [
+  { domain = "claude.ai", methods = ["GET", "HEAD"], paths = ["/install.sh"] },
+  { domain = "downloads.claude.ai", methods = ["GET", "HEAD"] },
+]
+
+[permission_sets.claude-code-api]
+description = "Claude Code with an Anthropic API key"
+http = [{ domain = "api.anthropic.com", methods = ["GET", "HEAD", "POST"], paths = ["/v1/**"] }]
+secrets = ["anthropic-key"]
+inject = [{ secret = "anthropic-key", domain = "api.anthropic.com", header = "x-api-key" }]
+env = { ANTHROPIC_API_KEY = "mondenkind-injected" }
+
 [permission_sets.claude-code]
-description = "Claude Code with a Claude subscription"
-domains = ["api.anthropic.com", "platform.claude.com"]
+description = "Claude Code with a Claude subscription, as `claude setup-token` sets it up"
+http = [{ domain = "api.anthropic.com", methods = ["GET", "HEAD", "POST"], paths = ["/v1/**", "/api/**"] }]
+secrets = ["claude-token"]
+inject = [
+  { secret = "claude-token", domain = "api.anthropic.com", header = "Authorization", format = "Bearer {value}" },
+]
+env = { CLAUDE_CODE_OAUTH_TOKEN = "mondenkind-injected" }
 
 # Toolchains and package registries, one set per language, all of them fetches only: GET and
 # HEAD on the hosts and paths the tools read from, so that nothing is published or uploaded
@@ -244,7 +268,7 @@ env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_APP_TOKEN = "mondenkind-i
 # tcp = [{ domain = "db.example.net", ports = [5432] }]
 
 [users.alice]
-permission_sets = ["web", "claude-code", "github"]
+permission_sets = ["web", "claude-code", "github"] # claude-code: this VM runs Claude Code only
 requestable_permission_sets = [
   "hermes-install",
   "hermes",
@@ -290,6 +314,15 @@ description = "Hermes's Slack app-level token (xapp-), for Socket Mode"
 [users.alice.secrets.llm-key]
 file = "/etc/mondenkind/secrets/llm-key"
 description = "the model endpoint's key"
+
+# Claude Code's credentials: whichever of the two is used.
+[users.alice.secrets.claude-token]
+file = "/etc/mondenkind/secrets/claude-token"
+description = "a Claude subscription's token for Claude Code, from `claude setup-token`"
+
+[users.alice.secrets.anthropic-key]
+file = "/etc/mondenkind/secrets/anthropic-key"
+description = "an Anthropic API key"
 
 # Environments come from the VMs (environment.yaml): one in dev-env labelled
 # `mondenkind/environment: <name>` is alice's environment <name>, at its launcher pod's

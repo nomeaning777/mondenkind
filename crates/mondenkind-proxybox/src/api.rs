@@ -713,6 +713,7 @@ async fn list_secrets(
                         domain: injection.domain.to_string(),
                         header: injection.header().to_owned(),
                         paths: injection.paths(),
+                        always: injection.when() == mondenkind_core::InjectWhen::Always,
                     })
                     .collect(),
             })

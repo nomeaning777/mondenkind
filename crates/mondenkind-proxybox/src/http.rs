@@ -7,9 +7,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
 use http::header::{HeaderName, HeaderValue};
 use jiff::Timestamp;
-use mondenkind_core::{DomainName, EnvironmentId, Injected, Principal, SecretRef};
+use mondenkind_core::{DomainName, EnvironmentId, InjectWhen, Injected, Principal, SecretRef};
 use mondenkind_dns::Resolver;
 use mondenkind_http::{
     ConnectHandler, Connection, DialFuture, Inspection, Interception, OriginDialer, Rejection,
@@ -699,12 +700,16 @@ impl PolicyRequestHandler {
 
     /// Puts every secret the grants inject into requests to `name` onto `request`, replacing
     /// headers the client set. Names the secrets used.
+    /// Puts the secrets the policy injects for `name` into `request`. An injection that
+    /// applies on the placeholder only is skipped when the request does not carry it, unless
+    /// `relay` says the request is ProxyBox's own (the MCP relay), which always asks.
     pub(crate) async fn inject(
         &self,
         peer: SocketAddr,
         environment: &EnvironmentId,
         name: &DomainName,
         request: &mut http::request::Parts,
+        relay: bool,
     ) -> Result<Vec<SecretRef>, Rejection> {
         // Decided under the lock, without IO; the lock is not held while GitHub is asked.
         let mut unserved: Vec<String> = Vec::new();
@@ -714,9 +719,80 @@ impl PolicyRequestHandler {
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let path = request.uri.path();
+            let all = policy.injections(environment, name, Timestamp::now());
+            if all.is_empty() {
+                return Ok(Vec::new());
+            }
+            // A host ProxyBox holds credentials for is used with those and no others: a
+            // request bringing a credential of its own (in a header some injection fills, or
+            // in the usual credential headers) is refused, unless an injection applying to
+            // every request replaces it anyway. Otherwise the environment could speak to the
+            // host under another account, which the grant was not given for.
+            if !relay {
+                let mut credential_headers: Vec<String> = CREDENTIAL_HEADERS
+                    .iter()
+                    .map(|header| (*header).to_owned())
+                    .collect();
+                for injected in &all {
+                    let header = injected.injection.header().to_ascii_lowercase();
+                    if !credential_headers.contains(&header) {
+                        credential_headers.push(header);
+                    }
+                }
+                for header in credential_headers {
+                    if request
+                        .headers
+                        .get_all(header.as_str())
+                        .iter()
+                        .next()
+                        .is_none()
+                    {
+                        continue;
+                    }
+                    // A header some injection fills is replaced whole when it carries the
+                    // placeholder (every value of it goes), or always; any other header
+                    // that carries a credential has nothing to replace it, so it is refused
+                    // whatever it says.
+                    let filled_here = all.iter().any(|injected| {
+                        injected.injection.header().eq_ignore_ascii_case(&header)
+                            && injected.injection.covers_path(path)
+                    });
+                    let replaced_anyway = all.iter().any(|injected| {
+                        injected.injection.when() == InjectWhen::Always
+                            && injected.injection.header().eq_ignore_ascii_case(&header)
+                            && injected.injection.covers_path(path)
+                    });
+                    let asks = filled_here
+                        && request
+                            .headers
+                            .get_all(header.as_str())
+                            .iter()
+                            .all(|value| carries_placeholder(Some(value)));
+                    if replaced_anyway || asks {
+                        continue;
+                    }
+                    warn!(%environment, %peer, %name, header, "rejected: the request brings a credential of its own to a host ProxyBox holds credentials for");
+                    self.env_log.record(
+                        environment,
+                        Event::refused(
+                            What::Http,
+                            Subject::host(name.clone(), None),
+                            "brings a credential of its own",
+                        )
+                        .example(format!("{} {} with {header}", request.method, path))
+                        .advice(format!(
+                            "ProxyBox adds the credential for this host; send `{}` in {header} instead of one of your own",
+                            mondenkind_api::INJECTED_PLACEHOLDER
+                        )),
+                    );
+                    return Err(refused(format!(
+                        "the request brings a credential of its own in {header}; this host is used with the credential ProxyBox adds, send the placeholder {}",
+                        mondenkind_api::INJECTED_PLACEHOLDER
+                    )));
+                }
+            }
             // Injections limited to paths apply only there.
-            let found: Vec<_> = policy
-                .injections(environment, name, Timestamp::now())
+            let found: Vec<_> = all
                 .into_iter()
                 .filter(|injected| injected.injection.covers_path(path))
                 .collect();
@@ -764,6 +840,16 @@ impl PolicyRequestHandler {
                 };
                 applicable.push((injected, plan));
             }
+            // What applies only on request is left out when the request did not ask.
+            applicable.retain(|(injected, _)| {
+                let asked = relay
+                    || injected.injection.when() == InjectWhen::Always
+                    || carries_placeholder(request.headers.get(injected.injection.header()));
+                if !asked {
+                    debug!(%environment, %name, header = injected.injection.header(), secret = %injected.secret, "not injected: the request carries no placeholder");
+                }
+                asked
+            });
             choose_injections(&applicable, owner.as_ref())
                 .into_iter()
                 .map(|((injected, plan), others)| {
@@ -849,6 +935,42 @@ impl PolicyRequestHandler {
     }
 }
 
+/// Headers that carry a credential whatever the host, besides the ones injections name:
+/// on a host ProxyBox holds credentials for, a request bringing one of these of its own is
+/// refused. Credentials in query strings or bodies are not looked for.
+const CREDENTIAL_HEADERS: [&str; 8] = [
+    "authorization",
+    "proxy-authorization",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+    "x-goog-api-key",
+    "x-amz-security-token",
+];
+
+/// Whether a header value asks for injection: it carries the placeholder, in the clear
+/// (`Bearer mondenkind-injected`, `token mondenkind-injected:acme`) or as the password of an
+/// HTTP Basic credential (`Basic base64(user:mondenkind-injected)`).
+fn carries_placeholder(value: Option<&HeaderValue>) -> bool {
+    let Some(text) = value.and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if text.contains(mondenkind_api::INJECTED_PLACEHOLDER) {
+        return true;
+    }
+    text.strip_prefix("Basic ")
+        .or_else(|| text.strip_prefix("basic "))
+        .and_then(|encoded| {
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim())
+                .ok()
+        })
+        .is_some_and(|decoded| {
+            String::from_utf8_lossy(&decoded).contains(mondenkind_api::INJECTED_PLACEHOLDER)
+        })
+}
+
 /// One injection per header: one limited to paths over one for every path, then the
 /// environment owner's secret over others', then the first by name; with the ones passed
 /// over. The same secret offered twice counts once.
@@ -912,7 +1034,7 @@ impl RequestHandler for PolicyRequestHandler {
                     Inspection::none()
                 };
                 let injected = self
-                    .inject(peer, &access.environment, &access.name, request)
+                    .inject(peer, &access.environment, &access.name, request, false)
                     .await?;
                 self.env_log.record(
                     &access.environment,
@@ -1235,9 +1357,12 @@ mod tests {
                 .unwrap(),
             )
         };
+        // The owner's Authorization is given on request (the default); the rest always.
         let inject = |domain: &str, header: &str, format: &str| {
             Injection::from_parts(domain, header, Some(format)).unwrap()
         };
+        let always =
+            |domain: &str, header: &str, format: &str| inject(domain, header, format).always();
         let set = |id: &str, permission: Permission, secret: &str, inject: Vec<Injection>| {
             let mut set = PermissionSet::new(PermissionSetId::new(id).unwrap(), vec![permission]);
             set.secrets.push(SecretParameter {
@@ -1270,7 +1395,7 @@ mod tests {
                     "shared",
                     vec![
                         inject("api.example.org", "authorization", "Token {value}"),
-                        inject("api.example.org", "X-Shared", "{value}"),
+                        always("api.example.org", "X-Shared", "{value}"),
                         // Limited to paths: wins the shared header there, and only there.
                         Injection::from_parts_on(
                             "api.example.org",
@@ -1278,14 +1403,15 @@ mod tests {
                             Some("App {value}"),
                             Some(&["/v1/connections/*".to_owned()]),
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .always(),
                     ],
                 ),
                 set(
                     "broken",
                     Permission::domain("broken.example.org".parse().unwrap()),
                     "missing",
-                    vec![inject("broken.example.org", "X-Key", "{value}")],
+                    vec![always("broken.example.org", "X-Key", "{value}")],
                 ),
             ],
             attachments: BTreeMap::from([
@@ -1358,8 +1484,12 @@ mod tests {
         assert_eq!(request.headers.get("authorization").unwrap(), "App s3cret");
         assert_eq!(request.headers.get("x-shared").unwrap(), "s3cret");
 
-        // Elsewhere the owner's unlimited injection stands.
+        // Elsewhere the owner's unlimited injection stands, for a request that asks.
         let mut request = parts("GET", "/v1/items");
+        request.headers.insert(
+            "authorization",
+            "Bearer mondenkind-injected".parse().unwrap(),
+        );
         handler
             .inspect(peer, "api.example.org", &mut request)
             .await
@@ -1381,12 +1511,13 @@ mod tests {
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
-        // The owner's secret wins the shared header and replaces what the client sent; the
-        // other header is filled in too.
+        // The owner's secret wins the shared header and replaces the placeholder the client
+        // sent; the other header, injected always, is filled in too.
         let mut request = parts("GET", "/v1/items");
-        request
-            .headers
-            .insert("authorization", "Bearer mine".parse().unwrap());
+        request.headers.insert(
+            "authorization",
+            "Bearer mondenkind-injected".parse().unwrap(),
+        );
         handler
             .inspect(peer, "api.example.org", &mut request)
             .await
@@ -1397,6 +1528,69 @@ mod tests {
         );
         assert_eq!(request.headers.get("x-shared").unwrap(), "s3cret");
         assert_eq!(request.headers.len(), 2);
+
+        // The placeholder inside HTTP Basic asks too.
+        let mut request = parts("GET", "/v1/items");
+        let basic =
+            base64::engine::general_purpose::STANDARD.encode("x-access-token:mondenkind-injected");
+        request
+            .headers
+            .insert("authorization", format!("Basic {basic}").parse().unwrap());
+        handler
+            .inspect(peer, "api.example.org", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            request.headers.get("authorization").unwrap(),
+            "Bearer ghp_alice"
+        );
+
+        // No header at all: the placeholder-only injection does not apply, the always one
+        // still does, and the request goes on without an Authorization.
+        let mut request = parts("GET", "/v1/items");
+        handler
+            .inspect(peer, "api.example.org", &mut request)
+            .await
+            .unwrap();
+        assert!(request.headers.get("authorization").is_none());
+        assert_eq!(request.headers.get("x-shared").unwrap(), "s3cret");
+
+        // A credential of the client's own is refused: the host is used with ProxyBox's
+        // credentials only, in the injected header or in any usual credential header. A
+        // header no injection fills is refused even when it mentions the placeholder, and a
+        // second value of an injected header beside the placeholder is refused too.
+        for (header, value) in [
+            ("authorization", "Bearer mine"),
+            ("x-api-key", "sk-mine"),
+            ("x-api-key", "mondenkind-injected sk-mine"),
+            ("x-auth-token", "mine"),
+        ] {
+            let mut request = parts("GET", "/v1/items");
+            request.headers.insert(header, value.parse().unwrap());
+            let rejection = handler
+                .inspect(peer, "api.example.org", &mut request)
+                .await
+                .unwrap_err();
+            assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{header}: {value}");
+            assert!(
+                rejection.reason.contains("credential of its own"),
+                "{}",
+                rejection.reason
+            );
+        }
+        let mut request = parts("GET", "/v1/items");
+        request.headers.append(
+            "authorization",
+            "Bearer mondenkind-injected".parse().unwrap(),
+        );
+        request
+            .headers
+            .append("authorization", "Bearer mine".parse().unwrap());
+        let rejection = handler
+            .inspect(peer, "api.example.org", &mut request)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
 
         // A refused request gets nothing.
         let mut request = parts("POST", "/v1/items");
@@ -1448,6 +1642,7 @@ mod tests {
             scope: Default::default(),
             inject: vec![
                 Injection::from_parts("api.github.com", "Authorization", Some("Bearer {value}"))
+                    .map(Injection::always)
                     .unwrap(),
             ],
         });

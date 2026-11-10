@@ -183,7 +183,12 @@ model:
   default: "<model name>"
   provider: "custom"
   base_url: "https://llm.example.com/v1"
+  api_key: "mondenkind-injected" # the placeholder; a custom endpoint ignores OPENAI_API_KEY
 ```
+
+The placeholder matters: ProxyBox puts the key only into requests that carry it, and for a
+custom endpoint Hermes sends a key of its own making (`no-key-required`) unless `api_key`
+says otherwise.
 
 Try it, then run the gateway:
 

@@ -324,7 +324,7 @@ async fn upstream_request(
     if let Ok(name) = DomainName::parse(&host) {
         state
             .injector
-            .inject(peer, &access.environment, &name, &mut parts)
+            .inject(peer, &access.environment, &name, &mut parts, true)
             .await
             .map_err(|rejection| {
                 ApiError::new(

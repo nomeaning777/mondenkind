@@ -473,6 +473,9 @@ pub struct InjectionTarget {
     /// The paths the injection is limited to, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paths: Option<Vec<String>>,
+    /// Whether every request gets it; otherwise only requests carrying the placeholder do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always: bool,
 }
 
 /// A secret's value, from `GET /v1/secrets/{name}`.

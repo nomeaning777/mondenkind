@@ -265,6 +265,9 @@ pub(crate) struct InjectionValue {
     pub(crate) format: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) paths: Option<Vec<String>>,
+    /// `"always"` when the injection applies to every request; absent for the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) when: Option<String>,
 }
 
 /// A set's environment variables as stored: `{"GH_TOKEN": "mondenkind-injected",
@@ -342,6 +345,8 @@ pub(crate) fn injections_value(injections: &[mondenkind_core::Injection]) -> Str
             header: injection.header().to_owned(),
             format: injection.format(),
             paths: injection.paths(),
+            when: (injection.when() == mondenkind_core::InjectWhen::Always)
+                .then(|| injection.when().as_str().to_owned()),
         })
         .collect();
     serde_json::to_string(&values).expect("plain data")
@@ -356,12 +361,19 @@ pub(crate) fn injections_from_value(
     parsed
         .iter()
         .map(|injection| {
+            let when = match &injection.when {
+                Some(when) => when
+                    .parse()
+                    .map_err(|e| corrupt(table, format!("inject {value:?}: {e}")))?,
+                None => mondenkind_core::InjectWhen::Placeholder,
+            };
             mondenkind_core::Injection::from_parts_on(
                 &injection.domain,
                 &injection.header,
                 Some(&injection.format),
                 injection.paths.as_deref(),
             )
+            .map(|injection| injection.with_when(when))
             .map_err(|e| corrupt(table, format!("inject {value:?}: {e}")))
         })
         .collect()

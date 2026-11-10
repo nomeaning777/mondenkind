@@ -41,7 +41,8 @@
 //! # where the proxy puts the secret into requests; such hosts are intercepted
 //! inject = [
 //!   { secret = "github-token", domain = "api.github.com", header = "Authorization", format = "Bearer {value}" },
-//!   { secret = "github-token", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}" },
+//!   # `when = "always"`: every request, not only those carrying the placeholder; git cannot send one
+//!   { secret = "github-token", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}", when = "always" },
 //! ]
 //! # raw TCP to a host on given ports, nothing inside checked; a port or a "first-last" range
 //! tcp = [{ domain = "db.example.com", ports = [5432, "6000-6010"] }]
@@ -461,6 +462,10 @@ pub struct InjectConfig {
     /// On those paths it wins over an injection of the same header without paths.
     #[serde(default)]
     pub paths: Option<Vec<String>>,
+    /// `placeholder` (the default): only requests whose header carries `mondenkind-injected`
+    /// get the secret; `always`: every request, for clients that cannot send a header.
+    #[serde(default)]
+    pub when: Option<String>,
 }
 
 /// Limited HTTP access: the domain, and the methods and path patterns allowed (omitted:
@@ -1072,6 +1077,12 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
             inject.format.as_deref(),
             inject.paths.as_deref(),
         )
+        .and_then(|injection| {
+            Ok(match &inject.when {
+                Some(when) => injection.with_when(when.parse()?),
+                None => injection,
+            })
+        })
         .map_err(|source| DefinitionsError::Inject {
             set: name.to_owned(),
             secret: inject.secret.clone(),

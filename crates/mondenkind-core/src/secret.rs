@@ -97,6 +97,44 @@ pub struct Injection {
     /// name the same header of the same host, the one limited to paths wins on those paths:
     /// Slack's app token goes to `apps.connections.open`, its bot token everywhere else.
     paths: Paths,
+    /// Which requests get it: the ones that ask, by carrying the placeholder in the header
+    /// (the default), or every request.
+    when: InjectWhen,
+}
+
+/// Which requests an injection applies to.
+///
+/// `Placeholder` follows the client's intent: only a header that carries the placeholder
+/// (`mondenkind-injected`, with or without a suffix, in the clear or inside HTTP Basic) is
+/// replaced; a request with no such header, or with a credential of its own, goes as it is.
+/// `Always` is ambient: the header is added or replaced on every request, for clients that
+/// cannot carry a header of their own, such as git.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InjectWhen {
+    #[default]
+    Placeholder,
+    Always,
+}
+
+impl InjectWhen {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InjectWhen::Placeholder => "placeholder",
+            InjectWhen::Always => "always",
+        }
+    }
+}
+
+impl std::str::FromStr for InjectWhen {
+    type Err = InjectionError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "placeholder" => Ok(InjectWhen::Placeholder),
+            "always" => Ok(InjectWhen::Always),
+            other => Err(InjectionError::When(other.to_owned())),
+        }
+    }
 }
 
 /// Why written parts do not make an injection.
@@ -110,6 +148,8 @@ pub enum InjectionError {
     Format(String, FormatError),
     #[error("path {0:?}: {1}")]
     Path(String, Box<<PathPattern as std::str::FromStr>::Err>),
+    #[error("when {0:?}: must be placeholder or always")]
+    When(String),
 }
 
 /// Why text is not an injection format.
@@ -137,7 +177,24 @@ impl Injection {
             header: header.to_owned(),
             format,
             paths: Paths::Any,
+            when: InjectWhen::Placeholder,
         })
+    }
+
+    /// Applies to every request, not only the ones carrying the placeholder.
+    pub fn always(mut self) -> Self {
+        self.when = InjectWhen::Always;
+        self
+    }
+
+    /// Applies as `when` says.
+    pub fn with_when(mut self, when: InjectWhen) -> Self {
+        self.when = when;
+        self
+    }
+
+    pub fn when(&self) -> InjectWhen {
+        self.when
     }
 
     /// Limits the injection to the paths the patterns match (`*` one segment, `**` any).
@@ -224,6 +281,9 @@ impl fmt::Display for Injection {
         write!(f, "{} {}", self.domain, self.header)?;
         if let Some(paths) = self.paths() {
             write!(f, " {}", paths.join(","))?;
+        }
+        if self.when == InjectWhen::Always {
+            write!(f, " always")?;
         }
         Ok(())
     }
@@ -457,6 +517,15 @@ mod tests {
             open.to_string(),
             "slack.com Authorization /api/apps.connections.open"
         );
+        assert_eq!(any.when(), InjectWhen::Placeholder);
+        assert_eq!(
+            any.clone().always().to_string(),
+            "slack.com Authorization always"
+        );
+        assert!(matches!(
+            "sometimes".parse::<InjectWhen>(),
+            Err(InjectionError::When(..))
+        ));
         assert!(matches!(
             Injection::from_parts_on(
                 "slack.com",

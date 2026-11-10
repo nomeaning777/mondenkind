@@ -133,7 +133,9 @@ http = [{ domain = "api.github.com", methods = ["GET"], paths = ["/zen", "/rate_
 description = "A sample secret, handed out and injected"
 http = [{ domain = "httpbin.org", methods = ["GET"], paths = ["/headers", "/get"] }]
 secrets = ["demo-token"]
-inject = [{ secret = "demo-token", domain = "httpbin.org", header = "Authorization", format = "Bearer {value}" }]
+inject = [
+  { secret = "demo-token", domain = "httpbin.org", header = "Authorization", format = "Bearer {value}", when = "always" },
+] # a bare curl gets it too
 env = { DEMO_TOKEN = { secret = "demo-token" } } # the value itself, for `mondenkind env`
 
 # GCP through workload identity federation (compose.gcp.yaml, docs/gcp.md): roles the pool
@@ -157,6 +159,35 @@ gcp = ["writer"]
 description = "developing mondenkind: Rust and Go toolchains, GitHub reads, apt"
 includes = ["rust", "go", "github-read", "debian"]
 http = [{ domain = "docs.rs", methods = ["GET", "HEAD"] }]
+
+# Claude Code (docs/claude-code.md): its installer, then two ways in, an API key or a
+# subscription's token from `claude setup-token`. The environment holds placeholders; ProxyBox
+# puts the real value only into requests that carry the placeholder, so another tool's own
+# Anthropic key is left alone. Hold `claude-code` only in an environment that runs Claude Code
+# and nothing else: a subscription's authentication is for Claude Code itself.
+[permission_sets.claude-code-install]
+description = "Claude Code's native installer (npm users have the node set)"
+max_request_duration = "2h"
+http = [
+  { domain = "claude.ai", methods = ["GET", "HEAD"], paths = ["/install.sh"] },
+  { domain = "downloads.claude.ai", methods = ["GET", "HEAD"] },
+]
+
+[permission_sets.claude-code-api]
+description = "Claude Code with an Anthropic API key"
+http = [{ domain = "api.anthropic.com", methods = ["GET", "HEAD", "POST"], paths = ["/v1/**"] }]
+secrets = ["anthropic-key"]
+inject = [{ secret = "anthropic-key", domain = "api.anthropic.com", header = "x-api-key" }]
+env = { ANTHROPIC_API_KEY = "mondenkind-injected" }
+
+[permission_sets.claude-code]
+description = "Claude Code with a Claude subscription, as `claude setup-token` sets it up"
+http = [{ domain = "api.anthropic.com", methods = ["GET", "HEAD", "POST"], paths = ["/v1/**", "/api/**"] }]
+secrets = ["claude-token"]
+inject = [
+  { secret = "claude-token", domain = "api.anthropic.com", header = "Authorization", format = "Bearer {value}" },
+]
+env = { CLAUDE_CODE_OAUTH_TOKEN = "mondenkind-injected" }
 
 # Hermes Agent (docs/hermes.md), in two sets: what its installer (and `hermes update`) fetch,
 # to be held only while installing, and what the running gateway needs. Both are written as
@@ -266,6 +297,9 @@ requestable_permission_sets = [
   "ubuntu",
   "github-read",
   "dev-mondenkind",
+  "claude-code-install",
+  "claude-code-api",
+  "claude-code",
 ]
 # slack = "U0123ABCDE" # your Slack member ID, when using compose.slack.yaml
 
@@ -286,6 +320,15 @@ description = "Hermes's Slack app-level token (xapp-), for Socket Mode"
 [users.alice.secrets.llm-key]
 file = "/etc/mondenkind/secrets/llm-key"
 description = "the model endpoint's key"
+
+# Claude Code's credentials: whichever of the two is used.
+[users.alice.secrets.claude-token]
+file = "/etc/mondenkind/secrets/claude-token"
+description = "a Claude subscription's token for Claude Code, from `claude setup-token`"
+
+[users.alice.secrets.anthropic-key]
+file = "/etc/mondenkind/secrets/anthropic-key"
+description = "an Anthropic API key"
 
 [environments.sandbox]
 owner = "user:alice"

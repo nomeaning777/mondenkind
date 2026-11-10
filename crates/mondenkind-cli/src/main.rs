@@ -745,9 +745,15 @@ fn render_secret_grants(grants: &[api::SecretGrant]) -> String {
                 let targets: Vec<String> = grant
                     .inject
                     .iter()
-                    .map(|i| match &i.paths {
-                        Some(paths) => format!("{} {} {}", i.domain, i.header, paths.join(",")),
-                        None => format!("{} {}", i.domain, i.header),
+                    .map(|i| {
+                        let mut text = format!("{} {}", i.domain, i.header);
+                        if let Some(paths) = &i.paths {
+                            text.push_str(&format!(" {}", paths.join(",")));
+                        }
+                        if i.always {
+                            text.push_str(" always");
+                        }
+                        text
                     })
                     .collect();
                 line.push_str(&format!("  -> {}", targets.join(", ")));
@@ -1335,6 +1341,7 @@ mod tests {
                     domain: "api.github.com".into(),
                     header: "Authorization".into(),
                     paths: None,
+                    always: false,
                 }],
             },
             api::SecretGrant {

@@ -38,7 +38,7 @@ pub use policy::{
 pub use principal::{Principal, PrincipalError};
 pub use request::{PermissionRequest, RequestError, RequestState, RequestedItem};
 pub use secret::{
-    FormatError, Injection, InjectionError, Scope, SecretParameter, SecretRef, SecretRefError,
-    display_scope,
+    FormatError, InjectWhen, Injection, InjectionError, Scope, SecretParameter, SecretRef,
+    SecretRefError, display_scope,
 };
 pub use tcp::{Ports, TcpAccess, TcpError};
