@@ -1,0 +1,102 @@
+# Glossary
+
+The words the configuration, the CLI and the code use, and what they stand for. The other
+guides go into each; this page is for reading them without guessing.
+
+**ProxyBox** — The gateway itself: the `mondenkind-proxybox` process. It is the only way out
+of an environment: its DNS, its HTTP(S) proxy and transparent listeners, its raw TCP relay,
+its MCP relay. It holds the policy and decides on every attempt.
+
+**Environment** (`IsolatedEnvironment`) — One sandbox, VM or container behind ProxyBox, known
+by its addresses on the isolated network (`addresses`), or, with KubeVirt, by its VM. It
+belongs to one **owner**, a user or a group, and may draw on **additional groups**. An
+environment holds what its principals' permission sets grant, plus what its requests have
+been approved for. Its name is an `EnvironmentId`.
+
+**Principal** — Whoever a permission set is bound to and a secret belongs to: a **user**
+(`user:alice`, a person, reached over Slack or identified by a tailnet login) or a **group**
+(`group:infra`, a set of users with shared resources, any of whom approves for the group's
+environments). An environment's principals are its owner and its additional groups.
+
+**Permission** — One thing an environment may do: resolve and reach a host (`domains`), make
+some requests to a host (`http`: methods and path patterns, intercepted and checked), reach
+a host on raw TCP ports (`tcp`), call tools of a relayed MCP server (`mcp`), hold a GCP role
+(`gcp`), use Google's hosts with pinned credentials (`gcp_hosts`), or use a principal's
+secret (`secrets`).
+
+**Permission set** (`PermissionSet`) — A named template of permissions, secrets, environment
+variables (`env`), git configuration (`gitconfig`) and a request limit
+(`max_request_duration`), written in the definitions. It belongs to nobody until it is
+**bound** to a principal, which turns its secrets into that principal's. A set may
+**include** others (`includes`) and so be composed. Sets are **granted** to a principal
+(`permission_sets`, always in force) or **requestable** (`requestable_permission_sets`,
+asked for from inside and approved for a time).
+
+**Grant** — A permission in force for an environment, with its **provenance**: static, from
+a granted set through a principal; or approved, from a permission request, until it
+expires. Decisions are allow-only: a thing is allowed when any grant covers it, refused
+otherwise, and nothing denies.
+
+**Permission request** (`mondenkind request`) — What an environment asks for when a grant is
+missing: requestable sets, single permissions, secrets, GCP roles, MCP tools, for a
+duration. The **approver** (the owner, or any member of the owning group) decides over an
+**approval channel**, Slack today, or the admin API. Approval grants at once; expiry,
+denial and revocation end it.
+
+**Definitions** — The TOML file an administrator writes: permission sets, users, groups,
+their secrets and contacts, MCP servers and, outside Kubernetes, the environments. Applying
+it replaces the **store**'s copy whole; the store (SQLite) is the source of truth and also
+keeps requests, the address book and the records of secrets handed out.
+
+**Secret** — A credential a principal owns and lends through sets. Its **kind** says what it
+is: `opaque` (a plain value), `github-token`, `github-app` (installation tokens minted on
+demand, narrowed by a **scope**). ProxyBox reads the value from a file only when used and
+never stores it. A secret is **handed out** (`mondenkind secret get`, recorded) or
+**injected**: put into requests to named hosts and headers by ProxyBox, so that the
+environment never sees it and tools get a **placeholder** (`mondenkind-injected`) instead.
+
+**Injection** — A rule of a set: this secret, on these hosts, in this header, in this
+format, optionally only on these paths. Hosts a secret is injected into are **intercepted**.
+
+**Interception** — ProxyBox opening a TLS connection to look at the requests inside, with a
+certificate from its own **CA**, which the environment trusts (`mondenkind ca install`).
+Hosts allowed only in part (`http`), hosts with injection and Google's pinned hosts are
+intercepted; hosts allowed whole (`domains`) are tunnelled untouched.
+
+**Access mode** — How a connection to a host is handled: refused, tunnelled whole, or
+intercepted, as the grants decide.
+
+**Environment API** — Plain HTTP on the isolated network (`/v1/...`), where the environment
+is known by its address: status, requests, secrets, variables, git configuration, MCP
+relay, skills, the CLI itself. The **user API** is the same program's face to people, on
+ProxyBox's tailnet node; the **admin API** stays on the pod's loopback.
+
+**CLI** (`mondenkind`) — What environments run: `status`, `env-log`, `request`, `env`,
+`gitconfig`, `secret`, `mcp`, `gcp`, `skill`, `ca`, `relay`, `setup`. `mondenkind setup`
+makes a machine an environment from one bootstrap line.
+
+**Env-log** — ProxyBox's per-environment record of what it refused, what was allowed but
+failed and what went through, coalesced, with what to do about each (`mondenkind env-log`).
+
+**Address book** — The addresses in a reserved range (`198.18.0.0/16`) that ProxyBox answers
+DNS with for hosts granted over raw TCP and for private names, so that the environment's
+connections to them can be led to ProxyBox and decided there.
+
+**Private names** — Names under the tailnet's split-DNS suffixes. They resolve to private
+addresses, which environments never get: ProxyBox connects to them from its tailnet node.
+
+**Tailnet node** — ProxyBox's own presence on a Tailscale network (`[tailscale]`): where the
+user API is served, where private names are reached from, and the way approvers reach an
+environment (`forward`). Environments may get nodes of their own.
+
+**Relay** — Two things: ProxyBox relaying an **MCP server** to environments
+(`/v1/mcp/<name>`, tools checked, credentials injected); and `mondenkind relay`, the
+process in an environment that leads redirected raw TCP connections to ProxyBox where the
+network cannot.
+
+**Skill** — Instructions for an agent (Agent Skills format) that ProxyBox hands out and
+`mondenkind skill install` places where Claude Code, Codex or Hermes look.
+
+**GCP role** — A claim in the OIDC tokens ProxyBox issues for a GCP workload identity pool;
+a set grants roles, and the pool maps each to what it may do. **Pinning** keeps Google's
+hosts usable only with credentials derived from those tokens.

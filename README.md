@@ -17,6 +17,8 @@ mondenkind provides:
 
 # Architecture
 
+The words below, and the rest of the vocabulary, are defined in [docs/glossary.md](docs/glossary.md).
+
 - "ProxyBox" is the main component of mondenkind. It runs as a VM or a container.
 - An "Isolated Environment" is where agents run. Humans may also use it.
   It MUST NOT have direct internet access. It can reach only ProxyBox.
