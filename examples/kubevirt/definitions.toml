@@ -130,6 +130,13 @@ http = [
   { domain = "api.github.com", methods = ["GET", "HEAD"] },
 ]
 
+# Sets compose: this one has everything `rust`, `go`, `github-read` and `debian` allow, plus a
+# line of its own. Its request limit is the shortest of theirs, since it names none.
+[permission_sets.dev-mondenkind]
+description = "developing mondenkind: Rust and Go toolchains, GitHub reads, apt"
+includes = ["rust", "go", "github-read", "debian"]
+http = [{ domain = "docs.rs", methods = ["GET", "HEAD"] }]
+
 # Hermes Agent (docs/hermes.md), in two sets: what its installer (and `hermes update`) fetch,
 # to be held only while installing, and what the running gateway needs. Both are written as
 # `http` rules, so that each host allows only the methods and paths Hermes uses: fetches are
@@ -238,6 +245,7 @@ requestable_permission_sets = [
   "debian",
   "ubuntu",
   "github-read",
+  "dev-mondenkind",
 ]
 tailscale = "alice@example.com" # the login shown in the Tailscale admin console
 kubernetes_namespaces = ["dev-env"] # the VMs there are alice's environments

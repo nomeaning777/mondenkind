@@ -24,6 +24,7 @@ mondenkind provides:
 ## PermissionSet
 
 - PermissionSet defines accessable resources to environment.
+- A set can include other sets (`includes = ["rust", "go"]`) and add entries of its own.
 
 Examples
 

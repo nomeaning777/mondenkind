@@ -14,6 +14,11 @@
 //! max_request_duration = "1h"
 //! domains = ["api.prod.example.com"]
 //!
+//! [permission_sets.dev]                # other sets' contents, plus its own
+//! includes = ["nodejs", "github"]      # may nest; cycles are refused
+//! http = [{ domain = "docs.rs", methods = ["GET"] }]
+//! # max_request_duration: the shortest of the included sets' unless given, and never longer
+//!
 //! [mcp_servers.context7]            # a remote MCP server ProxyBox relays to environments
 //! url = "https://mcp.context7.com/mcp"
 //! description = "library docs"
@@ -256,6 +261,22 @@ pub enum DefinitionsError {
     },
     #[error("permission set {set}: inject: secret {secret:?} is not among the set's secrets")]
     InjectSecret { set: String, secret: String },
+    #[error("permission set {set}: includes {included:?}, which is not a permission set")]
+    Include { set: String, included: String },
+    #[error("permission set {set}: includes itself, through {through}")]
+    IncludeCycle { set: String, through: String },
+    #[error(
+        "permission set {set}: includes {included}, but the two ask for secret {secret} with different scopes"
+    )]
+    IncludeSecret {
+        set: String,
+        included: String,
+        secret: String,
+    },
+    #[error(
+        "permission set {set}: max_request_duration is longer than that of {included}, which it includes"
+    )]
+    IncludeDuration { set: String, included: String },
     #[error("permission set {set}: mcp {server:?}: {source}")]
     Mcp {
         set: String,
@@ -305,6 +326,10 @@ pub struct DefinitionsFile {
 pub struct PermissionSetConfig {
     #[serde(default)]
     pub description: String,
+    /// Other sets whose permissions, secrets and injections this set has too, by name. Nesting
+    /// is fine, a cycle is not. The set's own entries are added to theirs.
+    #[serde(default)]
+    pub includes: Vec<String>,
     /// Longest approval of a request for this set. Omit to allow approvals without expiry.
     #[serde(default)]
     pub max_request_duration: Option<Span>,
@@ -555,11 +580,7 @@ impl DefinitionsFile {
     /// The definitions, with every identifier and reference validated; the result builds a
     /// policy, so what it describes is known to fit together.
     pub fn into_definitions(self) -> Result<Definitions, DefinitionsError> {
-        let permission_sets = self
-            .permission_sets
-            .into_iter()
-            .map(|(name, set)| permission_set(&name, set))
-            .collect::<Result<Vec<_>, _>>()?;
+        let permission_sets = resolve_permission_sets(self.permission_sets)?;
 
         let mut attachments = BTreeMap::new();
         let mut contacts: BTreeMap<UserId, Contacts> = BTreeMap::new();
@@ -788,6 +809,105 @@ fn is_env_name(value: &str) -> bool {
         .next()
         .is_some_and(|c| c == '_' || c.is_ascii_alphabetic())
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Builds every set, then folds the sets each one includes into it: permissions and secrets
+/// are added (a secret asked for twice must have one scope; its injections are joined), and
+/// the request duration limit is the set's own, else the shortest of the included ones, which
+/// its own may not exceed. Includes resolve depth first, so nested sets work; a cycle is an
+/// error.
+fn resolve_permission_sets(
+    configs: BTreeMap<String, PermissionSetConfig>,
+) -> Result<Vec<PermissionSet>, DefinitionsError> {
+    let mut includes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut own: BTreeMap<String, PermissionSet> = BTreeMap::new();
+    for (name, mut set) in configs {
+        includes.insert(name.clone(), std::mem::take(&mut set.includes));
+        own.insert(name.clone(), permission_set(&name, set)?);
+    }
+    let names: Vec<String> = own.keys().cloned().collect();
+    let mut resolved: BTreeMap<String, PermissionSet> = BTreeMap::new();
+    for name in &names {
+        resolve_set(name, &includes, &own, &mut resolved, &mut Vec::new())?;
+    }
+    Ok(resolved.into_values().collect())
+}
+
+fn resolve_set(
+    name: &str,
+    includes: &BTreeMap<String, Vec<String>>,
+    own: &BTreeMap<String, PermissionSet>,
+    resolved: &mut BTreeMap<String, PermissionSet>,
+    stack: &mut Vec<String>,
+) -> Result<(), DefinitionsError> {
+    if resolved.contains_key(name) {
+        return Ok(());
+    }
+    if let Some(start) = stack.iter().position(|s| s == name) {
+        return Err(DefinitionsError::IncludeCycle {
+            set: name.to_owned(),
+            through: stack[start + 1..].join(" -> "),
+        });
+    }
+    stack.push(name.to_owned());
+    let mut set = own[name].clone();
+    let own_limit = set.max_request_duration;
+    let mut included_limit: Option<SignedDuration> = None;
+    for included in &includes[name] {
+        if !own.contains_key(included) {
+            return Err(DefinitionsError::Include {
+                set: name.to_owned(),
+                included: included.clone(),
+            });
+        }
+        resolve_set(included, includes, own, resolved, stack)?;
+        let other = &resolved[included];
+        for permission in &other.permissions {
+            if !set.permissions.contains(permission) {
+                set.permissions.push(permission.clone());
+            }
+        }
+        for parameter in &other.secrets {
+            match set.secrets.iter_mut().find(|p| p.name == parameter.name) {
+                None => set.secrets.push(parameter.clone()),
+                Some(existing) if existing.scope == parameter.scope => {
+                    for injection in &parameter.inject {
+                        if !existing.inject.contains(injection) {
+                            existing.inject.push(injection.clone());
+                        }
+                    }
+                }
+                Some(_) => {
+                    return Err(DefinitionsError::IncludeSecret {
+                        set: name.to_owned(),
+                        included: included.clone(),
+                        secret: parameter.name.to_string(),
+                    });
+                }
+            }
+        }
+        if let Some(limit) = other.max_request_duration {
+            included_limit = Some(included_limit.map_or(limit, |l| l.min(limit)));
+        }
+    }
+    stack.pop();
+    set.max_request_duration = match (own_limit, included_limit) {
+        (Some(mine), Some(theirs)) if mine > theirs => {
+            let culprit = includes[name]
+                .iter()
+                .find(|i| resolved[*i].max_request_duration == Some(theirs))
+                .cloned()
+                .unwrap_or_default();
+            return Err(DefinitionsError::IncludeDuration {
+                set: name.to_owned(),
+                included: culprit,
+            });
+        }
+        (Some(mine), _) => Some(mine),
+        (None, theirs) => theirs,
+    };
+    resolved.insert(name.to_owned(), set);
+    Ok(())
 }
 
 fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet, DefinitionsError> {
@@ -1192,6 +1312,93 @@ addresses = ["10.1.0.0/16"]
         // The group environment does not get alice's set.
         assert!(allowed(&policy, "10.1.2.3", "s3.amazonaws.com").is_some());
         assert!(allowed(&policy, "10.1.2.3", "npmjs.org").is_none());
+    }
+
+    #[test]
+    fn a_set_includes_others_and_adds_its_own() {
+        let definitions = DefinitionsFile::parse(
+            "[permission_sets.rust]\nmax_request_duration = \"8h\"\nhttp = [{ domain = \"index.crates.io\", methods = [\"GET\"] }]\n\
+             [permission_sets.go]\nmax_request_duration = \"4h\"\nhttp = [{ domain = \"proxy.golang.org\", methods = [\"GET\"] }]\nsecrets = [\"token\"]\n\
+             inject = [{ secret = \"token\", domain = \"proxy.golang.org\", header = \"Authorization\" }]\n\
+             [permission_sets.tools]\nincludes = [\"rust\"]\n\
+             [permission_sets.dev]\nincludes = [\"tools\", \"go\"]\nhttp = [{ domain = \"docs.rs\", methods = [\"GET\"] }]\nsecrets = [\"token\"]\n\
+             inject = [{ secret = \"token\", domain = \"docs.rs\", header = \"Authorization\" }]\n",
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let dev = definitions
+            .permission_sets
+            .iter()
+            .find(|s| s.id.as_str() == "dev")
+            .unwrap();
+        let hosts: Vec<String> = dev.permissions.iter().map(|p| p.to_string()).collect();
+        assert_eq!(hosts.len(), 3, "{hosts:?}");
+        assert!(hosts.iter().any(|h| h.contains("docs.rs")));
+        assert!(hosts.iter().any(|h| h.contains("index.crates.io")));
+        assert!(hosts.iter().any(|h| h.contains("proxy.golang.org")));
+        // The shortest included limit applies when the set names none.
+        assert_eq!(
+            dev.max_request_duration,
+            Some(SignedDuration::from_hours(4))
+        );
+        // One secret parameter, with both sets' injections.
+        assert_eq!(dev.secrets.len(), 1);
+        assert_eq!(dev.secrets[0].inject.len(), 2);
+        // The included set itself is untouched.
+        let rust = definitions
+            .permission_sets
+            .iter()
+            .find(|s| s.id.as_str() == "rust")
+            .unwrap();
+        assert_eq!(rust.permissions.len(), 1);
+    }
+
+    #[test]
+    fn includes_are_checked() {
+        let unknown = DefinitionsFile::parse("[permission_sets.dev]\nincludes = [\"nope\"]\n")
+            .unwrap()
+            .into_definitions()
+            .unwrap_err();
+        assert!(
+            matches!(unknown, DefinitionsError::Include { .. }),
+            "{unknown}"
+        );
+
+        let cycle = DefinitionsFile::parse(
+            "[permission_sets.a]\nincludes = [\"b\"]\n[permission_sets.b]\nincludes = [\"a\"]\n",
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap_err();
+        assert!(
+            matches!(cycle, DefinitionsError::IncludeCycle { .. }),
+            "{cycle}"
+        );
+
+        let longer = DefinitionsFile::parse(
+            "[permission_sets.short]\nmax_request_duration = \"1h\"\ndomains = [\"a.example.com\"]\n\
+             [permission_sets.dev]\nincludes = [\"short\"]\nmax_request_duration = \"8h\"\n",
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap_err();
+        assert!(
+            matches!(longer, DefinitionsError::IncludeDuration { .. }),
+            "{longer}"
+        );
+
+        let scopes = DefinitionsFile::parse(
+            "[permission_sets.a]\nsecrets = [{ name = \"app\", scope = { repositories = \"x/*\" } }]\n\
+             [permission_sets.dev]\nincludes = [\"a\"]\nsecrets = [\"app\"]\n",
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap_err();
+        assert!(
+            matches!(scopes, DefinitionsError::IncludeSecret { .. }),
+            "{scopes}"
+        );
     }
 
     #[test]
