@@ -4,6 +4,10 @@
 listen = ["0.0.0.0:53"]
 upstream = ["1.1.1.1:53", "1.0.0.1:53"]
 
+# Time for environments with clocks of their own (VMs; the sandbox here shares the host's):
+# [ntp]
+# listen = ["0.0.0.0:123"]
+
 [http]
 listen = ["0.0.0.0:3128"] # forward proxy, for clients that set HTTP_PROXY
 transparent_tls_listen = ["0.0.0.0:3443"] # port 443, redirected by the netfilter service

@@ -65,6 +65,8 @@ pub struct ApiState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Listeners {
     pub forward_proxy: Option<u16>,
+    /// The SNTP server.
+    pub ntp: Option<u16>,
     pub transparent_tls: Option<u16>,
     pub transparent_http: Option<u16>,
     pub tcp_transparent: Option<u16>,
@@ -381,6 +383,7 @@ async fn setup(
     Ok(Json(api::Setup {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         cli_sha256,
+        ntp_port: listeners.ntp,
         host,
         api_port,
         forward_proxy_port: listeners.forward_proxy,
@@ -1900,6 +1903,7 @@ mod tests {
         let state = ApiState {
             listeners: Listeners {
                 forward_proxy: Some(3128),
+                ntp: Some(123),
                 transparent_tls: Some(3443),
                 transparent_http: Some(3080),
                 tcp_transparent: None,

@@ -19,6 +19,8 @@
 //! - `redirect`: nft rules leading ports 80 and 443, and the raw TCP range, to ProxyBox, as a
 //!   systemd unit; skipped where there is no `nft`.
 //! - `relay`: `mondenkind relay` as a systemd unit, for the raw TCP range.
+//! - `time`: systemd-timesyncd asks ProxyBox for the time, where ProxyBox serves NTP on port
+//!   123 (`[ntp]`); the Internet's servers are out of reach, and the attempts were noise.
 //! - `git`: the git configuration the permission sets declare, into
 //!   `~/.config/mondenkind/gitconfig` of `--user`, included from their `~/.gitconfig`.
 //! - `watch`: `mondenkind watch` as a systemd unit running as `--user`, keeping the sets'
@@ -43,6 +45,7 @@ pub enum Step {
     Env,
     Redirect,
     Relay,
+    Time,
     Git,
     Watch,
     Skills,
@@ -57,6 +60,7 @@ impl Step {
             Step::Env => "env",
             Step::Redirect => "redirect",
             Step::Relay => "relay",
+            Step::Time => "time",
             Step::Git => "git",
             Step::Watch => "watch",
             Step::Skills => "skills",
@@ -252,6 +256,9 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
         enable(root, "mondenkind-relay.service")?;
         report.note(Step::Relay, "mondenkind relay as a service");
     }
+    if wanted(Step::Time) {
+        report.note(Step::Time, time(&setup, root)?);
+    }
     if wanted(Step::Git) {
         match home_of(args.user.as_deref(), root)? {
             Some((user, home)) => {
@@ -401,6 +408,175 @@ fn sha256_of_file(path: &Path) -> Option<String> {
 /// The first twelve hex digits, for people.
 fn short(digest: &str) -> &str {
     &digest[..digest.len().min(12)]
+}
+
+/// Where systemd-timesyncd's configuration from setup goes.
+const TIMESYNCD_DROP_IN: &str = "etc/systemd/timesyncd.conf.d/mondenkind.conf";
+/// chrony's sources (Ubuntu from 25.10 on, Debian, Fedora): ProxyBox's, and the
+/// distribution's, which setup empties while ProxyBox keeps the time and keeps aside.
+const CHRONY_SOURCES: &str = "etc/chrony/sources.d";
+const CHRONY_OURS: &str = "mondenkind.sources";
+const CHRONY_UBUNTU: &str = "ubuntu-ntp-pools.sources";
+const SAVED_SUFFIX: &str = ".mondenkind-saved";
+/// What the distribution's sources file holds while ProxyBox keeps the time.
+const CHRONY_EMPTIED: &str = "# Emptied by `mondenkind setup` while ProxyBox keeps the time; what it held is beside it, as .mondenkind-saved.\n";
+/// What the clock's keepers last took, once they took it.
+const TIME_APPLIED: &str = "var/lib/mondenkind/time-applied";
+
+/// The `time` step: the clock's keeper asks ProxyBox, and nothing else, when ProxyBox serves
+/// NTP: chrony at any port, timesyncd at 123 only (it takes no other). Without NTP, what an
+/// earlier run wrote goes and the distribution's servers come back.
+fn time(setup: &api::Setup, root: &Path) -> Result<String, SetupError> {
+    let mut done = Vec::new();
+    let timesyncd = setup.ntp_port == Some(123);
+    let drop_in = root.join(TIMESYNCD_DROP_IN);
+    let drop_in_text = timesyncd.then(|| {
+        // `NTP=` alone empties the list other files built, so that ProxyBox is all.
+        format!(
+            "# Written by `mondenkind setup`: the time from ProxyBox, which keeps it from the host.\n[Time]\nNTP=\nNTP={}\nFallbackNTP=\n",
+            setup.host
+        )
+    });
+    let sources = root.join(CHRONY_SOURCES);
+    let chrony = sources.is_dir();
+    let ours_text = setup.ntp_port.map(|port| {
+        format!(
+            "# Written by `mondenkind setup`: the time from ProxyBox, which keeps it from the host.\nserver {} port {port} iburst prefer\n",
+            setup.host
+        )
+    });
+    // What was last applied is kept, and kept only once applying it worked. Files about to
+    // change (rewritten by the distribution, say) undo that record before they are written,
+    // so that they are applied too, and a failure anywhere, the undoing included, leaves the
+    // next run to apply them.
+    let applied = root.join(TIME_APPLIED);
+    let about_to_change = would_replace(&drop_in, drop_in_text.as_deref())
+        || (chrony
+            && (would_replace(&sources.join(CHRONY_OURS), ours_text.as_deref())
+                || would_set_aside(&sources.join(CHRONY_UBUNTU), setup.ntp_port.is_some())));
+    if about_to_change && applied.exists() {
+        std::fs::remove_file(&applied).map_err(|source| SetupError::Write {
+            path: applied.clone(),
+            source,
+        })?;
+    }
+    replace_or_remove(&drop_in, drop_in_text)?;
+    if timesyncd {
+        done.push(format!("systemd-timesyncd asks ProxyBox ({})", setup.host));
+    }
+    if chrony {
+        replace_or_remove(&sources.join(CHRONY_OURS), ours_text)?;
+        set_aside(&sources.join(CHRONY_UBUNTU), setup.ntp_port.is_some())?;
+        if setup.ntp_port.is_some() {
+            done.push(format!("chrony asks ProxyBox ({})", setup.host));
+        }
+    }
+    // The running keepers take the files as they now are, unless they did already. A keeper
+    // not running reads the files when it starts.
+    let wanted = format!("ntp={:?} host={}\n", setup.ntp_port, setup.host);
+    if std::fs::read_to_string(&applied).ok().as_deref() != Some(wanted.as_str()) {
+        if root_is_system(root) {
+            if is_active("systemd-timesyncd") {
+                run_command("systemctl", &["restart", "systemd-timesyncd.service"])?;
+            }
+            if sources.is_dir() && (is_active("chrony") || is_active("chronyd")) {
+                run_command("chronyc", &["reload", "sources"])?;
+            }
+        }
+        write(&applied, &wanted, 0o644)?;
+    }
+    Ok(match (done.is_empty(), setup.ntp_port) {
+        (false, _) => done.join("; "),
+        (true, Some(port)) => {
+            format!("skipped: ProxyBox serves NTP on port {port}, and timesyncd asks on 123 only")
+        }
+        (true, None) => "skipped: ProxyBox serves no NTP".to_owned(),
+    })
+}
+
+/// Whether the systemd unit `name` is running here.
+fn is_active(name: &str) -> bool {
+    Command::new("systemctl")
+        .args(["is-active", "--quiet", &format!("{name}.service")])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Whether [`replace_or_remove`] would change `path`.
+fn would_replace(path: &Path, text: Option<&str>) -> bool {
+    match text {
+        Some(text) => std::fs::read_to_string(path).ok().as_deref() != Some(text),
+        None => path.exists(),
+    }
+}
+
+/// Whether [`set_aside`] would change `path`.
+fn would_set_aside(path: &Path, aside: bool) -> bool {
+    if aside {
+        std::fs::read_to_string(path).is_ok_and(|current| current != CHRONY_EMPTIED)
+    } else {
+        saved_beside(path).exists()
+    }
+}
+
+/// Where [`set_aside`] keeps what `path` held.
+fn saved_beside(path: &Path) -> PathBuf {
+    path.with_file_name(format!(
+        "{}{SAVED_SUFFIX}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sources")
+    ))
+}
+
+/// Writes `text` to `path`, or removes `path` for none; whether anything changed.
+fn replace_or_remove(path: &Path, text: Option<String>) -> Result<bool, SetupError> {
+    match text {
+        Some(text) => {
+            if std::fs::read_to_string(path).is_ok_and(|current| current == text) {
+                return Ok(false);
+            }
+            write(path, &text, 0o644)?;
+            Ok(true)
+        }
+        None if path.exists() => {
+            std::fs::remove_file(path).map_err(|source| SetupError::Write {
+                path: path.to_owned(),
+                source,
+            })?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// While `aside`, `path` holds no sources and what it held is kept beside it (`.mondenkind-
+/// saved`); otherwise it is put back. The distribution's servers are out of reach, and asking
+/// them would only fill the environment's log; their file is the distribution's to keep.
+fn set_aside(path: &Path, aside: bool) -> Result<bool, SetupError> {
+    let saved = saved_beside(path);
+    let failed = |path: &Path| {
+        let path = path.to_owned();
+        move |source| SetupError::Write { path, source }
+    };
+    if aside {
+        let current = std::fs::read_to_string(path).ok();
+        if current.as_deref() == Some(CHRONY_EMPTIED) {
+            return Ok(false);
+        }
+        if let Some(current) = current {
+            // What the distribution wrote last is what comes back.
+            write(&saved, &current, 0o644)?;
+            write(path, CHRONY_EMPTIED, 0o644)?;
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    if saved.exists() {
+        std::fs::rename(&saved, path).map_err(failed(path))?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// The proxy variables. `setup` writes them only where ports 80 and 443 are not redirected,
@@ -1012,6 +1188,7 @@ mod tests {
         api::Setup {
             version: "0.1.0".into(),
             cli_sha256: Default::default(),
+            ntp_port: None,
             host: "10.43.0.53".into(),
             api_port: 8080,
             forward_proxy_port: Some(3128),
@@ -1278,6 +1455,131 @@ __mondenkind_load; echo "unchanged A=$A"
             Some(("alice".to_owned(), 1001))
         );
         assert!(account_of(Some("bob"), &dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn timesyncd_asks_proxybox_where_it_serves_ntp_and_forgets_it_after() {
+        let dir = std::env::temp_dir().join(format!("mondenkind-setup-{}", uuid::Uuid::new_v4()));
+        let mut served = setup();
+        served.ntp_port = Some(123);
+        let note = time(&served, &dir).unwrap();
+        assert!(note.contains("asks ProxyBox (10.43.0.53)"), "{note}");
+        let text = std::fs::read_to_string(dir.join(TIMESYNCD_DROP_IN)).unwrap();
+        assert!(
+            text.contains("[Time]\nNTP=\nNTP=10.43.0.53\nFallbackNTP=\n"),
+            "{text}"
+        );
+        // Again: the same file.
+        time(&served, &dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(TIMESYNCD_DROP_IN)).unwrap(),
+            text
+        );
+        // On another port timesyncd cannot follow; without NTP the file goes.
+        let mut other = setup();
+        other.ntp_port = Some(1123);
+        assert!(time(&other, &dir).unwrap().contains("123 only"));
+        assert!(!dir.join(TIMESYNCD_DROP_IN).exists());
+        time(&served, &dir).unwrap();
+        assert!(time(&setup(), &dir).unwrap().contains("serves no NTP"));
+        assert!(!dir.join(TIMESYNCD_DROP_IN).exists());
+        // What was applied is kept, to be applied again only when it changes.
+        assert_eq!(
+            std::fs::read_to_string(dir.join(TIME_APPLIED)).unwrap(),
+            "ntp=None host=10.43.0.53\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_undone_stops_before_any_file_is_written() {
+        let dir = std::env::temp_dir().join(format!("mondenkind-setup-{}", uuid::Uuid::new_v4()));
+        let mut served = setup();
+        served.ntp_port = Some(123);
+        time(&setup(), &dir).unwrap();
+        // The record stands in the way: it cannot be removed, so nothing is written yet.
+        std::fs::remove_file(dir.join(TIME_APPLIED)).unwrap();
+        std::fs::create_dir_all(dir.join(TIME_APPLIED)).unwrap();
+        assert!(time(&served, &dir).is_err());
+        assert!(!dir.join(TIMESYNCD_DROP_IN).exists());
+        // Once it can be, the next run writes and applies all of it.
+        std::fs::remove_dir(dir.join(TIME_APPLIED)).unwrap();
+        time(&served, &dir).unwrap();
+        assert!(dir.join(TIMESYNCD_DROP_IN).exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join(TIME_APPLIED)).unwrap(),
+            "ntp=Some(123) host=10.43.0.53\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn chrony_asks_proxybox_and_ubuntus_pools_wait_beside() {
+        let dir = std::env::temp_dir().join(format!("mondenkind-setup-{}", uuid::Uuid::new_v4()));
+        let sources = dir.join(CHRONY_SOURCES);
+        let pools = "pool 1.ntp.ubuntu.com iburst maxsources 1 nts prefer\n";
+        write(&sources.join(CHRONY_UBUNTU), pools, 0o644).unwrap();
+        // chrony takes another port too.
+        let mut served = setup();
+        served.ntp_port = Some(1123);
+        let note = time(&served, &dir).unwrap();
+        assert_eq!(note, "chrony asks ProxyBox (10.43.0.53)");
+        assert!(
+            !dir.join(TIMESYNCD_DROP_IN).exists(),
+            "timesyncd takes 123 only"
+        );
+        let ours = std::fs::read_to_string(sources.join(CHRONY_OURS)).unwrap();
+        assert!(
+            ours.contains("server 10.43.0.53 port 1123 iburst prefer\n"),
+            "{ours}"
+        );
+        let emptied = std::fs::read_to_string(sources.join(CHRONY_UBUNTU)).unwrap();
+        assert!(
+            emptied.lines().all(|line| line.starts_with('#')),
+            "{emptied}"
+        );
+        let saved = sources.join(format!("{CHRONY_UBUNTU}{SAVED_SUFFIX}"));
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), pools);
+        // Again: nothing changes, the saved pools stay as they were.
+        let applied = std::fs::read_to_string(dir.join(TIME_APPLIED)).unwrap();
+        time(&served, &dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join(TIME_APPLIED)).unwrap(),
+            applied
+        );
+        // The distribution writes its pools back: emptied again and kept beside again, and
+        // applied again (the record of what was applied undone, then written once done).
+        write(&sources.join(CHRONY_UBUNTU), pools, 0o644).unwrap();
+        time(&served, &dir).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(sources.join(CHRONY_UBUNTU)).unwrap(),
+            emptied
+        );
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), pools);
+        assert_eq!(
+            std::fs::read_to_string(dir.join(TIME_APPLIED)).unwrap(),
+            applied
+        );
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), pools);
+        assert_eq!(
+            std::fs::read_to_string(sources.join(CHRONY_UBUNTU)).unwrap(),
+            emptied
+        );
+        // On 123 both keepers ask ProxyBox.
+        served.ntp_port = Some(123);
+        assert_eq!(
+            time(&served, &dir).unwrap(),
+            "systemd-timesyncd asks ProxyBox (10.43.0.53); chrony asks ProxyBox (10.43.0.53)"
+        );
+        // Without NTP: ours goes, Ubuntu's pools come back.
+        assert!(time(&setup(), &dir).unwrap().contains("serves no NTP"));
+        assert!(!sources.join(CHRONY_OURS).exists());
+        assert_eq!(
+            std::fs::read_to_string(sources.join(CHRONY_UBUNTU)).unwrap(),
+            pools
+        );
+        assert!(!saved.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

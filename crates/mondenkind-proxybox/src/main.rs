@@ -228,6 +228,7 @@ struct Servers {
     dns: DnsConfig,
     http: HttpConfig,
     tcp: TcpConfig,
+    ntp: mondenkind_proxybox::config::NtpConfig,
     api: ApiConfig,
     slack: Option<Slack>,
     tailscale: Option<Tailscale>,
@@ -349,6 +350,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
         dns: config.dns,
         http: config.http,
         tcp: config.tcp,
+        ntp: config.ntp,
         api: config.api,
         slack,
         tailscale,
@@ -777,6 +779,7 @@ async fn run(
         jwt: jwt.clone(),
         listeners: api::Listeners {
             forward_proxy: servers.http.listen.first().map(|a| a.port()),
+            ntp: servers.ntp.listen.first().map(|a| a.port()),
             transparent_tls: servers
                 .http
                 .transparent_tls_listen
@@ -791,6 +794,27 @@ async fn run(
             tcp_addresses: servers.tcp.addresses.to_string(),
         },
     };
+    // Time for the environments, from ProxyBox's clock, to environments alone.
+    for address in &servers.ntp.listen {
+        let socket = UdpSocket::bind(address)
+            .await
+            .map_err(|source| Error::Bind {
+                address: *address,
+                source,
+            })?;
+        let policy = policy.clone();
+        let known: Arc<dyn Fn(std::net::IpAddr) -> bool + Send + Sync> = Arc::new(move |ip| {
+            mondenkind_proxybox::state::read(&policy)
+                .identify(ip)
+                .is_some()
+        });
+        info!(%address, "serving NTP");
+        tokio::spawn(async move {
+            if let Err(error) = mondenkind_proxybox::ntp::serve(socket, known).await {
+                tracing::error!(%error, "the NTP server stopped");
+            }
+        });
+    }
     // The audit trail's counts go to the store every minute; the old trail goes once a day.
     tokio::spawn(
         mondenkind_proxybox::state::read(&policy)

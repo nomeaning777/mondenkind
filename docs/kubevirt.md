@@ -173,6 +173,12 @@ and idempotently:
   is not bound for ProxyBox. ProxyBox never trusts the address a connection was bound for; it
   resolves the server name (or the Host header) itself, which is why DNAT from another host
   works. Local destinations are left alone.
+- **Time.** ProxyBox answers NTP on port 123 (`[ntp]`) with its own clock, which the node
+  keeps, and setup points the VM's clock keeper at it: chrony (Ubuntu from 25.10 on) gets
+  `/etc/chrony/sources.d/mondenkind.sources`, and the distribution's pools, out of reach, are
+  emptied with their contents kept beside them (`.mondenkind-saved`) until ProxyBox serves no
+  NTP; systemd-timesyncd gets `/etc/systemd/timesyncd.conf.d/mondenkind.conf`. Keeping time
+  then carries nothing of the VM's out, and its log is spared the refused attempts.
 - **Raw TCP.** Hosts granted with `tcp` resolve to addresses in `198.18.0.0/16`, which the
   same table redirects to port 3940 of the VM, where `mondenkind relay` (the
   `mondenkind-relay` service) reads each connection's original destination and asks ProxyBox's
@@ -187,7 +193,7 @@ and idempotently:
 - **At every boot** the `mondenkind-setup` service runs `mondenkind setup --refresh`, so the
   CLI, the CA and the skills follow ProxyBox. The CLI is compared with ProxyBox's build by
   SHA-256, not by version, and a replaced CLI runs the rest of the setup itself. `--skip <step>` leaves a step out (`cli`, `ca`,
-  `env`, `redirect`, `relay`, `git`, `watch`, `skills`, `boot`); `mondenkind setup --json` says
+  `env`, `redirect`, `relay`, `time`, `git`, `watch`, `skills`, `boot`); `mondenkind setup --json` says
   what was done.
 - **SSH.** `ssh_authorized_keys` is whoever may log in once the forward lets them through.
 

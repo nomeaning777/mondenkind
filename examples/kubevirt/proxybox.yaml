@@ -41,6 +41,7 @@ spec:
   ports:
     - { name: dns-udp, protocol: UDP, port: 53, targetPort: dns-udp }
     - { name: dns-tcp, protocol: TCP, port: 53, targetPort: dns-tcp }
+    - { name: ntp, protocol: UDP, port: 123, targetPort: ntp }
     - { name: http, protocol: TCP, port: 3080, targetPort: http }
     - { name: https, protocol: TCP, port: 3443, targetPort: https }
     - { name: proxy, protocol: TCP, port: 3128, targetPort: proxy }
@@ -74,7 +75,7 @@ spec:
         runAsUser: 10001 # the image's `mondenkind` user
         runAsGroup: 10001
         fsGroup: 10001 # makes the state volume writable
-        # Lets ProxyBox bind port 53 without any capability (a safe sysctl, pod-local).
+        # Lets ProxyBox bind ports 53 and 123 without any capability (a safe sysctl, pod-local).
         sysctls:
           - { name: net.ipv4.ip_unprivileged_port_start, value: "0" }
       containers:
@@ -92,6 +93,7 @@ spec:
           ports:
             - { name: dns-udp, containerPort: 53, protocol: UDP }
             - { name: dns-tcp, containerPort: 53, protocol: TCP }
+            - { name: ntp, containerPort: 123, protocol: UDP }
             - { name: http, containerPort: 3080 }
             - { name: https, containerPort: 3443 }
             - { name: proxy, containerPort: 3128 }

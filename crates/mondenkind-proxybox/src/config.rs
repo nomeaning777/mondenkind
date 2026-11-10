@@ -54,6 +54,9 @@
 //! [audit]
 //! retention = "180d"                 # how long the audit trail is kept (docs/audit.md)
 //!
+//! [ntp]
+//! listen = ["0.0.0.0:123"]           # time for the environments, from ProxyBox's clock; none by default
+//!
 //! [jwt]                              # optional, with [issuer]: tokens for programs inside (`jwt` in a set)
 //! token_lifetime = "10m"
 //!
@@ -143,6 +146,9 @@ pub struct Config {
     /// The audit trail (`docs/audit.md`).
     #[serde(default)]
     pub audit: AuditConfig,
+    /// Time for the environments, from ProxyBox's clock.
+    #[serde(default)]
+    pub ntp: NtpConfig,
     /// Environments from the workloads of a Kubernetes cluster, kept in step by the
     /// `kubernetes` subcommand; omit to run without.
     #[serde(default)]
@@ -516,6 +522,16 @@ pub struct GcpConfig {
     /// Likewise the key.
     #[serde(default)]
     pub key_file: Option<PathBuf>,
+}
+
+/// Time for the environments: an SNTP server answering with ProxyBox's clock, which the host
+/// keeps. `mondenkind setup` points systemd-timesyncd at it when it listens on port 123.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NtpConfig {
+    /// Addresses to answer on, over UDP, such as `0.0.0.0:123`. Empty (the default): none.
+    #[serde(default)]
+    pub listen: Vec<SocketAddr>,
 }
 
 /// The audit trail: how long it is kept.

@@ -206,6 +206,9 @@ pub struct Setup {
     pub host: String,
     /// The environment API's port, likewise.
     pub api_port: u16,
+    /// ProxyBox's SNTP server, when listening.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ntp_port: Option<u16>,
     /// The forward proxy (`HTTP_PROXY`), when listening.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_proxy_port: Option<u16>,

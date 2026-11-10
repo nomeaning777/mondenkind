@@ -34,6 +34,7 @@ spec:
       ports:
         - { protocol: UDP, port: 53 }
         - { protocol: TCP, port: 53 }
+        - { protocol: UDP, port: 123 }
         - { protocol: TCP, port: 3080 }
         - { protocol: TCP, port: 3443 }
         - { protocol: TCP, port: 3128 }

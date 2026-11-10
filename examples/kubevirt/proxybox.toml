@@ -5,6 +5,11 @@
 listen = ["0.0.0.0:53"]
 upstream = ["1.1.1.1:53", "1.0.0.1:53"] # not the cluster's DNS: environments resolve public names only
 
+[ntp]
+# The time for the VMs, from ProxyBox's clock, which the node keeps; `mondenkind setup` points
+# chrony and systemd-timesyncd at it, so nothing of the VMs' goes out to keep time.
+listen = ["0.0.0.0:123"]
+
 [http]
 listen = ["0.0.0.0:3128"] # forward proxy, for clients that set HTTP_PROXY
 transparent_tls_listen = ["0.0.0.0:3443"] # port 443, led here by the VMs' own nat rules

@@ -24,6 +24,7 @@ pub mod kubernetes;
 pub mod mcp;
 mod net;
 pub mod notify;
+pub mod ntp;
 pub mod oidc;
 pub mod private_names;
 pub mod resolve;
