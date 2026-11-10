@@ -33,7 +33,9 @@ docker compose logs proxybox
 
 `proxybox.toml` says how ProxyBox runs; `definitions.toml` says what it enforces: the sandbox
 belongs to `alice`, who holds `web` (`*.example.com`), `github-api` (a read-only corner of
-the GitHub API) and `demo-secret`, and may request `nodejs` and `github`.
+the GitHub API) and `demo-secret`, and may request `github` and the language sets
+(`rust`, `node`, `python`, `go`, `ruby`, `debian`, `github-read`, ...: fetch-only rules for
+each toolchain and registry).
 ProxyBox starts with `run --apply /etc/mondenkind/definitions.toml`, which writes the file's
 definitions into its store before serving. To change them while it runs, edit the file and
 apply it over the admin API:
@@ -128,7 +130,7 @@ The sandbox has the `mondenkind` command, which finds ProxyBox through `MONDENKI
 ```sh
 mondenkind env-log
 mondenkind status
-mondenkind request --set nodejs --set github --reason "npm install and git clone" --for 2h --wait
+mondenkind request --set node --set github --reason "npm install and git clone" --for 2h --wait
 ```
 
 `env-log` shows what became of the environment's attempts in the last hour (`--since 24h`

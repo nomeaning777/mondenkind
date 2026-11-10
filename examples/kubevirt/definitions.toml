@@ -29,6 +29,107 @@ inject = [
 description = "Claude Code with a Claude subscription"
 domains = ["api.anthropic.com", "platform.claude.com"]
 
+# Toolchains and package registries, one set per language, all of them fetches only: GET and
+# HEAD on the hosts and paths the tools read from, so that nothing is published or uploaded
+# through them. Publishing (crates.io, npm, PyPI, RubyGems) is deliberately left out.
+[permission_sets.rust]
+description = "Rust: rustup and the toolchains, crates.io's index and crates"
+max_request_duration = "8h"
+http = [
+  { domain = "sh.rustup.rs", methods = ["GET", "HEAD"], paths = ["/"] },
+  { domain = "static.rust-lang.org", methods = ["GET", "HEAD"], paths = ["/dist/**", "/rustup/**"] },
+  { domain = "index.crates.io", methods = ["GET", "HEAD"] }, # the sparse index
+  { domain = "static.crates.io", methods = ["GET", "HEAD"], paths = ["/crates/**"] },
+  { domain = "crates.io", methods = ["GET", "HEAD"], paths = [
+    "/api/v1/crates",
+    "/api/v1/crates/**",
+  ] }, # search, download redirects
+]
+
+[permission_sets.node]
+description = "Node.js: its downloads, the npm registry, yarn and pnpm"
+max_request_duration = "8h"
+http = [
+  { domain = "nodejs.org", methods = ["GET", "HEAD"], paths = ["/dist/**", "/download/**"] },
+  { domain = "registry.npmjs.org", methods = ["GET", "HEAD"] },
+  { domain = "registry.yarnpkg.com", methods = ["GET", "HEAD"] },
+  { domain = "repo.yarnpkg.com", methods = ["GET", "HEAD"] },
+  { domain = "get.pnpm.io", methods = ["GET", "HEAD"] },
+]
+
+[permission_sets.python]
+description = "Python: PyPI, and uv with the Python builds it installs"
+max_request_duration = "8h"
+http = [
+  { domain = "pypi.org", methods = ["GET", "HEAD"], paths = ["/simple/**", "/pypi/**"] },
+  { domain = "files.pythonhosted.org", methods = ["GET", "HEAD"], paths = ["/packages/**"] },
+  { domain = "astral.sh", methods = ["GET", "HEAD"], paths = ["/uv/**"] }, # uv's installer
+  { domain = "releases.astral.sh", methods = ["GET", "HEAD"] },
+  { domain = "github.com", methods = ["GET", "HEAD"], paths = ["/astral-sh/*/releases/download/**"] },
+  { domain = "*.githubusercontent.com", methods = ["GET", "HEAD"] }, # where GitHub's release assets are served from
+]
+
+[permission_sets.go]
+description = "Go: its downloads, the module proxy and checksum database"
+max_request_duration = "8h"
+http = [
+  { domain = "go.dev", methods = ["GET", "HEAD"], paths = ["/dl/**"] },
+  { domain = "dl.google.com", methods = ["GET", "HEAD"], paths = ["/go/**"] },
+  { domain = "proxy.golang.org", methods = ["GET", "HEAD"] },
+  { domain = "sum.golang.org", methods = ["GET", "HEAD"] },
+  { domain = "index.golang.org", methods = ["GET", "HEAD"] },
+]
+
+[permission_sets.ruby]
+description = "Ruby: its sources, and RubyGems"
+max_request_duration = "8h"
+http = [
+  { domain = "cache.ruby-lang.org", methods = ["GET", "HEAD"], paths = ["/pub/**"] },
+  { domain = "index.rubygems.org", methods = ["GET", "HEAD"] }, # the compact index
+  { domain = "rubygems.org", methods = ["GET", "HEAD"], paths = [
+    "/api/v1/**",
+    "/gems/**",
+    "/quick/**",
+    "/info/**",
+    "/versions",
+    "/names",
+    "/specs.4.8.gz",
+    "/latest_specs.4.8.gz",
+    "/prerelease_specs.4.8.gz",
+  ] },
+]
+
+# Package mirrors are plain HTTP (port 80), which ProxyBox checks the same way.
+[permission_sets.debian]
+description = "Debian's package mirrors, for apt"
+max_request_duration = "8h"
+http = [
+  { domain = "deb.debian.org", methods = ["GET", "HEAD"] },
+  { domain = "security.debian.org", methods = ["GET", "HEAD"] },
+]
+
+[permission_sets.ubuntu]
+description = "Ubuntu's package mirrors, for apt"
+max_request_duration = "8h"
+http = [
+  { domain = "archive.ubuntu.com", methods = ["GET", "HEAD"] },
+  { domain = "security.ubuntu.com", methods = ["GET", "HEAD"] },
+  { domain = "ports.ubuntu.com", methods = ["GET", "HEAD"] },
+]
+
+# Reading from GitHub without a token: clones, archives, raw files and the public API. The one
+# POST is git's pack request, which only fetches. Pushing needs a set with a token.
+[permission_sets.github-read]
+description = "GitHub, read only: clone, archives, raw files, the API"
+max_request_duration = "8h"
+http = [
+  { domain = "github.com", methods = ["GET", "HEAD"], paths = ["/*/*/**"] },
+  { domain = "github.com", methods = ["POST"], paths = ["/*/*/git-upload-pack"] },
+  { domain = "codeload.github.com", methods = ["GET", "HEAD"] },
+  { domain = "*.githubusercontent.com", methods = ["GET", "HEAD"] },
+  { domain = "api.github.com", methods = ["GET", "HEAD"] },
+]
+
 # Hermes Agent (docs/hermes.md), in two sets: what its installer (and `hermes update`) fetch,
 # to be held only while installing, and what the running gateway needs. Both are written as
 # `http` rules, so that each host allows only the methods and paths Hermes uses: fetches are
@@ -126,7 +227,18 @@ inject = [
 
 [users.alice]
 permission_sets = ["web", "claude-code", "github"]
-requestable_permission_sets = ["hermes-install", "hermes"]
+requestable_permission_sets = [
+  "hermes-install",
+  "hermes",
+  "rust",
+  "node",
+  "python",
+  "go",
+  "ruby",
+  "debian",
+  "ubuntu",
+  "github-read",
+]
 tailscale = "alice@example.com" # the login shown in the Tailscale admin console
 kubernetes_namespaces = ["dev-env"] # the VMs there are alice's environments
 # slack = "U0123ABCDE" # your Slack member ID, with [slack] in proxybox.toml
