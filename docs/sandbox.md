@@ -89,7 +89,9 @@ For that the sandbox trusts ProxyBox's CA. It runs `mondenkind ca install --syst
 starts (see `compose.yaml`): the CA goes into the system store, and `/etc/mondenkind/ca.crt`
 and `ca-bundle.crt` (the system roots plus the CA) are written for tools that keep their
 own roots, which `compose.yaml` points at them with `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`
-and the like. `mondenkind ca env` prints those variables for any other shell. Hosts allowed
+and the like. `mondenkind ca env` prints those variables for any other shell. Java's trust
+store, `java-cacerts` (JKS, password `changeit`), holds the same, and Bazel is pointed at it
+in its `bazelrc` (`/etc/bazel.bazelrc` as root, `~/.bazelrc` otherwise). Hosts allowed
 whole, such as `www.example.com`, are tunnelled untouched and show their own certificates.
 
 Browsers keep their own roots:

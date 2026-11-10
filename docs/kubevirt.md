@@ -133,7 +133,10 @@ and idempotently:
   /v1/cli/linux/<arch>`: the build that matches it, static, for any libc).
 - **The CA** goes into `/etc/mondenkind` and the system store: hosts allowed only in part,
   hosts a secret is injected into, and Google's hosts with pinned credentials are intercepted
-  with certificates from it.
+  with certificates from it. Java gets the system roots plus the CA as a trust store of its
+  own, `/etc/mondenkind/java-cacerts` (JKS, password `changeit`), and `/etc/bazel.bazelrc`
+  points Bazel, which runs on a JDK of its own, at it; another JVM tool takes it with
+  `-Djavax.net.ssl.trustStore=/etc/mondenkind/java-cacerts`.
 - **`/etc/environment`** gets `MONDENKIND_API` (the CLI cannot find ProxyBox as the default
   gateway here), the trust variables for tools with roots of their own (Node, Deno, pip,
   gcloud, Python requests), and `GIT_TERMINAL_PROMPT=0`. No proxy variables: ports 80 and

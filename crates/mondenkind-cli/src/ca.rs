@@ -6,7 +6,8 @@
 //! Both are served: `install` writes the CA and a bundle of the system roots plus the CA
 //! where the environment can read them, and `variables` names them in the variables the
 //! common tools honour. A variable that *replaces* the roots gets the bundle, so that hosts
-//! which are tunnelled rather than intercepted still verify.
+//! which are tunnelled rather than intercepted still verify. Java gets the same bundle as a
+//! trust store of its own (`java-cacerts`), which Bazel is pointed at through its `bazelrc`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -15,6 +16,8 @@ use std::process::Command;
 pub const CA_FILE: &str = "ca.crt";
 /// The system roots plus the CA, for tools whose variable replaces their roots.
 pub const BUNDLE_FILE: &str = "ca-bundle.crt";
+/// The bundle as Java's trust store (JKS, password `changeit`).
+pub const JAVA_FILE: &str = "java-cacerts";
 
 /// Where the system keeps its roots as one PEM file, by distribution.
 const SYSTEM_BUNDLES: [&str; 4] = [
@@ -55,6 +58,8 @@ pub enum CaError {
 pub struct Installed {
     pub ca: PathBuf,
     pub bundle: PathBuf,
+    /// The bundle as Java's trust store.
+    pub java: PathBuf,
     /// Whether the bundle has the system roots in it, or only the CA.
     pub with_system_roots: bool,
     /// Where the CA went in the system store, when asked.
@@ -98,6 +103,7 @@ pub fn locate() -> Option<Installed> {
         .map(|dir| Installed {
             ca: dir.join(CA_FILE),
             bundle: dir.join(BUNDLE_FILE),
+            java: dir.join(JAVA_FILE),
             with_system_roots: true,
             system: None,
             nss: None,
@@ -162,8 +168,8 @@ fn certutil(args: &[&str]) -> Result<(), CaError> {
     Ok(())
 }
 
-/// Writes `ca.crt` and `ca-bundle.crt` into `dir`; the bundle is `base` plus the CA, or
-/// the CA alone when there is no base.
+/// Writes `ca.crt`, `ca-bundle.crt` and `java-cacerts` into `dir`; the bundle is `base` plus
+/// the CA, or the CA alone when there is no base, and the trust store holds the same.
 pub fn install_in(pem: &str, dir: &Path, base: Option<&Path>) -> Result<Installed, CaError> {
     let pem = pem.trim_end();
     std::fs::create_dir_all(dir).map_err(|source| CaError::Write {
@@ -189,9 +195,20 @@ pub fn install_in(pem: &str, dir: &Path, base: Option<&Path>) -> Result<Installe
     }
     let bundle = dir.join(BUNDLE_FILE);
     write(&bundle, &bundle_text)?;
+    let java = dir.join(JAVA_FILE);
+    let own = crate::jks::certificates(pem).into_iter().next();
+    let store = crate::jks::trust_store(
+        &crate::jks::certificates(&bundle_text),
+        own.as_deref().map(|der| (der, NSS_NICKNAME)),
+    );
+    std::fs::write(&java, store).map_err(|source| CaError::Write {
+        path: java.clone(),
+        source,
+    })?;
     Ok(Installed {
         ca,
         bundle,
+        java,
         with_system_roots: base.is_some(),
         system: None,
         nss: None,
@@ -234,6 +251,44 @@ fn write(path: &Path, text: &str) -> Result<(), CaError> {
         path: path.to_owned(),
         source,
     })
+}
+
+/// Bazel's `bazelrc` for the trust store: Bazel runs on a JDK of its own, which reads neither
+/// the system store nor a variable, and takes these startup options from its rc files. The
+/// path is made absolute, since Bazel runs from anywhere, and quoted where its rc files would
+/// split it (they split words as a shell does).
+pub fn bazelrc(java: &Path) -> String {
+    let java = std::path::absolute(java).unwrap_or_else(|_| java.to_owned());
+    format!(
+        "startup {}\n\
+         startup --host_jvm_args=-Djavax.net.ssl.trustStorePassword={}\n",
+        rc_word(&format!(
+            "--host_jvm_args=-Djavax.net.ssl.trustStore={}",
+            java.display()
+        )),
+        crate::jks::PASSWORD
+    )
+}
+
+/// One word of a `bazelrc` line: as it is when nothing in it is special, else in single
+/// quotes, a quote in it closed, escaped and opened again.
+fn rc_word(word: &str) -> String {
+    let plain = word
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_=./:@%+,".contains(c));
+    if plain {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// The `bazelrc` this process configures: the system's for root (`/etc/bazel.bazelrc`, read
+/// by every user's Bazel), else the user's `~/.bazelrc`.
+pub fn bazelrc_file() -> PathBuf {
+    if is_root() {
+        return PathBuf::from("/etc/bazel.bazelrc");
+    }
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".bazelrc")
 }
 
 /// The variables that make the common tools trust the CA: the bundle where the variable
@@ -298,9 +353,21 @@ mod tests {
             format!("-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----\n{PEM}\n")
         );
 
+        // Java's trust store holds the same, the CA under its own name.
+        assert_eq!(installed.java, target.join("java-cacerts"));
+        let roots = crate::jks::certificates(&bundle);
+        assert_eq!(roots.len(), 2);
+        let store = std::fs::read(&installed.java).unwrap();
+        assert_eq!(
+            store,
+            crate::jks::trust_store(&roots, Some((&roots[1], NSS_NICKNAME)))
+        );
+        assert!(store.starts_with(&[0xFE, 0xED, 0xFE, 0xED, 0, 0, 0, 2, 0, 0, 0, 2]));
+
         // Installing again, with the bundle itself as the base, adds nothing.
         let again = install_in(PEM, &target, Some(&installed.bundle)).unwrap();
         assert_eq!(std::fs::read_to_string(again.bundle).unwrap(), bundle);
+        assert_eq!(std::fs::read(&again.java).unwrap(), store);
 
         // Without system roots the bundle is the CA alone, and says so.
         let alone = install_in(PEM, &dir.join("alone"), None).unwrap();
@@ -317,6 +384,7 @@ mod tests {
         let installed = Installed {
             ca: PathBuf::from("/etc/mondenkind/ca.crt"),
             bundle: PathBuf::from("/etc/mondenkind/ca-bundle.crt"),
+            java: PathBuf::from("/etc/mondenkind/java-cacerts"),
             with_system_roots: true,
             system: None,
             nss: None,
@@ -338,6 +406,34 @@ mod tests {
             "/etc/mondenkind/ca-bundle.crt"
         );
         assert_eq!(variables.len(), 9);
+    }
+
+    #[test]
+    fn bazel_is_pointed_at_the_trust_store_by_startup_options() {
+        assert_eq!(
+            bazelrc(Path::new("/etc/mondenkind/java-cacerts")),
+            "startup --host_jvm_args=-Djavax.net.ssl.trustStore=/etc/mondenkind/java-cacerts\n\
+             startup --host_jvm_args=-Djavax.net.ssl.trustStorePassword=changeit\n"
+        );
+        // A path Bazel would split is quoted, a quote in it too.
+        assert_eq!(
+            bazelrc(Path::new("/tmp/ca files/it's/java-cacerts"))
+                .lines()
+                .next(),
+            Some(
+                r"startup '--host_jvm_args=-Djavax.net.ssl.trustStore=/tmp/ca files/it'\''s/java-cacerts'"
+            )
+        );
+        // A relative one is made absolute: Bazel runs from anywhere.
+        let relative = bazelrc(Path::new("certs/java-cacerts"));
+        let cwd = std::env::current_dir().unwrap();
+        assert!(
+            relative.contains(&format!(
+                "trustStore={}",
+                cwd.join("certs/java-cacerts").display()
+            )),
+            "{relative}"
+        );
     }
 
     #[test]

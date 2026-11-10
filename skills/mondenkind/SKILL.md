@@ -117,7 +117,9 @@ again if needed.
 Some hosts are allowed only in part (certain methods and paths), and some get a credential
 that ProxyBox adds to your requests itself. Those connections carry a certificate from
 ProxyBox's own CA. If a tool reports an unknown certificate issuer, run
-`mondenkind ca install` and `eval "$(mondenkind ca env)"`. A `403` from such a host names the
+`mondenkind ca install` and `eval "$(mondenkind ca env)"`. Java tools take the trust store
+it writes, `java-cacerts` (`-Djavax.net.ssl.trustStore=<path> -Djavax.net.ssl.trustStorePassword=changeit`);
+Bazel is pointed at it already. A `403` from such a host names the
 method and path that are not allowed; it is not a reason to try another way in. Chromium
 trusts the CA once `ca install` has run with `certutil` available; Firefox-based browsers
 (Camoufox included) need `{"policies": {"Certificates": {"Install": ["<path of ca.crt>"]}}}`

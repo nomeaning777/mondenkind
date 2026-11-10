@@ -1642,6 +1642,7 @@ dependencies = [
 name = "mondenkind-cli"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "bytes",
  "clap",
  "http",
@@ -1653,6 +1654,7 @@ dependencies = [
  "mondenkind-api",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "thiserror",
  "tokio",

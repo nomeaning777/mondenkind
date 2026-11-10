@@ -14,6 +14,7 @@ use mondenkind_api as api;
 mod ca;
 mod client;
 mod endpoint;
+mod jks;
 mod relay;
 mod setup;
 mod skill;
@@ -242,9 +243,11 @@ enum SkillCommand {
 
 #[derive(Debug, Subcommand)]
 enum CaCommand {
-    /// Fetch the CA and write it where tools can find it: `ca.crt`, and `ca-bundle.crt` with
-    /// the system roots added, in /etc/mondenkind as root or ~/.config/mondenkind otherwise;
-    /// also into ~/.pki/nssdb (Chromium) when certutil is installed. `mondenkind env` then
+    /// Fetch the CA and write it where tools can find it: `ca.crt`, `ca-bundle.crt` with
+    /// the system roots added, and the same as Java's trust store (`java-cacerts`), in
+    /// /etc/mondenkind as root or ~/.config/mondenkind otherwise, with Bazel pointed at it
+    /// (/etc/bazel.bazelrc as root, ~/.bazelrc otherwise); also into ~/.pki/nssdb (Chromium)
+    /// when certutil is installed. `mondenkind env` then
     /// names the files.
     Install {
         /// Directory to write into, instead of the default.
@@ -412,12 +415,16 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             let pem = client.ca().await?;
             let dir = dir.unwrap_or_else(ca::default_dir);
             let installed = ca::install(&pem, &dir, system)?;
+            let bazelrc = ca::bazelrc_file();
+            setup::managed_block(&bazelrc, &ca::bazelrc(&installed.java))?;
             if cli.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "ca": installed.ca,
                         "bundle": installed.bundle,
+                        "java": installed.java,
+                        "bazelrc": bazelrc,
                         "with_system_roots": installed.with_system_roots,
                         "system": installed.system,
                         "nss": installed.nss,
@@ -432,6 +439,8 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 }
                 println!("CA: {}", installed.ca.display());
                 println!("bundle: {}", installed.bundle.display());
+                println!("Java's trust store: {}", installed.java.display());
+                println!("Bazel pointed at it in: {}", bazelrc.display());
                 if !installed.with_system_roots {
                     eprintln!("mondenkind: no system roots found; the bundle holds the CA alone");
                 }

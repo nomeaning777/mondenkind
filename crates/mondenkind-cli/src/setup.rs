@@ -6,7 +6,9 @@
 //! - `cli`: the binary at `/usr/local/bin/mondenkind` is the build ProxyBox hands out,
 //!   compared by SHA-256 (the version stays the same across builds); when it was replaced,
 //!   setup starts again with the new binary, so that the other steps are the new build's.
-//! - `ca`: ProxyBox's CA into `/etc/mondenkind` and the system store.
+//! - `ca`: ProxyBox's CA into `/etc/mondenkind` and the system store, the same as Java's
+//!   trust store (`/etc/mondenkind/java-cacerts`), and Bazel pointed at it in
+//!   `/etc/bazel.bazelrc`, which every user's Bazel reads.
 //! - `env`: `/etc/environment` for every process (where ProxyBox is, the trust variables,
 //!   `GIT_TERMINAL_PROMPT=0`; the proxy variables only where ports 80 and 443 are not
 //!   redirected), and the shells' hook, `/etc/mondenkind/shell.sh`: bash (login shells
@@ -145,10 +147,14 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
     let installed = if wanted(Step::Ca) {
         let pem = client.ca().await?;
         let installed = ca::install(&pem, &root.join("etc/mondenkind"), true)?;
+        // The rc names the path as the machine sees it, not as written under `root`.
+        let java =
+            Path::new("/").join(installed.java.strip_prefix(root).unwrap_or(&installed.java));
+        managed_block(&root.join("etc/bazel.bazelrc"), &ca::bazelrc(&java))?;
         report.note(
             Step::Ca,
             format!(
-                "{}{}",
+                "{}{}, Java's trust store, /etc/bazel.bazelrc",
                 installed.ca.display(),
                 if installed.system.is_some() {
                     ", and in the system store"
@@ -616,7 +622,7 @@ fn zsh_rc(root: &Path) -> Option<PathBuf> {
 
 /// Puts `block` at the end of `path` between markers, in place of an earlier one; the rest
 /// of the file stays.
-fn managed_block(path: &Path, block: &str) -> Result<(), SetupError> {
+pub(crate) fn managed_block(path: &Path, block: &str) -> Result<(), SetupError> {
     const BEGIN: &str = "# mondenkind: begin (written by `mondenkind setup`)";
     const END: &str = "# mondenkind: end";
     let existing = std::fs::read_to_string(path).unwrap_or_default();
