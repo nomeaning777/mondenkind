@@ -27,7 +27,8 @@ The words below, and the rest of the vocabulary, are defined in [docs/glossary.m
 ## PermissionSet
 
 - PermissionSet defines accessable resources to environment.
-- A set can include other sets (`includes = ["rust", "go"]`) and add entries of its own.
+- A set can include other sets (`includes = ["builtin:rust", "builtin:go"]`) and add entries of its own.
+- ProxyBox brings sets for toolchains, registries and GitHub, named `builtin:<name>` ([docs/builtin-sets.md](docs/builtin-sets.md)).
 
 Examples
 

@@ -149,6 +149,10 @@ impl PersistentPolicy {
         definitions.check_scopes()?;
         definitions.check_mcp_servers()?;
         self.store.replace_definitions(&definitions)?;
+        crate::definitions::log_set_changes(
+            &self.definitions.permission_sets,
+            &definitions.permission_sets,
+        );
         let requests = self.policy.requests().cloned().collect();
         self.policy = build(&definitions, self.policy.request_limits(), requests);
         self.definitions = definitions;

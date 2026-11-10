@@ -26,8 +26,8 @@ pub use environment::IsolatedEnvironment;
 pub use grant::{Grant, Provenance};
 pub use http::{HttpAccess, HttpAccessError, HttpError, HttpMethod, Methods, PathPattern, Paths};
 pub use id::{
-    EnvironmentId, GcpRole, GroupId, IdError, MAX_ID_LEN, McpServerId, PermissionSetId, RequestId,
-    SecretName, UserId,
+    BUILTIN_PREFIX, EnvironmentId, GcpRole, GroupId, IdError, MAX_ID_LEN, McpServerId,
+    PermissionSetId, RequestId, SecretName, UserId,
 };
 pub use jwt::{
     ClaimValue, Claims, JwtAccess, JwtAudience, JwtError, MAX_AUDIENCE_LEN, MAX_CLAIM_NAME_LEN,

@@ -45,9 +45,30 @@ fn validate(value: &str) -> Result<(), IdError> {
     Ok(())
 }
 
-/// Defines a newtype around `String` whose values are validated by [`validate`].
+/// The prefix of the permission sets ProxyBox brings itself (`builtin:rust`), which no set of
+/// the definitions' own can have.
+pub const BUILTIN_PREFIX: &str = "builtin:";
+
+/// Checks a permission set's name: an identifier, or one after [`BUILTIN_PREFIX`].
+fn validate_set(value: &str) -> Result<(), IdError> {
+    match value.strip_prefix(BUILTIN_PREFIX) {
+        Some(name) => {
+            if value.len() > MAX_ID_LEN {
+                return Err(IdError::TooLong { len: value.len() });
+            }
+            validate(name)
+        }
+        None => validate(value),
+    }
+}
+
+/// Defines a newtype around `String` whose values are validated by [`validate`], or by the
+/// function named after the type.
 macro_rules! id_type {
     ($(#[$meta:meta])* $name:ident) => {
+        id_type! { $(#[$meta])* $name, validate }
+    };
+    ($(#[$meta:meta])* $name:ident, $validate:path) => {
         $(#[$meta])*
         #[derive(
             Clone,
@@ -68,7 +89,7 @@ macro_rules! id_type {
             /// with `-`, are empty, or are longer than [`MAX_ID_LEN`] bytes.
             pub fn new(value: impl Into<String>) -> Result<Self, IdError> {
                 let value = value.into();
-                validate(&value)?;
+                $validate(&value)?;
                 Ok(Self(value))
             }
 
@@ -125,8 +146,16 @@ id_type! {
 }
 
 id_type! {
-    /// Identifies a permission set declared in the configuration.
-    PermissionSetId
+    /// Identifies a permission set declared in the configuration, or one ProxyBox brings
+    /// itself (`builtin:rust`).
+    PermissionSetId, validate_set
+}
+
+impl PermissionSetId {
+    /// Whether ProxyBox brings the set itself.
+    pub fn is_builtin(&self) -> bool {
+        self.0.starts_with(BUILTIN_PREFIX)
+    }
 }
 
 id_type! {
@@ -142,6 +171,24 @@ id_type! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permission_sets_may_be_builtin_and_nothing_else_may() {
+        let set = PermissionSetId::new("builtin:rust").unwrap();
+        assert!(set.is_builtin());
+        assert!(!PermissionSetId::new("rust").unwrap().is_builtin());
+        for bad in [
+            "builtin:",
+            "builtin:Rust",
+            "other:rust",
+            "builtin:builtin:rust",
+            ":rust",
+        ] {
+            assert!(PermissionSetId::new(bad).is_err(), "{bad}");
+        }
+        assert!(UserId::new("builtin:alice").is_err());
+        assert!(PermissionSetId::new(format!("builtin:{}", "a".repeat(60))).is_err());
+    }
 
     #[test]
     fn accepts_lowercase_alphanumerics_and_hyphens() {

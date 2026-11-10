@@ -103,6 +103,9 @@ enum Command {
     /// The issuer of the tokens ProxyBox signs ([issuer]).
     #[command(subcommand)]
     Issuer(IssuerCommand),
+    /// Print the permission sets this ProxyBox brings itself, which definitions name as
+    /// `builtin:<name>` (docs/builtin-sets.md).
+    Builtin,
     /// GCP through Workload Identity Federation ([gcp]).
     #[command(subcommand)]
     Gcp(GcpCommand),
@@ -241,7 +244,10 @@ fn main() -> ExitCode {
     // of it.
     let prints = matches!(
         cli.command,
-        Command::Issuer(_) | Command::Gcp(_) | Command::Kubernetes { print: true, .. }
+        Command::Issuer(_)
+            | Command::Gcp(_)
+            | Command::Builtin
+            | Command::Kubernetes { print: true, .. }
     );
     let writer = if prints {
         tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stderr)
@@ -268,6 +274,10 @@ fn main() -> ExitCode {
             .expect("tokio runtime")
             .block_on(kubernetes_command(&cli.config, once, print)),
         Command::Issuer(IssuerCommand::Jwks) => issuer_jwks(&cli.config, false),
+        Command::Builtin => {
+            print!("{}", mondenkind_proxybox::builtin::SOURCE);
+            Ok(())
+        }
         Command::Gcp(GcpCommand::Jwks) => issuer_jwks(&cli.config, true),
     };
     match result {
@@ -348,7 +358,14 @@ fn read_definitions(file: &Path) -> Result<(String, Definitions), Error> {
 /// Writes a definitions file straight into the store.
 fn apply_offline(store: &Store, file: &Path) -> Result<(), Error> {
     let (_, definitions) = read_definitions(file)?;
+    let before = store.definitions().ok();
     store.replace_definitions(&definitions)?;
+    if let Some(before) = before {
+        mondenkind_proxybox::definitions::log_set_changes(
+            &before.permission_sets,
+            &definitions.permission_sets,
+        );
+    }
     info!(
         file = %file.display(),
         permission_sets = definitions.permission_sets.len(),

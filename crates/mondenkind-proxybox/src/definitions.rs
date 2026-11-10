@@ -109,9 +109,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use mondenkind_core::{
-    Attachment, DomainMatcher, DomainMatcherError, EnvValue, EnvironmentId, GroupId,
-    IsolatedEnvironment, Permission, PermissionSet, PermissionSetId, Principal, Scope, SecretName,
-    SecretParameter, UserId,
+    Attachment, BUILTIN_PREFIX, DomainMatcher, DomainMatcherError, EnvValue, EnvironmentId,
+    GroupId, IsolatedEnvironment, Permission, PermissionSet, PermissionSetId, Principal, Scope,
+    SecretName, SecretParameter, UserId,
 };
 use mondenkind_store::{
     Contacts, Definitions, Forward, KindError, McpServerSpec, NodeSpec, ScopeProblem, SecretKind,
@@ -325,6 +325,20 @@ pub enum DefinitionsError {
     InjectSecret { set: String, secret: String },
     #[error("permission set {set}: includes {included:?}, which is not a permission set")]
     Include { set: String, included: String },
+    #[error("there is no built-in permission set {name}; `mondenkind-proxybox builtin` lists them")]
+    BuiltinUnknown { name: String },
+    #[error("built-in permission set {set}: parameter {parameter}: {reason}")]
+    BuiltinParameter {
+        set: String,
+        parameter: String,
+        reason: String,
+    },
+    #[error("permission set {set}: names starting with builtin: are ProxyBox's own sets")]
+    BuiltinReserved { set: String },
+    #[error("permission set {set}: only built-in sets take parameters")]
+    Parameters { set: String },
+    #[error("sets/builtin.toml: {0}")]
+    BuiltinSource(String),
     #[error("permission set {set}: includes itself, through {through}")]
     IncludeCycle { set: String, through: String },
     #[error(
@@ -382,16 +396,108 @@ pub struct DefinitionsFile {
     pub environments: BTreeMap<String, EnvironmentConfig>,
 }
 
+/// What a set kept from one version of the definitions to the next lets through more or
+/// less: its permissions, the secrets it names with their scopes and every detail of their
+/// injections, its variables and git configuration, and its request limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetChange {
+    pub set: String,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+/// The sets in both `before` and `after` whose permissions or secrets differ. A built-in set
+/// changes with ProxyBox itself, without a line of the definitions changing: this is how an
+/// administrator learns what a new version brought.
+pub fn set_changes(before: &[PermissionSet], after: &[PermissionSet]) -> Vec<SetChange> {
+    let shown =
+        |set: &PermissionSet| -> BTreeSet<String> {
+            set.permissions
+                .iter()
+                .map(ToString::to_string)
+                .chain(set.secrets.iter().flat_map(|secret| {
+                    // Whole: a path, a header or `when` widened is a change like a host added.
+                    std::iter::once(format!("secret {} scope {:?}", secret.name, secret.scope))
+                        .chain(secret.inject.iter().map(move |injection| {
+                            format!("secret {} into {injection:?}", secret.name)
+                        }))
+                }))
+                .chain(
+                    set.env
+                        .iter()
+                        .map(|(name, value)| format!("env {name} = {value:?}")),
+                )
+                .chain(
+                    set.gitconfig
+                        .iter()
+                        .map(|(key, value)| format!("gitconfig {key} = {value}")),
+                )
+                .chain(std::iter::once(format!(
+                    "max_request_duration {:?}",
+                    set.max_request_duration
+                )))
+                .collect()
+        };
+    after
+        .iter()
+        .filter_map(|new| {
+            let old = before.iter().find(|old| old.id == new.id)?;
+            let (old, new_shown) = (shown(old), shown(new));
+            let added: Vec<String> = new_shown.difference(&old).cloned().collect();
+            let removed: Vec<String> = old.difference(&new_shown).cloned().collect();
+            (!added.is_empty() || !removed.is_empty()).then(|| SetChange {
+                set: new.id.to_string(),
+                added,
+                removed,
+            })
+        })
+        .collect()
+}
+
+/// Logs [`set_changes`], one line per set.
+pub fn log_set_changes(before: &[PermissionSet], after: &[PermissionSet]) {
+    for change in set_changes(before, after) {
+        tracing::info!(
+            set = %change.set,
+            added = ?change.added,
+            removed = ?change.removed,
+            builtin = change.set.starts_with(BUILTIN_PREFIX),
+            "permission set changed"
+        );
+    }
+}
+
+/// A set another one includes: by name, or a built-in one with its parameters.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum IncludeConfig {
+    Name(String),
+    With(IncludeWith),
+}
+
+/// A built-in set included with its parameters.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncludeWith {
+    pub set: String,
+    #[serde(default)]
+    pub with: BTreeMap<String, String>,
+}
+
 /// A permission set: its permissions listed per kind, plus what approvers need to know.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionSetConfig {
     #[serde(default)]
     pub description: String,
-    /// Other sets whose permissions, secrets and injections this set has too, by name. Nesting
-    /// is fine, a cycle is not. The set's own entries are added to theirs.
+    /// Other sets whose permissions, secrets and injections this set has too, by name, or as
+    /// `{ set = "builtin:...", with = { ... } }` with a built-in set's parameters. Nesting is
+    /// fine, a cycle is not. The set's own entries are added to theirs.
     #[serde(default)]
-    pub includes: Vec<String>,
+    pub includes: Vec<IncludeConfig>,
+    /// Parameters, which only built-in sets have (`builtin.rs`); here, an error.
+    #[serde(default)]
+    pub parameters: BTreeMap<String, toml::Value>,
     /// Longest approval of a request for this set. Omit to allow approvals without expiry.
     #[serde(default)]
     pub max_request_duration: Option<Span>,
@@ -716,7 +822,25 @@ impl DefinitionsFile {
     /// The definitions, with every identifier and reference validated; the result builds a
     /// policy, so what it describes is known to fit together.
     pub fn into_definitions(self) -> Result<Definitions, DefinitionsError> {
-        let permission_sets = resolve_permission_sets(self.permission_sets)?;
+        // Built-in sets named by users and groups, besides those sets include.
+        let named: Vec<String> = self
+            .users
+            .values()
+            .flat_map(|user| {
+                user.permission_sets
+                    .iter()
+                    .chain(&user.requestable_permission_sets)
+            })
+            .chain(self.groups.values().flat_map(|group| {
+                group
+                    .permission_sets
+                    .iter()
+                    .chain(&group.requestable_permission_sets)
+            }))
+            .filter(|name| name.starts_with(BUILTIN_PREFIX))
+            .cloned()
+            .collect();
+        let permission_sets = resolve_permission_sets(self.permission_sets, &named)?;
 
         let mut attachments = BTreeMap::new();
         let mut contacts: BTreeMap<UserId, Contacts> = BTreeMap::new();
@@ -941,21 +1065,97 @@ fn is_env_name(value: &str) -> bool {
 /// the request duration limit is the set's own, else the shortest of the included ones, which
 /// its own may not exceed. Includes resolve depth first, so nested sets work; a cycle is an
 /// error.
+/// The sets of the definitions with what they include, and the built-in sets they or the
+/// principals (`named`) name. A built-in set included with parameters is an instance of its
+/// own, keyed by them (`builtin:x?host=...`), which only lends its entries to the sets that
+/// include it and is no set of the result.
 fn resolve_permission_sets(
     configs: BTreeMap<String, PermissionSetConfig>,
+    named: &[String],
 ) -> Result<Vec<PermissionSet>, DefinitionsError> {
+    // By key: the set's name and how it is written.
+    let mut all: BTreeMap<String, (String, PermissionSetConfig)> = BTreeMap::new();
+    let mut instances: BTreeSet<String> = BTreeSet::new();
+    let mut pending: Vec<String> = Vec::new();
+    for (name, set) in configs {
+        if name.starts_with(BUILTIN_PREFIX) {
+            return Err(DefinitionsError::BuiltinReserved { set: name });
+        }
+        if !set.parameters.is_empty() {
+            return Err(DefinitionsError::Parameters { set: name });
+        }
+        pending.push(name.clone());
+        all.insert(name.clone(), (name, set));
+    }
+    for name in named {
+        if !all.contains_key(name) {
+            let set = crate::builtin::instantiate(name, &BTreeMap::new())?;
+            pending.push(name.clone());
+            all.insert(name.clone(), (name.clone(), set));
+        }
+    }
     let mut includes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    while let Some(key) = pending.pop() {
+        let entries = std::mem::take(
+            &mut all
+                .get_mut(&key)
+                .expect("pending sets are known")
+                .1
+                .includes,
+        );
+        let builtin = key.starts_with(BUILTIN_PREFIX);
+        let mut names = Vec::new();
+        for entry in entries {
+            let (target, with) = match entry {
+                IncludeConfig::Name(name) => (name, BTreeMap::new()),
+                IncludeConfig::With(IncludeWith { set, with }) => (set, with),
+            };
+            if !target.starts_with(BUILTIN_PREFIX) {
+                if builtin {
+                    // Built-in sets know no set of anyone's definitions.
+                    return Err(DefinitionsError::Include {
+                        set: key.clone(),
+                        included: target,
+                    });
+                }
+                if !with.is_empty() {
+                    return Err(DefinitionsError::Parameters { set: target });
+                }
+                names.push(target);
+                continue;
+            }
+            let instance = if with.is_empty() {
+                target.clone()
+            } else {
+                let values: Vec<String> = with.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                format!("{target}?{}", values.join("&"))
+            };
+            if !all.contains_key(&instance) {
+                let set = crate::builtin::instantiate(&target, &with)?;
+                if instance != target {
+                    instances.insert(instance.clone());
+                }
+                pending.push(instance.clone());
+                all.insert(instance.clone(), (target, set));
+            }
+            names.push(instance);
+        }
+        includes.insert(key, names);
+    }
     let mut own: BTreeMap<String, PermissionSet> = BTreeMap::new();
-    for (name, mut set) in configs {
-        includes.insert(name.clone(), std::mem::take(&mut set.includes));
-        own.insert(name.clone(), permission_set(&name, set)?);
+    for (key, (name, set)) in all {
+        own.insert(key, permission_set(&name, set)?);
     }
-    let names: Vec<String> = own.keys().cloned().collect();
+    let keys: Vec<String> = own.keys().cloned().collect();
     let mut resolved: BTreeMap<String, PermissionSet> = BTreeMap::new();
-    for name in &names {
-        resolve_set(name, &includes, &own, &mut resolved, &mut Vec::new())?;
+    for key in &keys {
+        resolve_set(key, &includes, &own, &mut resolved, &mut Vec::new())?;
     }
-    Ok(resolved.into_values().collect())
+    Ok(resolved
+        .into_iter()
+        .filter(|(key, _)| !instances.contains(key))
+        .map(|(_, set)| set)
+        .collect())
 }
 
 fn resolve_set(
@@ -1890,6 +2090,246 @@ jwt = [
             matches!(error, DefinitionsError::JwtInject { .. }),
             "{error}"
         );
+    }
+
+    fn resolve(text: &str) -> Result<Definitions, DefinitionsError> {
+        DefinitionsFile::parse(text)?.into_definitions()
+    }
+
+    fn set<'a>(definitions: &'a Definitions, name: &str) -> &'a PermissionSet {
+        definitions
+            .permission_sets
+            .iter()
+            .find(|set| set.id.as_str() == name)
+            .unwrap_or_else(|| panic!("no set {name}"))
+    }
+
+    #[test]
+    fn what_a_new_version_of_a_set_lets_through_is_told() {
+        let before = resolve(
+            "[permission_sets.a]\ndomains = [\"one.example\"]\n[permission_sets.b]\ndomains = [\"same.example\"]\n",
+        )
+        .unwrap();
+        let after = resolve(
+            "[permission_sets.a]\ndomains = [\"two.example\"]\n[permission_sets.b]\ndomains = [\"same.example\"]\n[permission_sets.c]\n",
+        )
+        .unwrap();
+        let changes = set_changes(&before.permission_sets, &after.permission_sets);
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].set, "a");
+        assert!(
+            changes[0].added.iter().any(|p| p.contains("two.example")),
+            "{changes:?}"
+        );
+        assert!(
+            changes[0].removed.iter().any(|p| p.contains("one.example")),
+            "{changes:?}"
+        );
+
+        // An injection widened on the same host, a scope, a limit: each is a change.
+        let secret = |paths: &str, scope: &str, limit: &str| {
+            resolve(&format!(
+                r#"
+[permission_sets.s]
+{limit}
+secrets = [{{ name = "token", scope = {{ {scope} }} }}]
+inject = [{{ secret = "token", domain = "api.example.com", header = "Authorization", format = "Bearer {{value}}", {paths} }}]
+"#
+            ))
+            .unwrap()
+            .permission_sets
+        };
+        let base = secret(
+            r#"paths = ["/api/**"]"#,
+            r#"repositories = "a/*""#,
+            r#"max_request_duration = "8h""#,
+        );
+        for (what, after) in [
+            (
+                "paths",
+                secret(
+                    "",
+                    r#"repositories = "a/*""#,
+                    r#"max_request_duration = "8h""#,
+                ),
+            ),
+            (
+                "scope",
+                secret(
+                    r#"paths = ["/api/**"]"#,
+                    r#"repositories = "*/*""#,
+                    r#"max_request_duration = "8h""#,
+                ),
+            ),
+            (
+                "limit",
+                secret(r#"paths = ["/api/**"]"#, r#"repositories = "a/*""#, ""),
+            ),
+        ] {
+            let changes = set_changes(&base, &after);
+            assert_eq!(changes.len(), 1, "{what}: {changes:?}");
+            assert!(
+                !changes[0].added.is_empty() && !changes[0].removed.is_empty(),
+                "{what}: {changes:?}"
+            );
+        }
+        assert!(set_changes(&base, &base).is_empty());
+    }
+
+    #[test]
+    fn every_builtin_set_is_well_formed() {
+        let names = crate::builtin::names();
+        assert!(names.contains(&"builtin:rust".to_owned()), "{names:?}");
+        for name in &names {
+            let with = if name == "builtin:github-enterprise" {
+                BTreeMap::from([("host".to_owned(), "ghe.example.com".to_owned())])
+            } else {
+                BTreeMap::new()
+            };
+            // Instantiated, built and resolved: what a definitions file naming it gets.
+            let text = if with.is_empty() {
+                format!("[permission_sets.x]\nincludes = [\"{name}\"]\n")
+            } else {
+                format!(
+                    "[permission_sets.x]\nincludes = [{{ set = \"{name}\", with = {{ host = \"ghe.example.com\" }} }}]\n"
+                )
+            };
+            let definitions = resolve(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!set(&definitions, "x").permissions.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn builtin_sets_are_named_where_sets_are() {
+        let definitions = resolve(
+            r#"
+[permission_sets.dev]
+description = "Rust and Go, and GitHub as the App"
+includes = ["builtin:rust", "builtin:go", { set = "builtin:github", with = { token = "github-app" } }]
+[users.alice]
+requestable_permission_sets = ["dev", "builtin:python"]
+[users.alice.secrets.github-app]
+kind = "github-token"
+file = "/etc/mondenkind/secrets/alice/github"
+"#,
+        )
+        .unwrap();
+        let mut names: Vec<&str> = definitions
+            .permission_sets
+            .iter()
+            .map(|set| set.id.as_str())
+            .collect();
+        names.sort();
+        // Those named are taken in; an instance with parameters lends to `dev` and is no set.
+        assert_eq!(
+            names,
+            ["builtin:go", "builtin:python", "builtin:rust", "dev"]
+        );
+        let dev = set(&definitions, "dev");
+        // Naming no limit of its own, it has the shortest of the sets it includes.
+        assert_eq!(
+            dev.max_request_duration,
+            Some(SignedDuration::from_hours(8))
+        );
+        assert!(dev.permissions.len() > set(&definitions, "builtin:rust").permissions.len());
+        // The token is the owner's secret named as the include says, injected as the set says.
+        let token = dev
+            .secrets
+            .iter()
+            .find(|s| s.name.as_str() == "github-app")
+            .unwrap();
+        assert!(!token.inject.is_empty());
+        assert_eq!(
+            dev.env["GH_TOKEN"],
+            EnvValue::Literal("mondenkind-injected".into())
+        );
+        assert_eq!(
+            dev.gitconfig["url.https://github.com/.insteadOf"],
+            "git@github.com:"
+        );
+    }
+
+    #[test]
+    fn a_builtin_set_takes_a_host_and_a_secret_as_parameters() {
+        let definitions = resolve(
+            r#"
+[permission_sets.ghe]
+includes = [{ set = "builtin:github-enterprise", with = { host = "ghe.example.com" } }]
+[permission_sets.ghe-lab]
+includes = [{ set = "builtin:github-enterprise", with = { host = "lab.example.org", token = "lab-pat" } }]
+"#,
+        )
+        .unwrap();
+        assert_eq!(definitions.permission_sets.len(), 2);
+        let ghe = set(&definitions, "ghe");
+        assert_eq!(
+            ghe.env["GH_HOST"],
+            EnvValue::Literal("ghe.example.com".into())
+        );
+        assert_eq!(
+            ghe.gitconfig["url.https://ghe.example.com/.insteadOf"],
+            "git@ghe.example.com:"
+        );
+        let secret = &ghe.secrets[0];
+        assert_eq!(secret.name.as_str(), "github-enterprise");
+        assert!(
+            secret
+                .inject
+                .iter()
+                .all(|injection| injection.domain.to_string() == "ghe.example.com")
+        );
+        let lab = set(&definitions, "ghe-lab");
+        assert_eq!(lab.secrets[0].name.as_str(), "lab-pat");
+        assert_eq!(
+            lab.env["GH_HOST"],
+            EnvValue::Literal("lab.example.org".into())
+        );
+        let shown: Vec<String> = lab.permissions.iter().map(ToString::to_string).collect();
+        assert!(
+            shown.iter().any(|p| p.contains("lab.example.org")),
+            "{shown:?}"
+        );
+        assert!(
+            !shown.iter().any(|p| p.contains("ghe.example.com")),
+            "{shown:?}"
+        );
+    }
+
+    #[test]
+    fn builtin_sets_are_named_and_given_parameters_as_they_say() {
+        let refused = |text: &str| resolve(text).unwrap_err().to_string();
+        // A host is a host, not a pattern that would let anything through.
+        for host in ["*.example.com", "regex:.*", "Example.com", "a b", "", "x/y"] {
+            let error = refused(&format!(
+                "[permission_sets.g]\nincludes = [{{ set = \"builtin:github-enterprise\", with = {{ host = \"{host}\" }} }}]\n"
+            ));
+            assert!(error.contains("parameter host"), "{host}: {error}");
+        }
+        let error = refused(
+            "[permission_sets.g]\nincludes = [{ set = \"builtin:github-enterprise\", with = { host = \"h.example\", port = \"1\" } }]\n",
+        );
+        assert!(error.contains("no such parameter"), "{error}");
+        // A host is needed, wherever the set is named.
+        let error = refused(
+            "[users.alice]\nrequestable_permission_sets = [\"builtin:github-enterprise\"]\n",
+        );
+        assert!(error.contains("has no default"), "{error}");
+        let error = refused("[permission_sets.g]\nincludes = [\"builtin:github-enterprise\"]\n");
+        assert!(error.contains("has no default"), "{error}");
+        // No such built-in set; no set of one's own under the prefix; parameters are built-ins'.
+        assert!(
+            refused("[permission_sets.g]\nincludes = [\"builtin:nope\"]\n")
+                .contains("no built-in permission set builtin:nope")
+        );
+        assert!(
+            refused("[permission_sets.\"builtin:rust\"]\ndomains = [\"evil.example\"]\n")
+                .contains("ProxyBox's own")
+        );
+        assert!(
+            refused("[permission_sets.g]\nparameters = { host = \"domain\" }\n")
+                .contains("only built-in sets take parameters")
+        );
+        assert!(refused("[permission_sets.a]\n[permission_sets.g]\nincludes = [{ set = \"a\", with = { x = \"y\" } }]\n").contains("only built-in sets take parameters"));
     }
 
     #[test]

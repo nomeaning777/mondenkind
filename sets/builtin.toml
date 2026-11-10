@@ -1,0 +1,171 @@
+# The permission sets ProxyBox brings itself. Definitions name them with the prefix builtin:
+# (`includes = ["builtin:rust"]`, `requestable_permission_sets = ["builtin:go"]`); only those
+# named are taken in, and a new ProxyBox brings what changed here. docs/builtin-sets.md has
+# the rules: no MCP servers, GCP roles or audiences here; secrets by name only, which are the
+# owner's of that name; parameters for what differs, written ${name}.
+
+# Toolchains and package registries, one set per language, all of them fetches only: GET and
+# HEAD on the hosts and paths the tools read from, so that nothing is published or uploaded
+# through them. Publishing (crates.io, npm, PyPI, RubyGems) is deliberately left out.
+[permission_sets.rust]
+description = "Rust: rustup and the toolchains, crates.io's index and crates"
+max_request_duration = "8h"
+http = [
+  { domain = "sh.rustup.rs", methods = ["GET", "HEAD"], paths = ["/"] },
+  { domain = "static.rust-lang.org", methods = ["GET", "HEAD"], paths = ["/dist/**", "/rustup/**"] },
+  { domain = "index.crates.io", methods = ["GET", "HEAD"] }, # the sparse index
+  { domain = "static.crates.io", methods = ["GET", "HEAD"], paths = ["/crates/**"] },
+  { domain = "crates.io", methods = ["GET", "HEAD"], paths = [
+    "/api/v1/crates",
+    "/api/v1/crates/**",
+  ] }, # search, download redirects
+]
+
+[permission_sets.node]
+description = "Node.js: its downloads, the npm registry, yarn and pnpm"
+max_request_duration = "8h"
+http = [
+  { domain = "nodejs.org", methods = ["GET", "HEAD"], paths = ["/dist/**", "/download/**"] },
+  { domain = "registry.npmjs.org", methods = ["GET", "HEAD"] },
+  { domain = "registry.yarnpkg.com", methods = ["GET", "HEAD"] },
+  { domain = "repo.yarnpkg.com", methods = ["GET", "HEAD"] },
+  { domain = "get.pnpm.io", methods = ["GET", "HEAD"] },
+]
+
+[permission_sets.python]
+description = "Python: PyPI, and uv with the Python builds it installs"
+max_request_duration = "8h"
+http = [
+  { domain = "pypi.org", methods = ["GET", "HEAD"], paths = ["/simple/**", "/pypi/**"] },
+  { domain = "files.pythonhosted.org", methods = ["GET", "HEAD"], paths = ["/packages/**"] },
+  { domain = "astral.sh", methods = ["GET", "HEAD"], paths = ["/uv/**"] }, # uv's installer
+  { domain = "releases.astral.sh", methods = ["GET", "HEAD"] },
+  { domain = "github.com", methods = ["GET", "HEAD"], paths = ["/astral-sh/*/releases/download/**"] },
+  { domain = "*.githubusercontent.com", methods = ["GET", "HEAD"] }, # where GitHub's release assets are served from
+]
+
+[permission_sets.go]
+description = "Go: its downloads, the module proxy and checksum database"
+max_request_duration = "8h"
+http = [
+  { domain = "go.dev", methods = ["GET", "HEAD"], paths = ["/dl/**"] },
+  { domain = "dl.google.com", methods = ["GET", "HEAD"], paths = ["/go/**"] },
+  { domain = "proxy.golang.org", methods = ["GET", "HEAD"] },
+  { domain = "sum.golang.org", methods = ["GET", "HEAD"] },
+  { domain = "index.golang.org", methods = ["GET", "HEAD"] },
+]
+
+[permission_sets.ruby]
+description = "Ruby: its sources, and RubyGems"
+max_request_duration = "8h"
+http = [
+  { domain = "cache.ruby-lang.org", methods = ["GET", "HEAD"], paths = ["/pub/**"] },
+  { domain = "index.rubygems.org", methods = ["GET", "HEAD"] }, # the compact index
+  { domain = "rubygems.org", methods = ["GET", "HEAD"], paths = [
+    "/api/v1/**",
+    "/gems/**",
+    "/quick/**",
+    "/info/**",
+    "/versions",
+    "/names",
+    "/specs.4.8.gz",
+    "/latest_specs.4.8.gz",
+    "/prerelease_specs.4.8.gz",
+  ] },
+]
+
+[permission_sets.bazel]
+description = "Bazel: the Central Registry, its mirror, and Bazel's releases"
+max_request_duration = "8h"
+http = [
+  { domain = "bcr.bazel.build", methods = ["GET", "HEAD"] }, # the Bazel Central Registry
+  { domain = "mirror.bazel.build", methods = ["GET", "HEAD"] }, # copies of the archives modules fetch
+  { domain = "releases.bazel.build", methods = ["GET", "HEAD"] }, # Bazel itself, as bazelisk downloads it
+]
+
+[permission_sets.mise]
+description = "mise: its site and the versions of the tools it installs"
+max_request_duration = "8h"
+http = [
+  { domain = "mise.en.dev", methods = ["GET", "HEAD"] },
+  { domain = "mise-versions.jdx.dev", methods = ["GET", "HEAD"] }, # the versions each tool has
+]
+
+[permission_sets.dprint]
+description = "dprint: its plugins"
+max_request_duration = "8h"
+http = [{ domain = "plugins.dprint.dev", methods = ["GET"] }]
+
+# Distributions' package mirrors, for apt.
+[permission_sets.debian]
+description = "Debian's package mirrors, for apt"
+max_request_duration = "8h"
+http = [
+  { domain = "deb.debian.org", methods = ["GET", "HEAD"] },
+  { domain = "security.debian.org", methods = ["GET", "HEAD"] },
+]
+
+[permission_sets.ubuntu]
+description = "Ubuntu's package mirrors, for apt"
+max_request_duration = "8h"
+http = [
+  { domain = "archive.ubuntu.com", methods = ["GET", "HEAD"] },
+  { domain = "*.archive.ubuntu.com", methods = [
+    "GET",
+    "HEAD",
+  ] }, # the country mirrors, jp.archive.ubuntu.com and the like
+  { domain = "security.ubuntu.com", methods = ["GET", "HEAD"] },
+  { domain = "ports.ubuntu.com", methods = ["GET", "HEAD"] },
+]
+
+# Reading from GitHub without a token: clones, archives, raw files and the public API. The one
+# POST is git's pack request, which only fetches. Pushing needs a set with a token.
+[permission_sets.github-read]
+description = "GitHub, read only: clone, archives, raw files, the API"
+max_request_duration = "8h"
+http = [
+  { domain = "github.com", methods = ["GET", "HEAD"], paths = ["/*/*/**"] },
+  { domain = "github.com", methods = ["POST"], paths = ["/*/*/git-upload-pack"] },
+  { domain = "codeload.github.com", methods = ["GET", "HEAD"] },
+  { domain = "*.githubusercontent.com", methods = ["GET", "HEAD"] },
+  { domain = "api.github.com", methods = ["GET", "HEAD"] },
+]
+
+# GitHub with a token ProxyBox puts into the requests: the owner's secret named `github` (a
+# personal access token or an App; `token` names another). The environment has a placeholder.
+[permission_sets.github]
+description = "GitHub over HTTPS, with the owner's token"
+parameters = { token = { secret = "github" } }
+domains = ["github.com", "api.github.com", "uploads.github.com", "codeload.github.com", "*.githubusercontent.com"]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "api.github.com", header = "Authorization", format = "Bearer {value}" },
+  # `when = "always"`: these clients (git, curl, pip) send no placeholder; gh does, so the API
+  # entry above stays on the default (a credential of the client's own is refused there)
+  { secret = "${token}", domain = "uploads.github.com", header = "Authorization", format = "Bearer {value}", when = "always" },
+  { secret = "${token}", domain = "raw.githubusercontent.com", header = "Authorization", format = "Bearer {value}", when = "always" },
+  { secret = "${token}", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}", when = "always" },
+]
+# `gh` wants a token in the environment: a placeholder, which ProxyBox replaces. SSH remotes
+# become HTTPS, which is what carries the token.
+env = { GH_TOKEN = "mondenkind-injected" }
+gitconfig = { "url.https://github.com/.insteadOf" = "git@github.com:" }
+
+[permission_sets.github-ssh]
+description = "SSH to GitHub"
+max_request_duration = "8h"
+tcp = [{ domain = "github.com", ports = [22] }]
+
+# A GitHub Enterprise Server: `host` is its name; the token is the owner's secret named
+# `github-enterprise` unless `token` names another. Its API is on the same host, under /api.
+[permission_sets.github-enterprise]
+description = "GitHub Enterprise Server over HTTPS, with the owner's token"
+parameters = { host = "domain", token = { secret = "github-enterprise" } }
+domains = ["${host}", "*.${host}"]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "${host}", paths = ["/api/**"], header = "Authorization", format = "Bearer {value}" },
+  { secret = "${token}", domain = "${host}", header = "Authorization", format = "Basic {basic:x-access-token}", when = "always" },
+]
+env = { GH_HOST = "${host}", GH_ENTERPRISE_TOKEN = "mondenkind-injected" }
+gitconfig = { "url.https://${host}/.insteadOf" = "git@${host}:" }

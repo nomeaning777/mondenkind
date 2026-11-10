@@ -28,7 +28,9 @@ an audience (`jwt`), or use a principal's secret (`secrets`).
 variables (`env`), git configuration (`gitconfig`) and a request limit
 (`max_request_duration`), written in the definitions. It belongs to nobody until it is
 **bound** to a principal, which turns its secrets into that principal's. A set may
-**include** others (`includes`) and so be composed. Sets are **granted** to a principal
+**include** others (`includes`) and so be composed. ProxyBox brings **built-in sets** of its
+own, named `builtin:rust` and the like (`docs/builtin-sets.md`), some with parameters
+(`with = { host = ... }`). Sets are **granted** to a principal
 (`permission_sets`, always in force) or **requestable** (`requestable_permission_sets`,
 asked for from inside and approved for a time).
 
