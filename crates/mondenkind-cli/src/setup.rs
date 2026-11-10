@@ -302,10 +302,21 @@ fn redirect(setup: &api::Setup, root: &Path) -> Result<(String, bool), SetupErro
                 0o644,
             )?;
             enable(root, "mondenkind-redirect.service")?;
-            if system {
-                run_command("nft", &["list", "table", "ip", "mondenkind"])?;
-            }
             let web = web_is_redirected(setup);
+            if system {
+                // A unit that was already active is not run again by `enable --now`, and
+                // its table may be an earlier one: load these rules, then look at them.
+                run_command("systemctl", &["restart", "mondenkind-redirect.service"])?;
+                let loaded = run_output("nft", &["list", "table", "ip", "mondenkind"])?;
+                if web && !leads_web(&loaded, setup, &address) {
+                    return Err(SetupError::Command {
+                        command: "nft list table ip mondenkind".to_owned(),
+                        detail: format!(
+                            "the loaded rules do not lead ports 80 and 443 to {address}"
+                        ),
+                    });
+                }
+            }
             Ok((
                 if web {
                     "ports 80 and 443 and the raw TCP range lead to ProxyBox"
@@ -322,6 +333,22 @@ fn redirect(setup: &api::Setup, root: &Path) -> Result<(String, bool), SetupErro
             false,
         )),
     }
+}
+
+/// Whether the rules nft lists lead ports 80 and 443 to ProxyBox's transparent listeners at
+/// `address`.
+fn leads_web(loaded: &str, setup: &api::Setup, address: &str) -> bool {
+    let leads = |port: u16, to: Option<u16>| {
+        to.is_some_and(|to| {
+            let target = format!("{address}:{to}");
+            loaded.lines().any(|line| {
+                line.contains(&format!("dport {port} "))
+                    && line.contains("dnat")
+                    && line.split_whitespace().any(|word| word == target)
+            })
+        })
+    };
+    leads(443, setup.transparent_tls_port) && leads(80, setup.transparent_http_port)
 }
 
 /// The proxy variables pointing at the forward proxy on `host`, which they leave ProxyBox
@@ -479,7 +506,7 @@ pub fn redirect_rules(setup: &api::Setup, address: &str) -> Option<String> {
         )
     };
     Some(format!(
-        "# Written by `mondenkind setup`: ports 80 and 443, and raw TCP to granted hosts, lead to\n# ProxyBox, from this machine and from containers in it. Local destinations are left alone.\ntable ip mondenkind {{\n{}{}}}\n",
+        "# Written by `mondenkind setup`: ports 80 and 443, and raw TCP to granted hosts, lead to\n# ProxyBox, from this machine and from containers in it. Local destinations are left alone.\n# Loading it again replaces what an earlier load left.\ntable ip mondenkind\ndelete table ip mondenkind\ntable ip mondenkind {{\n{}{}}}\n",
         chain("output"),
         chain("prerouting")
     ))
@@ -673,6 +700,11 @@ fn which(binary: &str) -> Option<PathBuf> {
 }
 
 fn run_command(command: &str, args: &[&str]) -> Result<(), SetupError> {
+    run_output(command, args).map(drop)
+}
+
+/// Runs `command`, and returns what it printed.
+fn run_output(command: &str, args: &[&str]) -> Result<String, SetupError> {
     let output =
         Command::new(command)
             .args(args)
@@ -682,7 +714,7 @@ fn run_command(command: &str, args: &[&str]) -> Result<(), SetupError> {
                 detail: error.to_string(),
             })?;
     if output.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
     Err(SetupError::Command {
         command: format!("{command} {}", args.join(" ")),
@@ -741,6 +773,12 @@ mod tests {
             "{rules}"
         );
         assert_eq!(rules.matches("fib daddr type local return").count(), 2);
+        // Loaded again, it replaces the earlier table rather than adding to it.
+        assert!(
+            rules
+                .contains("table ip mondenkind\ndelete table ip mondenkind\ntable ip mondenkind {"),
+            "{rules}"
+        );
         // Where ProxyBox is the gateway, the range goes to its own listener.
         let mut gateway = setup();
         gateway.tcp_transparent_port = Some(3940);
@@ -864,6 +902,19 @@ mod tests {
         assert!(root.join("etc/mondenkind/redirect.nft").is_file());
         let (done, web) = redirect(&tls_only, &root).unwrap();
         assert!(!web, "{done}");
+        // What nft lists: today's rules, or an earlier load's that lead elsewhere.
+        let listed = |address: &str| {
+            format!(
+                "table ip mondenkind {{\n\tchain output {{\n\t\ttype nat hook output priority dstnat; policy accept;\n\t\tfib daddr type local return\n\t\ttcp dport 443 dnat to {address}:3443\n\t\ttcp dport 80 dnat to {address}:3080\n\t}}\n}}\n"
+            )
+        };
+        assert!(leads_web(&listed("10.43.0.53"), &setup(), "10.43.0.53"));
+        assert!(!leads_web(&listed("10.43.0.5"), &setup(), "10.43.0.53"));
+        assert!(!leads_web(
+            "table ip mondenkind {\n\tchain output {\n\t\tip daddr 198.18.0.0/16 meta l4proto tcp redirect to :3940\n\t}\n}\n",
+            &setup(),
+            "10.43.0.53"
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
