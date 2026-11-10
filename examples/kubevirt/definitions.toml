@@ -283,7 +283,7 @@ requestable_permission_sets = [
   "dev-mondenkind",
 ]
 tailscale = "alice@example.com" # the login shown in the Tailscale admin console
-kubernetes_namespaces = ["dev-env"] # the VMs there are alice's environments
+kubernetes_namespaces = ["dev-env"] # the VMs there may be alice's; a VM names its owner when several claim it
 # slack = "U0123ABCDE" # your Slack member ID, with [slack] in proxybox.toml
 
 # The App's private key comes from the Secret (`--from-file=github-app.pem=...`, docs/kubevirt.md).

@@ -54,7 +54,7 @@ pub struct Definitions {
     pub nodes: BTreeMap<EnvironmentId, NodeSpec>,
     /// Kubernetes namespaces whose workloads labelled as environments belong to a principal;
     /// the `kubernetes` subcommand makes environments of them.
-    pub kubernetes_namespaces: BTreeMap<String, Principal>,
+    pub kubernetes_namespaces: BTreeMap<String, BTreeSet<Principal>>,
 }
 
 /// An environment's node on the tailnet: how the environment is reached from there.
@@ -252,7 +252,7 @@ pub(crate) fn replace(
     definitions: &Definitions,
 ) -> Result<(), StoreError> {
     transaction.execute_batch(
-        "DELETE FROM kubernetes_namespaces;
+        "DELETE FROM kubernetes_principals;
          DELETE FROM mcp_servers;
          DELETE FROM environment_forwards;
          DELETE FROM environment_nodes;
@@ -413,13 +413,15 @@ pub(crate) fn replace(
             )?;
         }
     }
-    for (namespace, principal) in &definitions.kubernetes_namespaces {
-        let (kind, id) = principal_row(principal);
-        transaction.execute(
-            "INSERT INTO kubernetes_namespaces (namespace, principal_kind, principal_id)
-             VALUES (?1, ?2, ?3)",
-            params![namespace, kind, id],
-        )?;
+    for (namespace, principals) in &definitions.kubernetes_namespaces {
+        for principal in principals {
+            let (kind, id) = principal_row(principal);
+            transaction.execute(
+                "INSERT INTO kubernetes_principals (namespace, principal_kind, principal_id)
+                 VALUES (?1, ?2, ?3)",
+                params![namespace, kind, id],
+            )?;
+        }
     }
     Ok(())
 }
@@ -734,8 +736,8 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
 
     {
         let mut statement = transaction.prepare(
-            "SELECT namespace, principal_kind, principal_id FROM kubernetes_namespaces
-             ORDER BY namespace",
+            "SELECT namespace, principal_kind, principal_id FROM kubernetes_principals
+             ORDER BY namespace, principal_kind, principal_id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -746,10 +748,11 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
         })?;
         for row in rows {
             let (namespace, kind, id) = row?;
-            definitions.kubernetes_namespaces.insert(
-                namespace,
-                principal_from_row("kubernetes_namespaces", &kind, &id)?,
-            );
+            definitions
+                .kubernetes_namespaces
+                .entry(namespace)
+                .or_default()
+                .insert(principal_from_row("kubernetes_principals", &kind, &id)?);
         }
     }
 
@@ -907,10 +910,18 @@ mod tests {
                 },
             )]),
             kubernetes_namespaces: BTreeMap::from([
-                ("dev-env".to_owned(), Principal::User(user("alice"))),
+                (
+                    "dev-env".to_owned(),
+                    BTreeSet::from([
+                        Principal::User(user("alice")),
+                        Principal::Group(mondenkind_core::GroupId::new("infra").unwrap()),
+                    ]),
+                ),
                 (
                     "infra-env".to_owned(),
-                    Principal::Group(mondenkind_core::GroupId::new("infra").unwrap()),
+                    BTreeSet::from([Principal::Group(
+                        mondenkind_core::GroupId::new("infra").unwrap(),
+                    )]),
                 ),
             ]),
             contacts: BTreeMap::from([(

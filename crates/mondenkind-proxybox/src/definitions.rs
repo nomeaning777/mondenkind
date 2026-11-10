@@ -54,7 +54,9 @@
 //! requestable_permission_sets = ["prod", "github"]
 //! slack = "U0ALICE"                  # requests for alice's environments are sent here
 //! tailscale = "alice@example.com"    # who alice is when she comes over the tailnet
-//! kubernetes_namespaces = ["dev-env"]  # VMs labelled mondenkind/environment there are alice's
+//! kubernetes_namespaces = ["dev-env"]  # VMs labelled mondenkind/environment there may be alice's
+//!                                      # (one user and any groups may claim a namespace; a VM then
+//!                                      # names its owner in its mondenkind/owner annotation)
 //!
 //! [users.alice.secrets.github-token]
 //! kind = "github-token"              # opaque (the default), github-token or github-app
@@ -215,8 +217,10 @@ pub enum DefinitionsError {
         principal: String,
         namespace: String,
     },
-    #[error("{first} and {second} both claim the kubernetes namespace {namespace:?}")]
-    DuplicateNamespace {
+    #[error(
+        "users {first} and {second} both claim the kubernetes namespace {namespace:?}: a namespace is one user's, with any groups, since whoever makes a workload there cannot be told from another user"
+    )]
+    SharedNamespaceUsers {
         namespace: String,
         first: String,
         second: String,
@@ -628,7 +632,7 @@ impl DefinitionsFile {
         let mut contacts: BTreeMap<UserId, Contacts> = BTreeMap::new();
         let mut secrets: BTreeMap<Principal, Secrets> = BTreeMap::new();
         let mut contact_owners: BTreeMap<(&str, String), String> = BTreeMap::new();
-        let mut kubernetes_namespaces: BTreeMap<String, Principal> = BTreeMap::new();
+        let mut kubernetes_namespaces: BTreeMap<String, BTreeSet<Principal>> = BTreeMap::new();
         for (name, user) in self.users {
             let id = UserId::new(&name).map_err(|e| DefinitionsError::UserId(name.clone(), e))?;
             if !user.secrets.is_empty() {
@@ -1203,9 +1207,12 @@ fn dns_label(label: &str) -> bool {
         && !label.ends_with('-')
 }
 
-/// Records `namespaces` as `principal`'s: each a DNS label, each claimed by no one else.
+/// Records `namespaces` as claimed by `principal`, each a DNS label. A namespace may be
+/// claimed by one user and any number of groups: a workload there names its owner among
+/// them. Not by two users: Kubernetes does not say who made a workload, so one user could
+/// have a workload pass as the other's.
 fn claim_namespaces(
-    claimed: &mut BTreeMap<String, Principal>,
+    claimed: &mut BTreeMap<String, BTreeSet<Principal>>,
     principal: Principal,
     namespaces: Vec<String>,
 ) -> Result<(), DefinitionsError> {
@@ -1216,14 +1223,19 @@ fn claim_namespaces(
                 namespace,
             });
         }
-        if let Some(first) = claimed.get(&namespace) {
-            return Err(DefinitionsError::DuplicateNamespace {
+        let principals = claimed.entry(namespace.clone()).or_default();
+        if let Principal::User(_) = principal
+            && let Some(other) = principals
+                .iter()
+                .find(|p| matches!(p, Principal::User(_)) && **p != principal)
+        {
+            return Err(DefinitionsError::SharedNamespaceUsers {
                 namespace,
-                first: first.to_string(),
+                first: other.to_string(),
                 second: principal.to_string(),
             });
         }
-        claimed.insert(namespace, principal.clone());
+        principals.insert(principal.clone());
     }
     Ok(())
 }
@@ -1709,11 +1721,11 @@ addresses = ["10.1.0.0/16"]
         assert_eq!(
             parsed.kubernetes_namespaces,
             BTreeMap::from([
-                ("dev-env".to_owned(), alice.clone()),
-                ("lab".to_owned(), alice),
+                ("dev-env".to_owned(), BTreeSet::from([alice.clone()])),
+                ("lab".to_owned(), BTreeSet::from([alice])),
                 (
                     "infra-env".to_owned(),
-                    Principal::Group(GroupId::new("infra").unwrap())
+                    BTreeSet::from([Principal::Group(GroupId::new("infra").unwrap())])
                 ),
             ])
         );
@@ -1722,14 +1734,22 @@ addresses = ["10.1.0.0/16"]
             error.to_string(),
             "user:alice: kubernetes namespace \"Dev\" is not a DNS label (1 to 63 of a-z, 0-9 and -, not at the ends)"
         );
-        let error = definitions(
+        // One user and any groups may claim one namespace; its workloads name their owner.
+        let shared = definitions(
             "[users.alice]\nkubernetes_namespaces = [\"dev-env\"]\n\
              [groups.infra]\nkubernetes_namespaces = [\"dev-env\"]\n",
         )
+        .unwrap();
+        assert_eq!(shared.kubernetes_namespaces["dev-env"].len(), 2);
+        // Two users may not: nothing tells their workloads apart.
+        let error = definitions(
+            "[users.alice]\nkubernetes_namespaces = [\"dev-env\"]\n\
+             [users.bob]\nkubernetes_namespaces = [\"dev-env\"]\n",
+        )
         .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "user:alice and group:infra both claim the kubernetes namespace \"dev-env\""
+        assert!(
+            matches!(error, DefinitionsError::SharedNamespaceUsers { .. }),
+            "{error}"
         );
     }
 

@@ -178,6 +178,16 @@ const MIGRATIONS: &[&str] = &[
     "ALTER TABLE permission_sets ADD COLUMN env TEXT NOT NULL DEFAULT '{}';
      ALTER TABLE permission_sets ADD COLUMN gitconfig TEXT NOT NULL DEFAULT '{}';
      ALTER TABLE secrets DROP COLUMN env;",
+    // 16: a kubernetes namespace may be claimed by several principals; a workload there
+    // names its owner among them
+    "CREATE TABLE kubernetes_principals (
+         namespace TEXT NOT NULL,
+         principal_kind TEXT NOT NULL CHECK (principal_kind IN ('user', 'group')),
+         principal_id TEXT NOT NULL,
+         PRIMARY KEY (namespace, principal_kind, principal_id)
+     );
+     INSERT INTO kubernetes_principals SELECT namespace, principal_kind, principal_id FROM kubernetes_namespaces;
+     DROP TABLE kubernetes_namespaces;",
 ];
 
 /// The schema version this build writes.

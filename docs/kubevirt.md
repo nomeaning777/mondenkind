@@ -81,20 +81,36 @@ credential, as the console is on a single host.
 ## Environments
 
 A VM is an environment when it carries the label `mondenkind/environment` and lives in a
-namespace a user or group claims in `definitions.toml`:
+namespace that a user or groups claim in `definitions.toml`:
 
 ```toml
 [users.alice]
 kubernetes_namespaces = ["dev-env"]
+[groups.infra]
+kubernetes_namespaces = ["dev-env"]
 ```
 
-The sidecar makes the environment: named by the label's value, owned by the namespace's
-principal (a VM cannot name its owner; the operator claims the namespace for it), at the
-address of the VM's virt-launcher pod, with a tailnet node when the VM asks for one through
-its annotations: `mondenkind/forward: "22"` opens the node's port 22 to the VM's (`"22,
-2222:8080"` opens two), and `mondenkind/hostname` names the node, which is otherwise named
-after the environment. The NetworkPolicy selects on the same label, which KubeVirt copies
-onto the virt-launcher pod.
+Claiming a namespace is trusting whoever may make VMs there: Kubernetes does not say who
+made a VM, so a VM's annotations are believed within what the claims allow. That is why a
+namespace may be claimed by one user and any number of groups, but not by two users: one
+could have a VM pass as the other's and use their secrets. Two people get two namespaces.
+
+The sidecar makes the environment: named by the label's value, at the address of the VM's
+virt-launcher pod, owned and shaped as its annotations say, within what the file allows:
+
+- `mondenkind/owner: "group:infra"` names the owner, one of the principals claiming the
+  namespace. When exactly one principal claims it, the annotation may be left out and that
+  principal owns the VM. A VM cannot name anyone else: the file is the operator's, and a
+  namespace is opened to a principal there.
+- `mondenkind/additional-groups: "infra"` (comma separated, `group:` may prefix each) adds
+  groups claiming the namespace, whose resources the environment may use too.
+- `mondenkind/forward: "22"` asks for a tailnet node and opens its port 22 to the VM's
+  (`"22, 2222:8080"` opens two); `mondenkind/hostname` names the node, which is otherwise
+  named after the environment.
+
+A VM whose annotations name a principal the namespace is not open to, or none where it
+must, is left out and said so in the sidecar's log. The NetworkPolicy selects on the label,
+which KubeVirt copies onto the virt-launcher pod.
 
 `environment.yaml` has, for the namespace the VMs live in, `dev-env`: the NetworkPolicy, a
 Role that lets the sidecar read the namespace's VMs and nothing else, and a sample VM. An

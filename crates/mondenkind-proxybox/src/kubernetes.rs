@@ -4,15 +4,20 @@
 //! cluster's workloads: permission sets, users and groups (each with the Kubernetes namespaces
 //! whose workloads are theirs), secrets, MCP servers, and any environment that stands still.
 //! This module adds an environment for every VirtualMachineInstance labelled
-//! `mondenkind/environment` in a claimed namespace, owned by the namespace's principal, at the
-//! addresses the VMI reports, with a tailnet node when the VMI asks for one, and applies the
-//! result over the admin API. Then it follows the cluster: a change is applied within a moment,
-//! and the whole picture is taken afresh every `resync` and whenever the file changes.
+//! `mondenkind/environment` in a claimed namespace, owned by the principal its annotation
+//! names among those claiming the namespace (or the one principal claiming it), with the
+//! additional groups it names likewise, at the addresses the VMI reports, with a tailnet node
+//! when the VMI asks for one, and applies the result over the admin API. Then it follows the
+//! cluster: a change is applied within a moment, and the whole picture is taken afresh every
+//! `resync` and whenever the file changes.
 //!
-//! The file is the operator's. A workload cannot claim an owner; a namespace is claimed for
-//! it, by the operator, in the file. A workload whose environment cannot be added (its name
-//! is the file's or another workload's, or the definitions would not validate with it) is left
-//! out and reported, and the rest are applied all the same.
+//! The file is the operator's. A workload chooses among the principals the operator opened
+//! its namespace to, and nobody else; those are one user and groups, never two users, since
+//! Kubernetes does not say who made a workload. Claiming a namespace is trusting whoever may
+//! make workloads there. A workload whose environment cannot be added (its name
+//! is the file's or another workload's, its owner or groups are not among those, or the
+//! definitions would not validate with it) is left out and reported, and the rest are applied
+//! all the same.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,7 +31,7 @@ use kube::Client;
 use kube::api::{Api, ApiResource, DynamicObject, ListParams};
 use kube::runtime::watcher::{self, Event};
 use kube::runtime::{WatchStreamExt, watcher as watch};
-use mondenkind_core::Principal;
+use mondenkind_core::{GroupId, Principal};
 use tracing::{debug, info, warn};
 
 use crate::admin::{AdminError, put_definitions};
@@ -36,6 +41,12 @@ use crate::duration::{DurationError, span_to_duration};
 
 /// The label that makes a workload an environment; its value is the environment's name.
 pub const ENVIRONMENT_LABEL: &str = "mondenkind/environment";
+/// The annotation naming the environment's owner, `user:<name>` or `group:<name>`, among the
+/// principals claiming the namespace; may be left out when one principal claims it.
+pub const OWNER_ANNOTATION: &str = "mondenkind/owner";
+/// The annotation listing the environment's additional groups, comma separated, each a
+/// group claiming the namespace, with or without `group:` in front.
+pub const ADDITIONAL_GROUPS_ANNOTATION: &str = "mondenkind/additional-groups";
 /// The annotation naming the environment's tailnet node; the environment's name otherwise.
 pub const HOSTNAME_ANNOTATION: &str = "mondenkind/hostname";
 /// The annotation listing the node's forwards: `port` or `port:port` (node, workload), comma
@@ -62,6 +73,10 @@ pub struct Workload {
     pub hostname: Option<String>,
     /// Ports on the node and the ports in the workload they lead to.
     pub forwards: Vec<(u16, u16)>,
+    /// The owner the workload names, if it names one.
+    pub owner: Option<Principal>,
+    /// The additional groups the workload names.
+    pub additional_groups: Vec<GroupId>,
 }
 
 impl fmt::Display for Workload {
@@ -82,6 +97,10 @@ pub enum WorkloadError {
     DuplicateForward(u16),
     #[error("status.interfaces: {0:?} is not an address")]
     Address(String),
+    #[error("annotation {OWNER_ANNOTATION}: {0:?}: {1}")]
+    Owner(String, String),
+    #[error("annotation {ADDITIONAL_GROUPS_ANNOTATION}: {0:?}: {1}")]
+    Group(String, String),
 }
 
 impl Workload {
@@ -106,6 +125,24 @@ impl Workload {
             Some(text) => parse_forwards(&text)?,
             None => Vec::new(),
         };
+        let owner = match annotation(OWNER_ANNOTATION) {
+            Some(text) => Some(
+                text.parse::<Principal>()
+                    .map_err(|e| WorkloadError::Owner(text.clone(), e.to_string()))?,
+            ),
+            None => None,
+        };
+        let mut additional_groups = Vec::new();
+        if let Some(text) = annotation(ADDITIONAL_GROUPS_ANNOTATION) {
+            for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+                let name = entry.strip_prefix("group:").unwrap_or(entry);
+                let group = GroupId::new(name)
+                    .map_err(|e| WorkloadError::Group(entry.to_owned(), e.to_string()))?;
+                if !additional_groups.contains(&group) {
+                    additional_groups.push(group);
+                }
+            }
+        }
         let addresses = reported_addresses(&object.data)?;
         if addresses.is_empty() {
             return Err(WorkloadError::NoAddress);
@@ -117,6 +154,8 @@ impl Workload {
             addresses,
             hostname: annotation(HOSTNAME_ANNOTATION),
             forwards,
+            owner,
+            additional_groups,
         })
     }
 
@@ -170,10 +209,23 @@ fn reported_addresses(data: &serde_json::Value) -> Result<Vec<IpAddr>, WorkloadE
     Ok(addresses)
 }
 
-/// The `[environments.<name>]` table for `workload`, owned by `owner`.
+/// The `[environments.<name>]` table for `workload`, owned by `owner`, with the additional
+/// groups the workload names.
 pub fn environment_table(workload: &Workload, owner: &Principal) -> toml::Table {
     let mut table = toml::Table::new();
     table.insert("owner".into(), toml::Value::String(owner.to_string()));
+    if !workload.additional_groups.is_empty() {
+        table.insert(
+            "additional_groups".into(),
+            toml::Value::Array(
+                workload
+                    .additional_groups
+                    .iter()
+                    .map(|group| toml::Value::String(group.to_string()))
+                    .collect(),
+            ),
+        );
+    }
     table.insert(
         "addresses".into(),
         toml::Value::Array(
@@ -303,7 +355,7 @@ pub fn compile(base: &str, workloads: &[Workload]) -> Result<Compiled, CompileEr
     let mut claimed: BTreeMap<&str, String> = BTreeMap::new();
     for workload in sorted {
         let id = workload.to_string();
-        let Some(owner) = owners.get(&workload.namespace) else {
+        let Some(allowed) = owners.get(&workload.namespace) else {
             skipped.push((
                 id,
                 format!(
@@ -313,6 +365,45 @@ pub fn compile(base: &str, workloads: &[Workload]) -> Result<Compiled, CompileEr
             ));
             continue;
         };
+        let owner = match &workload.owner {
+            Some(named) if allowed.contains(named) => named,
+            Some(named) => {
+                skipped.push((
+                    id,
+                    format!(
+                        "{named} does not claim namespace {} ({OWNER_ANNOTATION})",
+                        workload.namespace
+                    ),
+                ));
+                continue;
+            }
+            None if allowed.len() == 1 => allowed.iter().next().expect("one principal"),
+            None => {
+                skipped.push((
+                    id,
+                    format!(
+                        "namespace {} is claimed by {} principals; the owner must be named in the {OWNER_ANNOTATION} annotation",
+                        workload.namespace,
+                        allowed.len()
+                    ),
+                ));
+                continue;
+            }
+        };
+        if let Some(group) = workload
+            .additional_groups
+            .iter()
+            .find(|group| !allowed.contains(&Principal::Group((*group).clone())))
+        {
+            skipped.push((
+                id,
+                format!(
+                    "group:{group} does not claim namespace {} ({ADDITIONAL_GROUPS_ANNOTATION})",
+                    workload.namespace
+                ),
+            ));
+            continue;
+        }
         if let Some(first) = claimed.get(workload.environment.as_str()) {
             skipped.push((
                 id,
@@ -689,6 +780,39 @@ mod tests {
         let named = Workload::from_vmi(&named).unwrap();
         assert_eq!(named.hostname.as_deref(), Some("box"));
         assert!(named.forwards.is_empty());
+        assert_eq!(named.owner, None);
+        assert!(named.additional_groups.is_empty());
+
+        let owned = vmi(
+            "dev-env",
+            "vm-1",
+            &[LABEL],
+            &[
+                (OWNER_ANNOTATION, "user:bob"),
+                (ADDITIONAL_GROUPS_ANNOTATION, "group:infra, data, infra"),
+            ],
+            &["10.0.0.1"],
+        );
+        let owned = Workload::from_vmi(&owned).unwrap();
+        assert_eq!(owned.owner, Some("user:bob".parse().unwrap()));
+        assert_eq!(
+            owned.additional_groups,
+            [
+                GroupId::new("infra").unwrap(),
+                GroupId::new("data").unwrap()
+            ]
+        );
+        let bad_owner = vmi(
+            "dev-env",
+            "vm-1",
+            &[LABEL],
+            &[(OWNER_ANNOTATION, "bob")],
+            &["10.0.0.1"],
+        );
+        assert!(matches!(
+            Workload::from_vmi(&bad_owner),
+            Err(WorkloadError::Owner(..))
+        ));
 
         let unlabelled = vmi("dev-env", "vm-1", &[], &[], &["10.0.0.1"]);
         assert!(matches!(
@@ -744,6 +868,8 @@ mod tests {
             addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
             hostname: None,
             forwards: vec![(22, 22), (2222, 8080)],
+            owner: None,
+            additional_groups: Vec::new(),
         }
     }
 
@@ -854,5 +980,61 @@ mod tests {
         // A file that does not validate is the operator's problem, not a workload's.
         let error = compile("[users.alice]\nkubernetes_namespaces = [\"Dev\"]\n", &[]).unwrap_err();
         assert!(matches!(error, CompileError::Definitions(_)), "{error}");
+    }
+
+    #[test]
+    fn a_shared_namespace_takes_the_owner_and_groups_from_the_annotations() {
+        const SHARED: &str = "[users.alice]\nkubernetes_namespaces = [\"dev-env\"]\n\
+                              [users.bob]\n\
+                              [groups.infra]\nkubernetes_namespaces = [\"dev-env\"]\nmembers = [\"alice\"]\n\
+                              [groups.ops]\nkubernetes_namespaces = [\"dev-env\"]\nmembers = [\"alice\"]\n\
+                              [groups.data]\nmembers = [\"bob\"]\n";
+        let mut infras = workload_at("dev-env", "vm-1", "dev", &["10.42.2.1"]);
+        infras.owner = Some("group:infra".parse().unwrap());
+        infras.additional_groups = vec![GroupId::new("ops").unwrap()];
+        let unnamed = workload_at("dev-env", "vm-2", "anon", &["10.42.2.2"]);
+        let mut stranger = workload_at("dev-env", "vm-3", "stranger", &["10.42.2.3"]);
+        stranger.owner = Some("user:bob".parse().unwrap());
+        let mut wrong_group = workload_at("dev-env", "vm-4", "wrong", &["10.42.2.4"]);
+        wrong_group.owner = Some("user:alice".parse().unwrap());
+        wrong_group.additional_groups = vec![GroupId::new("data").unwrap()];
+        let compiled = compile(SHARED, &[infras, unnamed, stranger, wrong_group]).unwrap();
+        assert_eq!(
+            compiled.added,
+            [("dev".to_owned(), "dev-env/vm-1".to_owned())]
+        );
+        let reasons: Vec<&str> = compiled.skipped.iter().map(|(_, r)| r.as_str()).collect();
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("claimed by 3 principals")),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("user:bob does not claim")),
+            "{reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r.contains("group:data does not claim")),
+            "{reasons:?}"
+        );
+        let definitions = DefinitionsFile::parse(&compiled.text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let dev = definitions
+            .environments
+            .iter()
+            .find(|e| e.id.as_str() == "dev")
+            .unwrap();
+        assert_eq!(dev.owner, "group:infra".parse().unwrap());
+        assert!(
+            dev.additional_groups
+                .contains(&GroupId::new("ops").unwrap())
+        );
     }
 }
