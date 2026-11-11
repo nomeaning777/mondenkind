@@ -72,8 +72,13 @@ environment already holds and ask for the rest:
 ```sh
 mondenkind secret list                    # what you may use
 eval "$(mondenkind env)"                  # the variables your grants say to set (GH_TOKEN='...' and the like)
-mondenkind secret get github-token        # one value, for tools that take it on the command line
+mondenkind secret exec --env NPM_TOKEN=npm-token -- npm publish   # a value for one command
+mondenkind secret get github-token        # the value itself, for a tool that must be handed it
 ```
+
+Prefer `secret exec` to `secret get`: the value goes into that command's environment alone,
+never into your output. `--env NAME` without a secret takes a variable your sets declare for
+such commands (`exec_env`); the error lists the ones there are.
 
 MCP servers may be available through ProxyBox as well; `mondenkind mcp list` names them,
 the tools you may call on each, and the URL to register (`claude mcp add --transport http

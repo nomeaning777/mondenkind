@@ -32,6 +32,9 @@ pub struct PermissionSet {
     /// it are to see what the set allows (`GH_TOKEN` set to a placeholder for a token ProxyBox
     /// injects, `OPENAI_BASE_URL`), as literals or as one of the set's secrets.
     pub env: BTreeMap<String, EnvValue>,
+    /// Environment variables given only to a command run with `mondenkind secret exec`,
+    /// which names each, and never put into the environment as a whole.
+    pub exec_env: BTreeMap<String, EnvValue>,
     /// git configuration such an environment should have, as `key = value` entries
     /// (`url.https://ghe.example.com/.insteadOf = git@ghe.example.com:`).
     pub gitconfig: BTreeMap<String, String>,
@@ -55,6 +58,7 @@ impl PermissionSet {
             permissions,
             secrets: Vec::new(),
             env: BTreeMap::new(),
+            exec_env: BTreeMap::new(),
             gitconfig: BTreeMap::new(),
         }
     }

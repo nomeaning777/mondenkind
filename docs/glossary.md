@@ -61,7 +61,8 @@ demand, narrowed by a **scope**), `github-oauth-app` (a GitHub App people sign i
 lent by no set) and `github-user` (a person's **sign-in**, tokens acting as them minted from
 it, narrowed the same way). Its value is in a file the definitions name, read only when
 used, or **stored by its owner** through the user API (`mondenkind user secret put`), sealed
-with ProxyBox's key. A secret is **handed out** (`mondenkind secret get`, recorded) or
+with ProxyBox's key. A secret is **handed out** (`mondenkind secret get`, or to one command
+with `mondenkind secret exec`; recorded) or
 **injected**: put into requests to named hosts and headers by ProxyBox, so that the
 environment never sees it and tools get a **placeholder** (`mondenkind-injected`) instead.
 

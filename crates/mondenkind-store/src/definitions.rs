@@ -293,14 +293,15 @@ pub(crate) fn replace(
 
     for set in &definitions.permission_sets {
         transaction.execute(
-            "INSERT INTO permission_sets (id, description, max_request_duration_secs, env, gitconfig)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO permission_sets (id, description, max_request_duration_secs, env, gitconfig, exec_env)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 set.id.as_str(),
                 set.description,
                 set.max_request_duration.map(|d| d.as_secs()),
                 env_value(&set.env),
                 gitconfig_value(&set.gitconfig),
+                env_value(&set.exec_env),
             ],
         )?;
         for (position, permission) in set.permissions.iter().enumerate() {
@@ -477,8 +478,8 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
     let mut sets: BTreeMap<String, PermissionSet> = BTreeMap::new();
     {
         let mut statement = transaction.prepare(
-            "SELECT id, description, max_request_duration_secs, env, gitconfig FROM permission_sets
-             ORDER BY id",
+            "SELECT id, description, max_request_duration_secs, env, gitconfig, exec_env
+             FROM permission_sets ORDER BY id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
@@ -487,10 +488,11 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 row.get::<_, Option<i64>>(2)?,
                 row.get::<_, String>(3)?,
                 row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
             ))
         })?;
         for row in rows {
-            let (set_id, description, max_secs, env, gitconfig) = row?;
+            let (set_id, description, max_secs, env, gitconfig, exec_env) = row?;
             let mut set = PermissionSet::new(
                 id::<PermissionSetId>("permission_sets", &set_id)?,
                 Vec::new(),
@@ -498,6 +500,7 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
             set.description = description;
             set.max_request_duration = max_secs.map(SignedDuration::from_secs);
             set.env = env_from_value("permission_sets", &env)?;
+            set.exec_env = env_from_value("permission_sets", &exec_env)?;
             set.gitconfig = gitconfig_from_value("permission_sets", &gitconfig)?;
             sets.insert(set_id, set);
         }
@@ -851,6 +854,16 @@ mod tests {
         vault.secrets.push(mondenkind_core::SecretParameter::new(
             mondenkind_core::SecretName::new("github-token").unwrap(),
         ));
+        vault.env.insert(
+            "GH_TOKEN".into(),
+            mondenkind_core::EnvValue::Literal("mondenkind-injected".into()),
+        );
+        vault.exec_env.insert(
+            "DEPLOY_TOKEN".into(),
+            mondenkind_core::EnvValue::Secret(
+                mondenkind_core::SecretName::new("github-token").unwrap(),
+            ),
+        );
         vault.secrets.push(mondenkind_core::SecretParameter {
             name: mondenkind_core::SecretName::new("github-app").unwrap(),
             scope: mondenkind_core::Scope::from([(

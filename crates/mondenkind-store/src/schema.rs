@@ -243,6 +243,8 @@ const MIGRATIONS: &[&str] = &[
          set_id TEXT NOT NULL REFERENCES permission_sets(id),
          PRIMARY KEY (environment_id, position)
      );",
+    // 20: variables a set gives only to a command run with `mondenkind secret exec`
+    "ALTER TABLE permission_sets ADD COLUMN exec_env TEXT NOT NULL DEFAULT '{}';",
 ];
 
 /// The schema version this build writes.

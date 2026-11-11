@@ -80,6 +80,7 @@ pub fn environment_router(state: ApiState) -> Router {
         .route("/v1/environment", get(environment))
         .route("/v1/setup", get(setup))
         .route("/v1/env", get(environment_env))
+        .route("/v1/exec-env", get(environment_exec_env))
         .route("/v1/gitconfig", get(environment_gitconfig))
         .route("/v1/bootstrap", get(bootstrap))
         .route("/v1/log", get(environment_log))
@@ -473,14 +474,38 @@ fn env_tag(policy: &PersistentPolicy, variables: &[api::EnvVariable]) -> String 
     )
 }
 
+/// The variables the sets the environment holds give only to a command run with
+/// `mondenkind secret exec`, which names the ones it wants; apart from `/v1/env`, so that
+/// nothing that reads that one puts them into the environment as a whole.
+async fn environment_exec_env(
+    State(ApiState { policy, .. }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> ApiResult<Vec<api::EnvVariable>> {
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    Ok(Json(declared_variables(&policy, environment, |set| {
+        &set.exec_env
+    })))
+}
+
 /// What the sets the environment holds declare as variables.
 fn declared_env(
     policy: &PersistentPolicy,
     environment: &IsolatedEnvironment,
 ) -> Vec<api::EnvVariable> {
+    declared_variables(policy, environment, |set| &set.env)
+}
+
+/// The variables of `table` in the sets the environment holds, a secret's named as the
+/// principal's the set is bound to.
+fn declared_variables(
+    policy: &PersistentPolicy,
+    environment: &IsolatedEnvironment,
+    table: impl Fn(&PermissionSet) -> &std::collections::BTreeMap<String, mondenkind_core::EnvValue>,
+) -> Vec<api::EnvVariable> {
     let mut variables = Vec::new();
     for (set, principal) in policy.held_sets(environment, Timestamp::now()) {
-        for (name, value) in &set.env {
+        for (name, value) in table(set) {
             let (value, secret) = match value {
                 mondenkind_core::EnvValue::Literal(text) => (Some(text.clone()), None),
                 mondenkind_core::EnvValue::Secret(secret_name) => {
@@ -1712,6 +1737,15 @@ mod tests {
                     "url.https://github.com/.insteadOf".into(),
                     "git@github.com:".into(),
                 );
+                // And for a command run with `mondenkind secret exec` alone.
+                set.exec_env.insert(
+                    "VAULT_ROOT_TOKEN".into(),
+                    mondenkind_core::EnvValue::Secret(SecretName::new(name).unwrap()),
+                );
+                set.exec_env.insert(
+                    "VAULT_NAMESPACE".into(),
+                    mondenkind_core::EnvValue::Literal("admin".into()),
+                );
             }
             set
         };
@@ -2672,9 +2706,21 @@ addresses = ["10.0.0.7/32"]
             json,
             json!([{ "key": "url.https://github.com/.insteadOf", "value": "git@github.com:", "from": "set:vault" }])
         );
+        // Apart, for `mondenkind secret exec`; never among the ones above.
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/exec-env", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json,
+            json!([
+                { "name": "VAULT_NAMESPACE", "value": "admin", "from": "set:vault" },
+                { "name": "VAULT_ROOT_TOKEN", "secret": "user:alice/token", "from": "set:vault" },
+            ])
+        );
         // A stranger gets nothing.
-        let (status, _) = env(&policy, STRANGER_IP, "GET", "/v1/env", None).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        for path in ["/v1/env", "/v1/exec-env"] {
+            let (status, _) = env(&policy, STRANGER_IP, "GET", path, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        }
     }
 
     #[test]

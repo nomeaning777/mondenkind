@@ -473,12 +473,17 @@ gitconfig = { "url.https://github.com/.insteadOf" = "git@github.com:" } # SSH re
 
 [permission_sets.aws]
 secrets = ["aws-key"]
-env = { AWS_SECRET_ACCESS_KEY = { secret = "aws-key" }, AWS_REGION = "ap-northeast-1" }
+env = { AWS_REGION = "ap-northeast-1" }
+exec_env = { AWS_SECRET_ACCESS_KEY = { secret = "aws-key" } } # for `secret exec` alone
 ```
 
 - `env` is a table of variable names. A string is the value; `{ secret = "name" }` is the
   value of the set's secret of that name, read when `mondenkind env` runs (and recorded, as
   any read).
+- `exec_env` is written as `env` is, but its variables go only to a command run with
+  `mondenkind secret exec --env NAME` ([below](#using-them-from-an-environment)), which
+  names each. `mondenkind env`, `mondenkind watch` and the files it keeps never have them.
+  Prefer it for a secret's value: one in `env` is in every process the shell starts.
 - `gitconfig` is a table of `section.key` or `section.subsection.key` entries, as `git
   config` names them.
 - A set that `includes` others has their entries too; its own win where they meet, and two
@@ -509,9 +514,19 @@ an approval. The API behind them is `GET /v1/env` and `GET /v1/gitconfig`.
 ```sh
 mondenkind secret list                 # every secret the environment may read, with its source
 mondenkind secret get github-token     # the value
+mondenkind secret exec --env NPM_TOKEN=npm-token -- npm publish   # a command, with the value
+mondenkind secret exec --env AWS_SECRET_ACCESS_KEY -- aws s3 ls   # a variable of exec_env
 ```
 
-The API behind this is `GET /v1/secrets` and `GET /v1/secrets/{name}`.
+`secret exec` runs the command after `--` with variables added to the environment it
+inherits, and prints no value: the value reaches that command alone, not the shell, nor the
+output an agent reads. Each `--env` gives one variable: `NAME=SECRET` a secret's value, named
+as for `get`; `NAME` alone a variable the sets the environment holds declare in `exec_env`.
+Every secret is read before the command starts, and recorded as `get`'s reads are; if one
+cannot be read, nothing runs. The command takes the CLI's place, so its exit status and
+signals are its own; one that cannot be started gives 127 (not found) or 126.
+
+The API behind this is `GET /v1/secrets`, `GET /v1/secrets/{name}` and `GET /v1/exec-env`.
 
 A secret is identified by its owner and name, as `user:alice/github-token`. A bare name is
 resolved for the environment: the owner's secret of that name if the owner has one,

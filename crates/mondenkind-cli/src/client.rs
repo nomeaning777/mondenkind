@@ -188,6 +188,11 @@ impl Client {
         self.call(Method::GET, "/env", None::<&()>).await
     }
 
+    /// The variables the sets give only to a command run with `mondenkind secret exec`.
+    pub async fn exec_env(&self) -> Result<Vec<api::EnvVariable>, ClientError> {
+        self.call(Method::GET, "/exec-env", None::<&()>).await
+    }
+
     /// Who the user API says is calling.
     pub async fn me(&self) -> Result<api::Me, ClientError> {
         self.call(Method::GET, "/me", None::<&()>).await

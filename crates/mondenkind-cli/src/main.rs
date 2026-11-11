@@ -175,6 +175,19 @@ enum SecretCommand {
     /// Print a secret's value. A bare name means the owner's secret; `group:infra/aws-key`
     /// names one explicitly.
     Get { name: String },
+    /// Run a command with secrets in its environment and nowhere else, without printing
+    /// them: `mondenkind secret exec --env NPM_TOKEN=npm-token -- npm publish`. Each
+    /// `--env` gives one variable: `NAME=SECRET` a secret's value (named as for `get`),
+    /// `NAME` alone one the sets this environment holds declare in `exec_env`. Every secret
+    /// is read, and recorded, as `get` does; if one cannot be, the command is not run.
+    Exec {
+        /// `NAME=SECRET`, or `NAME` for a variable of the sets' `exec_env`; repeatable.
+        #[arg(long = "env", value_name = "NAME[=SECRET]", required = true)]
+        env: Vec<String>,
+        /// The command and its arguments, after `--`.
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -341,6 +354,41 @@ enum Error {
     },
     #[error("HOME is not set; pass --out")]
     NoHome,
+    #[error("--env {0:?} is not NAME or NAME=SECRET, NAME a variable's name")]
+    EnvEntry(String),
+    #[error("--env {0}: given twice")]
+    EnvTwice(String),
+    #[error("--env {name}: no set this environment holds declares it in exec_env{}", declaring(.declared))]
+    NoExecEnv { name: String, declared: Vec<String> },
+    #[error(
+        "--env {name}: {first} and {second} both declare it in exec_env; name the secret with --env {name}=SECRET"
+    )]
+    ExecEnvTwice {
+        name: String,
+        first: String,
+        second: String,
+    },
+    #[error("--env {name}: {source}")]
+    ExecSecret {
+        name: String,
+        #[source]
+        source: ClientError,
+    },
+    #[error("cannot run {command}: {source}")]
+    Exec {
+        command: String,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// ` (it declares A, B)` for the variables there are, or nothing.
+fn declaring(names: &[String]) -> String {
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(" (it declares {})", names.join(", "))
+    }
 }
 
 #[tokio::main]
@@ -807,8 +855,116 @@ async fn secret(client: &Client, command: SecretCommand, json: bool) -> Result<E
                 println!("{}", value.value);
             }
         }
+        SecretCommand::Exec { env, command } => {
+            use std::os::unix::process::CommandExt;
+            let variables = exec_variables(client, &env).await?;
+            let (program, args) = command.split_first().expect("clap asks for a command");
+            // Only returns when the command could not be started: then as env(1) does, 127
+            // for a command not found and 126 for one that cannot be run.
+            let source = std::process::Command::new(program)
+                .args(args)
+                .envs(variables)
+                .exec();
+            let code = match source.kind() {
+                std::io::ErrorKind::NotFound => 127,
+                _ => 126,
+            };
+            eprintln!(
+                "mondenkind: {}",
+                Error::Exec {
+                    command: program.clone(),
+                    source,
+                }
+            );
+            return Ok(ExitCode::from(code));
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Where the value of a variable `secret exec` gives comes from.
+#[derive(Debug, PartialEq, Eq)]
+enum ExecValue {
+    Literal(String),
+    /// Read with `GET /v1/secrets/{name}`.
+    Secret(String),
+}
+
+/// What each `--env` of `wanted` asks for: `NAME=SECRET` a secret, `NAME` the variable
+/// `declared` (the sets' `exec_env`) has under that name.
+fn exec_plan(
+    wanted: &[String],
+    declared: &[api::EnvVariable],
+) -> Result<Vec<(String, ExecValue)>, Error> {
+    let mut plan: Vec<(String, ExecValue)> = Vec::new();
+    for entry in wanted {
+        let (name, secret) = match entry.split_once('=') {
+            Some((name, secret)) => (name, Some(secret)),
+            None => (entry.as_str(), None),
+        };
+        let fits = name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !fits || secret.is_some_and(str::is_empty) {
+            return Err(Error::EnvEntry(entry.clone()));
+        }
+        if plan.iter().any(|(given, _)| given == name) {
+            return Err(Error::EnvTwice(name.to_owned()));
+        }
+        let value = match secret {
+            Some(secret) => ExecValue::Secret(secret.to_owned()),
+            None => {
+                let mut matching = declared.iter().filter(|variable| variable.name == name);
+                let variable = matching.next().ok_or_else(|| Error::NoExecEnv {
+                    name: name.to_owned(),
+                    declared: declared.iter().map(|v| v.name.clone()).collect(),
+                })?;
+                if let Some(other) = matching.find(|other| {
+                    (&other.value, &other.secret) != (&variable.value, &variable.secret)
+                }) {
+                    return Err(Error::ExecEnvTwice {
+                        name: name.to_owned(),
+                        first: variable.from.clone(),
+                        second: other.from.clone(),
+                    });
+                }
+                match (&variable.value, &variable.secret) {
+                    (Some(value), _) => ExecValue::Literal(value.clone()),
+                    (None, Some(secret)) => ExecValue::Secret(secret.clone()),
+                    (None, None) => ExecValue::Literal(String::new()),
+                }
+            }
+        };
+        plan.push((name.to_owned(), value));
+    }
+    Ok(plan)
+}
+
+/// The variables `--env` asks for, with their values: the sets' `exec_env` asked for only
+/// when a bare name needs it, every secret read before anything runs.
+async fn exec_variables(
+    client: &Client,
+    wanted: &[String],
+) -> Result<Vec<(String, String)>, Error> {
+    let declared = if wanted.iter().any(|entry| !entry.contains('=')) {
+        client.exec_env().await?
+    } else {
+        Vec::new()
+    };
+    let mut variables = Vec::new();
+    for (name, value) in exec_plan(wanted, &declared)? {
+        let value = match value {
+            ExecValue::Literal(value) => value,
+            ExecValue::Secret(secret) => match client.secret(&secret).await {
+                Ok(value) => value.value,
+                Err(source) => return Err(Error::ExecSecret { name, source }),
+            },
+        };
+        variables.push((name, value));
+    }
+    Ok(variables)
 }
 
 fn render_secret_grants(grants: &[api::SecretGrant]) -> String {
@@ -1264,6 +1420,91 @@ fn render_sets(sets: &[api::PermissionSet]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_exec_takes_variables_and_the_command_after_the_dashes() {
+        let cli = Cli::try_parse_from([
+            "mondenkind",
+            "secret",
+            "exec",
+            "--env",
+            "NPM_TOKEN=npm-token",
+            "--env",
+            "STAGE",
+            "--",
+            "npm",
+            "publish",
+            "--tag",
+            "next",
+        ])
+        .unwrap();
+        let Command::Secret(SecretCommand::Exec { env, command }) = cli.command else {
+            panic!("not secret exec: {:?}", cli.command);
+        };
+        assert_eq!(env, ["NPM_TOKEN=npm-token", "STAGE"]);
+        assert_eq!(command, ["npm", "publish", "--tag", "next"]);
+        // Nothing to run, or nothing to give it.
+        for args in [
+            &["mondenkind", "secret", "exec", "--env", "X=y"][..],
+            &["mondenkind", "secret", "exec", "--", "true"][..],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn secret_exec_says_where_each_value_comes_from() {
+        let variable =
+            |name: &str, value: Option<&str>, secret: Option<&str>, from: &str| api::EnvVariable {
+                name: name.into(),
+                value: value.map(Into::into),
+                secret: secret.map(Into::into),
+                from: from.into(),
+            };
+        let declared = [
+            variable("AWS_KEY", None, Some("group:infra/aws-key"), "set:aws"),
+            variable("STAGE", Some("prod"), None, "set:deploy"),
+            variable("SAME", Some("1"), None, "set:a"),
+            variable("SAME", Some("1"), None, "set:b"),
+            variable("TWICE", Some("1"), None, "set:a"),
+            variable("TWICE", Some("2"), None, "set:b"),
+        ];
+        let plan = |wanted: &[&str]| {
+            exec_plan(
+                &wanted.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>(),
+                &declared,
+            )
+        };
+        assert_eq!(
+            plan(&["NPM_TOKEN=npm-token", "AWS_KEY", "STAGE", "SAME"]).unwrap(),
+            [
+                ("NPM_TOKEN".into(), ExecValue::Secret("npm-token".into())),
+                (
+                    "AWS_KEY".into(),
+                    ExecValue::Secret("group:infra/aws-key".into())
+                ),
+                ("STAGE".into(), ExecValue::Literal("prod".into())),
+                ("SAME".into(), ExecValue::Literal("1".into())),
+            ]
+        );
+        let refused = |wanted: &[&str]| plan(wanted).unwrap_err().to_string();
+        assert_eq!(
+            refused(&["MISSING"]),
+            "--env MISSING: no set this environment holds declares it in exec_env (it declares AWS_KEY, STAGE, SAME, SAME, TWICE, TWICE)"
+        );
+        assert!(
+            refused(&["TWICE"]).contains("set:a and set:b both declare it"),
+            "{}",
+            refused(&["TWICE"])
+        );
+        for entry in ["1X=y", "X=", "=y", "A-B", ""] {
+            assert!(
+                refused(&[entry]).contains("is not NAME or NAME=SECRET"),
+                "{entry}"
+            );
+        }
+        assert_eq!(refused(&["X=a", "X=b"]), "--env X: given twice");
+    }
 
     #[test]
     fn dotenv_lines_quote_values_for_dotenv_readers() {

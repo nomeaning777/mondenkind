@@ -23,6 +23,8 @@
 //! # what environments holding the set should have: variables (literal, or a secret's value)
 //! # and git configuration; `mondenkind env` and `mondenkind gitconfig` print them
 //! env = { GH_TOKEN = "mondenkind-injected", AWS_SECRET_ACCESS_KEY = { secret = "aws-key" } }
+//! # written as env is, but given only to a command run with `mondenkind secret exec --env NAME`
+//! exec_env = { NPM_TOKEN = { secret = "npm-token" } }
 //! gitconfig = { "url.https://github.com/.insteadOf" = "git@github.com:" }
 //!
 //! [mcp_servers.context7]            # a remote MCP server ProxyBox relays to environments
@@ -292,21 +294,29 @@ pub enum DefinitionsError {
         claim: String,
         included: Option<String>,
     },
-    #[error("permission set {set}: env {name:?} is not an environment variable name")]
-    EnvName { set: String, name: String },
-    #[error("permission set {set}: env {name}: secret {secret:?} is not among the set's secrets")]
+    #[error("permission set {set}: {table} {name:?} is not an environment variable name")]
+    EnvName {
+        set: String,
+        table: &'static str,
+        name: String,
+    },
+    #[error(
+        "permission set {set}: {table} {name}: secret {secret:?} is not among the set's secrets"
+    )]
     EnvSecret {
         set: String,
+        table: &'static str,
         name: String,
         secret: String,
     },
     #[error("permission set {set}: gitconfig key {key:?} must be section.key")]
     GitconfigKey { set: String, key: String },
     #[error(
-        "permission set {set}: includes {first} and {second}, which set env {name} to different values"
+        "permission set {set}: includes {first} and {second}, which set {table} {name} to different values"
     )]
     IncludeEnv {
         set: String,
+        table: &'static str,
         first: String,
         second: String,
         name: String,
@@ -439,6 +449,11 @@ pub fn set_changes(before: &[PermissionSet], after: &[PermissionSet]) -> Vec<Set
                         .map(|(name, value)| format!("env {name} = {value:?}")),
                 )
                 .chain(
+                    set.exec_env
+                        .iter()
+                        .map(|(name, value)| format!("exec_env {name} = {value:?}")),
+                )
+                .chain(
                     set.gitconfig
                         .iter()
                         .map(|(key, value)| format!("gitconfig {key} = {value}")),
@@ -559,6 +574,10 @@ pub struct PermissionSetConfig {
     /// `{ secret = "name" }` for the value of one of the set's secrets.
     #[serde(default)]
     pub env: BTreeMap<String, EnvValueConfig>,
+    /// Variables given only to a command run with `mondenkind secret exec --env NAME`, never
+    /// printed by `mondenkind env`; written as `env` is.
+    #[serde(default)]
+    pub exec_env: BTreeMap<String, EnvValueConfig>,
     /// git configuration such an environment should have, `"section.key" = "value"`.
     #[serde(default)]
     pub gitconfig: BTreeMap<String, String>,
@@ -1274,9 +1293,11 @@ fn resolve_set(
     let mut set = own[name].clone();
     let own_limit = set.max_request_duration;
     let own_env: BTreeSet<String> = set.env.keys().cloned().collect();
+    let own_exec_env: BTreeSet<String> = set.exec_env.keys().cloned().collect();
     let own_gitconfig: BTreeSet<String> = set.gitconfig.keys().cloned().collect();
     // Which included set each inherited entry came from, to name both on a disagreement.
     let mut env_from: BTreeMap<String, String> = BTreeMap::new();
+    let mut exec_env_from: BTreeMap<String, String> = BTreeMap::new();
     let mut gitconfig_from: BTreeMap<String, String> = BTreeMap::new();
     let mut included_limit: Option<SignedDuration> = None;
     let mut default_limit: Option<SignedDuration> = None;
@@ -1316,22 +1337,34 @@ fn resolve_set(
                 }
             }
         }
-        for (variable, value) in &other.env {
-            if own_env.contains(variable) {
-                continue; // the set's own entry stands
-            }
-            match set.env.get(variable) {
-                Some(existing) if existing != value => {
-                    return Err(DefinitionsError::IncludeEnv {
-                        set: name.to_owned(),
-                        first: env_from[variable].clone(),
-                        second: included.clone(),
-                        name: variable.clone(),
-                    });
+        for (table, theirs, ours, own, from) in [
+            ("env", &other.env, &mut set.env, &own_env, &mut env_from),
+            (
+                "exec_env",
+                &other.exec_env,
+                &mut set.exec_env,
+                &own_exec_env,
+                &mut exec_env_from,
+            ),
+        ] {
+            for (variable, value) in theirs {
+                if own.contains(variable) {
+                    continue; // the set's own entry stands
                 }
-                _ => {
-                    set.env.insert(variable.clone(), value.clone());
-                    env_from.insert(variable.clone(), included.clone());
+                match ours.get(variable) {
+                    Some(existing) if existing != value => {
+                        return Err(DefinitionsError::IncludeEnv {
+                            set: name.to_owned(),
+                            table,
+                            first: from[variable].clone(),
+                            second: included.clone(),
+                            name: variable.clone(),
+                        });
+                    }
+                    _ => {
+                        ours.insert(variable.clone(), value.clone());
+                        from.insert(variable.clone(), included.clone());
+                    }
                 }
             }
         }
@@ -1586,30 +1619,8 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
         // `unlimited`, checked by the caller, or nothing written.
         Some(LimitConfig::Word(_)) | None => None,
     };
-    for (variable, value) in set.env {
-        if !is_env_name(&variable) {
-            return Err(DefinitionsError::EnvName {
-                set: name.to_owned(),
-                name: variable,
-            });
-        }
-        let value = match value {
-            EnvValueConfig::Literal(text) => EnvValue::Literal(text),
-            EnvValueConfig::Secret { secret } => {
-                let parameter = permission_set
-                    .secrets
-                    .iter()
-                    .find(|parameter| parameter.name.as_str() == secret)
-                    .ok_or_else(|| DefinitionsError::EnvSecret {
-                        set: name.to_owned(),
-                        name: variable.clone(),
-                        secret: secret.clone(),
-                    })?;
-                EnvValue::Secret(parameter.name.clone())
-            }
-        };
-        permission_set.env.insert(variable, value);
-    }
+    permission_set.env = env_values(name, "env", set.env, &permission_set.secrets)?;
+    permission_set.exec_env = env_values(name, "exec_env", set.exec_env, &permission_set.secrets)?;
     for (key, value) in set.gitconfig {
         if !key.contains('.') || key.starts_with('.') || key.ends_with('.') {
             return Err(DefinitionsError::GitconfigKey {
@@ -1620,6 +1631,43 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
         permission_set.gitconfig.insert(key, value);
     }
     Ok(permission_set)
+}
+
+/// The variables of set `set`'s `table` (`env` or `exec_env`): names fit for the
+/// environment, each a literal or one of the set's `secrets`.
+fn env_values(
+    set: &str,
+    table: &'static str,
+    entries: BTreeMap<String, EnvValueConfig>,
+    secrets: &[SecretParameter],
+) -> Result<BTreeMap<String, EnvValue>, DefinitionsError> {
+    let mut values = BTreeMap::new();
+    for (variable, value) in entries {
+        if !is_env_name(&variable) {
+            return Err(DefinitionsError::EnvName {
+                set: set.to_owned(),
+                table,
+                name: variable,
+            });
+        }
+        let value = match value {
+            EnvValueConfig::Literal(text) => EnvValue::Literal(text),
+            EnvValueConfig::Secret { secret } => {
+                let parameter = secrets
+                    .iter()
+                    .find(|parameter| parameter.name.as_str() == secret)
+                    .ok_or_else(|| DefinitionsError::EnvSecret {
+                        set: set.to_owned(),
+                        table,
+                        name: variable.clone(),
+                        secret: secret.clone(),
+                    })?;
+                EnvValue::Secret(parameter.name.clone())
+            }
+        };
+        values.insert(variable, value);
+    }
+    Ok(values)
 }
 
 fn domain_matcher(set: &str, entry: &str) -> Result<DomainMatcher, DefinitionsError> {
@@ -2097,6 +2145,62 @@ permission_sets = ["web"]
         .unwrap_err();
         assert!(
             matches!(clash, DefinitionsError::IncludeEnv { .. }),
+            "{clash}"
+        );
+    }
+
+    #[test]
+    fn sets_declare_variables_for_secret_exec_apart() {
+        let parsed = definitions(
+            "[permission_sets.aws]\nsecrets = [\"aws-key\"]\nenv = { AWS_REGION = \"ap-northeast-1\" }\n\
+             exec_env = { AWS_SECRET_ACCESS_KEY = { secret = \"aws-key\" } }\n\
+             [permission_sets.deploy]\nincludes = [\"aws\"]\nexec_env = { STAGE = \"prod\" }\n",
+        )
+        .unwrap();
+        let deploy = parsed
+            .permission_sets
+            .iter()
+            .find(|s| s.id.as_str() == "deploy")
+            .unwrap();
+        // Inherited as `env` is, and kept apart from it.
+        assert_eq!(deploy.env.keys().collect::<Vec<_>>(), ["AWS_REGION"]);
+        assert_eq!(
+            deploy.exec_env,
+            BTreeMap::from([
+                (
+                    "AWS_SECRET_ACCESS_KEY".to_owned(),
+                    EnvValue::Secret(SecretName::new("aws-key").unwrap())
+                ),
+                ("STAGE".to_owned(), EnvValue::Literal("prod".into())),
+            ])
+        );
+
+        let unknown_secret =
+            definitions("[permission_sets.k]\nexec_env = { T = { secret = \"nope\" } }\n")
+                .unwrap_err();
+        assert_eq!(
+            unknown_secret.to_string(),
+            "permission set k: exec_env T: secret \"nope\" is not among the set's secrets"
+        );
+        let bad_name =
+            definitions("[permission_sets.k]\nexec_env = { \"A-B\" = \"x\" }\n").unwrap_err();
+        assert!(
+            matches!(
+                bad_name,
+                DefinitionsError::EnvName {
+                    table: "exec_env",
+                    ..
+                }
+            ),
+            "{bad_name}"
+        );
+        let clash = definitions(
+            "[permission_sets.a]\nexec_env = { X = \"1\" }\n[permission_sets.b]\nexec_env = { X = \"2\" }\n\
+             [permission_sets.c]\nincludes = [\"a\", \"b\"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            clash.to_string().contains("which set exec_env X"),
             "{clash}"
         );
     }
