@@ -645,6 +645,7 @@ pub(crate) mod tests {
                     Attachment {
                         granted: vec![PermissionSetId::new("docs").unwrap()],
                         requestable: Vec::new(),
+                        selectable: Vec::new(),
                     },
                 ),
                 (bob, Attachment::default()),

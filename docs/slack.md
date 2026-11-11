@@ -60,7 +60,8 @@ decision settles the request and every copy is updated to say so.
 
 - **Approve for …** grants exactly what was requested. The button is omitted when the
   policy could not accept it, for example when the requested duration exceeds the
-  permission set's `max_request_duration`.
+  permission set's `max_request_duration`. A set the environment's owner may choose for it
+  (`selectable_permission_sets`) has no limit there.
 - **Approve with expiry…** opens a dialog asking how long the grants should last, such as
   `1h 30m` or `2d`. Leave it empty for grants that never expire, where the policy allows.
 - **Deny…** opens a dialog for an optional reason, which the requester can read.

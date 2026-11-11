@@ -607,6 +607,7 @@ mod tests {
         let requests_prod = Attachment {
             granted: vec![],
             requestable: vec![PermissionSetId::new("prod").unwrap()],
+            selectable: Vec::new(),
         };
         let environment = |id: &str, owner: Principal| {
             IsolatedEnvironment::new(EnvironmentId::new(id).unwrap(), owner)

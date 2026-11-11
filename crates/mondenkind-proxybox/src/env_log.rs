@@ -973,6 +973,7 @@ mod tests {
                 Attachment {
                     granted: ids(&["github"]),
                     requestable: ids(&["nodejs", "db", "tools", "ci"]),
+                    selectable: Vec::new(),
                 },
             )]);
             let secrets = BTreeMap::from([(alice, BTreeSet::from([token.name.clone()]))]);

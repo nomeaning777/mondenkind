@@ -132,6 +132,7 @@ mod tests {
                 Attachment {
                     granted: Vec::new(),
                     requestable: vec![PermissionSetId::new("prod").unwrap()],
+                    selectable: Vec::new(),
                 },
             )]),
             vec![dev],

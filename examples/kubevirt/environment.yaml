@@ -105,6 +105,7 @@ spec:
         mondenkind/forward: "22" # the node's port 22 leads to the VM's; "22, 2222:8080" would add one
         # mondenkind/owner: "user:alice" # needed when a user and groups claim the namespace
         # mondenkind/additional-groups: "infra" # groups claiming the namespace, whose resources it may use
+        # mondenkind/permission-sets: "tot" # sets for this VM alone, among the owner's selectable_permission_sets
         # mondenkind/hostname: dev # the node's name on the tailnet; the environment's name otherwise
     spec:
       domain:

@@ -20,6 +20,9 @@ pub struct Attachment {
     pub granted: Vec<PermissionSetId>,
     /// Obtainable by the principal's environments through an approved request.
     pub requestable: Vec<PermissionSetId>,
+    /// What an environment the principal owns may be given on its own: chosen for it in its
+    /// definition, and bound to the principal there alone.
+    pub selectable: Vec<PermissionSetId>,
 }
 
 /// Limits applied to permission requests. They come from the configuration.
@@ -82,6 +85,14 @@ pub enum PolicyError {
     NotRequestable {
         request: RequestId,
         environment: EnvironmentId,
+        permission_set: PermissionSetId,
+    },
+    #[error(
+        "environment {environment}: permission set {permission_set} is not among {owner}'s selectable_permission_sets"
+    )]
+    NotSelectable {
+        environment: EnvironmentId,
+        owner: Principal,
         permission_set: PermissionSetId,
     },
     #[error(
@@ -220,6 +231,7 @@ impl Policy {
                 .granted
                 .iter()
                 .chain(&attachment.requestable)
+                .chain(&attachment.selectable)
                 .find(|id| !policy.permission_sets.contains_key(*id))
             {
                 return Err(PolicyError::UnknownPermissionSet {
@@ -264,6 +276,18 @@ impl Policy {
                     principal,
                 });
             }
+            let selectable = &policy.attachments[&environment.owner].selectable;
+            if let Some(set) = environment
+                .permission_sets
+                .iter()
+                .find(|set| !selectable.contains(set))
+            {
+                return Err(PolicyError::NotSelectable {
+                    permission_set: set.clone(),
+                    owner: environment.owner.clone(),
+                    environment: environment.id,
+                });
+            }
             policy
                 .environments
                 .insert(environment.id.clone(), environment);
@@ -303,18 +327,53 @@ impl Policy {
         self.permission_sets.get(id)
     }
 
-    /// Permission sets that `environment` may request, through any of its principals.
+    /// Permission sets that `environment` may request, each once: what its principals make
+    /// requestable, then what its owner may choose for it.
     pub fn requestable_sets<'a>(
         &'a self,
         environment: &'a IsolatedEnvironment,
     ) -> impl Iterator<Item = &'a PermissionSet> + 'a {
-        environment.principals().flat_map(move |principal| {
-            self.attachments
-                .get(&principal)
-                .into_iter()
-                .flat_map(|attachment| &attachment.requestable)
-                .filter_map(|id| self.permission_sets.get(id))
-        })
+        let mut seen = BTreeSet::new();
+        environment
+            .principals()
+            .flat_map(|principal| {
+                self.attachments
+                    .get(&principal)
+                    .into_iter()
+                    .flat_map(|attachment| attachment.requestable.iter())
+            })
+            .chain(
+                self.attachments
+                    .get(&environment.owner)
+                    .into_iter()
+                    .flat_map(|attachment| attachment.selectable.iter()),
+            )
+            .filter(|id| seen.insert(*id))
+            .filter_map(|id| self.permission_sets.get(id))
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+
+    /// Whether `environment`'s owner may choose `set` for it: then it may also be requested,
+    /// and approved without expiry.
+    pub fn selectable_for(&self, environment: &IsolatedEnvironment, set: &PermissionSetId) -> bool {
+        self.attachments
+            .get(&environment.owner)
+            .is_some_and(|attachment| attachment.selectable.contains(set))
+    }
+
+    /// Longest time an approval of `set` for `environment` may last: none for a set its
+    /// owner may choose, else the set's own limit. `None` means no limit.
+    pub fn request_limit(
+        &self,
+        environment: &IsolatedEnvironment,
+        set: &PermissionSet,
+    ) -> Option<SignedDuration> {
+        if self.selectable_for(environment, &set.id) {
+            None
+        } else {
+            set.max_request_duration
+        }
     }
 
     /// The environment whose address ranges include `address`, if any.
@@ -528,11 +587,18 @@ impl Policy {
     /// Longest time an approval of `request` may last: the shortest limit among its items.
     /// `None` means the approval may be permanent.
     pub fn max_approval_duration(&self, request: &PermissionRequest) -> Option<SignedDuration> {
+        let environment = self.environments.get(&request.environment);
         request
             .items
             .iter()
             .filter_map(|item| match item {
-                RequestedItem::Set(id) => self.permission_sets.get(id)?.max_request_duration,
+                RequestedItem::Set(id) => {
+                    let set = self.permission_sets.get(id)?;
+                    match environment {
+                        Some(environment) => self.request_limit(environment, set),
+                        None => set.max_request_duration,
+                    }
+                }
                 RequestedItem::Permission(_) => self.limits.default_max_duration,
             })
             .min()
@@ -650,26 +716,27 @@ impl Policy {
         Ok(())
     }
 
-    /// Grants from an approved request.
-    /// The principal whose attachment makes `set` requestable for `environment`: the owner
-    /// first, then the additional groups. Falls back to the owner when none does any more.
+    /// The principal that offers `set` to `environment` now: the owner, when it makes the set
+    /// requestable or may choose it for the environment, then the additional groups that make
+    /// it requestable. None when nobody does any more, and an approval of it grants nothing.
     fn offering_principal(
         &self,
         environment: &IsolatedEnvironment,
         set: &PermissionSetId,
-    ) -> Principal {
-        environment
-            .principals()
-            .find(|principal| {
-                self.attachments
-                    .get(principal)
-                    .is_some_and(|attachment| attachment.requestable.contains(set))
-            })
-            .unwrap_or_else(|| environment.owner.clone())
+    ) -> Option<Principal> {
+        if self.selectable_for(environment, set) {
+            return Some(environment.owner.clone());
+        }
+        environment.principals().find(|principal| {
+            self.attachments
+                .get(principal)
+                .is_some_and(|attachment| attachment.requestable.contains(set))
+        })
     }
 
     /// The grants an approved request gives `environment`. A set's permissions are granted as
-    /// they are; its secret parameters are bound to the principal that offered the set.
+    /// they are, while some principal still offers it; its secret parameters are bound to
+    /// that principal.
     fn grants_of<'a>(
         &'a self,
         environment: &'a IsolatedEnvironment,
@@ -697,7 +764,9 @@ impl Policy {
                             let Some(set) = self.permission_sets.get(id) else {
                                 return Vec::new();
                             };
-                            let principal = self.offering_principal(environment, id);
+                            let Some(principal) = self.offering_principal(environment, id) else {
+                                return Vec::new();
+                            };
                             let secrets =
                                 set.secrets.iter().map(move |parameter| Permission::Secret {
                                     secret: SecretRef::new(
@@ -727,8 +796,8 @@ impl Policy {
     }
 
     /// Every grant that applies to `environment` at `now`: the permission sets of its owner,
-    /// then those of its additional groups, then the grants of its approved requests that have
-    /// not expired.
+    /// then those of its additional groups, then the ones chosen for it, bound to its owner,
+    /// then the grants of its approved requests that have not expired.
     pub fn effective_grants<'a>(
         &'a self,
         environment: &'a IsolatedEnvironment,
@@ -742,6 +811,12 @@ impl Policy {
                 .filter_map(|id| self.permission_sets.get(id))
                 .flat_map(move |set| set.bind(principal.clone()))
         });
+        let chosen = environment
+            .permission_sets
+            .iter()
+            .filter_map(|id| self.permission_sets.get(id))
+            .flat_map(move |set| set.bind(environment.owner.clone()));
+        let from_sets = from_sets.chain(chosen);
         let approved = self
             .requests_of(&environment.id)
             .flat_map(move |request| self.grants_of(environment, request));
@@ -751,8 +826,9 @@ impl Policy {
     }
 
     /// The permission sets `environment` holds at `now`, each once: the ones attached to its
-    /// principals, with the principal, then the ones approved on request. What a set declares
-    /// beyond permissions (environment variables, git configuration) applies through these.
+    /// principals and chosen for it, with the principal, then the ones approved on request
+    /// that some principal still offers. What a set declares beyond permissions (environment
+    /// variables, git configuration) applies through these.
     pub fn held_sets<'a>(
         &'a self,
         environment: &'a IsolatedEnvironment,
@@ -772,6 +848,13 @@ impl Policy {
                 }
             }
         }
+        for id in &environment.permission_sets {
+            if let Some(set) = self.permission_sets.get(id)
+                && seen.insert(id.clone())
+            {
+                held.push((set, Some(environment.owner.clone())));
+            }
+        }
         for request in self.requests_of(&environment.id) {
             let RequestState::Approved { expires_at, .. } = &request.state else {
                 continue;
@@ -782,6 +865,7 @@ impl Policy {
             for item in &request.items {
                 if let RequestedItem::Set(id) = item
                     && let Some(set) = self.permission_sets.get(id)
+                    && self.offering_principal(environment, id).is_some()
                     && seen.insert(id.clone())
                 {
                     held.push((set, None));
@@ -1242,6 +1326,7 @@ mod tests {
         Attachment {
             granted: sets.iter().map(|s| set_id(s)).collect(),
             requestable: Vec::new(),
+            selectable: Vec::new(),
         }
     }
 
@@ -1525,6 +1610,7 @@ mod tests {
                 Attachment {
                     granted: Vec::new(),
                     requestable: vec![set_id("prod")],
+                    selectable: Vec::new(),
                 },
             )]),
             vec![environment("dev", user("alice"), &[])],
@@ -1756,6 +1842,7 @@ mod tests {
                 Attachment {
                     granted: Vec::new(),
                     requestable: vec![set_id("prod"), set_id("lab")],
+                    selectable: Vec::new(),
                 },
             )]),
             vec![environment("dev", user("alice"), &[])],
@@ -2042,6 +2129,7 @@ mod tests {
                 Attachment {
                     granted: Vec::new(),
                     requestable: vec![set_id("rust")],
+                    selectable: Vec::new(),
                 },
             )]),
             Vec::new(),
@@ -2063,6 +2151,7 @@ mod tests {
                     Attachment {
                         granted: vec![set_id("nodejs")],
                         requestable: vec![set_id("prod")],
+                        selectable: Vec::new(),
                     },
                 ),
                 (
@@ -2070,6 +2159,7 @@ mod tests {
                     Attachment {
                         granted: Vec::new(),
                         requestable: vec![set_id("nodejs")],
+                        selectable: Vec::new(),
                     },
                 ),
             ]),
@@ -2091,7 +2181,213 @@ mod tests {
     }
 
     #[test]
-    fn restored_requests_skip_validation_and_grant_what_still_exists() {
+    fn a_set_chosen_for_an_environment_is_its_alone_and_its_owners() {
+        let sets = || {
+            vec![
+                suffix_set("tot", &["tot.example.com"]),
+                suffix_set("web", &["web.example.com"]),
+                suffix_set("ops", &["ops.example.com"]),
+            ]
+        };
+        let attachments = || {
+            BTreeMap::from([
+                (
+                    user("alice"),
+                    Attachment {
+                        granted: Vec::new(),
+                        requestable: Vec::new(),
+                        selectable: vec![set_id("tot"), set_id("web")],
+                    },
+                ),
+                (
+                    group("infra"),
+                    Attachment {
+                        granted: Vec::new(),
+                        requestable: Vec::new(),
+                        selectable: vec![set_id("ops")],
+                    },
+                ),
+            ])
+        };
+        let chose = |id: &str, sets: &[&str]| {
+            let mut env = environment(id, user("alice"), &["infra"]);
+            env.permission_sets = sets.iter().map(|s| set_id(s)).collect();
+            env
+        };
+        let policy = Policy::new(
+            sets(),
+            attachments(),
+            vec![chose("a", &["tot"]), chose("b", &["web"])],
+        )
+        .unwrap();
+        let allowed = |env: &str, host: &str| {
+            policy
+                .check_domain(&env_id(env), &name(host), now())
+                .is_allowed()
+        };
+        assert!(allowed("a", "tot.example.com"));
+        assert!(!allowed("a", "web.example.com"));
+        assert!(allowed("b", "web.example.com"));
+        assert!(!allowed("b", "tot.example.com"));
+        // Bound to the owner, as if the owner held it.
+        let a = policy.environment(&env_id("a")).unwrap();
+        assert!(
+            policy
+                .effective_grants(a, now())
+                .any(|grant| grant.provenance
+                    == Provenance::Static {
+                        permission_set: set_id("tot"),
+                        principal: user("alice"),
+                    })
+        );
+        let held: Vec<_> = policy
+            .held_sets(a, now())
+            .into_iter()
+            .map(|(set, principal)| (set.id.to_string(), principal))
+            .collect();
+        assert_eq!(held, [("tot".to_owned(), Some(user("alice")))]);
+
+        // Only from the owner's list: not another set, not an additional group's.
+        for chosen in ["ops", "missing"] {
+            let error =
+                Policy::new(sets(), attachments(), vec![chose("a", &[chosen])]).unwrap_err();
+            assert!(
+                matches!(&error, PolicyError::NotSelectable { owner, .. } if *owner == user("alice")),
+                "{error}"
+            );
+        }
+        // And the list names sets that exist.
+        let mut unknown = attachments();
+        unknown
+            .get_mut(&user("alice"))
+            .unwrap()
+            .selectable
+            .push(set_id("missing"));
+        let error = Policy::new(sets(), unknown, Vec::new()).unwrap_err();
+        assert!(
+            matches!(error, PolicyError::UnknownPermissionSet { .. }),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_selectable_set_is_requested_for_as_long_as_the_approver_likes() {
+        let mut prod = suffix_set("prod", &["prod.example.com"]);
+        prod.max_request_duration = Some(SignedDuration::from_hours(1));
+        // A limit of its own, which a choosing owner is not held to.
+        let mut tot = suffix_set("tot", &["tot.example.com"]);
+        tot.max_request_duration = Some(SignedDuration::from_hours(8));
+        let mut policy = Policy::new(
+            vec![prod, tot, suffix_set("ops", &["ops.example.com"])],
+            BTreeMap::from([
+                (
+                    user("alice"),
+                    Attachment {
+                        granted: Vec::new(),
+                        requestable: vec![set_id("prod")],
+                        selectable: vec![set_id("tot")],
+                    },
+                ),
+                (
+                    group("infra"),
+                    Attachment {
+                        granted: Vec::new(),
+                        requestable: Vec::new(),
+                        selectable: vec![set_id("ops")],
+                    },
+                ),
+            ]),
+            vec![environment("dev", user("alice"), &["infra"])],
+        )
+        .unwrap();
+        let dev = policy.environment(&env_id("dev")).unwrap();
+        let requestable: Vec<_> = policy
+            .requestable_sets(dev)
+            .map(|set| (set.id.to_string(), policy.request_limit(dev, set)))
+            .collect();
+        assert_eq!(
+            requestable,
+            [
+                ("prod".to_owned(), Some(SignedDuration::from_hours(1))),
+                ("tot".to_owned(), None),
+            ]
+        );
+        // An additional group's selectable sets are its own environments' to choose.
+        let error = policy
+            .submit_request(request(
+                "ops",
+                "dev",
+                vec![RequestedItem::Set(set_id("ops"))],
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, PolicyError::NotRequestable { .. }),
+            "{error}"
+        );
+
+        let tot = request("tot", "dev", vec![RequestedItem::Set(set_id("tot"))]);
+        assert_eq!(policy.max_approval_duration(&tot), None);
+        let both = request(
+            "both",
+            "dev",
+            vec![
+                RequestedItem::Set(set_id("tot")),
+                RequestedItem::Set(set_id("prod")),
+            ],
+        );
+        assert_eq!(
+            policy.max_approval_duration(&both),
+            Some(SignedDuration::from_hours(1))
+        );
+        policy.submit_request(tot).unwrap();
+        policy
+            .approve_request(&request_id("tot"), &alice(), now(), None)
+            .unwrap();
+        let allowed = |policy: &Policy| {
+            policy
+                .check_domain(&env_id("dev"), &name("tot.example.com"), now())
+                .is_allowed()
+        };
+        assert!(allowed(&policy));
+
+        policy
+            .submit_request(request(
+                "prod",
+                "dev",
+                vec![RequestedItem::Set(set_id("prod"))],
+            ))
+            .unwrap();
+        policy
+            .approve_request(
+                &request_id("prod"),
+                &alice(),
+                now(),
+                Some(now() + SignedDuration::from_hours(1)),
+            )
+            .unwrap();
+        assert!(
+            policy
+                .check_domain(&env_id("dev"), &name("prod.example.com"), now())
+                .is_allowed()
+        );
+
+        // No longer offered: the approvals grant nothing, for a time or without expiry, nor
+        // are the sets held.
+        let alices = policy.attachments.get_mut(&user("alice")).unwrap();
+        alices.selectable.clear();
+        alices.requestable.clear();
+        assert!(!allowed(&policy));
+        assert!(
+            !policy
+                .check_domain(&env_id("dev"), &name("prod.example.com"), now())
+                .is_allowed()
+        );
+        let dev = policy.environment(&env_id("dev")).unwrap();
+        assert!(policy.held_sets(dev, now()).is_empty());
+    }
+
+    #[test]
+    fn restored_requests_skip_validation_and_grant_only_what_is_still_offered() {
         let mut policy = policy();
         // Approved earlier for a set alice may no longer request, and for a set that is gone.
         let mut kept = request(
@@ -2113,6 +2409,19 @@ mod tests {
         orphan.approve(alice(), now(), None).unwrap();
         policy.restore_request(orphan).unwrap();
 
+        // Kept as history, granting nothing while nobody offers the set...
+        assert!(
+            !policy
+                .check_domain(&env_id("dev"), &name("s3.amazonaws.com"), now())
+                .is_allowed()
+        );
+        // ...and again once alice does.
+        policy
+            .attachments
+            .get_mut(&user("alice"))
+            .unwrap()
+            .requestable
+            .push(set_id("cloud"));
         assert!(matches!(
             policy.check_domain(&env_id("dev"), &name("s3.amazonaws.com"), now()),
             Decision::Allow(Grant {
@@ -2145,6 +2454,7 @@ mod tests {
                     Attachment {
                         granted: vec![set_id("open"), set_id("gcp")],
                         requestable: vec![],
+                        selectable: Vec::new(),
                     },
                 ),
                 (
@@ -2152,6 +2462,7 @@ mod tests {
                     Attachment {
                         granted: vec![set_id("open")],
                         requestable: vec![],
+                        selectable: Vec::new(),
                     },
                 ),
             ]),
@@ -2197,6 +2508,7 @@ mod tests {
                 Attachment {
                     granted: vec![set_id("gcp-viewer")],
                     requestable: vec![set_id("gcp-deploy")],
+                    selectable: Vec::new(),
                 },
             )]),
             vec![dev.clone()],
@@ -2271,6 +2583,7 @@ mod tests {
                     Attachment {
                         granted: vec![set_id("notes-read")],
                         requestable: vec![set_id("notes-write"), set_id("notes-other-team")],
+                        selectable: Vec::new(),
                     },
                 ),
                 (user("bob"), granted(&[])),
@@ -2722,6 +3035,7 @@ mod tests {
                     Attachment {
                         granted: Vec::new(),
                         requestable: vec![set_id("mine")],
+                        selectable: Vec::new(),
                     },
                 ),
                 (
@@ -2729,6 +3043,7 @@ mod tests {
                     Attachment {
                         granted: Vec::new(),
                         requestable: vec![set_id("cloud")],
+                        selectable: Vec::new(),
                     },
                 ),
             ]),

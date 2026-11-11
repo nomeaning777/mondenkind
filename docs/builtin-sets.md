@@ -42,7 +42,8 @@ includes = [
 ```
 
 Only the sets named are taken in, and they appear under these names in `mondenkind status`,
-in requests and in Slack. No set of the definitions' own may start with `builtin:`.
+in requests and in Slack. No set of the definitions' own may start with `builtin:`. The same
+goes for `permission_sets`, `selectable_permission_sets` and an environment's choice.
 
 A set that includes built-in ones can say more, and less: entries of its own are added, and
 its `max_request_duration` decides. The built-in sets' limits are defaults: a set may make
@@ -62,6 +63,9 @@ Between the definitions' own sets a limit stays a ceiling: a set may not outlast
 that it includes, `"unlimited"` included. Fetch-only sets carry little out, but not nothing: a
 path in a URL to a repository of someone's own can reach its traffic statistics, so which sets
 go without expiry is a decision, not a default.
+
+A set in the owner's `selectable_permission_sets` is not held to its limit: the owner could
+choose it for the environment for good, so a request for it may be approved without expiry.
 
 ## Parameters
 

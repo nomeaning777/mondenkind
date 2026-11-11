@@ -1672,6 +1672,7 @@ mod tests {
                             PermissionSetId::new("broken").unwrap(),
                         ],
                         requestable: Vec::new(),
+                        selectable: Vec::new(),
                     },
                 ),
                 (
@@ -1679,6 +1680,7 @@ mod tests {
                     Attachment {
                         granted: vec![PermissionSetId::new("cloud").unwrap()],
                         requestable: Vec::new(),
+                        selectable: Vec::new(),
                     },
                 ),
             ]),
@@ -2223,6 +2225,7 @@ additional_groups = ["docs"]
                 Attachment {
                     granted: vec![PermissionSetId::new("gh").unwrap()],
                     requestable: Vec::new(),
+                    selectable: Vec::new(),
                 },
             )]),
             environments: vec![dev],
@@ -2421,6 +2424,7 @@ additional_groups = ["docs"]
                 Attachment {
                     granted: vec![PermissionSetId::new("gh").unwrap()],
                     requestable: Vec::new(),
+                    selectable: Vec::new(),
                 },
             )]),
             environments: vec![dev],

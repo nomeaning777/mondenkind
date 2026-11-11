@@ -276,6 +276,7 @@ pub(crate) mod tests {
         let attachment = Attachment {
             granted: Vec::new(),
             requestable: vec![PermissionSetId::new("prod").unwrap()],
+            selectable: Vec::new(),
         };
         let policy = Policy::new(
             vec![prod],
@@ -327,6 +328,7 @@ pub(crate) mod tests {
                     Attachment {
                         granted: Vec::new(),
                         requestable: vec![PermissionSetId::new("prod").unwrap()],
+                        selectable: Vec::new(),
                     },
                 ),
             ]),

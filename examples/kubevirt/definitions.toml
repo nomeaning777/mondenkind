@@ -175,6 +175,9 @@ requestable_permission_sets = [
   "builtin:github-read",
   "dev-mondenkind",
 ]
+# sets a VM of alice's may choose for itself alone, in its mondenkind/permission-sets annotation;
+# also requestable, and approvable without expiry
+# selectable_permission_sets = ["builtin:github-read"]
 tailscale = "alice@example.com" # the login shown in the Tailscale admin console
 kubernetes_namespaces = ["dev-env"] # the VMs there may be alice's; a VM names its owner when several claim it
 # slack = "U0123ABCDE" # your Slack member ID, with [slack] in proxybox.toml

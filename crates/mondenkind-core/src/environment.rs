@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use ipnet::IpNet;
 
-use crate::{EnvironmentId, GroupId, Principal};
+use crate::{EnvironmentId, GroupId, PermissionSetId, Principal};
 
 /// An environment whose only way out is mondenkind.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +22,9 @@ pub struct IsolatedEnvironment {
     ///
     /// Permission requests are still sent to the owner, not to these groups.
     pub additional_groups: BTreeSet<GroupId>,
+    /// Sets chosen for this environment alone, among those its owner may choose from
+    /// (`selectable_permission_sets`); bound to the owner.
+    pub permission_sets: Vec<PermissionSetId>,
 }
 
 impl IsolatedEnvironment {
@@ -31,6 +34,7 @@ impl IsolatedEnvironment {
             addresses: BTreeSet::new(),
             owner,
             additional_groups: BTreeSet::new(),
+            permission_sets: Vec::new(),
         }
     }
 

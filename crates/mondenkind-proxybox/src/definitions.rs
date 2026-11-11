@@ -60,6 +60,8 @@
 //! [users.alice]
 //! permission_sets = ["nodejs"]
 //! requestable_permission_sets = ["prod", "github"]
+//! selectable_permission_sets = ["context7"]  # each of alice's environments may be given these
+//!                                            # on its own (its `permission_sets`)
 //! slack = "U0ALICE"                  # requests for alice's environments are sent here
 //! tailscale = "alice@example.com"    # who alice is when she comes over the tailnet
 //! kubernetes_namespaces = ["dev-env"]  # VMs labelled mondenkind/environment there may be alice's
@@ -91,6 +93,8 @@
 //! owner = "user:alice"
 //! addresses = ["10.0.0.5/32"]
 //! additional_groups = ["infra"]
+//! permission_sets = ["context7"]     # for this environment alone, among the owner's
+//!                                    # selectable_permission_sets; bound to the owner
 //! # a node of its own on the tailnet (needs [tailscale]); its port 22 leads to the
 //! # sandbox, for the environment's approvers
 //! tailnet = { hostname = "dev", forward = [{ port = 22, to = "10.0.0.5:22" }] }
@@ -723,6 +727,10 @@ pub struct UserConfig {
     /// Obtainable through an approved request.
     #[serde(default)]
     pub requestable_permission_sets: Vec<String>,
+    /// What each of the user's environments may be given on its own, chosen in its
+    /// definition.
+    #[serde(default)]
+    pub selectable_permission_sets: Vec<String>,
     /// The user's Slack id (`U…`): who they are when they click, and where their requests go.
     #[serde(default)]
     pub slack: Option<String>,
@@ -756,6 +764,10 @@ pub struct GroupConfig {
     /// Obtainable through an approved request.
     #[serde(default)]
     pub requestable_permission_sets: Vec<String>,
+    /// What each of the group's environments may be given on its own, chosen in its
+    /// definition.
+    #[serde(default)]
+    pub selectable_permission_sets: Vec<String>,
     /// The group's secrets, by name.
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretConfig>,
@@ -812,6 +824,10 @@ pub struct EnvironmentConfig {
     pub addresses: Vec<IpNet>,
     #[serde(default)]
     pub additional_groups: Vec<String>,
+    /// Sets for this environment alone, among the owner's `selectable_permission_sets`;
+    /// bound to the owner.
+    #[serde(default)]
+    pub permission_sets: Vec<String>,
     /// The environment's node on the tailnet, if it gets one.
     #[serde(default)]
     pub tailnet: Option<EnvironmentTailnet>,
@@ -854,12 +870,14 @@ impl DefinitionsFile {
                 user.permission_sets
                     .iter()
                     .chain(&user.requestable_permission_sets)
+                    .chain(&user.selectable_permission_sets)
             })
             .chain(self.groups.values().flat_map(|group| {
                 group
                     .permission_sets
                     .iter()
                     .chain(&group.requestable_permission_sets)
+                    .chain(&group.selectable_permission_sets)
             }))
             .filter(|name| name.starts_with(BUILTIN_PREFIX))
             .cloned()
@@ -905,7 +923,11 @@ impl DefinitionsFile {
             )?;
             attachments.insert(
                 Principal::User(id),
-                attachment(user.permission_sets, user.requestable_permission_sets)?,
+                attachment(
+                    user.permission_sets,
+                    user.requestable_permission_sets,
+                    user.selectable_permission_sets,
+                )?,
             );
         }
         let mut members = BTreeMap::new();
@@ -936,7 +958,11 @@ impl DefinitionsFile {
             )?;
             attachments.insert(
                 owner,
-                attachment(group.permission_sets, group.requestable_permission_sets)?,
+                attachment(
+                    group.permission_sets,
+                    group.requestable_permission_sets,
+                    group.selectable_permission_sets,
+                )?,
             );
         }
 
@@ -1615,10 +1641,12 @@ fn duration(field: &str, span: Span) -> Result<SignedDuration, DefinitionsError>
 fn attachment(
     granted: Vec<String>,
     requestable: Vec<String>,
+    selectable: Vec<String>,
 ) -> Result<Attachment, DefinitionsError> {
     Ok(Attachment {
         granted: permission_set_ids(granted)?,
         requestable: permission_set_ids(requestable)?,
+        selectable: permission_set_ids(selectable)?,
     })
 }
 
@@ -1648,6 +1676,11 @@ fn environment(
         .into_iter()
         .map(|group| GroupId::new(&group).map_err(|e| DefinitionsError::GroupId(group, e)))
         .collect::<Result<_, _>>()?;
+    for set in permission_set_ids(env.permission_sets)? {
+        if !environment.permission_sets.contains(&set) {
+            environment.permission_sets.push(set);
+        }
+    }
     Ok(environment)
 }
 
@@ -1843,6 +1876,74 @@ addresses = ["10.1.0.0/16"]
 
     fn policy(text: &str) -> Result<Policy, DefinitionsError> {
         Ok(definitions(text)?.policy()?)
+    }
+
+    #[test]
+    fn an_environment_chooses_among_its_owners_selectable_sets() {
+        let text = r#"
+[permission_sets.tot]
+domains = ["tot.example.com"]
+
+[permission_sets.web]
+domains = ["web.example.com"]
+
+[users.alice]
+selectable_permission_sets = ["tot", "web", "builtin:github-read"]
+
+[groups.infra]
+selectable_permission_sets = ["web"]
+
+[environments.a]
+owner = "user:alice"
+addresses = ["10.0.0.5/32"]
+permission_sets = ["tot", "builtin:github-read", "tot"]
+
+[environments.b]
+owner = "group:infra"
+addresses = ["10.0.0.6/32"]
+permission_sets = ["web"]
+"#;
+        let parsed = definitions(text).unwrap();
+        let a = parsed
+            .environments
+            .iter()
+            .find(|env| env.id.as_str() == "a")
+            .unwrap();
+        // Once each, in order; a built-in set as any other.
+        assert_eq!(
+            a.permission_sets,
+            [
+                PermissionSetId::new("tot").unwrap(),
+                PermissionSetId::new("builtin:github-read").unwrap()
+            ]
+        );
+        let built = parsed.policy().unwrap();
+        let allowed = |env: &str, domain: &str| {
+            built
+                .check_domain(
+                    &EnvironmentId::new(env).unwrap(),
+                    &name(domain),
+                    Timestamp::now(),
+                )
+                .is_allowed()
+        };
+        assert!(allowed("a", "tot.example.com"));
+        assert!(!allowed("a", "web.example.com"));
+        assert!(allowed("b", "web.example.com"));
+        assert!(!allowed("b", "tot.example.com"));
+
+        // A set the owner may not choose refuses the file.
+        let error = policy(&text.replace(
+            "addresses = [\"10.0.0.6/32\"]\npermission_sets = [\"web\"]",
+            "addresses = [\"10.0.0.6/32\"]\npermission_sets = [\"tot\"]",
+        ))
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("tot is not among group:infra's selectable_permission_sets"),
+            "{error}"
+        );
     }
 
     fn name(value: &str) -> DomainName {

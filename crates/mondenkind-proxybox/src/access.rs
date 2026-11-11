@@ -207,6 +207,7 @@ pub(crate) mod tests {
                         PermissionSetId::new("db").unwrap(),
                     ],
                     requestable: Vec::new(),
+                    selectable: Vec::new(),
                 },
             )]),
             vec![dev],

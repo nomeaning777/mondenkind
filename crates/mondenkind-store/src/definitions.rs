@@ -132,7 +132,12 @@ impl Definitions {
     /// are assumed to have passed.
     pub fn check_scopes(&self) -> Result<(), Box<ScopeProblem>> {
         for (principal, attachment) in &self.attachments {
-            for set_id in attachment.granted.iter().chain(&attachment.requestable) {
+            for set_id in attachment
+                .granted
+                .iter()
+                .chain(&attachment.requestable)
+                .chain(&attachment.selectable)
+            {
                 let Some(set) = self.permission_sets.iter().find(|s| s.id == *set_id) else {
                     continue;
                 };
@@ -173,6 +178,7 @@ const KIND_JWT: &str = "jwt";
 const SOURCE_FILE: &str = "file";
 const MODE_GRANTED: &str = "granted";
 const MODE_REQUESTABLE: &str = "requestable";
+const MODE_SELECTABLE: &str = "selectable";
 const PRINCIPAL_USER: &str = "user";
 const PRINCIPAL_GROUP: &str = "group";
 
@@ -264,6 +270,7 @@ pub(crate) fn replace(
          DELETE FROM environment_forwards;
          DELETE FROM environment_nodes;
          DELETE FROM group_members;
+         DELETE FROM environment_sets;
          DELETE FROM environment_groups;
          DELETE FROM environment_addresses;
          DELETE FROM environments;
@@ -331,6 +338,7 @@ pub(crate) fn replace(
         for (mode, sets) in [
             (MODE_GRANTED, &attachment.granted),
             (MODE_REQUESTABLE, &attachment.requestable),
+            (MODE_SELECTABLE, &attachment.selectable),
         ] {
             for (position, set) in sets.iter().enumerate() {
                 transaction.execute(
@@ -407,6 +415,12 @@ pub(crate) fn replace(
             transaction.execute(
                 "INSERT INTO environment_groups (environment_id, group_id) VALUES (?1, ?2)",
                 params![environment.id.as_str(), group.as_str()],
+            )?;
+        }
+        for (position, set) in environment.permission_sets.iter().enumerate() {
+            transaction.execute(
+                "INSERT INTO environment_sets (environment_id, position, set_id) VALUES (?1, ?2, ?3)",
+                params![environment.id.as_str(), position as i64, set.as_str()],
             )?;
         }
     }
@@ -585,6 +599,7 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
             match mode.as_str() {
                 MODE_GRANTED => attachment.granted.push(set),
                 MODE_REQUESTABLE => attachment.requestable.push(set),
+                MODE_SELECTABLE => attachment.selectable.push(set),
                 other => return Err(corrupt("attachments", format!("unknown mode {other:?}"))),
             }
         }
@@ -697,6 +712,21 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
             environment
                 .additional_groups
                 .insert(id::<GroupId>("environment_groups", &group_id)?);
+        }
+        let mut statement = transaction.prepare(
+            "SELECT environment_id, set_id FROM environment_sets ORDER BY environment_id, position",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (env_id, set_id) = row?;
+            let environment = environments
+                .get_mut(&env_id)
+                .ok_or_else(|| corrupt("environment_sets", format!("orphan row for {env_id:?}")))?;
+            environment
+                .permission_sets
+                .push(id::<PermissionSetId>("environment_sets", &set_id)?);
         }
         definitions.environments = environments.into_values().collect();
     }
@@ -849,6 +879,7 @@ mod tests {
             Attachment {
                 granted: vec![set_id("web")],
                 requestable: vec![set_id("prod"), set_id("web")],
+                selectable: vec![set_id("vault"), set_id("prod")],
             },
         );
         attachments.insert(
@@ -856,6 +887,7 @@ mod tests {
             Attachment {
                 granted: vec![set_id("vault")],
                 requestable: Vec::new(),
+                selectable: Vec::new(),
             },
         );
 
@@ -866,6 +898,7 @@ mod tests {
         dev.addresses.insert("10.0.0.5/32".parse().unwrap());
         dev.addresses.insert("fd00::/64".parse().unwrap());
         dev.additional_groups.insert(GroupId::new("infra").unwrap());
+        dev.permission_sets = vec![set_id("prod"), set_id("vault")];
 
         let mut docs = PermissionSet::new(
             set_id("docs"),
@@ -1125,6 +1158,7 @@ mod tests {
             Attachment {
                 granted: vec![set_id("missing")],
                 requestable: Vec::new(),
+                selectable: Vec::new(),
             },
         );
         let error = store.replace_definitions(&definitions).unwrap_err();

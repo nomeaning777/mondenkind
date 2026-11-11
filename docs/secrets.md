@@ -330,6 +330,13 @@ inject = [
 env = { GH_TOKEN = "mondenkind-injected" }
 ```
 
+To give each environment of a person repositories of its own, write such a set for each and
+let the person choose among them per environment: list them in their
+`selectable_permission_sets`, and name one in an environment's `permission_sets`, or in its
+VM's `mondenkind/permission-sets` annotation (`docs/kubevirt.md`). The same goes for a
+`github-app`. Such a set writes its `inject` rules itself rather than including
+`builtin:github`, whose `github` comes without a scope: a set lends a secret with one scope.
+
 An environment may also ask for a narrowed token for a while
 (`mondenkind request --secret github --scope repositories=acme/tot --reason "..." --for 8h`),
 and `secret get` hands one out when the scope names repositories.

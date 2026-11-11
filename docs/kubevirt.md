@@ -110,6 +110,18 @@ virt-launcher pod, owned and shaped as its annotations say, within what the file
   namespace is opened to a principal there.
 - `mondenkind/additional-groups: "infra"` (comma separated, `group:` may prefix each) adds
   groups claiming the namespace, whose resources the environment may use too.
+- `mondenkind/permission-sets: "tot, builtin:github-read"` (comma separated) chooses sets
+  for this environment alone, among its owner's `selectable_permission_sets`, bound to the
+  owner. One the owner may not choose is left out, and said so in the sidecar's log; the
+  environment is made all the same. Two VMs of one person can so reach different
+  repositories, each with a set that lends `github` scoped to its own (as `tot` in
+  [docs/secrets.md](secrets.md#the-tokens)):
+
+  ```toml
+  [users.alice]
+  kubernetes_namespaces = ["dev-env"]
+  selectable_permission_sets = ["tot", "web"]
+  ```
 - `mondenkind/forward: "22"` asks for a tailnet node and opens its port 22 to the VM's
   (`"22, 2222:8080"` opens two); `mondenkind/hostname` names the node, which is otherwise
   named after the environment.

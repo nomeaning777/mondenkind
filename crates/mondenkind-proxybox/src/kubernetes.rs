@@ -6,8 +6,9 @@
 //! This module adds an environment for every VirtualMachineInstance labelled
 //! `mondenkind/environment` in a claimed namespace, owned by the principal its annotation
 //! names among those claiming the namespace (or the one principal claiming it), with the
-//! additional groups it names likewise, at the addresses the VMI reports, with a tailnet node
-//! when the VMI asks for one, and applies the result over the admin API. Then it follows the
+//! additional groups it names likewise and the sets it chooses among the owner's selectable
+//! ones, at the addresses the VMI reports, with a tailnet node when the VMI asks for one, and
+//! applies the result over the admin API. Then it follows the
 //! cluster: a change is applied within a moment, and the whole picture is taken afresh every
 //! `resync` and whenever the file changes.
 //!
@@ -31,7 +32,7 @@ use kube::Client;
 use kube::api::{Api, ApiResource, DynamicObject, ListParams};
 use kube::runtime::watcher::{self, Event};
 use kube::runtime::{WatchStreamExt, watcher as watch};
-use mondenkind_core::{GroupId, Principal};
+use mondenkind_core::{GroupId, PermissionSetId, Principal};
 use tracing::{debug, info, warn};
 
 use crate::admin::{AdminApi, AdminError, put_definitions};
@@ -52,6 +53,9 @@ pub const HOSTNAME_ANNOTATION: &str = "mondenkind/hostname";
 /// The annotation listing the node's forwards: `port` or `port:port` (node, workload), comma
 /// separated, such as `22, 2222:8080`.
 pub const FORWARD_ANNOTATION: &str = "mondenkind/forward";
+/// The annotation choosing sets for the environment alone, comma separated, among its owner's
+/// `selectable_permission_sets`; any other is left out with a warning.
+pub const PERMISSION_SETS_ANNOTATION: &str = "mondenkind/permission-sets";
 
 /// How long changes are left to settle before the definitions are applied.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -77,6 +81,9 @@ pub struct Workload {
     pub owner: Option<Principal>,
     /// The additional groups the workload names.
     pub additional_groups: Vec<GroupId>,
+    /// The sets the workload chooses, as it names them; checked against its owner's
+    /// selectable ones when compiled.
+    pub permission_sets: Vec<String>,
 }
 
 impl fmt::Display for Workload {
@@ -143,6 +150,14 @@ impl Workload {
                 }
             }
         }
+        let mut permission_sets: Vec<String> = Vec::new();
+        if let Some(text) = annotation(PERMISSION_SETS_ANNOTATION) {
+            for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+                if !permission_sets.iter().any(|set| set == entry) {
+                    permission_sets.push(entry.to_owned());
+                }
+            }
+        }
         let addresses = reported_addresses(&object.data)?;
         if addresses.is_empty() {
             return Err(WorkloadError::NoAddress);
@@ -156,6 +171,7 @@ impl Workload {
             forwards,
             owner,
             additional_groups,
+            permission_sets,
         })
     }
 
@@ -210,10 +226,22 @@ fn reported_addresses(data: &serde_json::Value) -> Result<Vec<IpAddr>, WorkloadE
 }
 
 /// The `[environments.<name>]` table for `workload`, owned by `owner`, with the additional
-/// groups the workload names.
+/// groups and the sets the workload names.
 pub fn environment_table(workload: &Workload, owner: &Principal) -> toml::Table {
     let mut table = toml::Table::new();
     table.insert("owner".into(), toml::Value::String(owner.to_string()));
+    if !workload.permission_sets.is_empty() {
+        table.insert(
+            "permission_sets".into(),
+            toml::Value::Array(
+                workload
+                    .permission_sets
+                    .iter()
+                    .map(|set| toml::Value::String(set.clone()))
+                    .collect(),
+            ),
+        );
+    }
     if !workload.additional_groups.is_empty() {
         table.insert(
             "additional_groups".into(),
@@ -327,6 +355,9 @@ pub struct Compiled {
     pub added: Vec<(String, String)>,
     /// The workloads left out, and why.
     pub skipped: Vec<(String, String)>,
+    /// What was left out of workloads that were added, and why: sets their owner may not
+    /// choose.
+    pub warnings: Vec<(String, String)>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -342,9 +373,8 @@ pub enum CompileError {
 /// reported and left out; one workload never holds up the rest. Workloads are taken in the
 /// order of their environment's name, so that the first of two claiming one name wins.
 pub fn compile(base: &str, workloads: &[Workload]) -> Result<Compiled, CompileError> {
-    let owners = DefinitionsFile::parse(base)?
-        .into_definitions()?
-        .kubernetes_namespaces;
+    let definitions = DefinitionsFile::parse(base)?.into_definitions()?;
+    let owners = &definitions.kubernetes_namespaces;
     let mut sorted: Vec<&Workload> = workloads.iter().collect();
     sorted.sort_by(|a, b| {
         (&a.environment, &a.namespace, &a.name).cmp(&(&b.environment, &b.namespace, &b.name))
@@ -352,6 +382,7 @@ pub fn compile(base: &str, workloads: &[Workload]) -> Result<Compiled, CompileEr
     let mut accepted: Vec<(String, toml::Table)> = Vec::new();
     let mut added = Vec::new();
     let mut skipped = Vec::new();
+    let mut warnings = Vec::new();
     let mut claimed: BTreeMap<&str, String> = BTreeMap::new();
     for workload in sorted {
         let id = workload.to_string();
@@ -411,7 +442,18 @@ pub fn compile(base: &str, workloads: &[Workload]) -> Result<Compiled, CompileEr
             ));
             continue;
         }
-        let table = environment_table(workload, owner);
+        let selectable = definitions
+            .attachments
+            .get(owner)
+            .map_or(&[][..], |attachment| &attachment.selectable[..]);
+        let (chosen, left_out) = chosen_sets(&workload.permission_sets, owner, selectable);
+        let table = environment_table(
+            &Workload {
+                permission_sets: chosen,
+                ..workload.clone()
+            },
+            owner,
+        );
         let mut candidate = accepted.clone();
         candidate.push((workload.environment.clone(), table.clone()));
         let (text, taken) = merge(base, &candidate)?;
@@ -433,6 +475,7 @@ pub fn compile(base: &str, workloads: &[Workload]) -> Result<Compiled, CompileEr
         }
         claimed.insert(&workload.environment, id.clone());
         accepted.push((workload.environment.clone(), table));
+        warnings.extend(left_out.into_iter().map(|reason| (id.clone(), reason)));
         added.push((workload.environment.clone(), id));
     }
     let (text, _) = merge(base, &accepted)?;
@@ -440,7 +483,31 @@ pub fn compile(base: &str, workloads: &[Workload]) -> Result<Compiled, CompileEr
         text,
         added,
         skipped,
+        warnings,
     })
+}
+
+/// Of the sets a workload `named`, the ones `owner` may choose (`selectable`), and why each
+/// other one is left out.
+fn chosen_sets(
+    named: &[String],
+    owner: &Principal,
+    selectable: &[PermissionSetId],
+) -> (Vec<String>, Vec<String>) {
+    let mut chosen = Vec::new();
+    let mut left_out = Vec::new();
+    for name in named {
+        match PermissionSetId::new(name) {
+            Ok(id) if selectable.contains(&id) => chosen.push(name.clone()),
+            Ok(_) => left_out.push(format!(
+                "permission set {name} is not among {owner}'s selectable_permission_sets ({PERMISSION_SETS_ANNOTATION}); left out"
+            )),
+            Err(error) => left_out.push(format!(
+                "{name:?} is not a permission set's name ({PERMISSION_SETS_ANNOTATION}): {error}; left out"
+            )),
+        }
+    }
+    (chosen, left_out)
 }
 
 // ---- the cluster ----
@@ -584,6 +651,9 @@ fn read_base(path: &Path) -> Result<(String, Option<SystemTime>), KubernetesErro
 fn report(compiled: &Compiled) {
     for (workload, reason) in &compiled.skipped {
         warn!(workload, "left out: {reason}");
+    }
+    for (workload, reason) in &compiled.warnings {
+        warn!(workload, "{reason}");
     }
     debug!(
         environments = ?compiled.added.iter().map(|(e, _)| e.as_str()).collect::<Vec<_>>(),
@@ -795,6 +865,22 @@ mod tests {
         );
         let owned = Workload::from_vmi(&owned).unwrap();
         assert_eq!(owned.owner, Some("user:bob".parse().unwrap()));
+        assert!(owned.permission_sets.is_empty());
+        // Sets as named, once each; checked only when compiled.
+        let choosing = vmi(
+            "dev-env",
+            "vm-1",
+            &[LABEL],
+            &[(
+                PERMISSION_SETS_ANNOTATION,
+                " tot, Bad Name,, tot ,builtin:github-read",
+            )],
+            &["10.0.0.1"],
+        );
+        assert_eq!(
+            Workload::from_vmi(&choosing).unwrap().permission_sets,
+            ["tot", "Bad Name", "builtin:github-read"]
+        );
         assert_eq!(
             owned.additional_groups,
             [
@@ -870,6 +956,7 @@ mod tests {
             forwards: vec![(22, 22), (2222, 8080)],
             owner: None,
             additional_groups: Vec::new(),
+            permission_sets: Vec::new(),
         }
     }
 
@@ -980,6 +1067,65 @@ mod tests {
         // A file that does not validate is the operator's problem, not a workload's.
         let error = compile("[users.alice]\nkubernetes_namespaces = [\"Dev\"]\n", &[]).unwrap_err();
         assert!(matches!(error, CompileError::Definitions(_)), "{error}");
+    }
+
+    #[test]
+    fn a_workload_chooses_among_its_owners_selectable_sets_and_the_rest_are_left_out() {
+        const CHOOSING: &str = "[permission_sets.tot]\ndomains = [\"tot.example.com\"]\n\
+                                [permission_sets.web]\ndomains = [\"web.example.com\"]\n\
+                                [users.alice]\nkubernetes_namespaces = [\"dev-env\"]\n\
+                                selectable_permission_sets = [\"tot\", \"builtin:github-read\"]\n\
+                                [groups.infra]\nkubernetes_namespaces = [\"dev-env\"]\n\
+                                members = [\"alice\"]\nselectable_permission_sets = [\"web\"]\n";
+        let mut a = workload_at("dev-env", "vm-1", "a", &["10.42.2.1"]);
+        a.owner = Some("user:alice".parse().unwrap());
+        a.additional_groups = vec![GroupId::new("infra").unwrap()];
+        a.permission_sets = ["tot", "web", "missing", "Bad Name", "builtin:github-read"]
+            .map(str::to_owned)
+            .to_vec();
+        // Left out with the workload, its sets say nothing.
+        let mut taken = workload_at("dev-env", "vm-2", "a", &["10.42.2.2"]);
+        taken.owner = Some("user:alice".parse().unwrap());
+        taken.permission_sets = vec!["web".into()];
+        let compiled = compile(CHOOSING, &[a, taken]).unwrap();
+        assert_eq!(
+            compiled.added,
+            [("a".to_owned(), "dev-env/vm-1".to_owned())]
+        );
+        assert_eq!(compiled.skipped.len(), 1);
+        let warnings: Vec<(&str, &str)> = compiled
+            .warnings
+            .iter()
+            .map(|(w, r)| (w.as_str(), r.as_str()))
+            .collect();
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        // Not the owner's to choose, though an additional group's; nowhere; not a name.
+        for (set, reason) in [
+            ("web", "not among user:alice's selectable_permission_sets"),
+            (
+                "missing",
+                "not among user:alice's selectable_permission_sets",
+            ),
+            ("\"Bad Name\"", "is not a permission set's name"),
+        ] {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|(w, r)| *w == "dev-env/vm-1" && r.contains(set) && r.contains(reason)),
+                "{set}: {warnings:?}"
+            );
+        }
+        let definitions = DefinitionsFile::parse(&compiled.text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        assert_eq!(
+            definitions.environments[0].permission_sets,
+            [
+                PermissionSetId::new("tot").unwrap(),
+                PermissionSetId::new("builtin:github-read").unwrap()
+            ]
+        );
     }
 
     #[test]

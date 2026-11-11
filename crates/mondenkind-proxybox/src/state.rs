@@ -487,6 +487,7 @@ mod tests {
                 Attachment {
                     granted: Vec::new(),
                     requestable: vec![PermissionSetId::new("prod").unwrap()],
+                    selectable: Vec::new(),
                 },
             )]),
             vec![dev],
@@ -599,6 +600,7 @@ mod tests {
                 Attachment {
                     granted: Vec::new(),
                     requestable: vec![PermissionSetId::new("prod").unwrap()],
+                    selectable: Vec::new(),
                 },
             )]),
             environments: vec![IsolatedEnvironment::new(

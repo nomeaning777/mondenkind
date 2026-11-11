@@ -10,8 +10,8 @@ its MCP relay. It holds the policy and decides on every attempt.
 **Environment** (`IsolatedEnvironment`) — One sandbox, VM or container behind ProxyBox, known
 by its addresses on the isolated network (`addresses`), or, with KubeVirt, by its VM. It
 belongs to one **owner**, a user or a group, and may draw on **additional groups**. An
-environment holds what its principals' permission sets grant, plus what its requests have
-been approved for. Its name is an `EnvironmentId`.
+environment holds what its principals' permission sets grant, plus the sets chosen for it
+alone, plus what its requests have been approved for. Its name is an `EnvironmentId`.
 
 **Principal** — Whoever a permission set is bound to and a secret belongs to: a **user**
 (`user:alice`, a person, reached over Slack or identified by a tailnet login) or a **group**
@@ -31,19 +31,24 @@ variables (`env`), git configuration (`gitconfig`) and a request limit
 **include** others (`includes`) and so be composed. ProxyBox brings **built-in sets** of its
 own, named `builtin:rust` and the like (`docs/builtin-sets.md`), some with parameters
 (`with = { host = ... }`). Sets are **granted** to a principal
-(`permission_sets`, always in force) or **requestable** (`requestable_permission_sets`,
-asked for from inside and approved for a time).
+(`permission_sets`, always in force to all its environments), **requestable**
+(`requestable_permission_sets`, asked for from inside and approved for a time), or
+**selectable** (`selectable_permission_sets`): **chosen** for one environment of the
+principal's own, in its definition (`permission_sets`) or its VM's annotation
+(`mondenkind/permission-sets`), and bound to the owner there alone; a selectable set may
+also be requested, and approved without expiry.
 
 **Grant** — A permission in force for an environment, with its **provenance**: static, from
-a granted set through a principal; or approved, from a permission request, until it
-expires. Decisions are allow-only: a thing is allowed when any grant covers it, refused
+a granted set through a principal or a set chosen for the environment; or approved, from a
+permission request, until it expires. Decisions are allow-only: a thing is allowed when any grant covers it, refused
 otherwise, and nothing denies.
 
 **Permission request** (`mondenkind request`) — What an environment asks for when a grant is
 missing: requestable sets, single permissions, secrets, GCP roles, MCP tools, for a
 duration. The **approver** (the owner, or any member of the owning group) decides over an
 **approval channel**, Slack today, or the admin API. Approval grants at once; expiry,
-denial and revocation end it.
+denial and revocation end it. An approved set grants only while a principal of the
+environment still offers it, as requestable or selectable.
 
 **Definitions** — The TOML file an administrator writes: permission sets, users, groups,
 their secrets and contacts, MCP servers and, outside Kubernetes, the environments. Applying

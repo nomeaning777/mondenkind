@@ -223,6 +223,26 @@ const MIGRATIONS: &[&str] = &[
          updated_by TEXT NOT NULL,
          PRIMARY KEY (owner_kind, owner_id, name)
      );",
+    // 19: sets a principal's environments may each be given on their own, and the ones
+    // chosen for each environment
+    "CREATE TABLE attachments_new (
+         principal_kind TEXT NOT NULL CHECK (principal_kind IN ('user', 'group')),
+         principal_id TEXT NOT NULL,
+         mode TEXT NOT NULL CHECK (mode IN ('granted', 'requestable', 'selectable')),
+         position INTEGER NOT NULL,
+         set_id TEXT NOT NULL REFERENCES permission_sets(id),
+         PRIMARY KEY (principal_kind, principal_id, mode, position)
+     );
+     INSERT INTO attachments_new (principal_kind, principal_id, mode, position, set_id)
+         SELECT principal_kind, principal_id, mode, position, set_id FROM attachments;
+     DROP TABLE attachments;
+     ALTER TABLE attachments_new RENAME TO attachments;
+     CREATE TABLE environment_sets (
+         environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+         position INTEGER NOT NULL,
+         set_id TEXT NOT NULL REFERENCES permission_sets(id),
+         PRIMARY KEY (environment_id, position)
+     );",
 ];
 
 /// The schema version this build writes.
@@ -259,6 +279,45 @@ mod tests {
             .unwrap();
         assert_eq!(version, CURRENT_VERSION);
         migrate(&connection).unwrap();
+    }
+
+    #[test]
+    fn attachments_survive_the_move_to_a_table_that_takes_selectable_sets() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .unwrap();
+        for (index, migration) in MIGRATIONS[..18].iter().enumerate() {
+            let version = index + 1;
+            connection
+                .execute_batch(&format!(
+                    "BEGIN; {migration} PRAGMA user_version = {version}; COMMIT;"
+                ))
+                .unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO permission_sets (id, description) VALUES ('web', '');
+                 INSERT INTO users (id) VALUES ('alice');
+                 INSERT INTO attachments (principal_kind, principal_id, mode, position, set_id)
+                     VALUES ('user', 'alice', 'granted', 0, 'web');",
+            )
+            .unwrap();
+        migrate(&connection).unwrap();
+        let mode: String = connection
+            .query_row(
+                "SELECT mode FROM attachments WHERE principal_id = 'alice'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mode, "granted");
+        connection
+            .execute_batch(
+                "INSERT INTO attachments (principal_kind, principal_id, mode, position, set_id)
+                     VALUES ('user', 'alice', 'selectable', 0, 'web');",
+            )
+            .unwrap();
     }
 
     #[test]

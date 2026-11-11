@@ -226,6 +226,7 @@ impl From<PolicyError> for ApiError {
             | PolicyError::UnknownPrincipal { .. }
             | PolicyError::UnknownGroup(_)
             | PolicyError::UnknownMember { .. }
+            | PolicyError::NotSelectable { .. }
             | PolicyError::OverlappingAddresses { .. } => {
                 warn!(%error, "unexpected policy error in the API");
                 (S::INTERNAL_SERVER_ERROR, Code::Internal)
@@ -339,9 +340,13 @@ pub(crate) fn environment_view(
             .map(ToString::to_string)
             .collect(),
         granted_sets,
+        // With the limit an approval has here: none for a set the owner may choose.
         requestable_sets: policy
             .requestable_sets(environment)
-            .map(permission_set_view)
+            .map(|set| api::PermissionSet {
+                max_request_duration: policy.request_limit(environment, set).map(duration_to_span),
+                ..permission_set_view(set)
+            })
             .collect(),
         tailnet,
     }
@@ -1651,6 +1656,7 @@ mod tests {
                     Attachment {
                         granted: vec![PermissionSetId::new("web").unwrap()],
                         requestable: vec![PermissionSetId::new("prod").unwrap()],
+                        selectable: Vec::new(),
                     },
                 ),
                 (bob, Attachment::default()),
@@ -1736,6 +1742,7 @@ mod tests {
                             PermissionSetId::new("broken").unwrap(),
                         ],
                         requestable: Vec::new(),
+                        selectable: Vec::new(),
                     },
                 ),
                 (
@@ -1743,6 +1750,7 @@ mod tests {
                     Attachment {
                         granted: vec![PermissionSetId::new("cloud").unwrap()],
                         requestable: Vec::new(),
+                        selectable: Vec::new(),
                     },
                 ),
                 (
@@ -1750,6 +1758,7 @@ mod tests {
                     Attachment {
                         granted: vec![PermissionSetId::new("cloud").unwrap()],
                         requestable: Vec::new(),
+                        selectable: Vec::new(),
                     },
                 ),
             ]),
@@ -2297,6 +2306,7 @@ addresses = ["10.0.0.7/32"]
                 Attachment {
                     granted: vec![PermissionSetId::new("gcp-viewer").unwrap()],
                     requestable: vec![PermissionSetId::new("gcp-deploy").unwrap()],
+                    selectable: Vec::new(),
                 },
             )]),
             vec![dev],
