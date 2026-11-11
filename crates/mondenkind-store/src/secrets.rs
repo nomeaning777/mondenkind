@@ -9,7 +9,10 @@ use std::path::PathBuf;
 
 use mondenkind_core::Scope;
 
-use crate::github::{GithubApp, GithubAppConfig, GithubAppError, ScopeError};
+use crate::github::{
+    GithubApp, GithubAppConfig, GithubAppError, GithubOauthApp, GithubOauthAppConfig, GithubUser,
+    GithubUserConfig, ScopeError,
+};
 
 /// What a secret is, which tells how it is used: how it is injected into requests, the
 /// environment variable it is usually handed over in, and what a scope means for it.
@@ -22,10 +25,22 @@ pub enum SecretKind {
     /// A GitHub App whose private key is the value's source; installation tokens are
     /// derived from it, narrowed by scope.
     GithubApp(GithubApp),
+    /// A GitHub App as an OAuth client, whose client secret is the value: people sign in
+    /// through it. ProxyBox's own; never lent.
+    GithubOauthApp(GithubOauthApp),
+    /// A person signed in to GitHub through a `github-oauth-app`, whose refresh token is the
+    /// value; user tokens are derived from it, narrowed by scope. Only the sign-in makes one.
+    GithubUser(GithubUser),
 }
 
 /// The kinds, as written in definitions.
-pub const KIND_NAMES: [&str; 3] = ["opaque", "github-token", "github-app"];
+pub const KIND_NAMES: [&str; 5] = [
+    "opaque",
+    "github-token",
+    "github-app",
+    "github-oauth-app",
+    "github-user",
+];
 
 impl SecretKind {
     /// The kind's name in definitions and rows.
@@ -34,18 +49,37 @@ impl SecretKind {
             SecretKind::Opaque => "opaque",
             SecretKind::GithubToken => "github-token",
             SecretKind::GithubApp(_) => "github-app",
+            SecretKind::GithubOauthApp(_) => "github-oauth-app",
+            SecretKind::GithubUser(_) => "github-user",
         }
     }
 
     /// A kind from its name and its stored configuration (JSON; `{}` for kinds without one).
     pub fn from_parts(name: &str, config: &str) -> Result<Self, KindError> {
+        let config_error = |e: serde_json::Error| KindError::Config {
+            kind: name.to_owned(),
+            detail: e.to_string(),
+        };
         match name {
             "opaque" => Ok(SecretKind::Opaque),
             "github-token" => Ok(SecretKind::GithubToken),
             "github-app" => {
-                let config: GithubAppConfig =
-                    serde_json::from_str(config).map_err(|e| KindError::Config(e.to_string()))?;
+                let config: GithubAppConfig = serde_json::from_str(config).map_err(config_error)?;
                 Ok(SecretKind::GithubApp(GithubApp::from_config(config)?))
+            }
+            "github-oauth-app" => {
+                let config: GithubOauthAppConfig =
+                    serde_json::from_str(config).map_err(config_error)?;
+                Ok(SecretKind::GithubOauthApp(
+                    GithubOauthApp::from_config(config).map_err(KindError::GithubOauthApp)?,
+                ))
+            }
+            "github-user" => {
+                let config: GithubUserConfig =
+                    serde_json::from_str(config).map_err(config_error)?;
+                Ok(SecretKind::GithubUser(
+                    GithubUser::from_config(config).map_err(KindError::GithubUser)?,
+                ))
             }
             other => Err(KindError::Unknown(UnknownSecretKind(other.to_owned()))),
         }
@@ -58,11 +92,18 @@ impl SecretKind {
             SecretKind::GithubApp(app) => {
                 serde_json::to_string(&app.to_config()).expect("plain data")
             }
+            SecretKind::GithubOauthApp(app) => {
+                serde_json::to_string(&app.to_config()).expect("plain data")
+            }
+            SecretKind::GithubUser(user) => {
+                serde_json::to_string(&user.to_config()).expect("plain data")
+            }
         };
         (self.name(), config)
     }
 
-    /// Whether `scope` fits this kind and its definition.
+    /// Whether `scope` fits this kind and its definition. A `github-oauth-app` fits none: it
+    /// is ProxyBox's own, and no set lends it.
     pub fn check_scope(&self, scope: &Scope) -> Result<(), ScopeError> {
         match self {
             SecretKind::Opaque | SecretKind::GithubToken => {
@@ -73,6 +114,8 @@ impl SecretKind {
                 }
             }
             SecretKind::GithubApp(app) => app.narrow(scope).map(|_| ()),
+            SecretKind::GithubOauthApp(_) => Err(ScopeError::NotLent),
+            SecretKind::GithubUser(user) => user.narrow(scope).map(|_| ()),
         }
     }
 }
@@ -82,10 +125,22 @@ impl SecretKind {
 pub enum KindError {
     #[error("{0}")]
     Unknown(#[from] UnknownSecretKind),
-    #[error("github-app configuration: {0}")]
-    Config(String),
+    #[error("{kind} configuration: {detail}")]
+    Config { kind: String, detail: String },
     #[error("github-app: {0}")]
     GithubApp(#[from] GithubAppError),
+    #[error("github-oauth-app: {0}")]
+    GithubOauthApp(GithubAppError),
+    #[error("github-user: {0}")]
+    GithubUser(GithubAppError),
+}
+
+impl SecretKind {
+    /// Whether only ProxyBox makes secrets of this kind: a `github-user` comes from a
+    /// person signing in, never from a definitions file or a value someone sends.
+    pub fn is_made_by_sign_in(&self) -> bool {
+        matches!(self, SecretKind::GithubUser(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -119,10 +174,15 @@ mod tests {
     #[test]
     fn kinds_round_trip_through_their_parts() {
         for name in KIND_NAMES {
-            let config = if name == "github-app" {
-                r#"{"app_id":1,"installations":[{"id":2,"repositories":["a/*"],"permissions":{"contents":"read"}}]}"#
-            } else {
-                "{}"
+            let config = match name {
+                "github-app" => {
+                    r#"{"app_id":1,"installations":[{"id":2,"repositories":["a/*"],"permissions":{"contents":"read"}}]}"#
+                }
+                "github-oauth-app" => r#"{"client_id":"Iv23liExample01","host":"ghe.example.com"}"#,
+                "github-user" => {
+                    r#"{"app":"group:infra/login","client_id":"Iv1.x","login":"alice-gh","user_id":7}"#
+                }
+                _ => "{}",
             };
             let kind = SecretKind::from_parts(name, config).unwrap();
             assert_eq!(kind.name(), name);
@@ -133,7 +193,7 @@ mod tests {
         let error = SecretKind::from_parts("aws", "{}").unwrap_err();
         assert_eq!(
             error.to_string(),
-            "unknown secret kind \"aws\"; known kinds: opaque, github-token, github-app"
+            "unknown secret kind \"aws\"; known kinds: opaque, github-token, github-app, github-oauth-app, github-user"
         );
         assert!(matches!(
             SecretKind::from_parts("github-app", r#"{"app_id":1}"#).unwrap_err(),
@@ -141,8 +201,26 @@ mod tests {
         ));
         assert!(matches!(
             SecretKind::from_parts("github-app", "nope").unwrap_err(),
-            KindError::Config(_)
+            KindError::Config { ref kind, .. } if kind == "github-app"
         ));
+        assert_eq!(
+            SecretKind::from_parts("github-oauth-app", r#"{"client_id":""}"#)
+                .unwrap_err()
+                .to_string(),
+            "github-oauth-app: client_id \"\" is not a client ID; copy it from the App's settings page"
+        );
+        // A typo is not a server left out.
+        assert!(matches!(
+            SecretKind::from_parts("github-oauth-app", r#"{"client_id":"Iv1.x","hots":"ghe"}"#)
+                .unwrap_err(),
+            KindError::Config { ref kind, .. } if kind == "github-oauth-app"
+        ));
+    }
+
+    #[test]
+    fn an_oauth_app_is_never_lent() {
+        let app = SecretKind::from_parts("github-oauth-app", r#"{"client_id":"Iv1.x"}"#).unwrap();
+        assert_eq!(app.check_scope(&Scope::new()), Err(ScopeError::NotLent));
     }
 
     #[test]

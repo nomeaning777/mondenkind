@@ -17,6 +17,8 @@ pub mod duration;
 pub mod env_log;
 pub mod gcp;
 pub mod github;
+pub mod github_login;
+pub mod github_user;
 pub mod http;
 pub mod identity;
 pub mod jwt;

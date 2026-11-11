@@ -209,10 +209,32 @@ impl Client {
             .await
     }
 
-    /// Forgets a secret of `owner`'s on the user API.
-    pub async fn delete_owned_secret(&self, owner: &str, name: &str) -> Result<(), ClientError> {
-        self.call_empty(Method::DELETE, &format!("/secrets/{owner}/{name}"))
+    /// Starts signing in to GitHub on the user API.
+    pub async fn start_github_login(
+        &self,
+        body: &api::StartGithubLogin,
+    ) -> Result<api::GithubLogin, ClientError> {
+        self.call(Method::POST, "/github/logins", Some(body)).await
+    }
+
+    /// Where a sign-in to GitHub is, on the user API.
+    pub async fn github_login(&self, id: &str) -> Result<api::GithubLogin, ClientError> {
+        self.call(Method::GET, &format!("/github/logins/{id}"), None::<&()>)
             .await
+    }
+
+    /// Forgets a secret of `owner`'s on the user API.
+    pub async fn delete_owned_secret(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> Result<api::DeletedSecret, ClientError> {
+        self.call(
+            Method::DELETE,
+            &format!("/secrets/{owner}/{name}"),
+            None::<&()>,
+        )
+        .await
     }
 
     /// The variables, unless they are still those of `tag` (`None` then), with the tag of the
@@ -293,42 +315,6 @@ impl Client {
         body: &api::SubmitRequest,
     ) -> Result<api::PermissionRequest, ClientError> {
         self.call(Method::POST, "/requests", Some(body)).await
-    }
-
-    /// A call answered without a body (204).
-    async fn call_empty(&self, method: Method, path: &str) -> Result<(), ClientError> {
-        let uri = format!(
-            "{}{}{path}",
-            self.endpoint.to_string().trim_end_matches('/'),
-            api::VERSION_PREFIX
-        );
-        let request = Request::builder()
-            .method(method)
-            .uri(uri)
-            .body(Full::new(Bytes::new()))
-            .map_err(ClientError::Request)?;
-        let response =
-            self.http
-                .request(request)
-                .await
-                .map_err(|source| ClientError::Transport {
-                    endpoint: self.endpoint.clone(),
-                    source: Box::new(source),
-                })?;
-        let status = response.status();
-        let bytes = response
-            .into_body()
-            .collect()
-            .await
-            .map_err(ClientError::Body)?
-            .to_bytes();
-        if status.is_success() {
-            return Ok(());
-        }
-        Err(match serde_json::from_slice::<api::Error>(&bytes) {
-            Ok(error) => ClientError::Api { status, error },
-            Err(_) => ClientError::Unexpected { status },
-        })
     }
 
     async fn call<T: DeserializeOwned>(

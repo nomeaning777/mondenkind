@@ -41,6 +41,8 @@ pub struct UserApiState {
     pub nodes: Option<Arc<Nodes>>,
     /// The issuer of the tokens programs inside check, whose public keys are read here.
     pub jwt: Option<Arc<crate::jwt::Jwt>>,
+    /// People signing in to GitHub.
+    pub github_logins: Arc<crate::github_login::Logins>,
 }
 
 /// Routes for people. Serve with `into_make_service_with_connect_info::<TailnetPeer>()`.
@@ -58,6 +60,8 @@ pub fn user_router(state: UserApiState) -> Router {
             "/v1/secrets/{owner}/{name}",
             put(store_owned_secret).delete(delete_owned_secret),
         )
+        .route("/v1/github/logins", post(start_github_login))
+        .route("/v1/github/logins/{id}", get(github_login))
         .route(crate::jwt::JWKS_PATH, get(issuer_jwks))
         .route(crate::jwt::DISCOVERY_PATH, get(issuer_discovery))
         .with_state(state)
@@ -275,6 +279,11 @@ async fn store_owned_secret(
         .map_or_else(|| "{}".to_owned(), serde_json::Value::to_string);
     let kind = mondenkind_store::SecretKind::from_parts(&body.kind, &config)
         .map_err(|e| ApiError::invalid(format!("kind: {e}")))?;
+    if kind.is_made_by_sign_in() {
+        return Err(ApiError::invalid(
+            "kind: a github-user comes from signing in: mondenkind user github login",
+        ));
+    }
     let mut policy = write(&policy);
     let (owner, name) = kept(&policy, &person, &owner, &name)?;
     let secret_ref = mondenkind_core::SecretRef::new(owner.clone(), name.clone());
@@ -305,23 +314,158 @@ async fn store_owned_secret(
     }))
 }
 
-/// Forgets a secret of `owner`'s, as `person`.
+/// Forgets a secret of `owner`'s, as `person`; a sign-in is ended on GitHub too.
 async fn delete_owned_secret(
-    State(UserApiState { policy, .. }): State<UserApiState>,
+    State(UserApiState {
+        policy,
+        github_logins,
+        ..
+    }): State<UserApiState>,
     person: Person,
     Path((owner, name)): Path<(String, String)>,
-) -> Result<StatusCode, ApiError> {
-    let mut policy = write(&policy);
-    let (owner, name) = kept(&policy, &person, &owner, &name)?;
-    if !policy.delete_owned_secret(&owner, &name, &person.user, Timestamp::now())? {
+) -> ApiResult<api::DeletedSecret> {
+    let (owner, name) = kept(&read(&policy), &person, &owner, &name)?;
+    let secret = mondenkind_core::SecretRef::new(owner.clone(), name.clone());
+    let github = github_logins.github();
+    // A sign-in is not renewed while it is forgotten: a renewal would store a refresh token
+    // after it, or use up the one it is ended with.
+    let held = github.hold_sign_in(&secret).await;
+    let signed_in = {
+        let mut policy = write(&policy);
+        let signed_in = crate::github_user::sign_in_at(&policy, &secret);
+        if !policy.delete_owned_secret(&owner, &name, &person.user, Timestamp::now())? {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                api::ErrorCode::UnknownSecret,
+                format!("{owner} stored no secret {name}"),
+            ));
+        }
+        signed_in
+    };
+    let tokens = github.take_tokens(&secret);
+    drop(held);
+    info!(%secret, by = %person.user, "owner's secret deleted");
+    let sign_in = match signed_in {
+        Some((user, refresh)) => Some(github.end_sign_in(&policy, &user, refresh, tokens).await),
+        None => None,
+    };
+    Ok(Json(api::DeletedSecret {
+        owner: owner.to_string(),
+        name: name.to_string(),
+        sign_in,
+    }))
+}
+
+/// Starts `person` signing in to GitHub through a `github-oauth-app` they keep, or a group of
+/// theirs keeps; the sign-in becomes their own `github-user` secret.
+async fn start_github_login(
+    State(UserApiState {
+        policy,
+        github_logins,
+        ..
+    }): State<UserApiState>,
+    person: Person,
+    Json(body): Json<api::StartGithubLogin>,
+) -> ApiResult<api::GithubLogin> {
+    if crate::secrets::vault().is_none() {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
-            api::ErrorCode::UnknownSecret,
-            format!("{owner} stored no secret {name}"),
+            api::ErrorCode::InvalidRequest,
+            "this ProxyBox keeps no owners' secrets ([secrets] key_file is not configured)",
         ));
     }
-    info!(secret = %format!("{owner}/{name}"), by = %person.user, "owner's secret deleted");
-    Ok(StatusCode::NO_CONTENT)
+    let (app_ref, app, name) = {
+        let policy = read(&policy);
+        let app_ref: mondenkind_core::SecretRef = body
+            .app
+            .parse()
+            .map_err(|e| ApiError::invalid(format!("app {:?}: {e}", body.app)))?;
+        if !may_keep(&policy, &person, &app_ref.owner) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                api::ErrorCode::NotAnApprover,
+                format!(
+                    "{} signs in only through Apps they keep or their groups keep",
+                    person.user
+                ),
+            ));
+        }
+        let spec = policy
+            .definitions()
+            .secret(&app_ref.owner, &app_ref.name)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    api::ErrorCode::UnknownSecret,
+                    format!("{app_ref} is no secret"),
+                )
+            })?;
+        let mondenkind_store::SecretKind::GithubOauthApp(app) = &spec.kind else {
+            return Err(ApiError::invalid(format!(
+                "{app_ref} is a {}, not a github-oauth-app",
+                spec.kind.name()
+            )));
+        };
+        let name = body
+            .name
+            .as_deref()
+            .unwrap_or(crate::github_login::DEFAULT_NAME);
+        let name = mondenkind_core::SecretName::new(name)
+            .map_err(|e| ApiError::invalid(format!("name {name:?}: {e}")))?;
+        let owner = Principal::User(person.user.clone());
+        // Refused now rather than once the person has signed in.
+        if policy.declares(&owner, &name) {
+            return Err(crate::state::WriteError::Declared { owner, name }.into());
+        }
+        let secret = mondenkind_core::SecretRef::new(owner, name.clone());
+        if let Some(kind) = crate::github_login::other_secret_at(&policy, &secret) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                api::ErrorCode::InvalidRequest,
+                crate::github_login::taken(&secret, kind),
+            ));
+        }
+        (app_ref, app.clone(), name)
+    };
+    let started = github_logins
+        .start(person.user.clone(), app_ref, app, name)
+        .await
+        .map_err(|error| match error {
+            crate::github_login::LoginError::TooMany { .. } => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                api::ErrorCode::InvalidRequest,
+                error.to_string(),
+            ),
+            _ => ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                api::ErrorCode::Internal,
+                error.to_string(),
+            ),
+        })?;
+    // ProxyBox logs the sign-in itself; this says from where.
+    info!(by = %person.user, login = %person.login, device = %person.device, sign_in = %started.id, "GitHub sign-in asked for");
+    Ok(Json(started))
+}
+
+/// Where a sign-in `person` started is.
+async fn github_login(
+    State(UserApiState { github_logins, .. }): State<UserApiState>,
+    person: Person,
+    Path(id): Path<String>,
+) -> ApiResult<api::GithubLogin> {
+    github_logins
+        .view(&id, &person.user)
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                api::ErrorCode::InvalidRequest,
+                format!(
+                    "{} started no sign-in {id}, or it finished long ago",
+                    person.user
+                ),
+            )
+        })
 }
 
 async fn approve(
@@ -444,6 +588,13 @@ mod tests {
     }
 
     async fn router_with(jwt: Option<Arc<crate::jwt::Jwt>>) -> (Router, SharedPolicy) {
+        router_minting(jwt, Arc::new(crate::github::tests::test_minter())).await
+    }
+
+    async fn router_minting(
+        jwt: Option<Arc<crate::jwt::Jwt>>,
+        github: Arc<crate::github::Minter>,
+    ) -> (Router, SharedPolicy) {
         let user = |name: &str| Principal::User(UserId::new(name).unwrap());
         let ops = GroupId::new("ops").unwrap();
         let mut prod = PermissionSet::new(
@@ -522,6 +673,7 @@ mod tests {
             notifications: Notifications::none(),
             nodes: None,
             jwt,
+            github_logins: Arc::new(crate::github_login::Logins::new(policy.clone(), github)),
         });
         (router, policy)
     }
@@ -602,9 +754,32 @@ mod tests {
             json!({ "value": "" }),
             json!({ "value": "x", "kind": "aws" }),
             json!({ "value": "x", "kind": "github-app" }),
+            json!({ "value": "x", "kind": "github-oauth-app" }),
+            json!({ "value": "x", "kind": "github-oauth-app", "config": { "client_id": "a b" } }),
         ] {
             let (status, json) = put("/v1/secrets/user:alice/other", body.clone()).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {json}");
+        }
+        // A group keeps its own GitHub App for people to sign in through, on its server.
+        let (status, json) = put(
+            "/v1/secrets/group:ops/ghe-login",
+            json!({
+                "kind": "github-oauth-app",
+                "value": "client-secret",
+                "config": { "client_id": "Iv1.0123abcd", "host": "ghe.example.com" },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["kind"], "github-oauth-app");
+        {
+            let policy = read(&policy);
+            let secret: mondenkind_core::SecretRef = "group:ops/ghe-login".parse().unwrap();
+            let spec = crate::secrets::spec(&policy, &secret).unwrap();
+            let mondenkind_store::SecretKind::GithubOauthApp(app) = &spec.kind else {
+                panic!("{:?}", spec.kind);
+            };
+            assert_eq!(app.web_base(), "https://ghe.example.com");
         }
         // Gone once.
         let (status, _) = call(
@@ -615,7 +790,7 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(status, StatusCode::OK);
         let (status, _) = call(
             &router,
             LAPTOP,
@@ -628,6 +803,185 @@ mod tests {
         let policy = read(&policy);
         let secret: mondenkind_core::SecretRef = "user:alice/github".parse().unwrap();
         assert!(crate::secrets::spec(&policy, &secret).is_err());
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_sign_in_ends_it_on_github() {
+        use crate::github_user::tests::{app_on, fake_github, github, login, store, user};
+        crate::secrets::test_vault();
+        let (fake, base) = fake_github().await;
+        let minter = Arc::new(crate::github::tests::test_minter().with_api_base(base));
+        let (router, policy) = router_minting(None, minter.clone()).await;
+        store(&policy, &login(), app_on(None), "client-secret-value");
+        store(
+            &policy,
+            &github(),
+            mondenkind_store::SecretKind::GithubUser(user()),
+            "ghr_0",
+        );
+        // In use: renewed once (ghu_1, ghr_1 stored), narrowed once.
+        minter
+            .user_token(
+                &policy,
+                &github(),
+                &user(),
+                &mondenkind_core::Scope::from([("repositories".into(), "acme/*".into())]),
+            )
+            .await
+            .unwrap();
+
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "DELETE",
+            "/v1/secrets/user:alice/github",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json,
+            json!({ "owner": "user:alice", "name": "github", "sign_in": { "state": "ended" } })
+        );
+        // The stored refresh token is used up (GitHub takes only ghr_2 now, which nobody
+        // kept), and every user token is revoked: the cached one, the narrowed one, and the
+        // one the last renewal gave.
+        assert_eq!(*fake.renewals.lock().unwrap(), 2);
+        assert_eq!(*fake.refresh.lock().unwrap(), "ghr_2");
+        let revoked = fake.revoked.lock().unwrap().clone();
+        for token in ["ghu_1", "ghu_scoped_1", "ghu_2"] {
+            assert!(revoked.contains(token), "{token}: {revoked:?}");
+        }
+        assert!(crate::secrets::spec(&read(&policy), &github()).is_err());
+
+        // Signed in again, then the App is removed first: the refresh token is still used
+        // up, which needs no client secret, but nothing can be revoked.
+        store(
+            &policy,
+            &github(),
+            mondenkind_store::SecretKind::GithubUser(user()),
+            "ghr_2",
+        );
+        let (status, _) = call(
+            &router,
+            LAPTOP,
+            "DELETE",
+            "/v1/secrets/user:alice/login",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "DELETE",
+            "/v1/secrets/user:alice/github",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["sign_in"]["state"], "lapsing", "{json}");
+        assert_eq!(*fake.refresh.lock().unwrap(), "ghr_3");
+        assert!(!fake.revoked.lock().unwrap().contains("ghu_3"));
+    }
+
+    #[tokio::test]
+    async fn people_sign_in_only_through_apps_they_or_their_groups_keep() {
+        crate::secrets::test_vault();
+        let (router, _policy) = router().await;
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/group:ops/plain",
+            Some(json!({ "value": "x" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let login = |peer, body: Value| {
+            let router = router.clone();
+            async move { call(&router, peer, "POST", "/v1/github/logins", Some(body)).await }
+        };
+        for (peer, body, expected) in [
+            // Not a secret anyone keeps.
+            (
+                LAPTOP,
+                json!({ "app": "group:ops/nothing" }),
+                StatusCode::NOT_FOUND,
+            ),
+            // A secret, but no App.
+            (
+                LAPTOP,
+                json!({ "app": "group:ops/plain" }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            // Not bob's group.
+            (
+                BOBS_LAPTOP,
+                json!({ "app": "group:ops/plain" }),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                LAPTOP,
+                json!({ "app": "ops/plain" }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let (status, json) = login(peer, body.clone()).await;
+            assert_eq!(status, expected, "{body}: {json}");
+        }
+        // A github-user comes from signing in, never from a value sent.
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/user:alice/github",
+            Some(json!({
+                "value": "ghr_x",
+                "kind": "github-user",
+                "config": {
+                    "app": "group:ops/login",
+                    "client_id": "Iv1.0123abcd",
+                    "login": "alice-gh",
+                    "user_id": 7,
+                },
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert!(json.to_string().contains("signing in"), "{json}");
+        // A sign-in never takes the place of another secret: her token stays.
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/group:ops/login",
+            Some(json!({
+                "value": "client-secret",
+                "kind": "github-oauth-app",
+                "config": { "client_id": "Iv1.0123abcd" },
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let (status, _) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/user:alice/github",
+            Some(json!({ "value": "ghp_alice", "kind": "github-token" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, json) = login(LAPTOP, json!({ "app": "group:ops/login" })).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert!(
+            json.to_string().contains("is a github-token already"),
+            "{json}"
+        );
+        // Nobody's sign-in is anybody else's.
+        let (status, _) = get(&router, LAPTOP, "/v1/github/logins/nope").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

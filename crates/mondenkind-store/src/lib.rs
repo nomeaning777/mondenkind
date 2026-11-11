@@ -184,6 +184,20 @@ impl Store {
         self.with(|connection| owned::all(connection))
     }
 
+    /// Replaces the sealed value of an owner's secret while it is still `old_nonce`'s, and
+    /// nothing else of it; whether it was. For values ProxyBox replaces itself, such as a
+    /// sign-in's refresh token at every refresh.
+    pub fn renew_owned_secret(
+        &self,
+        owner: &mondenkind_core::Principal,
+        name: &mondenkind_core::SecretName,
+        old_nonce: &[u8],
+        nonce: &[u8],
+        sealed: &[u8],
+    ) -> Result<bool, StoreError> {
+        self.with(|connection| owned::renew(connection, owner, name, old_nonce, nonce, sealed))
+    }
+
     /// Forgets an owner's secret; whether there was one.
     pub fn delete_owned_secret(
         &self,

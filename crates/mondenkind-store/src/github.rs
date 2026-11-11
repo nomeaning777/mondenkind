@@ -2,13 +2,16 @@
 //! key mints installation tokens narrowed to repositories and permissions.
 //!
 //! An installation token is good for one installation, that is one account (a user or an
-//! organization). The definition lists every installation the App may be used with; which
-//! one a request needs is read from the account named in its path, or taken from the
-//! `default` account when the path names none (GraphQL, for one).
+//! organization). The definition lists every installation the App may be used with.
 //!
 //! A scope narrows a grant within the definition: `repositories` lists repositories or
 //! `owner/*` patterns, `permissions.<name>` lowers a permission's level. A scope may not
 //! name what the definition does not allow.
+//!
+//! Which installation a request uses: the one a scope's repositories are in, whatever the
+//! request is about, so that GitHub refuses the token what lies outside the scope; without
+//! repositories in the scope, the one of the account named in the request's path, or the
+//! `default` account when the path names none (GraphQL, for one).
 //!
 //! An App belongs to one GitHub: github.com, or a GitHub Enterprise Server named by its
 //! `host`. That decides where tokens are minted (`https://api.github.com`, or
@@ -17,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use mondenkind_core::{DomainName, Scope};
+use mondenkind_core::{DomainName, Scope, SecretRef};
 use serde::{Deserialize, Serialize};
 
 /// The GitHub an App belongs to when none is named.
@@ -134,6 +137,12 @@ pub enum GithubAppError {
         "host {0:?} is not a host name; write a GitHub Enterprise Server's name, such as ghe.example.com"
     )]
     Host(String),
+    #[error("client_id {0:?} is not a client ID; copy it from the App's settings page")]
+    ClientId(String),
+    #[error("app {0:?} is not a secret, written owner/name")]
+    SignedInThrough(String),
+    #[error("login is empty")]
+    Login,
 }
 
 /// Why a scope cannot be applied to a secret.
@@ -141,6 +150,10 @@ pub enum GithubAppError {
 pub enum ScopeError {
     #[error("this kind of secret takes no scope")]
     NotScopable,
+    #[error(
+        "a github-oauth-app is for people to sign in with (mondenkind user github login); no set lends it"
+    )]
+    NotLent,
     #[error("unknown scope key {0:?}")]
     UnknownKey(String),
     #[error("{0}")]
@@ -154,6 +167,15 @@ pub enum ScopeError {
         first: RepositoryPattern,
         second: RepositoryPattern,
     },
+    #[error("repositories {first} and {second} are in different accounts; one scope takes one")]
+    SeveralAccounts {
+        first: RepositoryPattern,
+        second: RepositoryPattern,
+    },
+    #[error(
+        "permissions alone do not narrow a person's token, which is narrowed to the one account its repositories are in; name repositories too (owner/* for all of an account)"
+    )]
+    PermissionsWithoutRepositories,
     #[error("permission {0} is not in the App's profile for {1}")]
     PermissionOutside(String, String),
     #[error("permission {permission}: level {level} is above the App's {allowed} for {owner}")]
@@ -204,15 +226,56 @@ fn level_index(level: &str) -> Option<usize> {
     LEVELS.iter().position(|l| *l == level)
 }
 
+/// The GitHub `written` names: github.com when nothing is written, else a GitHub Enterprise
+/// Server's host name, lowercase and without a trailing dot.
+fn parse_host(written: Option<&str>) -> Result<String, GithubAppError> {
+    match written.map(str::trim) {
+        None | Some("") => Ok(GITHUB_COM.to_owned()),
+        Some(written) => Ok(DomainName::parse(written)
+            .map_err(|_| GithubAppError::Host(written.to_owned()))?
+            .to_string()),
+    }
+}
+
+/// The repositories and permission levels a scope names, each checked on its own.
+fn parse_scope(
+    scope: &Scope,
+) -> Result<(Vec<RepositoryPattern>, BTreeMap<String, String>), ScopeError> {
+    let mut repositories = Vec::new();
+    let mut permissions = BTreeMap::new();
+    for (key, value) in scope {
+        if key == SCOPE_REPOSITORIES {
+            for item in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                repositories.push(RepositoryPattern::parse(item).map_err(ScopeError::Repository)?);
+            }
+        } else if let Some(permission) = key.strip_prefix(SCOPE_PERMISSION_PREFIX) {
+            if level_index(value).is_none() {
+                return Err(ScopeError::Level {
+                    permission: permission.to_owned(),
+                    level: value.clone(),
+                });
+            }
+            permissions.insert(permission.to_owned(), value.clone());
+        } else {
+            return Err(ScopeError::UnknownKey(key.clone()));
+        }
+    }
+    Ok((repositories, permissions))
+}
+
+/// Where the REST API of the GitHub on `host` is, without a trailing slash.
+fn api_base_of(host: &str) -> String {
+    if host == GITHUB_COM {
+        "https://api.github.com".to_owned()
+    } else {
+        format!("https://{host}/api/v3")
+    }
+}
+
 impl GithubApp {
     /// Checks a written definition.
     pub fn from_config(config: GithubAppConfig) -> Result<Self, GithubAppError> {
-        let host = match config.host.as_deref().map(str::trim) {
-            None | Some("") => GITHUB_COM.to_owned(),
-            Some(written) => DomainName::parse(written)
-                .map_err(|_| GithubAppError::Host(written.to_owned()))?
-                .to_string(),
-        };
+        let host = parse_host(config.host.as_deref())?;
         if config.installations.is_empty() {
             return Err(GithubAppError::NoInstallations);
         }
@@ -292,49 +355,13 @@ impl GithubApp {
 
     /// Where the App's REST API is, without a trailing slash: tokens are minted there.
     pub fn api_base(&self) -> String {
-        if self.is_github_com() {
-            "https://api.github.com".to_owned()
-        } else {
-            format!("https://{}/api/v3", self.host)
-        }
+        api_base_of(&self.host)
     }
 
-    /// The account a request to `host` for `path` names, on the App's GitHub:
-    /// `/repos/{owner}/…`, `/orgs/{org}/…` and `/users/{user}/…` on the API and the uploads
-    /// host, `/{owner}/{repo}…` on the web and content hosts. A GitHub Enterprise Server has
-    /// them under one name (`/api/v3/…`, `/api/uploads/…`, `/raw/…`, `/_codeload/…`) and,
-    /// with subdomain isolation, as `api.`, `uploads.`, `raw.` and `codeload.` subdomains;
-    /// both are known. Any other host names no account.
+    /// The account a request to `host` for `path` names, on the App's GitHub
+    /// ([`owner_in_path`]).
     pub fn owner_in_path<'a>(&self, host: &str, path: &'a str) -> Option<&'a str> {
-        if self.is_github_com() {
-            return match host {
-                "api.github.com" | "uploads.github.com" => api_owner(path),
-                "github.com" | "raw.githubusercontent.com" | "codeload.github.com" => {
-                    content_owner(path)
-                }
-                _ => None,
-            };
-        }
-        match host.strip_suffix(self.host.as_str())? {
-            "" => {
-                if let Some(rest) = path.strip_prefix("/api/v3") {
-                    api_owner(rest)
-                } else if let Some(rest) = path.strip_prefix("/api/uploads") {
-                    api_owner(rest)
-                } else if path.starts_with("/api/") || path == "/api" {
-                    None
-                } else if let Some(rest) = path.strip_prefix("/raw") {
-                    content_owner(rest)
-                } else if let Some(rest) = path.strip_prefix("/_codeload") {
-                    content_owner(rest)
-                } else {
-                    content_owner(path)
-                }
-            }
-            "api." | "uploads." => api_owner(path),
-            "raw." | "codeload." => content_owner(path),
-            _ => None,
-        }
+        owner_in_path(&self.host, host, path)
     }
 
     /// The installation in `owner`'s account.
@@ -363,28 +390,31 @@ impl GithubApp {
         .find_map(|owner| self.installation_for_owner(owner))
     }
 
+    /// The installation a request uses under a grant's `scope`: the one the scope's
+    /// repositories are in, whatever the request is about, so that one token goes to every
+    /// request and GitHub refuses it what lies outside the scope; without repositories in the
+    /// scope, the one the request names ([`installation_for_request`]). A scope that does
+    /// not fit is left for minting to refuse.
+    ///
+    /// [`installation_for_request`]: Self::installation_for_request
+    pub fn installation_for_grant(
+        &self,
+        scope: &Scope,
+        host: &str,
+        path: &str,
+        hint: Option<&str>,
+    ) -> Option<&Installation> {
+        match self.narrow(scope) {
+            Ok(narrowed) if !narrowed.repositories.is_empty() => {
+                narrowed.installations.first().copied()
+            }
+            _ => self.installation_for_request(host, path, hint),
+        }
+    }
+
     /// Checks `scope` against the definition and says what it narrows a grant to.
     pub fn narrow(&self, scope: &Scope) -> Result<Narrowed<'_>, ScopeError> {
-        let mut repositories = Vec::new();
-        let mut permissions = BTreeMap::new();
-        for (key, value) in scope {
-            if key == SCOPE_REPOSITORIES {
-                for item in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    repositories
-                        .push(RepositoryPattern::parse(item).map_err(ScopeError::Repository)?);
-                }
-            } else if let Some(permission) = key.strip_prefix(SCOPE_PERMISSION_PREFIX) {
-                if level_index(value).is_none() {
-                    return Err(ScopeError::Level {
-                        permission: permission.to_owned(),
-                        level: value.clone(),
-                    });
-                }
-                permissions.insert(permission.to_owned(), value.clone());
-            } else {
-                return Err(ScopeError::UnknownKey(key.clone()));
-            }
-        }
+        let (repositories, permissions) = parse_scope(scope)?;
         let installations: Vec<&Installation> = if repositories.is_empty() {
             self.installations.iter().collect()
         } else {
@@ -430,6 +460,220 @@ impl GithubApp {
             repositories,
             permissions,
         })
+    }
+}
+
+/// The `github-oauth-app` kind: a GitHub App as an OAuth client, through which people sign
+/// in to ProxyBox (the device flow) so that it mints tokens acting as them. The value is the
+/// App's client secret. It is ProxyBox's own: no set lends it to an environment.
+///
+/// It may be the same App as a `github-app` secret: an App has a private key for its
+/// installations and a client ID and secret for its users, and each is a secret of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubOauthApp {
+    /// The App's client ID (`Iv23…`), as its settings page shows it.
+    pub client_id: String,
+    /// The GitHub the App belongs to: `github.com`, or a GitHub Enterprise Server's host.
+    pub host: String,
+}
+
+/// A `github-oauth-app` as written in a file or stored as JSON.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubOauthAppConfig {
+    pub client_id: String,
+    /// The GitHub Enterprise Server the App belongs to, by host name; github.com when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+impl GithubOauthApp {
+    /// Checks a written definition.
+    pub fn from_config(config: GithubOauthAppConfig) -> Result<Self, GithubAppError> {
+        let client_id = config.client_id.trim();
+        if client_id.is_empty()
+            || !client_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(GithubAppError::ClientId(config.client_id));
+        }
+        Ok(Self {
+            client_id: client_id.to_owned(),
+            host: parse_host(config.host.as_deref())?,
+        })
+    }
+
+    pub fn to_config(&self) -> GithubOauthAppConfig {
+        GithubOauthAppConfig {
+            client_id: self.client_id.clone(),
+            host: (self.host != GITHUB_COM).then(|| self.host.clone()),
+        }
+    }
+
+    /// Where the App's REST API is, without a trailing slash: user tokens are narrowed and
+    /// revoked there.
+    pub fn api_base(&self) -> String {
+        api_base_of(&self.host)
+    }
+
+    /// Where people sign in, without a trailing slash: the device flow's endpoints are under
+    /// it (`/login/device/code`, `/login/oauth/access_token`), on github.com as on a server.
+    pub fn web_base(&self) -> String {
+        format!("https://{}", self.host)
+    }
+}
+
+/// The `github-user` kind: a person signed in to GitHub through a `github-oauth-app`. The
+/// value is the refresh token GitHub gave at sign-in, replaced at every refresh; from it
+/// ProxyBox derives user tokens, narrowed by scope to one account's repositories and to
+/// permissions. Only the sign-in makes one, and only for the person who signed in.
+///
+/// The App is named by its secret, which anyone keeping it may replace, and pinned by its
+/// GitHub and client ID: the person's tokens go only to the GitHub they signed in to, and
+/// only while the secret is still that App.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubUser {
+    /// The `github-oauth-app` secret signed in through.
+    pub app: SecretRef,
+    /// The GitHub signed in to: `github.com`, or a GitHub Enterprise Server's host.
+    pub host: String,
+    /// The App's client ID at sign-in.
+    pub client_id: String,
+    /// Who signed in, as GitHub knows them.
+    pub login: String,
+    pub user_id: u64,
+}
+
+/// A `github-user` as stored as JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubUserConfig {
+    pub app: String,
+    /// github.com when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub client_id: String,
+    pub login: String,
+    pub user_id: u64,
+}
+
+/// What a scope narrows a user token to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UserNarrowed {
+    /// The account the repositories are in; none for the empty scope, which narrows
+    /// nothing.
+    pub account: Option<String>,
+    pub repositories: Vec<RepositoryPattern>,
+    pub permissions: BTreeMap<String, String>,
+}
+
+impl GithubUser {
+    pub fn from_config(config: GithubUserConfig) -> Result<Self, GithubAppError> {
+        let app = config
+            .app
+            .parse()
+            .map_err(|_| GithubAppError::SignedInThrough(config.app.clone()))?;
+        if config.login.trim().is_empty() {
+            return Err(GithubAppError::Login);
+        }
+        let pinned = GithubOauthApp::from_config(GithubOauthAppConfig {
+            client_id: config.client_id,
+            host: config.host,
+        })?;
+        Ok(Self {
+            app,
+            host: pinned.host,
+            client_id: pinned.client_id,
+            login: config.login,
+            user_id: config.user_id,
+        })
+    }
+
+    pub fn to_config(&self) -> GithubUserConfig {
+        GithubUserConfig {
+            app: self.app.to_string(),
+            host: (self.host != GITHUB_COM).then(|| self.host.clone()),
+            client_id: self.client_id.clone(),
+            login: self.login.clone(),
+            user_id: self.user_id,
+        }
+    }
+
+    /// The App as it was at sign-in: where the person's tokens are renewed and narrowed.
+    pub fn pinned_app(&self) -> GithubOauthApp {
+        GithubOauthApp {
+            client_id: self.client_id.clone(),
+            host: self.host.clone(),
+        }
+    }
+
+    /// Whether `app` is the App this person signed in through: the same GitHub, the same
+    /// client ID. Nothing of theirs goes to an App that is not.
+    pub fn signed_in_through(&self, app: &GithubOauthApp) -> bool {
+        self.host == app.host && self.client_id == app.client_id
+    }
+
+    /// Checks `scope`: its repositories are in one account, which a user token is narrowed
+    /// to, and its permissions narrow only with them, GitHub narrowing to one account at a
+    /// time. The empty scope narrows nothing: the sign-in's own token serves, in every
+    /// account the App is installed in.
+    pub fn narrow(&self, scope: &Scope) -> Result<UserNarrowed, ScopeError> {
+        let (repositories, permissions) = parse_scope(scope)?;
+        if repositories.is_empty() && !permissions.is_empty() {
+            return Err(ScopeError::PermissionsWithoutRepositories);
+        }
+        if let Some(first) = repositories.first()
+            && let Some(other) = repositories.iter().find(|r| r.owner != first.owner)
+        {
+            return Err(ScopeError::SeveralAccounts {
+                first: first.clone(),
+                second: other.clone(),
+            });
+        }
+        Ok(UserNarrowed {
+            account: repositories.first().map(|r| r.owner.clone()),
+            repositories,
+            permissions,
+        })
+    }
+}
+
+/// The account a request to `host` for `path` names, on the GitHub `github` (`github.com`, or
+/// a server's host): `/repos/{owner}/…`, `/orgs/{org}/…` and `/users/{user}/…` on the API and
+/// the uploads host, `/{owner}/{repo}…` on the web and content hosts. A GitHub Enterprise
+/// Server has them under one name (`/api/v3/…`, `/api/uploads/…`, `/raw/…`, `/_codeload/…`)
+/// and, with subdomain isolation, as `api.`, `uploads.`, `raw.` and `codeload.` subdomains;
+/// both are known. Any other host names no account.
+pub fn owner_in_path<'a>(github: &str, host: &str, path: &'a str) -> Option<&'a str> {
+    if github == GITHUB_COM {
+        return match host {
+            "api.github.com" | "uploads.github.com" => api_owner(path),
+            "github.com" | "raw.githubusercontent.com" | "codeload.github.com" => {
+                content_owner(path)
+            }
+            _ => None,
+        };
+    }
+    match host.strip_suffix(github)? {
+        "" => {
+            if let Some(rest) = path.strip_prefix("/api/v3") {
+                api_owner(rest)
+            } else if let Some(rest) = path.strip_prefix("/api/uploads") {
+                api_owner(rest)
+            } else if path.starts_with("/api/") || path == "/api" {
+                None
+            } else if let Some(rest) = path.strip_prefix("/raw") {
+                content_owner(rest)
+            } else if let Some(rest) = path.strip_prefix("/_codeload") {
+                content_owner(rest)
+            } else {
+                content_owner(path)
+            }
+        }
+        "api." | "uploads." => api_owner(path),
+        "raw." | "codeload." => content_owner(path),
+        _ => None,
     }
 }
 
@@ -631,6 +875,109 @@ mod tests {
     }
 
     #[test]
+    fn an_oauth_app_is_a_client_id_on_one_github() {
+        let config = |client_id: &str, host: Option<&str>| GithubOauthAppConfig {
+            client_id: client_id.to_owned(),
+            host: host.map(str::to_owned),
+        };
+        let cloud = GithubOauthApp::from_config(config(" Iv23liExample01 ", None)).unwrap();
+        assert_eq!(cloud.client_id, "Iv23liExample01");
+        assert_eq!(cloud.host, "github.com");
+        assert_eq!(cloud.api_base(), "https://api.github.com");
+        assert_eq!(cloud.web_base(), "https://github.com");
+        assert_eq!(cloud.to_config(), config("Iv23liExample01", None));
+
+        let server =
+            GithubOauthApp::from_config(config("Iv1.0123abcd", Some("GHE.example.com."))).unwrap();
+        assert_eq!(server.api_base(), "https://ghe.example.com/api/v3");
+        assert_eq!(server.web_base(), "https://ghe.example.com");
+        assert_eq!(
+            GithubOauthApp::from_config(server.to_config()).unwrap(),
+            server
+        );
+
+        for bad in ["", "  ", "Iv1 x", "Iv1/x"] {
+            assert_eq!(
+                GithubOauthApp::from_config(config(bad, None)).unwrap_err(),
+                GithubAppError::ClientId(bad.to_owned())
+            );
+        }
+        assert_eq!(
+            GithubOauthApp::from_config(config("Iv1.x", Some("https://ghe.example.com")))
+                .unwrap_err(),
+            GithubAppError::Host("https://ghe.example.com".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_user_scope_names_one_account_or_none() {
+        let user = GithubUser::from_config(GithubUserConfig {
+            app: "group:infra/ghe-login".into(),
+            host: Some("GHE.example.com".into()),
+            client_id: "Iv1.0123abcd".into(),
+            login: "alice-gh".into(),
+            user_id: 7,
+        })
+        .unwrap();
+        assert_eq!(user.host, "ghe.example.com");
+        assert_eq!(GithubUser::from_config(user.to_config()).unwrap(), user);
+        // Pinned to the App signed in through: the same server and client ID, nothing else.
+        let app = |client_id: &str, host: Option<&str>| {
+            GithubOauthApp::from_config(GithubOauthAppConfig {
+                client_id: client_id.into(),
+                host: host.map(str::to_owned),
+            })
+            .unwrap()
+        };
+        assert!(user.signed_in_through(&app("Iv1.0123abcd", Some("ghe.example.com"))));
+        assert!(!user.signed_in_through(&app("Iv1.0123abcd", Some("evil.example.com"))));
+        assert!(!user.signed_in_through(&app("Iv1.0123abcd", None)));
+        assert!(!user.signed_in_through(&app("Iv1.other", Some("ghe.example.com"))));
+        assert_eq!(
+            GithubUser::from_config(GithubUserConfig {
+                app: "ghe-login".into(),
+                ..user.to_config()
+            })
+            .unwrap_err(),
+            GithubAppError::SignedInThrough("ghe-login".into())
+        );
+
+        let narrowed = user.narrow(&scope(&[])).unwrap();
+        assert_eq!(narrowed.account, None);
+        // Permissions need an account to narrow in, which only repositories name.
+        assert_eq!(
+            user.narrow(&scope(&[("permissions.contents", "read")]))
+                .unwrap_err(),
+            ScopeError::PermissionsWithoutRepositories
+        );
+        let narrowed = user
+            .narrow(&scope(&[
+                ("repositories", "acme/*"),
+                ("permissions.contents", "read"),
+            ]))
+            .unwrap();
+        assert_eq!(narrowed.account.as_deref(), Some("acme"));
+        let narrowed = user
+            .narrow(&scope(&[
+                ("repositories", "acme/tot,acme/web"),
+                ("permissions.contents", "write"),
+            ]))
+            .unwrap();
+        assert_eq!(narrowed.account.as_deref(), Some("acme"));
+        assert_eq!(narrowed.repositories.len(), 2);
+        assert_eq!(narrowed.permissions["contents"], "write");
+        assert!(matches!(
+            user.narrow(&scope(&[("repositories", "acme/tot,nomeaning777/x")]))
+                .unwrap_err(),
+            ScopeError::SeveralAccounts { .. }
+        ));
+        assert_eq!(
+            user.narrow(&scope(&[("x", "y")])).unwrap_err(),
+            ScopeError::UnknownKey("x".into())
+        );
+    }
+
+    #[test]
     fn the_installation_follows_the_account_in_the_path() {
         let app = app();
         let pick = |host, path| app.installation_for_request(host, path, None).map(|i| i.id);
@@ -678,6 +1025,36 @@ mod tests {
                 "{path} {hint:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_scope_with_repositories_chooses_the_installation_for_every_request() {
+        let app = app();
+        let pick = |pairs: &[(&str, &str)], path, hint| {
+            app.installation_for_grant(&scope(pairs), "api.github.com", path, hint)
+                .map(|i| i.id)
+        };
+        let tot = [("repositories", "acme/tot")];
+        // Whatever the request is about, and whatever the placeholder says.
+        for path in [
+            "/repos/acme/tot",
+            "/repos/nomeaning777/x",
+            "/repos/stranger/x",
+            "/graphql",
+        ] {
+            assert_eq!(pick(&tot, path, None), Some(2), "{path}");
+        }
+        assert_eq!(pick(&tot, "/graphql", Some("nomeaning777")), Some(2));
+        // Permissions alone, or nothing: the request decides, as without a scope.
+        let read = [("permissions.contents", "read")];
+        assert_eq!(pick(&read, "/repos/acme/tot", None), Some(2));
+        assert_eq!(pick(&read, "/graphql", None), Some(1));
+        assert_eq!(pick(&[], "/repos/acme/tot", None), Some(2));
+        // A scope outside the definition: the request decides, and minting refuses it.
+        assert_eq!(
+            pick(&[("repositories", "stranger/x")], "/repos/acme/tot", None),
+            Some(2)
+        );
     }
 
     #[test]

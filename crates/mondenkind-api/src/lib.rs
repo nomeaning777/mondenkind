@@ -543,7 +543,7 @@ pub struct InjectionTarget {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreSecret {
-    /// `opaque` (the default), `github-token` or `github-app`.
+    /// `opaque` (the default), `github-token`, `github-app` or `github-oauth-app`.
     #[serde(default = "default_secret_kind")]
     pub kind: String,
     /// The value: a token, or a GitHub App's private key in PEM. Never given back.
@@ -580,6 +580,81 @@ pub struct OwnedSecret {
     pub description: String,
     pub updated_at: Timestamp,
     pub updated_by: String,
+}
+
+/// Answer of `DELETE /v1/secrets/{owner}/{name}` on the user API: what was forgotten.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletedSecret {
+    pub owner: String,
+    pub name: String,
+    /// For a sign-in (`github-user`): how ending it on GitHub went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in: Option<SignInEnd>,
+}
+
+/// How ending a forgotten sign-in on GitHub went.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignInEnd {
+    pub state: SignInEndState,
+    /// What did not go, for `lapsing` and `alive`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignInEndState {
+    /// No token of it works any more.
+    Ended,
+    /// Its refresh token works no more, but a user token of it could not be revoked: it
+    /// lapses on its own, within eight hours.
+    Lapsing,
+    /// Its refresh token could not be used up, and may still work.
+    Alive,
+}
+
+/// Signing in to GitHub, from `POST /v1/github/logins` on the user API: through which
+/// `github-oauth-app`, and the name the resulting `github-user` secret is stored under.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartGithubLogin {
+    /// `owner/name` of a `github-oauth-app` the person keeps or a group of theirs keeps.
+    pub app: String,
+    /// The secret's name; `github` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Where a sign-in is: waiting for the person to enter the code, done, or failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GithubLoginState {
+    Waiting,
+    Done,
+    Failed,
+}
+
+/// A sign-in to GitHub, from `POST /v1/github/logins` and `GET /v1/github/logins/{id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GithubLogin {
+    pub id: String,
+    pub state: GithubLoginState,
+    /// What to enter at `verification_uri`.
+    pub user_code: String,
+    pub verification_uri: String,
+    /// When the code stops being good.
+    pub expires_at: Timestamp,
+    /// `user:<you>/<name>`, where the sign-in is stored.
+    pub secret: String,
+    /// Who signed in, as GitHub knows them, once done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    /// Why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Once done, when it replaced a sign-in stored under that name: how ending that one on
+    /// GitHub went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<SignInEnd>,
 }
 
 /// A secret's value, from `GET /v1/secrets/{name}`.

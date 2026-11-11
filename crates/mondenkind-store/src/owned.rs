@@ -91,6 +91,31 @@ pub(crate) fn all(connection: &Connection) -> Result<Vec<OwnedSecret>, StoreErro
     Ok(secrets)
 }
 
+/// Replaces `owner`'s `name`'s sealed value while its nonce is still `old_nonce`.
+pub(crate) fn renew(
+    connection: &Connection,
+    owner: &Principal,
+    name: &SecretName,
+    old_nonce: &[u8],
+    nonce: &[u8],
+    sealed: &[u8],
+) -> Result<bool, StoreError> {
+    let (owner_kind, owner_id) = principal_row(owner);
+    let renewed = connection.execute(
+        "UPDATE owned_secrets SET nonce = ?5, sealed = ?6
+         WHERE owner_kind = ?1 AND owner_id = ?2 AND name = ?3 AND nonce = ?4",
+        params![
+            owner_kind,
+            owner_id,
+            name.as_str(),
+            old_nonce,
+            nonce,
+            sealed
+        ],
+    )?;
+    Ok(renewed > 0)
+}
+
 pub(crate) fn delete(
     connection: &Connection,
     owner: &Principal,
@@ -156,5 +181,41 @@ mod tests {
         let mut file = secret("user:alice", "x", b"");
         file.spec.source = SecretSource::File("/x".into());
         assert!(store.put_owned_secret(&file).is_err());
+    }
+
+    #[test]
+    fn a_renewal_replaces_only_the_value_it_was_made_from() {
+        let store = Store::open_in_memory().unwrap();
+        let stored = secret("user:alice", "github", b"sealed-1");
+        store.put_owned_secret(&stored).unwrap();
+        let owner: Principal = "user:alice".parse().unwrap();
+        let name = SecretName::new("github").unwrap();
+        let old = vec![7; 12];
+        assert!(
+            store
+                .renew_owned_secret(&owner, &name, &old, &[8; 12], b"sealed-2")
+                .unwrap()
+        );
+        let renewed = &store.owned_secrets().unwrap()[0];
+        assert_eq!(
+            renewed.spec.source,
+            SecretSource::Stored {
+                nonce: vec![8; 12],
+                sealed: b"sealed-2".to_vec()
+            }
+        );
+        // Who stored it, and when, stay: ProxyBox renewed it, nobody stored anything.
+        assert_eq!(renewed.updated_at, stored.updated_at);
+        assert_eq!(renewed.updated_by, stored.updated_by);
+        // Made from a value replaced since: nothing happens.
+        assert!(
+            !store
+                .renew_owned_secret(&owner, &name, &old, &[9; 12], b"sealed-3")
+                .unwrap()
+        );
+        assert_eq!(
+            store.owned_secrets().unwrap()[0].spec.source,
+            renewed.spec.source
+        );
     }
 }

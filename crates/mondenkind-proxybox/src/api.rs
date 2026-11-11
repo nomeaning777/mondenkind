@@ -446,7 +446,9 @@ fn env_tag(policy: &PersistentPolicy, variables: &[api::EnvVariable]) -> String 
         let value = secret.parse::<SecretRef>().ok().and_then(|secret| {
             let spec = secrets::spec(policy, &secret).ok()?;
             match spec.kind {
-                SecretKind::GithubApp(_) => None,
+                SecretKind::GithubApp(_)
+                | SecretKind::GithubOauthApp(_)
+                | SecretKind::GithubUser(_) => None,
                 _ => secrets::read_value(&secret, spec).ok(),
             }
         });
@@ -1048,7 +1050,7 @@ async fn get_secret(
         .secret()
         .map(|(_, scope)| scope.clone())
         .unwrap_or_default();
-    let value = match secrets::resolve(&secret, &spec, &scope, &github).await {
+    let value = match secrets::resolve(&secret, &spec, &scope, &github, &policy).await {
         Ok(value) => value,
         Err(error) => {
             let subject = Subject::Secret(secret.clone());
@@ -1057,7 +1059,11 @@ async fn get_secret(
                     Event::refused(What::Secret, subject, "the scope does not name the account")
                         .advice(reason.clone())
                 }
-                _ if matches!(spec.kind, SecretKind::GithubApp(_)) => {
+                _ if matches!(
+                    spec.kind,
+                    SecretKind::GithubApp(_) | SecretKind::GithubUser(_)
+                ) =>
+                {
                     Event::failed(What::Secret, subject, "token could not be minted")
                         .advice("tell the owner; ProxyBox's log has the details")
                 }
@@ -1448,8 +1454,8 @@ fn requested_item(
                     .resolve_declared_secret(environment, &bare)
                     .map_err(|e| ApiError::from(SecretError::Lookup(e)))?
             };
-            if !scope.is_empty()
-                && let Some(spec) = policy.definitions().secret(&secret.owner, &secret.name)
+            // Every kind takes the empty scope but an OAuth App's, which nothing lends.
+            if let Some(spec) = policy.definitions().secret(&secret.owner, &secret.name)
                 && let Err(error) = spec.kind.check_scope(scope)
             {
                 return Err(ApiError::invalid(format!(

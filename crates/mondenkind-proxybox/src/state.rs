@@ -140,6 +140,15 @@ impl PersistentPolicy {
         Ok(loaded)
     }
 
+    /// Whether the definitions declare `owner`'s secret `name`, which no owner may then store.
+    pub fn declares(
+        &self,
+        owner: &mondenkind_core::Principal,
+        name: &mondenkind_core::SecretName,
+    ) -> bool {
+        self.applied.secret(owner, name).is_some()
+    }
+
     /// Stores a secret its owner gave (its value sealed already), as `secret.updated_by`,
     /// and rebuilds the policy with it. A name the definitions declare for that owner is the
     /// definitions', and refused.
@@ -166,6 +175,37 @@ impl PersistentPolicy {
             error!(%error, "could not put a stored secret on the audit trail");
         }
         Ok(())
+    }
+
+    /// Replaces the sealed value of `secret`, an owner's secret, while it is still the one
+    /// sealed with `old_nonce`; whether it was. Nobody stored anything: ProxyBox replaced a
+    /// value of its own making (a sign-in's refresh token, which GitHub rotates), so the
+    /// policy is not rebuilt and the trail is not told.
+    pub fn renew_owned_secret(
+        &mut self,
+        secret: &SecretRef,
+        old_nonce: &[u8],
+        nonce: Vec<u8>,
+        sealed: Vec<u8>,
+    ) -> Result<bool, WriteError> {
+        if !self.store.renew_owned_secret(
+            &secret.owner,
+            &secret.name,
+            old_nonce,
+            &nonce,
+            &sealed,
+        )? {
+            return Ok(false);
+        }
+        if let Some(spec) = self
+            .definitions
+            .secrets
+            .get_mut(&secret.owner)
+            .and_then(|secrets| secrets.get_mut(&secret.name))
+        {
+            spec.source = mondenkind_store::SecretSource::Stored { nonce, sealed };
+        }
+        Ok(true)
     }
 
     /// Forgets a secret its owner stored, as `by`; whether there was one.

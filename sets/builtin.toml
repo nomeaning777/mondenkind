@@ -132,7 +132,8 @@ http = [
 ]
 
 # GitHub with a token ProxyBox puts into the requests: the owner's secret named `github` (a
-# personal access token or an App; `token` names another). The environment has a placeholder.
+# personal access token, an App, or a person's sign-in; `token` names another). The
+# environment has a placeholder.
 [permission_sets.github]
 description = "GitHub over HTTPS, with the owner's token"
 parameters = { token = { secret = "github" } }

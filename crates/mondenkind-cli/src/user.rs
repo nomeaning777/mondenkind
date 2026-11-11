@@ -1,8 +1,10 @@
 //! `mondenkind user`: for people, from their own devices on the tailnet, where ProxyBox's user
-//! API knows them by their device. Secrets they keep: theirs and their groups'.
+//! API knows them by their device. Secrets they keep: theirs and their groups'; signing in
+//! to GitHub.
 
 use std::io::Read;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use mondenkind_api as api;
 
@@ -27,6 +29,24 @@ pub enum UserCommand {
     /// names one get it, as such sets say.
     #[command(subcommand)]
     Secret(SecretCommand),
+    /// GitHub, as you: ProxyBox mints tokens acting as you, narrowed as permission sets say.
+    #[command(subcommand)]
+    Github(GithubCommand),
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum GithubCommand {
+    /// Sign in to GitHub through a GitHub App (a `github-oauth-app` secret you or a group of
+    /// yours keeps): enter the code shown on GitHub, and ProxyBox keeps the sign-in as your
+    /// secret.
+    Login {
+        /// The App's secret, `owner/name`, as in `group:infra/github-login`.
+        #[arg(long)]
+        app: String,
+        /// What to store the sign-in as: `github` (the default, what `builtin:github` names).
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -41,7 +61,7 @@ pub enum SecretCommand {
         /// Whose: `user:<you>` (the default) or `group:<a group of yours>`.
         #[arg(long)]
         owner: Option<String>,
-        /// `opaque` (the default), `github-token` or `github-app`.
+        /// `opaque` (the default), `github-token`, `github-app` or `github-oauth-app`.
         #[arg(long, default_value = "opaque")]
         kind: String,
         /// What it is, for approvers and environments.
@@ -51,7 +71,8 @@ pub enum SecretCommand {
         #[arg(long, value_name = "FILE")]
         value_file: Option<PathBuf>,
         /// For a GitHub App: a JSON file with `app_id`, `installations` and the rest, as a
-        /// definitions file has them.
+        /// definitions file has them; for the App as an OAuth client, `client_id` and, on a
+        /// GitHub Enterprise Server, `host`.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
     },
@@ -80,6 +101,8 @@ pub enum UserError {
     },
     #[error("{0}: not JSON: {1}")]
     Config(PathBuf, String),
+    #[error("the sign-in failed: {0}")]
+    SignIn(String),
     #[error(transparent)]
     Client(#[from] ClientError),
 }
@@ -95,7 +118,12 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
         .parse()
         .map_err(|e: http::uri::InvalidUri| UserError::BadApi(url.clone(), e.to_string()))?;
     let client = Client::new(endpoint);
-    let UserCommand::Secret(command) = args.command;
+    let command = match args.command {
+        UserCommand::Secret(command) => command,
+        UserCommand::Github(GithubCommand::Login { app, name }) => {
+            return sign_in(&client, app, name, json).await;
+        }
+    };
     match command {
         SecretCommand::List => {
             let secrets = client.owned_secrets().await?;
@@ -165,9 +193,52 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
         }
         SecretCommand::Rm { name, owner } => {
             let owner = owner_or_me(&client, owner).await?;
-            client.delete_owned_secret(&owner, &name).await?;
-            Ok(format!("forgot {owner}/{name}\n"))
+            let deleted = client.delete_owned_secret(&owner, &name).await?;
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&deleted).expect("plain data")
+                ));
+            }
+            Ok(forgot(&deleted))
         }
+    }
+}
+
+/// How often a sign-in is looked at while the person enters the code.
+const SIGN_IN_POLL: Duration = Duration::from_secs(2);
+
+/// Starts a sign-in, says where to enter the code, and waits for it to finish.
+async fn sign_in(
+    client: &Client,
+    app: String,
+    name: Option<String>,
+    json: bool,
+) -> Result<String, UserError> {
+    let mut login = client
+        .start_github_login(&api::StartGithubLogin { app, name })
+        .await?;
+    eprintln!(
+        "mondenkind: open {} and enter {} (good until {})",
+        login.verification_uri, login.user_code, login.expires_at
+    );
+    while login.state == api::GithubLoginState::Waiting {
+        tokio::time::sleep(SIGN_IN_POLL).await;
+        login = client.github_login(&login.id).await?;
+    }
+    if json {
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string_pretty(&login).expect("plain data")
+        ));
+    }
+    match login.state {
+        api::GithubLoginState::Done => Ok(signed_in(&login)),
+        _ => Err(UserError::SignIn(
+            login
+                .reason
+                .unwrap_or_else(|| "for no reason given".to_owned()),
+        )),
     }
 }
 
@@ -176,6 +247,40 @@ async fn owner_or_me(client: &Client, owner: Option<String>) -> Result<String, U
     match owner {
         Some(owner) => Ok(owner),
         None => Ok(format!("user:{}", client.me().await?.user)),
+    }
+}
+
+/// Who signed in, where it is stored, and how ending the sign-in it replaced went.
+fn signed_in(login: &api::GithubLogin) -> String {
+    let done = format!(
+        "signed in as {}; stored {}",
+        login.login.as_deref().unwrap_or("?"),
+        login.secret
+    );
+    match &login.replaced {
+        Some(end) => format!("{done}; the sign-in it replaced {}\n", ending(end)),
+        None => format!("{done}\n"),
+    }
+}
+
+/// What was forgotten, and for a sign-in, how ending it on GitHub went.
+fn forgot(deleted: &api::DeletedSecret) -> String {
+    let id = format!("{}/{}", deleted.owner, deleted.name);
+    match &deleted.sign_in {
+        Some(end) => format!("forgot {id}; the sign-in {}\n", ending(end)),
+        None => format!("forgot {id}\n"),
+    }
+}
+
+/// How ending a sign-in on GitHub went, after "the sign-in".
+fn ending(end: &api::SignInEnd) -> String {
+    let reason = end.reason.as_deref().unwrap_or("for no reason given");
+    match end.state {
+        api::SignInEndState::Ended => "is ended on GitHub".to_owned(),
+        api::SignInEndState::Lapsing => format!(
+            "is ended on GitHub, but a token of it could not be revoked and lapses within 8 hours: {reason}"
+        ),
+        api::SignInEndState::Alive => format!("could not be ended on GitHub: {reason}"),
     }
 }
 
@@ -236,5 +341,62 @@ mod tests {
              group:ops/deploy   opaque        2026-11-10T13:00:00Z by carol\n"
         );
         assert!(render(&[]).contains("secret put"));
+    }
+
+    #[test]
+    fn forgetting_a_sign_in_says_how_ending_it_went() {
+        let deleted = |sign_in| api::DeletedSecret {
+            owner: "user:alice".into(),
+            name: "github".into(),
+            sign_in,
+        };
+        assert_eq!(forgot(&deleted(None)), "forgot user:alice/github\n");
+        assert_eq!(
+            forgot(&deleted(Some(api::SignInEnd {
+                state: api::SignInEndState::Ended,
+                reason: None,
+            }))),
+            "forgot user:alice/github; the sign-in is ended on GitHub\n"
+        );
+        let alive = forgot(&deleted(Some(api::SignInEnd {
+            state: api::SignInEndState::Alive,
+            reason: Some(
+                "timed out; end it on GitHub: https://github.com/settings/apps/authorizations"
+                    .into(),
+            ),
+        })));
+        assert!(
+            alive.contains("could not be ended") && alive.contains("settings/apps/authorizations"),
+            "{alive}"
+        );
+    }
+
+    #[test]
+    fn signing_in_again_says_how_ending_the_sign_in_before_went() {
+        let mut login = api::GithubLogin {
+            id: "x".into(),
+            state: api::GithubLoginState::Done,
+            user_code: "WDJB-MJHT".into(),
+            verification_uri: "https://github.com/login/device".into(),
+            expires_at: "2026-11-11T12:00:00Z".parse().unwrap(),
+            secret: "user:alice/github".into(),
+            login: Some("alice-gh".into()),
+            reason: None,
+            replaced: None,
+        };
+        assert_eq!(
+            signed_in(&login),
+            "signed in as alice-gh; stored user:alice/github\n"
+        );
+        login.replaced = Some(api::SignInEnd {
+            state: api::SignInEndState::Lapsing,
+            reason: Some("the App user:alice/login signed in through is gone".into()),
+        });
+        let said = signed_in(&login);
+        assert!(
+            said.starts_with("signed in as alice-gh; stored user:alice/github; the sign-in it replaced is ended on GitHub, but")
+                && said.contains("lapses within 8 hours: the App user:alice/login"),
+            "{said}"
+        );
     }
 }

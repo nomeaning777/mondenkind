@@ -63,6 +63,8 @@ mondenkind user secret rm github
   the definitions.
 - **Not there yet**: a set may name a secret its owner has not stored. The definitions apply;
   using the secret says it is missing, and how to store it.
+- **Signing in to GitHub** stores a secret too, a `github-user`, which cannot be stored by
+  hand ([GitHub as a person](#github-as-a-person-signing-in)).
 - **On the audit trail**: `secret.stored` and `secret.deleted`, with the person (`docs/audit.md`).
 
 ProxyBox seals each value with AES-256-GCM under a key of its own, bound to the secret's
@@ -109,7 +111,9 @@ secrets = [{ name = "github-app", scope = { repositories = "nomeaning777/*" } }]
 ```
 
 Scopes are carried and shown as written; what they mean is up to the kind. `opaque` and
-`github-token` are plain values and take no scope; `github-app` derives tokens and does.
+`github-token` are plain values and take no scope; `github-app` and `github-user` derive
+tokens and do. A `github-oauth-app` is lent by no set
+([GitHub as a person](#github-as-a-person-signing-in)).
 
 ## GitHub Apps
 
@@ -144,6 +148,17 @@ default = "nomeaning777" # optional: the account for requests that name none
   A scope that reaches outside the definition is refused when the definitions are applied
   or the request is made.
 
+What a token may do is so narrowed three times, each within the one before:
+
+1. the installation on GitHub: the repositories chosen when the App was installed, and the
+   App's permissions. GitHub refuses tokens anything beyond them.
+2. the secret's `installations`: the most ProxyBox uses each installation for, written once
+   by whoever defines the secret.
+3. the scope: what one set or one request lends, within the secret's `installations`.
+
+On GitHub's side the last two are one thing: the repositories and permissions a token is
+asked for. Without a scope, a token is asked for what the installation's entry says.
+
 ```toml
 [permission_sets.github]
 http = [
@@ -159,7 +174,10 @@ inject = [
 
 Which installation a token is for:
 
-- When injected, the account the request names decides: `/repos/{owner}/…`,
+- When the scope names repositories, their installation, for every request whatever it is
+  about: the one token goes into all of them, and GitHub refuses it what lies outside the
+  scope. Public repositories of other accounts stay readable with it.
+- Otherwise, when injected, the account the request names decides: `/repos/{owner}/…`,
   `/orgs/{org}/…` and `/users/{user}/…` on `api.github.com` and `uploads.github.com`,
   `/{owner}/{repo}…` on `github.com`, `raw.githubusercontent.com` and
   `codeload.github.com`. A request that names no account (GraphQL, `/rate_limit`), or one
@@ -200,11 +218,156 @@ inject = [
 The environment never needs the key, and with injection it never sees a token. Tools that
 insist on having one, `gh` among them, get a placeholder from the set's `env`
 (`GH_TOKEN = "mondenkind-injected"`), and ProxyBox replaces it in the request, whether the
-client sent it as `Bearer` or as `token`, the way `gh` does. To steer requests that name no
-account, append the account: `GH_TOKEN = "mondenkind-injected:acme"`. When no token
+client sent it as `Bearer` or as `token`, the way `gh` does. To steer an App's requests
+that name no account, when its scope names no repositories, append the account:
+`GH_TOKEN = "mondenkind-injected:acme"`. When no token
 applies, the placeholder is removed and the request goes on without credentials, rather
 than carrying `mondenkind-injected` to GitHub as a bad one; any other placeholder would be
 sent as it is and refused there.
+
+## GitHub as a person: signing in
+
+A `github-app` acts as the App: what its tokens do on GitHub is done by the App, in the
+accounts it is installed in. To act as a person instead, with their name on the pull
+requests and what they may do, people sign in to GitHub through a GitHub App, and ProxyBox
+mints tokens acting as them, narrowed to repositories and permissions as the sets say. Two
+kinds of secret take part:
+
+- `github-oauth-app`: the App as something people sign in through. Its value is the App's
+  client secret; it says its client ID and, for a GitHub Enterprise Server, its `host`. Any
+  principal may keep one, a group for its members say. No set lends it.
+- `github-user`: a person's sign-in. Signing in makes it, as the person's own secret; it is
+  never stored by hand nor declared in the definitions. It holds the refresh token GitHub
+  gave, sealed like any stored value, and which App on which GitHub it came through.
+
+### The App
+
+On GitHub, in the settings of the user or organization that owns the App (Developer
+settings, GitHub Apps):
+
+- turn on **Enable Device Flow**;
+- leave **Expire user authorization tokens** on, as it is by default: ProxyBox keeps only
+  sign-ins it can renew, and refuses the others;
+- give it the permissions people's tokens may ever need, and no more: no token acting as a
+  person goes beyond them;
+- install it in the accounts whose repositories people work on;
+- generate a client secret.
+
+Then keep it, as yourself or for a group of yours:
+
+```sh
+echo '{ "client_id": "Iv23liExample" }' > login.json # with "host": "ghe.example.com" for a server
+mondenkind user secret put github-login --owner group:infra \
+  --kind github-oauth-app --config login.json --value-file client-secret.txt
+```
+
+or in the definitions:
+
+```toml
+[groups.infra.secrets.github-login]
+kind = "github-oauth-app"
+file = "/etc/mondenkind/secrets/infra/github-login" # the client secret
+client_id = "Iv23liExample"
+# host = "ghe.example.com"
+```
+
+One App can serve both ways, as two secrets: a `github-app` with its private key, and a
+`github-oauth-app` with its client secret.
+
+### Signing in
+
+```sh
+mondenkind user github login --app group:infra/github-login
+# mondenkind: open https://github.com/login/device and enter WDJB-MJHT (good until ...)
+# signed in as alice-gh; stored user:alice/github
+```
+
+- Anyone signs in through an App they keep or a group of theirs keeps. The code is entered
+  on GitHub, in the person's own browser.
+- The sign-in is stored as `user:<them>/github`, the name `builtin:github` uses; `--name`
+  picks another. A name that holds another kind of secret is left alone: sign in under
+  another name, or remove that secret first.
+- `mondenkind user secret list` shows it as a `github-user`, with who signed in on which
+  GitHub (`alice-gh on github.com`).
+- Signing in again replaces the sign-in and ends the one before on GitHub
+  ([below](#ending-a-sign-in)); the answer says how that went.
+- The refresh token lasts six months, and is renewed with the user token, every eight hours
+  or so while the sign-in is in use, so one in use does not lapse. One left unused for six
+  months, or revoked on GitHub, says so when used, and asks to sign in again.
+- On the audit trail as any stored secret: `secret.stored`.
+
+### The tokens
+
+With a set naming the sign-in, `builtin:github` for one, the person's environments get a
+token acting as them, put into the requests as any secret is: the one token into every
+request, whatever the request is about, and GitHub refuses it what lies outside.
+
+- Without a scope, it is the sign-in's own user token, good in every account the App is
+  installed in.
+- A scope has GitHub narrow it (its scoped token API) to **one account**, a user or an
+  organization, and there to the scope's **repositories and permissions**, the keys of
+  `github-app`: `repositories` (`owner/name` or `owner/*`, comma separated, all in one
+  account here) and `permissions.<name>` (`read`, `write`, `admin`).
+- The account is the repositories': GitHub narrows within one account at a time. A scope of
+  permissions alone names none, and is refused when the definitions are applied, at sign-in
+  and when requested; with `repositories = "acme/*"` it narrows all of acme.
+
+What a token can do is at most what all of these allow at once: the App's permissions, the
+accounts and repositories it is installed in, what the person may do on GitHub, and the
+scope. The App's permissions are the ceiling. When people should get less than the App has,
+say so in the sets' scopes, or give signing in an App of its own.
+
+```toml
+[permission_sets.tot]
+domains = ["github.com", "api.github.com"]
+secrets = [
+  { name = "github", scope = { repositories = "acme/tot", "permissions.contents" = "write", "permissions.pull_requests" = "write" } },
+]
+inject = [
+  { secret = "github", domain = "api.github.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "github", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}", when = "always" },
+]
+env = { GH_TOKEN = "mondenkind-injected" }
+```
+
+An environment may also ask for a narrowed token for a while
+(`mondenkind request --secret github --scope repositories=acme/tot --reason "..." --for 8h`),
+and `secret get` hands one out when the scope names repositories.
+
+Tokens are cached until shortly before they expire, which is at most the eight hours of the
+user token they are made from, and never written anywhere. Only the App the person signed
+in through is ever sent their tokens, and only while its secret is still that App, the same
+client ID on the same GitHub. An App secret removed, or replaced by another App's, stops the
+sign-ins made through it from being used, and nothing of theirs goes to the other App. They
+work again once that App is back under the name, or after signing in again.
+
+For one GitHub, give an environment either a `github-app` or a `github-user`, not both: they
+go into the same header of the same hosts, and only one of them would be used.
+
+### Ending a sign-in
+
+`mondenkind user secret rm github` forgets the sign-in and ends it on GitHub:
+
+```
+forgot user:alice/github; the sign-in is ended on GitHub
+```
+
+GitHub has no way to revoke a refresh token itself. ProxyBox uses it up instead, by
+renewing it once, which ends it and every user token made from it so far. Then it revokes
+the token that renewal gave, and those it had cached, with the App's client secret, and
+drops the new refresh token unstored. Nothing ProxyBox ever wrote down works any more,
+backups of its database included. The answer says how it went:
+
+- `ended`: no token of the sign-in works.
+- `lapsing`: the refresh token is used up, but a user token could not be revoked, most often
+  because the App's secret was removed first. It lapses within eight hours.
+- `alive`: the refresh token could not be used up (GitHub did not answer, say) and may still
+  work. The answer points to the page where the person can revoke the App on GitHub,
+  `https://github.com/settings/apps/authorizations`.
+
+So remove sign-ins before the App they were made through. A sign-in replaced by signing in
+again is ended the same way. People can also revoke the App on GitHub themselves, which ends
+every sign-in of theirs made through it.
 
 ## Injecting them into requests
 

@@ -16,7 +16,7 @@ use mondenkind_core::{Scope, SecretRef};
 use mondenkind_http::{
     OriginClient, OriginDialer, error_chain, origin_client, upstream_tls_config,
 };
-use mondenkind_store::github::{GithubApp, Installation};
+use mondenkind_store::github::{GithubApp, GithubOauthApp, Installation};
 use rustls::SignatureScheme;
 use rustls::crypto::ring::sign::any_supported_type;
 use rustls::pki_types::PrivateKeyDer;
@@ -104,9 +104,12 @@ fn key_version(key: &mondenkind_store::SecretSource) -> String {
 /// Talks to the GitHubs' APIs, and keeps the tokens it got.
 pub struct Minter {
     client: OriginClient<Arc<dyn OriginDialer>, Full<Bytes>>,
-    /// Where to talk instead of each App's own GitHub; for tests.
+    /// Where to talk instead of each App's own GitHub, its API and its sign-in pages
+    /// alike; for tests.
     api_base_override: Option<String>,
     cache: Mutex<HashMap<Wanted, IssuedToken>>,
+    /// User tokens, of people who signed in.
+    users: crate::github_user::Users,
 }
 
 impl std::fmt::Debug for Minter {
@@ -134,6 +137,15 @@ pub enum MintError {
         #[source]
         source: std::io::Error,
     },
+    /// A token acting as a person is handed out only narrowed, and the scope names no
+    /// repositories to narrow it to.
+    #[error(
+        "a token acting as a person is handed out only narrowed to repositories; name them in the scope"
+    )]
+    NotNarrowed,
+    /// The sign-in cannot serve any more.
+    #[error("{0}; sign in again: mondenkind user github login")]
+    SignIn(String),
     #[error(transparent)]
     GitHub(#[from] GithubError),
 }
@@ -147,6 +159,7 @@ impl Minter {
             client: origin_client(origins, tls),
             api_base_override: None,
             cache: Mutex::new(HashMap::new()),
+            users: crate::github_user::Users::default(),
         })
     }
 
@@ -296,6 +309,31 @@ impl Minter {
         .header(http::header::CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(body)))
         .expect("static request parts");
+        let (status, bytes) = self.send(request).await?;
+        if !status.is_success() {
+            let detail = refusal_detail(&bytes);
+            warn!(%api_base, installation = wanted.installation, status = status.as_u16(), %detail, "GitHub refused to issue an installation token");
+            return Err(GithubError::Refused {
+                status: status.as_u16(),
+                detail,
+            });
+        }
+        let answer: Answer =
+            serde_json::from_slice(&bytes).map_err(|e| GithubError::Answer(e.to_string()))?;
+        Ok(IssuedToken {
+            token: Secret::new(answer.token),
+            expires_at: answer.expires_at,
+            permissions: answer.permissions,
+        })
+    }
+}
+
+impl Minter {
+    /// Sends `request` to a GitHub and reads the whole answer, within [`REQUEST_TIMEOUT`].
+    pub(crate) async fn send(
+        &self,
+        request: http::Request<Full<Bytes>>,
+    ) -> Result<(http::StatusCode, Bytes), GithubError> {
         let exchange = async {
             let response = self
                 .client
@@ -311,33 +349,41 @@ impl Minter {
                 .to_bytes();
             Ok::<_, GithubError>((status, bytes))
         };
-        let (status, bytes) = tokio::time::timeout(REQUEST_TIMEOUT, exchange)
+        tokio::time::timeout(REQUEST_TIMEOUT, exchange)
             .await
             .map_err(|_| {
                 GithubError::Transport(format!(
                     "no answer within {} seconds",
                     REQUEST_TIMEOUT.as_secs()
                 ))
-            })??;
-        if !status.is_success() {
-            let detail = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .and_then(|v| v.get("message")?.as_str().map(str::to_owned))
-                .unwrap_or_else(|| String::from_utf8_lossy(&bytes).chars().take(200).collect());
-            warn!(%api_base, installation = wanted.installation, status = status.as_u16(), %detail, "GitHub refused to issue an installation token");
-            return Err(GithubError::Refused {
-                status: status.as_u16(),
-                detail,
-            });
-        }
-        let answer: Answer =
-            serde_json::from_slice(&bytes).map_err(|e| GithubError::Answer(e.to_string()))?;
-        Ok(IssuedToken {
-            token: Secret::new(answer.token),
-            expires_at: answer.expires_at,
-            permissions: answer.permissions,
-        })
+            })?
     }
+
+    pub(crate) fn users_cache(&self) -> &crate::github_user::Users {
+        &self.users
+    }
+
+    /// Where `app`'s REST API is, or the tests' stand-in.
+    pub(crate) fn api_base_of(&self, app: &GithubOauthApp) -> String {
+        self.api_base_override
+            .clone()
+            .unwrap_or_else(|| app.api_base())
+    }
+
+    /// Where people sign in to `app`'s GitHub, or the tests' stand-in.
+    pub(crate) fn web_base_of(&self, app: &GithubOauthApp) -> String {
+        self.api_base_override
+            .clone()
+            .unwrap_or_else(|| app.web_base())
+    }
+}
+
+/// What GitHub said when refusing: its `message`, else the start of the body.
+pub(crate) fn refusal_detail(bytes: &[u8]) -> String {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|v| v.get("message")?.as_str().map(str::to_owned))
+        .unwrap_or_else(|| String::from_utf8_lossy(bytes).chars().take(200).collect())
 }
 
 /// The repository names to ask for: the scope's when it names some (none when it names a

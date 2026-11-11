@@ -765,11 +765,11 @@ pub struct GroupConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SecretConfig {
-    /// `opaque` (the default), `github-token` or `github-app`.
+    /// `opaque` (the default), `github-token`, `github-app` or `github-oauth-app`.
     #[serde(default)]
     pub kind: Option<String>,
     /// File holding the value; read when the secret is used. The private key (PEM) for a
-    /// GitHub App.
+    /// GitHub App, the client secret for a GitHub App as an OAuth client.
     pub file: PathBuf,
     #[serde(default)]
     pub description: String,
@@ -782,10 +782,13 @@ pub struct SecretConfig {
     /// `github-app` only: the account serving requests that name none.
     #[serde(default)]
     pub default: Option<String>,
-    /// `github-app` only: the GitHub Enterprise Server the App belongs to, by host name;
-    /// github.com otherwise.
+    /// `github-app` and `github-oauth-app`: the GitHub Enterprise Server the App belongs to,
+    /// by host name; github.com otherwise.
     #[serde(default)]
     pub host: Option<String>,
+    /// `github-oauth-app` only: the App's client ID.
+    #[serde(default)]
+    pub client_id: Option<String>,
 }
 
 /// One installation of a GitHub App.
@@ -1008,58 +1011,77 @@ fn secret_specs(
                 source,
             })?;
         let kind_name = config.kind.as_deref().unwrap_or("opaque");
-        let has_app_fields = config.app_id.is_some()
-            || !config.installations.is_empty()
-            || config.default.is_some()
-            || config.host.is_some();
-        let kind = if kind_name == "github-app" {
-            let Some(app_id) = config.app_id else {
-                return Err(DefinitionsError::SecretFields {
-                    owner: owner.to_string(),
-                    name,
-                    detail: "a github-app needs app_id".to_owned(),
-                });
-            };
-            let app = mondenkind_store::github::GithubAppConfig {
-                app_id,
-                host: config.host.clone(),
-                installations: config
-                    .installations
-                    .iter()
-                    .map(|i| mondenkind_store::github::InstallationConfig {
-                        id: i.id,
-                        repositories: i.repositories.clone(),
-                        permissions: i.permissions.clone(),
-                    })
-                    .collect(),
-                default: config.default.clone(),
-            };
-            let json = serde_json::to_string(&app).expect("plain data");
-            SecretKind::from_parts(kind_name, &json).map_err(|source| {
-                DefinitionsError::SecretKind {
-                    owner: owner.to_string(),
-                    name: name.clone(),
-                    source,
-                }
-            })?
-        } else {
-            if has_app_fields {
-                return Err(DefinitionsError::SecretFields {
-                    owner: owner.to_string(),
-                    name,
-                    detail: format!(
-                        "app_id, installations, default and host are for github-app, not {kind_name}"
-                    ),
-                });
-            }
-            SecretKind::from_parts(kind_name, "{}").map_err(|source| {
-                DefinitionsError::SecretKind {
-                    owner: owner.to_string(),
-                    name: name.clone(),
-                    source,
-                }
-            })?
+        let fields_error = |detail: String| DefinitionsError::SecretFields {
+            owner: owner.to_string(),
+            name: name.clone(),
+            detail,
         };
+        let has_app_fields =
+            config.app_id.is_some() || !config.installations.is_empty() || config.default.is_some();
+        let json = match kind_name {
+            "github-app" => {
+                if config.client_id.is_some() {
+                    return Err(fields_error(
+                        "client_id is for github-oauth-app, not github-app; the same App's client ID and secret are a secret of their own".to_owned(),
+                    ));
+                }
+                let Some(app_id) = config.app_id else {
+                    return Err(fields_error("a github-app needs app_id".to_owned()));
+                };
+                let app = mondenkind_store::github::GithubAppConfig {
+                    app_id,
+                    host: config.host.clone(),
+                    installations: config
+                        .installations
+                        .iter()
+                        .map(|i| mondenkind_store::github::InstallationConfig {
+                            id: i.id,
+                            repositories: i.repositories.clone(),
+                            permissions: i.permissions.clone(),
+                        })
+                        .collect(),
+                    default: config.default.clone(),
+                };
+                serde_json::to_string(&app).expect("plain data")
+            }
+            "github-oauth-app" => {
+                if has_app_fields {
+                    return Err(fields_error(
+                        "app_id, installations and default are for github-app, not github-oauth-app".to_owned(),
+                    ));
+                }
+                let Some(client_id) = config.client_id.clone() else {
+                    return Err(fields_error(
+                        "a github-oauth-app needs client_id".to_owned(),
+                    ));
+                };
+                let app = mondenkind_store::github::GithubOauthAppConfig {
+                    client_id,
+                    host: config.host.clone(),
+                };
+                serde_json::to_string(&app).expect("plain data")
+            }
+            "github-user" => {
+                return Err(fields_error(
+                    "a github-user comes from its owner signing in (mondenkind user github login), not from definitions".to_owned(),
+                ));
+            }
+            _ => {
+                if has_app_fields || config.host.is_some() || config.client_id.is_some() {
+                    return Err(fields_error(format!(
+                        "app_id, installations, default, host and client_id are for github-app and github-oauth-app, not {kind_name}"
+                    )));
+                }
+                "{}".to_owned()
+            }
+        };
+        let kind = SecretKind::from_parts(kind_name, &json).map_err(|source| {
+            DefinitionsError::SecretKind {
+                owner: owner.to_string(),
+                name: name.clone(),
+                source,
+            }
+        })?;
         secrets.insert(
             secret_name,
             SecretSpec {
@@ -2573,9 +2595,57 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
         )
         .unwrap_err();
         assert!(
-            error.to_string().contains("host are for github-app"),
+            error
+                .to_string()
+                .contains("host and client_id are for github-app"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn an_oauth_app_is_a_client_id_and_lent_to_no_set() {
+        let parsed = definitions(
+            "[groups.infra.secrets.ghe-login]\nkind = \"github-oauth-app\"\nfile = \"/client-secret\"\nclient_id = \"Iv1.0123abcd\"\nhost = \"ghe.example.com\"\n",
+        )
+        .unwrap();
+        let spec = parsed
+            .secret(
+                &Principal::Group(mondenkind_core::GroupId::new("infra").unwrap()),
+                &mondenkind_core::SecretName::new("ghe-login").unwrap(),
+            )
+            .unwrap();
+        let SecretKind::GithubOauthApp(app) = &spec.kind else {
+            panic!("{:?}", spec.kind);
+        };
+        assert_eq!(app.client_id, "Iv1.0123abcd");
+        assert_eq!(app.web_base(), "https://ghe.example.com");
+
+        let oauth = |extra: &str| {
+            definitions(&format!(
+                "[users.alice.secrets.login]\nkind = \"github-oauth-app\"\nfile = \"/s\"\n{extra}"
+            ))
+            .unwrap_err()
+            .to_string()
+        };
+        assert!(oauth("").contains("needs client_id"));
+        assert!(oauth("client_id = \"Iv1.x\"\napp_id = 1\n").contains("not github-oauth-app"));
+        assert!(oauth("client_id = \"no spaces\"\n").contains("is not a client ID"));
+        let error = definitions(
+            "[users.alice.secrets.app]\nkind = \"github-app\"\nfile = \"/k\"\napp_id = 1\nclient_id = \"Iv1.x\"\ninstallations = [{ id = 2, repositories = [\"a/*\"] }]\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("a secret of their own"),
+            "{error}"
+        );
+
+        // No set lends it, not even without a scope.
+        let error = definitions(
+            "[users.alice.secrets.login]\nkind = \"github-oauth-app\"\nfile = \"/s\"\nclient_id = \"Iv1.x\"\n\
+             [permission_sets.s]\nsecrets = [\"login\"]\n[users.alice]\npermission_sets = [\"s\"]\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("no set lends it"), "{error}");
     }
 
     #[test]

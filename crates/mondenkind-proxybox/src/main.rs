@@ -774,7 +774,7 @@ async fn run(
                 None => injector,
             }
         }),
-        github,
+        github: github.clone(),
         mcp: Arc::new(mondenkind_proxybox::mcp::Relay::new()?),
         nodes: nodes.clone(),
         dist_dir: servers.api.dist_dir.clone(),
@@ -898,6 +898,10 @@ async fn run(
                 notifications: notifications.clone(),
                 nodes: Some(nodes),
                 jwt: jwt.clone(),
+                github_logins: Arc::new(mondenkind_proxybox::github_login::Logins::new(
+                    policy.clone(),
+                    github.clone(),
+                )),
             })
             .into_make_service_with_connect_info::<TailnetPeer>();
             let serve = async move { axum::serve(listener, service).await };

@@ -268,12 +268,14 @@ pub struct Value {
 }
 
 /// The value of `secret` as `spec` and the grant's `scope` say: read from its file, or
-/// minted through `minter` for a GitHub App. Takes no lock, so it may wait on GitHub.
+/// minted through `minter` for a GitHub App or a person signed in to GitHub (whose renewed
+/// sign-in is kept in `policy`). Holds no lock while it waits on GitHub.
 pub async fn resolve(
     secret: &SecretRef,
     spec: &SecretSpec,
     scope: &Scope,
     minter: &Minter,
+    policy: &crate::state::SharedPolicy,
 ) -> Result<Value, SecretError> {
     match &spec.kind {
         SecretKind::Opaque | SecretKind::GithubToken => Ok(Value {
@@ -293,6 +295,34 @@ pub async fn resolve(
                         secret: secret.clone(),
                         reason: other.to_string(),
                     },
+                })?;
+            Ok(Value {
+                secret: issued.token,
+                expires_at: Some(issued.expires_at),
+            })
+        }
+        SecretKind::GithubOauthApp(_) => Err(SecretError::Unavailable {
+            secret: secret.clone(),
+            reason: mondenkind_store::github::ScopeError::NotLent.to_string(),
+        }),
+        SecretKind::GithubUser(user) => {
+            // Handed out, a person's token is narrowed: the sign-in's own reaches every
+            // account the App is installed in.
+            if user
+                .narrow(scope)
+                .is_ok_and(|narrowed| narrowed.account.is_none())
+            {
+                return Err(SecretError::NeedsScope {
+                    secret: secret.clone(),
+                    reason: MintError::NotNarrowed.to_string(),
+                });
+            }
+            let issued = minter
+                .user_token(policy, secret, user, scope)
+                .await
+                .map_err(|error| SecretError::Unavailable {
+                    secret: secret.clone(),
+                    reason: error.to_string(),
                 })?;
             Ok(Value {
                 secret: issued.token,

@@ -651,10 +651,15 @@ pub struct PolicyRequestHandler {
 enum Plan {
     /// Read the file.
     File(SecretSpec),
-    /// Mint an installation token for the account the request is about.
+    /// Mint an installation token for the installation the scope's repositories are in, else
+    /// for the account the request is about.
     App {
         spec: SecretSpec,
         installation: Installation,
+    },
+    /// A token acting as the person signed in: the sign-in's own, or narrowed by the scope.
+    User {
+        user: mondenkind_store::github::GithubUser,
     },
 }
 
@@ -880,6 +885,24 @@ impl PolicyRequestHandler {
                     )));
                 };
                 let plan = match &spec.kind {
+                    SecretKind::GithubOauthApp(_) => {
+                        // Refused when the definitions are applied; here only if a race let
+                        // one through.
+                        warn!(%environment, %name, secret = %injected.secret, "rejected: an OAuth App's client secret is never injected");
+                        self.secret_failed(
+                            environment,
+                            &injected.secret,
+                            "secret is ProxyBox's own",
+                        );
+                        return Err(bad_gateway(format!(
+                            "secret {} is unavailable: {}",
+                            injected.secret,
+                            mondenkind_store::github::ScopeError::NotLent
+                        )));
+                    }
+                    // One token for every request: the sign-in's own, or the one the scope
+                    // narrows it to; GitHub refuses it what lies outside.
+                    SecretKind::GithubUser(user) => Plan::User { user: user.clone() },
                     SecretKind::Opaque | SecretKind::GithubToken => Plan::File(spec.clone()),
                     SecretKind::GithubApp(app) => {
                         let hint = request
@@ -888,7 +911,7 @@ impl PolicyRequestHandler {
                             .and_then(|v| v.to_str().ok())
                             .and_then(crate::github::placeholder_account);
                         let Some(installation) =
-                            app.installation_for_request(name.as_str(), path, hint)
+                            app.installation_for_grant(&injected.scope, name.as_str(), path, hint)
                         else {
                             debug!(%environment, %name, path, secret = %injected.secret, "no installation for this request; nothing injected");
                             unserved.push(injected.injection.header().to_owned());
@@ -1025,6 +1048,13 @@ impl PolicyRequestHandler {
                             &installation,
                             &injected.scope,
                         )
+                        .await
+                        .map_err(|e| unavailable(e.to_string(), "token could not be minted"))?
+                        .token
+                }
+                Plan::User { user } => {
+                    self.github
+                        .user_token(&self.policy, &injected.secret, &user, &injected.scope)
                         .await
                         .map_err(|e| unavailable(e.to_string(), "token could not be minted"))?
                         .token
@@ -2147,6 +2177,15 @@ additional_groups = ["docs"]
     /// alice's App (installed for nomeaning777/* and acme/tot, `default` as given) injected
     /// into api.github.com, which `gh` allows whole.
     fn app_policy(key: &std::path::Path, default: Option<&str>) -> SharedPolicy {
+        app_policy_scoped(key, default, mondenkind_core::Scope::new())
+    }
+
+    /// [`app_policy`], the set lending the App with `scope`.
+    fn app_policy_scoped(
+        key: &std::path::Path,
+        default: Option<&str>,
+        scope: mondenkind_core::Scope,
+    ) -> SharedPolicy {
         use mondenkind_core::{
             Attachment, Injection, IsolatedEnvironment, Permission, PermissionSet, PermissionSetId,
             SecretName, SecretParameter, UserId,
@@ -2159,7 +2198,7 @@ additional_groups = ["docs"]
         );
         set.secrets.push(SecretParameter {
             name: SecretName::new("app").unwrap(),
-            scope: Default::default(),
+            scope,
             inject: vec![
                 Injection::from_parts("api.github.com", "Authorization", Some("Bearer {value}"))
                     .map(Injection::always)
@@ -2296,6 +2335,113 @@ additional_groups = ["docs"]
     }
 
     #[tokio::test]
+    async fn a_sign_in_serves_every_request_with_one_token() {
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let authorization = |request: &http::request::Parts| {
+            request
+                .headers
+                .get("authorization")
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+        let paths = ["/repos/acme/tot/pulls", "/repos/stranger/x", "/graphql"];
+
+        // Without a scope: the sign-in's own token, whatever the request is about.
+        let (handler, fake) = sign_in_handler(mondenkind_core::Scope::new()).await;
+        for path in paths {
+            let mut request = parts("GET", path);
+            handler
+                .inspect(peer, "api.github.com", &mut request)
+                .await
+                .unwrap();
+            assert_eq!(
+                authorization(&request).as_deref(),
+                Some("Bearer ghu_1"),
+                "{path}"
+            );
+        }
+        assert!(fake.narrowed.lock().unwrap().is_empty());
+        assert_eq!(*fake.renewals.lock().unwrap(), 1);
+
+        // Narrowed to acme/tot: that token, whatever the request is about; GitHub refuses
+        // it the rest.
+        let scope = mondenkind_core::Scope::from([("repositories".into(), "acme/tot".into())]);
+        let (handler, fake) = sign_in_handler(scope).await;
+        for path in paths {
+            let mut request = parts("GET", path);
+            handler
+                .inspect(peer, "api.github.com", &mut request)
+                .await
+                .unwrap();
+            assert_eq!(
+                authorization(&request).as_deref(),
+                Some("Bearer ghu_scoped_1"),
+                "{path}"
+            );
+        }
+        let narrowed = fake.narrowed.lock().unwrap();
+        assert_eq!(narrowed.len(), 1);
+        assert_eq!(narrowed[0]["target"], "acme");
+    }
+
+    /// alice signed in as `user:alice/github`, lent with `scope` and injected into
+    /// api.github.com on every request; with the GitHub it talks to.
+    async fn sign_in_handler(
+        scope: mondenkind_core::Scope,
+    ) -> (PolicyRequestHandler, Arc<crate::github_user::tests::Fake>) {
+        use crate::github_user::tests::{app_on, fake_github, github, login, store, user};
+        use mondenkind_core::{
+            Attachment, Injection, IsolatedEnvironment, Permission, PermissionSet, PermissionSetId,
+            SecretName, SecretParameter, UserId,
+        };
+        use mondenkind_store::{Definitions, SecretKind};
+
+        crate::secrets::test_vault();
+        let (fake, base) = fake_github().await;
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        let mut set = PermissionSet::new(
+            PermissionSetId::new("gh").unwrap(),
+            vec![Permission::domain("api.github.com".parse().unwrap())],
+        );
+        set.secrets.push(SecretParameter {
+            name: SecretName::new("github").unwrap(),
+            scope,
+            inject: vec![
+                Injection::from_parts("api.github.com", "Authorization", Some("Bearer {value}"))
+                    .map(Injection::always)
+                    .unwrap(),
+            ],
+        });
+        let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
+        dev.addresses
+            .insert(format!("{DEV_IP}/32").parse().unwrap());
+        let definitions = Definitions {
+            permission_sets: vec![set],
+            attachments: BTreeMap::from([(
+                alice,
+                Attachment {
+                    granted: vec![PermissionSetId::new("gh").unwrap()],
+                    requestable: Vec::new(),
+                },
+            )]),
+            environments: vec![dev],
+            ..Definitions::default()
+        };
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        // Signed in after the definitions were applied, which name the secret already.
+        store(&policy, &login(), app_on(None), "client-secret-value");
+        store(&policy, &github(), SecretKind::GithubUser(user()), "ghr_0");
+        let handler = PolicyRequestHandler {
+            policy,
+            github: Arc::new(crate::github::tests::test_minter().with_api_base(base)),
+            env_log: Arc::new(EnvLog::new()),
+            pinning: Arc::new(Pinning::new(None)),
+            jwt: None,
+        };
+        (handler, fake)
+    }
+
+    #[tokio::test]
     async fn other_accounts_fall_back_to_the_default_installation() {
         let (seen, base) = crate::github::tests::fake_github().await;
         let key = std::env::temp_dir().join(format!(
@@ -2365,6 +2511,61 @@ additional_groups = ["docs"]
         let calls = seen.calls.lock().unwrap();
         let installations: Vec<u64> = calls.iter().map(|c| c.0).collect();
         assert_eq!(installations, [1, 2]);
+        std::fs::remove_file(key).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_scope_with_repositories_serves_every_request_with_its_token() {
+        let (seen, base) = crate::github::tests::fake_github().await;
+        let key = std::env::temp_dir().join(format!(
+            "mondenkind-http-gh-scoped-{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&key, crate::github::tests::KEY).unwrap();
+        let scope = mondenkind_core::Scope::from([("repositories".into(), "acme/tot".into())]);
+        let handler = PolicyRequestHandler {
+            // The default is outside the scope.
+            policy: app_policy_scoped(&key, Some("nomeaning777"), scope),
+            github: Arc::new(crate::github::tests::test_minter().with_api_base(base)),
+            env_log: Arc::new(EnvLog::new()),
+            pinning: Arc::new(Pinning::new(None)),
+            jwt: None,
+        };
+        let peer = SocketAddr::from((DEV_IP, 40000));
+
+        // Another installation's account, one the App is not in, none at all, a hint for
+        // another: acme's token narrowed to tot, and GitHub refuses it the rest.
+        for (path, hint) in [
+            ("/repos/acme/tot/pulls", None),
+            ("/repos/nomeaning777/x/issues", None),
+            ("/repos/stranger/x", None),
+            ("/graphql", None),
+            ("/graphql", Some("Bearer mondenkind-injected:nomeaning777")),
+        ] {
+            let mut request = parts("GET", path);
+            if let Some(hint) = hint {
+                request
+                    .headers
+                    .insert("authorization", hint.parse().unwrap());
+            }
+            handler
+                .inspect(peer, "api.github.com", &mut request)
+                .await
+                .unwrap();
+            assert_eq!(
+                request
+                    .headers
+                    .get("authorization")
+                    .map(|v| v.to_str().unwrap()),
+                Some("Bearer ghs_test_1"),
+                "{path} {hint:?}"
+            );
+        }
+
+        let calls = seen.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, 2);
+        assert_eq!(calls[0].1["repositories"], serde_json::json!(["tot"]));
         std::fs::remove_file(key).unwrap();
     }
 
