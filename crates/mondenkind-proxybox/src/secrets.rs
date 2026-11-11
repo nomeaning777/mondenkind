@@ -93,13 +93,155 @@ pub fn spec<'a>(
         .secret(&secret.owner, &secret.name)
         .ok_or_else(|| SecretError::Unavailable {
             secret: secret.clone(),
-            reason: "it is no longer declared".to_owned(),
+            reason: "neither the definitions nor its owner hold it; its owner stores one with `mondenkind user secret put`".to_owned(),
         })
 }
 
 /// Reads the value from its source. Blocking, but sources are local and small.
 pub fn read_value(secret: &SecretRef, spec: &SecretSpec) -> Result<Secret, SecretError> {
-    match &spec.source {
+    read_source(secret, &spec.source)
+}
+
+/// The key that seals the secrets owners store (`[secrets] key_file`): AES-256-GCM, a
+/// fresh nonce per value, the secret's name as associated data, so that a sealed value moved
+/// to another secret does not open.
+pub struct Vault {
+    key: ring::aead::LessSafeKey,
+}
+
+impl fmt::Debug for Vault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Vault(redacted)")
+    }
+}
+
+/// The vault once ProxyBox has opened it; none when `[secrets]` is not configured.
+static VAULT: std::sync::OnceLock<Vault> = std::sync::OnceLock::new();
+
+#[derive(Debug, thiserror::Error)]
+pub enum VaultError {
+    #[error("secrets key {path}: {source}")]
+    Io {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("secrets key {0}: not 32 bytes in base64")]
+    Malformed(std::path::PathBuf),
+}
+
+impl Vault {
+    /// The key in `path`, made there (32 random bytes, base64, mode 0600) when missing.
+    pub fn from_key_file(path: &std::path::Path) -> Result<Self, VaultError> {
+        use base64::Engine;
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let io = |source| VaultError::Io {
+            path: path.to_owned(),
+            source,
+        };
+        let engine = base64::engine::general_purpose::STANDARD;
+        let bytes = if path.exists() {
+            let text = std::fs::read_to_string(path).map_err(io)?;
+            engine
+                .decode(text.trim())
+                .map_err(|_| VaultError::Malformed(path.to_owned()))?
+        } else {
+            let mut bytes = vec![0u8; 32];
+            ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+                .map_err(|_| io(std::io::Error::other("no system randomness")))?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(io)?;
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(io)?;
+            file.write_all(format!("{}\n", engine.encode(&bytes)).as_bytes())
+                .map_err(io)?;
+            info!(path = %path.display(), "made the key that seals owners' secrets");
+            bytes
+        };
+        let key = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &bytes)
+            .map_err(|_| VaultError::Malformed(path.to_owned()))?;
+        Ok(Self {
+            key: ring::aead::LessSafeKey::new(key),
+        })
+    }
+
+    /// Makes this the vault every read uses; false when one is already.
+    pub fn install(self) -> bool {
+        VAULT.set(self).is_ok()
+    }
+
+    /// `value` sealed for `secret`: the nonce and the sealed bytes.
+    pub fn seal(&self, secret: &SecretRef, value: &str) -> (Vec<u8>, Vec<u8>) {
+        let mut nonce = [0u8; 12];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
+            .expect("system randomness");
+        let mut sealed = value.as_bytes().to_vec();
+        self.key
+            .seal_in_place_append_tag(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(secret.to_string().as_bytes()),
+                &mut sealed,
+            )
+            .expect("sealing a small value");
+        (nonce.to_vec(), sealed)
+    }
+
+    /// The value sealed for `secret`, when it opens.
+    pub fn open(&self, secret: &SecretRef, nonce: &[u8], sealed: &[u8]) -> Option<Secret> {
+        let nonce = ring::aead::Nonce::try_assume_unique_for_key(nonce).ok()?;
+        let mut bytes = sealed.to_vec();
+        let opened = self
+            .key
+            .open_in_place(
+                nonce,
+                ring::aead::Aad::from(secret.to_string().as_bytes()),
+                &mut bytes,
+            )
+            .ok()?;
+        String::from_utf8(opened.to_vec()).ok().map(Secret)
+    }
+}
+
+/// The vault every read uses, when ProxyBox keeps owners' secrets.
+pub fn vault() -> Option<&'static Vault> {
+    VAULT.get()
+}
+
+/// For tests: a vault, installed once for the whole test binary.
+#[cfg(test)]
+pub(crate) fn test_vault() -> &'static Vault {
+    VAULT.get_or_init(|| {
+        let path = std::env::temp_dir()
+            .join(format!("mondenkind-vault-{}", uuid::Uuid::new_v4()))
+            .join("secrets.key");
+        Vault::from_key_file(&path).unwrap()
+    })
+}
+
+/// Reads a value from `source`: a file, or what its owner stored, opened with the vault.
+pub fn read_source(secret: &SecretRef, source: &SecretSource) -> Result<Secret, SecretError> {
+    match source {
+        SecretSource::Stored { nonce, sealed } => {
+            let unavailable = |reason: &str| SecretError::Unavailable {
+                secret: secret.clone(),
+                reason: reason.to_owned(),
+            };
+            let vault = vault().ok_or_else(|| {
+                unavailable(
+                    "ProxyBox keeps no owners' secrets ([secrets] key_file is not configured)",
+                )
+            })?;
+            vault
+                .open(secret, nonce, sealed)
+                .ok_or_else(|| unavailable("its stored value does not open with ProxyBox's key"))
+        }
         SecretSource::File(path) => {
             let text = std::fs::read_to_string(path).map_err(|e| SecretError::Unavailable {
                 secret: secret.clone(),
@@ -139,9 +281,8 @@ pub async fn resolve(
             expires_at: None,
         }),
         SecretKind::GithubApp(app) => {
-            let SecretSource::File(key_path) = &spec.source;
             let issued = minter
-                .token_for(secret, app, key_path, scope)
+                .token_for(secret, app, &spec.source, scope)
                 .await
                 .map_err(|error| match error {
                     MintError::SeveralAccounts { .. } => SecretError::NeedsScope {
@@ -197,6 +338,52 @@ pub fn expiry_of(grant: &Grant) -> Option<Timestamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_vault_seals_for_one_secret_and_keeps_its_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mondenkind-vault-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("secrets.key");
+        let vault = Vault::from_key_file(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let github: SecretRef = "user:alice/github".parse().unwrap();
+        let (nonce, sealed) = vault.seal(&github, "ghp_alice");
+        assert!(
+            !sealed.windows(9).any(|w| w == b"ghp_alice"),
+            "sealed, not stored"
+        );
+        assert_eq!(
+            vault.open(&github, &nonce, &sealed).unwrap().expose(),
+            "ghp_alice"
+        );
+        // The same value sealed twice reads differently: a fresh nonce each time.
+        assert_ne!(
+            vault.seal(&github, "ghp_alice"),
+            (nonce.clone(), sealed.clone())
+        );
+        // Moved to another secret, or tampered with, it does not open.
+        let other: SecretRef = "user:mallory/github".parse().unwrap();
+        assert!(vault.open(&other, &nonce, &sealed).is_none());
+        let mut tampered = sealed.clone();
+        tampered[0] ^= 1;
+        assert!(vault.open(&github, &nonce, &tampered).is_none());
+        // The key is kept: opened again, it opens what it sealed; another key does not.
+        let again = Vault::from_key_file(&path).unwrap();
+        assert_eq!(
+            again.open(&github, &nonce, &sealed).unwrap().expose(),
+            "ghp_alice"
+        );
+        let stranger = Vault::from_key_file(&dir.join("other.key")).unwrap();
+        assert!(stranger.open(&github, &nonce, &sealed).is_none());
+        std::fs::write(dir.join("bad.key"), "not base64!").unwrap();
+        assert!(matches!(
+            Vault::from_key_file(&dir.join("bad.key")),
+            Err(VaultError::Malformed(_))
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn values_are_not_printed() {

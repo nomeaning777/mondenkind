@@ -208,6 +208,8 @@ enum Error {
     #[error(transparent)]
     AdminTokens(#[from] admin::AdminTokensError),
     #[error(transparent)]
+    Vault(#[from] mondenkind_proxybox::secrets::VaultError),
+    #[error(transparent)]
     Kubernetes(#[from] kubernetes::KubernetesError),
     #[error("there is no [kubernetes] section in the configuration")]
     NoKubernetes,
@@ -229,6 +231,7 @@ struct Servers {
     http: HttpConfig,
     tcp: TcpConfig,
     ntp: mondenkind_proxybox::config::NtpConfig,
+    secrets_key: Option<PathBuf>,
     api: ApiConfig,
     slack: Option<Slack>,
     tailscale: Option<Tailscale>,
@@ -351,6 +354,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
         http: config.http,
         tcp: config.tcp,
         ntp: config.ntp,
+        secrets_key: config.secrets.key_file,
         api: config.api,
         slack,
         tailscale,
@@ -794,6 +798,18 @@ async fn run(
             tcp_addresses: servers.tcp.addresses.to_string(),
         },
     };
+    // The key that seals owners' secrets, when they may store them.
+    if let Some(key_file) = &servers.secrets_key {
+        let vault = mondenkind_proxybox::secrets::Vault::from_key_file(key_file)?;
+        vault.install();
+        if key_file.parent() == servers.state.parent() {
+            warn!(
+                key_file = %key_file.display(),
+                "the key that seals owners' secrets is beside the state database: a backup of the one carries the other"
+            );
+        }
+        info!(key_file = %key_file.display(), "owners may store secrets");
+    }
     // Time for the environments, from ProxyBox's clock, to environments alone.
     for address in &servers.ntp.listen {
         let socket = UdpSocket::bind(address)

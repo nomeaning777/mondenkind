@@ -5,6 +5,11 @@
 listen = ["0.0.0.0:53"]
 upstream = ["1.1.1.1:53", "1.0.0.1:53"] # not the cluster's DNS: environments resolve public names only
 
+# Secrets their owners store from their devices (`mondenkind user secret put`), sealed with this
+# key; from the Secret, like the other keys, apart from the state volume (docs/secrets.md).
+# [secrets]
+# key_file = "/etc/mondenkind/secrets/secrets.key"
+
 [ntp]
 # The time for the VMs, from ProxyBox's clock, which the node keeps; `mondenkind setup` points
 # chrony and systemd-timesyncd at it, so nothing of the VMs' goes out to keep time.

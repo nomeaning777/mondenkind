@@ -57,6 +57,9 @@
 //! [ntp]
 //! listen = ["0.0.0.0:123"]           # time for the environments, from ProxyBox's clock; none by default
 //!
+//! [secrets]
+//! key_file = "/etc/mondenkind/secrets/secrets.key"  # seals owners' own secrets; none by default
+//!
 //! [jwt]                              # optional, with [issuer]: tokens for programs inside (`jwt` in a set)
 //! token_lifetime = "10m"
 //!
@@ -149,6 +152,9 @@ pub struct Config {
     /// Time for the environments, from ProxyBox's clock.
     #[serde(default)]
     pub ntp: NtpConfig,
+    /// Secrets their owners store through the user API (`docs/secrets.md`).
+    #[serde(default)]
+    pub secrets: SecretsConfig,
     /// Environments from the workloads of a Kubernetes cluster, kept in step by the
     /// `kubernetes` subcommand; omit to run without.
     #[serde(default)]
@@ -520,6 +526,17 @@ pub struct GcpConfig {
     #[serde(default)]
     pub issuer: Option<String>,
     /// Likewise the key.
+    #[serde(default)]
+    pub key_file: Option<PathBuf>,
+}
+
+/// Secrets their owners store through the user API, sealed with a key of ProxyBox's.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretsConfig {
+    /// The key that seals them (32 bytes, base64), made there when missing. Keep it apart
+    /// from the state database, whose backups would otherwise carry both. Omitted: owners
+    /// store no secrets.
     #[serde(default)]
     pub key_file: Option<PathBuf>,
 }

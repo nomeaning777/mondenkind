@@ -176,14 +176,18 @@ const MODE_REQUESTABLE: &str = "requestable";
 const PRINCIPAL_USER: &str = "user";
 const PRINCIPAL_GROUP: &str = "group";
 
-fn principal_row(principal: &Principal) -> (&'static str, &str) {
+pub(crate) fn principal_row(principal: &Principal) -> (&'static str, &str) {
     match principal {
         Principal::User(id) => (PRINCIPAL_USER, id.as_str()),
         Principal::Group(id) => (PRINCIPAL_GROUP, id.as_str()),
     }
 }
 
-fn principal_from_row(table: &'static str, kind: &str, id: &str) -> Result<Principal, StoreError> {
+pub(crate) fn principal_from_row(
+    table: &'static str,
+    kind: &str,
+    id: &str,
+) -> Result<Principal, StoreError> {
     match kind {
         PRINCIPAL_USER => UserId::new(id)
             .map(Principal::User)
@@ -366,6 +370,8 @@ pub(crate) fn replace(
         for (name, spec) in secrets {
             let (source_kind, source) = match &spec.source {
                 SecretSource::File(path) => (SOURCE_FILE, path.to_string_lossy().into_owned()),
+                // Owners' own secrets live in their own table, not among the definitions.
+                SecretSource::Stored { .. } => continue,
             };
             let (kind, config) = spec.kind.to_parts();
             transaction.execute(
@@ -1037,13 +1043,11 @@ mod tests {
     }
 
     #[test]
-    fn sets_needing_undeclared_secrets_do_not_make_a_policy() {
+    fn sets_needing_secrets_not_declared_yet_still_make_a_policy() {
+        // Their owners store them later.
         let mut definitions = sample();
         definitions.secrets.clear();
-        assert!(matches!(
-            definitions.policy().unwrap_err(),
-            PolicyError::UndeclaredSecret { .. }
-        ));
+        definitions.policy().unwrap();
     }
 
     #[test]

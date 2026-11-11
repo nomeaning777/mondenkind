@@ -539,6 +539,49 @@ pub struct InjectionTarget {
     pub always: bool,
 }
 
+/// Body of `PUT /v1/secrets/{owner}/{name}` on the user API: a secret its owner stores.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreSecret {
+    /// `opaque` (the default), `github-token` or `github-app`.
+    #[serde(default = "default_secret_kind")]
+    pub kind: String,
+    /// The value: a token, or a GitHub App's private key in PEM. Never given back.
+    pub value: String,
+    /// What it is, for approvers and environments.
+    #[serde(default)]
+    pub description: String,
+    /// A GitHub App's `app_id`, `installations` and the rest, as a definitions file has them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
+}
+
+impl std::fmt::Debug for StoreSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreSecret")
+            .field("kind", &self.kind)
+            .field("description", &self.description)
+            .finish_non_exhaustive()
+    }
+}
+
+fn default_secret_kind() -> String {
+    "opaque".to_owned()
+}
+
+/// A secret its owner stored, as the user API lists it: never its value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnedSecret {
+    /// `user:alice` or `group:infra`.
+    pub owner: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    pub updated_at: Timestamp,
+    pub updated_by: String,
+}
+
 /// A secret's value, from `GET /v1/secrets/{name}`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SecretValue {

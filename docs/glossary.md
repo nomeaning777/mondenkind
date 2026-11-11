@@ -52,8 +52,9 @@ keeps requests, the address book and the records of secrets handed out.
 
 **Secret** — A credential a principal owns and lends through sets. Its **kind** says what it
 is: `opaque` (a plain value), `github-token`, `github-app` (installation tokens minted on
-demand, narrowed by a **scope**). ProxyBox reads the value from a file only when used and
-never stores it. A secret is **handed out** (`mondenkind secret get`, recorded) or
+demand, narrowed by a **scope**). Its value is in a file the definitions name, read only when
+used, or **stored by its owner** through the user API (`mondenkind user secret put`), sealed
+with ProxyBox's key. A secret is **handed out** (`mondenkind secret get`, recorded) or
 **injected**: put into requests to named hosts and headers by ProxyBox, so that the
 environment never sees it and tools get a **placeholder** (`mondenkind-injected`) instead.
 

@@ -18,6 +18,7 @@ mod jks;
 mod relay;
 mod setup;
 mod skill;
+mod user;
 mod watch;
 
 use client::{Client, ClientError};
@@ -116,6 +117,10 @@ enum Command {
     /// the redirects and the relay as services, the git configuration and the skills for the
     /// user, and a service that does it all again at boot. Idempotent.
     Setup(setup::SetupArgs),
+    /// For people, from their own devices on the tailnet: the secrets you keep, yours and
+    /// your groups', which environments holding a set that names them get. Talks to
+    /// ProxyBox's user API (--api, or MONDENKIND_USER_API).
+    User(user::UserArgs),
 }
 
 #[derive(Debug, Args)]
@@ -306,6 +311,8 @@ enum Error {
     Setup(#[from] setup::SetupError),
     #[error(transparent)]
     Watch(#[from] watch::WatchError),
+    #[error(transparent)]
+    User(#[from] user::UserError),
     #[error("--timeout {0:#} is not a positive duration")]
     Timeout(Span),
     #[error(transparent)]
@@ -349,6 +356,11 @@ async fn main() -> ExitCode {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, Error> {
+    // People's commands talk to the user API, which no environment's discovery finds.
+    if let Command::User(args) = cli.command {
+        print!("{}", user::run(args, cli.json).await?);
+        return Ok(ExitCode::SUCCESS);
+    }
     let endpoint = endpoint::discover(cli.api.as_deref())?;
     if let Command::Relay(args) = cli.command {
         tracing_subscriber::fmt()
@@ -372,7 +384,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         return Ok(ExitCode::SUCCESS);
     }
     match cli.command {
-        Command::Relay(_) | Command::Watch(_) => unreachable!("handled above"),
+        Command::Relay(_) | Command::Watch(_) | Command::User(_) => unreachable!("handled above"),
         Command::Env(args) => {
             let variables = env_variables(&client, &endpoint, &args).await?;
             if cli.json {

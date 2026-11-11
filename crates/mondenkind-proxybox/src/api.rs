@@ -226,7 +226,6 @@ impl From<PolicyError> for ApiError {
             | PolicyError::UnknownPrincipal { .. }
             | PolicyError::UnknownGroup(_)
             | PolicyError::UnknownMember { .. }
-            | PolicyError::UndeclaredSecret { .. }
             | PolicyError::OverlappingAddresses { .. } => {
                 warn!(%error, "unexpected policy error in the API");
                 (S::INTERNAL_SERVER_ERROR, Code::Internal)
@@ -247,6 +246,11 @@ impl From<WriteError> for ApiError {
             ),
             WriteError::McpServer(error) => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
+                api::ErrorCode::InvalidRequest,
+                error.to_string(),
+            ),
+            WriteError::Declared { .. } => Self::new(
+                StatusCode::CONFLICT,
                 api::ErrorCode::InvalidRequest,
                 error.to_string(),
             ),

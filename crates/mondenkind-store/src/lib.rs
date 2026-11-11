@@ -16,6 +16,7 @@ use rusqlite::{Connection, OpenFlags};
 pub mod audit;
 mod definitions;
 pub mod github;
+mod owned;
 mod requests;
 mod schema;
 mod secrets;
@@ -25,6 +26,7 @@ pub use definitions::{
     Contacts, Definitions, Forward, McpServerSpec, NodeSpec, ScopeProblem, Secrets,
     UnknownMcpServer,
 };
+pub use owned::OwnedSecret;
 pub use requests::{ChannelPost, RecordedEvent};
 pub use secrets::{KIND_NAMES, KindError, SecretKind, SecretSource, SecretSpec, UnknownSecretKind};
 
@@ -170,6 +172,25 @@ impl Store {
             transaction.commit()?;
             Ok(())
         })
+    }
+
+    /// Stores (or replaces) a secret its owner stored, its value already sealed.
+    pub fn put_owned_secret(&self, secret: &OwnedSecret) -> Result<(), StoreError> {
+        self.with(|connection| owned::put(connection, secret))
+    }
+
+    /// Every secret owners stored.
+    pub fn owned_secrets(&self) -> Result<Vec<OwnedSecret>, StoreError> {
+        self.with(|connection| owned::all(connection))
+    }
+
+    /// Forgets an owner's secret; whether there was one.
+    pub fn delete_owned_secret(
+        &self,
+        owner: &mondenkind_core::Principal,
+        name: &mondenkind_core::SecretName,
+    ) -> Result<bool, StoreError> {
+        self.with(|connection| owned::delete(connection, owner, name))
     }
 
     /// Adds an event to the audit trail.

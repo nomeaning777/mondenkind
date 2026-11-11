@@ -1,8 +1,15 @@
 # Secrets
 
 A secret is a credential a user or group owns and lends to its environments: a GitHub token,
-a cloud key. ProxyBox never stores a secret's value. The definitions say where the value is
-read from, and ProxyBox reads it only when an environment that holds a grant asks for it.
+a cloud key. There are two kinds of place a value comes from:
+
+- **A file the definitions name** (`file = ...`), which the administrator provides, read only
+  when used. ProxyBox never keeps such a value.
+- **What its owner stored** through ProxyBox's user API, sealed with a key of ProxyBox's
+  ([Secrets their owners store](#secrets-their-owners-store)). Nobody else, the administrator
+  included, has to be asked.
+
+Either way ProxyBox reads the value only when an environment that holds a grant asks for it.
 
 ## Defining secrets
 
@@ -29,6 +36,48 @@ placeholder for a value ProxyBox injects) is the permission set's business: see
 [Environment variables and git configuration](#environment-variables-and-git-configuration).
 
 Secrets have the same name rules as other identifiers: lowercase letters, digits and `-`.
+
+## Secrets their owners store
+
+People store their own secrets, and their groups', from their own devices on the tailnet,
+where ProxyBox's user API knows them by the device:
+
+```sh
+export MONDENKIND_USER_API=http://mondenkind.example-tailnet.ts.net   # ProxyBox on the tailnet
+mondenkind user secret put github --kind github-token < token.txt     # user:<you>/github
+mondenkind user secret put deploy --owner group:infra --value-file key.txt
+mondenkind user secret put app --kind github-app --config app.json --value-file app.pem
+mondenkind user secret list                                          # names, kinds, never values
+mondenkind user secret rm github
+```
+
+- **Who**: a person keeps their own secrets (`user:<them>`) and those of the groups they are a
+  member of. Environments cannot store secrets, and Slack is never asked for one.
+- **What**: the owner chooses the name, the kind and the value; for a GitHub App, a JSON file
+  with `app_id`, `installations` and the rest, as a definitions file has them, and the private
+  key as the value. The value is read from standard input or a file, never from the command
+  line. It is never given back: the list shows names, kinds, and who stored them when.
+- **Names the definitions use** stay theirs: a name the definitions declare for that owner
+  cannot be stored. The others may be used by any set, so a built-in set that names a secret
+  (`builtin:github` names `github`) works with a secret its owner stored, without a line of
+  the definitions.
+- **Not there yet**: a set may name a secret its owner has not stored. The definitions apply;
+  using the secret says it is missing, and how to store it.
+- **On the audit trail**: `secret.stored` and `secret.deleted`, with the person (`docs/audit.md`).
+
+ProxyBox seals each value with AES-256-GCM under a key of its own, bound to the secret's
+owner and name, so that a sealed value moved to another secret does not open:
+
+```toml
+# proxybox.toml
+[secrets]
+key_file = "/etc/mondenkind/secrets/secrets.key" # 32 bytes, base64; made there when missing
+```
+
+Keep the key apart from the state database (a Kubernetes Secret mounted beside the others,
+say): a backup of the database alone then holds nothing readable. ProxyBox warns when the two
+are in one directory. Whoever can read the key and the database can read every secret, a
+cluster's administrators among them; that is as true of Kubernetes Secrets themselves.
 
 ## Lending them through permission sets
 

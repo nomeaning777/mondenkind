@@ -98,6 +98,9 @@ pub enum SecretSource {
     /// A file on ProxyBox, read when the secret is used; surrounding whitespace is ignored.
     /// For a GitHub App, the private key in PEM.
     File(PathBuf),
+    /// Stored by its owner through ProxyBox, encrypted with ProxyBox's key: the nonce and
+    /// the sealed value. Never in a definitions file.
+    Stored { nonce: Vec<u8>, sealed: Vec<u8> },
 }
 
 /// A secret as an administrator defines it.

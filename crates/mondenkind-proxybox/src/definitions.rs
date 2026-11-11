@@ -2928,18 +2928,12 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
             matches!(error, DefinitionsError::SecretParameter { ref set, ref name, .. } if set == "a" && name == "Bad"),
             "{error}"
         );
-        // A set asking a principal for a secret it does not declare.
-        let error = definitions(
+        // A set asking a principal for a secret it does not declare is fine: owners store
+        // their own secrets, later.
+        definitions(
             "[permission_sets.a]\nsecrets = [\"k\"]\n[users.alice]\npermission_sets = [\"a\"]\n",
         )
-        .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                DefinitionsError::Policy(mondenkind_core::PolicyError::UndeclaredSecret { .. })
-            ),
-            "{error}"
-        );
+        .unwrap();
     }
 
     #[test]

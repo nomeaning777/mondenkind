@@ -188,6 +188,33 @@ impl Client {
         self.call(Method::GET, "/env", None::<&()>).await
     }
 
+    /// Who the user API says is calling.
+    pub async fn me(&self) -> Result<api::Me, ClientError> {
+        self.call(Method::GET, "/me", None::<&()>).await
+    }
+
+    /// The secrets the caller keeps, on the user API: theirs and their groups'.
+    pub async fn owned_secrets(&self) -> Result<Vec<api::OwnedSecret>, ClientError> {
+        self.call(Method::GET, "/secrets", None::<&()>).await
+    }
+
+    /// Stores a secret of `owner`'s on the user API.
+    pub async fn store_owned_secret(
+        &self,
+        owner: &str,
+        name: &str,
+        body: &api::StoreSecret,
+    ) -> Result<api::OwnedSecret, ClientError> {
+        self.call(Method::PUT, &format!("/secrets/{owner}/{name}"), Some(body))
+            .await
+    }
+
+    /// Forgets a secret of `owner`'s on the user API.
+    pub async fn delete_owned_secret(&self, owner: &str, name: &str) -> Result<(), ClientError> {
+        self.call_empty(Method::DELETE, &format!("/secrets/{owner}/{name}"))
+            .await
+    }
+
     /// The variables, unless they are still those of `tag` (`None` then), with the tag of the
     /// answer.
     pub async fn env_if_changed(
@@ -266,6 +293,42 @@ impl Client {
         body: &api::SubmitRequest,
     ) -> Result<api::PermissionRequest, ClientError> {
         self.call(Method::POST, "/requests", Some(body)).await
+    }
+
+    /// A call answered without a body (204).
+    async fn call_empty(&self, method: Method, path: &str) -> Result<(), ClientError> {
+        let uri = format!(
+            "{}{}{path}",
+            self.endpoint.to_string().trim_end_matches('/'),
+            api::VERSION_PREFIX
+        );
+        let request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .body(Full::new(Bytes::new()))
+            .map_err(ClientError::Request)?;
+        let response =
+            self.http
+                .request(request)
+                .await
+                .map_err(|source| ClientError::Transport {
+                    endpoint: self.endpoint.clone(),
+                    source: Box::new(source),
+                })?;
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(ClientError::Body)?
+            .to_bytes();
+        if status.is_success() {
+            return Ok(());
+        }
+        Err(match serde_json::from_slice::<api::Error>(&bytes) {
+            Ok(error) => ClientError::Api { status, error },
+            Err(_) => ClientError::Unexpected { status },
+        })
     }
 
     async fn call<T: DeserializeOwned>(

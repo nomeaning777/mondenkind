@@ -21,7 +21,7 @@ use mondenkind_http::{
     upstream_stream,
 };
 use mondenkind_store::github::Installation;
-use mondenkind_store::{SecretKind, SecretSource, SecretSpec};
+use mondenkind_store::{SecretKind, SecretSpec};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
@@ -1017,12 +1017,11 @@ impl PolicyRequestHandler {
                     let SecretKind::GithubApp(app) = &spec.kind else {
                         unreachable!("planned as an App");
                     };
-                    let SecretSource::File(key_path) = &spec.source;
                     self.github
                         .token_for_installation(
                             &injected.secret,
                             app,
-                            key_path,
+                            &spec.source,
                             &installation,
                             &injected.scope,
                         )

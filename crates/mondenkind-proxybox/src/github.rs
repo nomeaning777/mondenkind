@@ -80,10 +80,25 @@ pub struct IssuedToken {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Wanted {
     secret: SecretRef,
+    /// Which version of the secret: the App, and where its key is (a file, or the value its
+    /// owner stored last, whose nonce is new at every store), so that a secret replaced does
+    /// not get the tokens of the one before.
+    version: (u64, String),
     installation: u64,
     /// Repository names within the installation's account; empty asks for all of them.
     repositories: Vec<String>,
     permissions: BTreeMap<String, String>,
+}
+
+/// Which version of a key `key` is: its file, or the nonce of the value stored last.
+fn key_version(key: &mondenkind_store::SecretSource) -> String {
+    match key {
+        mondenkind_store::SecretSource::File(path) => format!("file:{}", path.display()),
+        mondenkind_store::SecretSource::Stored { nonce, .. } => format!(
+            "stored:{}",
+            nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ),
+    }
 }
 
 /// Talks to the GitHubs' APIs, and keeps the tokens it got.
@@ -141,13 +156,13 @@ impl Minter {
         self
     }
 
-    /// A token for `secret`, an App whose private key is at `key_path`, narrowed by
+    /// A token for `secret`, an App whose private key `key` holds, narrowed by
     /// `scope`: from the cache when one is still good, else freshly minted.
     pub async fn token_for(
         &self,
         secret: &SecretRef,
         app: &GithubApp,
-        key_path: &std::path::Path,
+        key: &mondenkind_store::SecretSource,
         scope: &Scope,
     ) -> Result<IssuedToken, MintError> {
         let narrowed = app.narrow(scope)?;
@@ -162,8 +177,7 @@ impl Minter {
                     accounts: several.iter().map(|i| i.owner().to_owned()).collect(),
                 })?,
         };
-        self.issue(secret, app, key_path, installation, &narrowed)
-            .await
+        self.issue(secret, app, key, installation, &narrowed).await
     }
 
     /// A token for one installation the request has chosen, within the grant's `scope`.
@@ -171,7 +185,7 @@ impl Minter {
         &self,
         secret: &SecretRef,
         app: &GithubApp,
-        key_path: &std::path::Path,
+        key: &mondenkind_store::SecretSource,
         installation: &Installation,
         scope: &Scope,
     ) -> Result<IssuedToken, MintError> {
@@ -185,20 +199,20 @@ impl Minter {
                 installation.owner().to_owned(),
             ));
         }
-        self.issue(secret, app, key_path, installation, &narrowed)
-            .await
+        self.issue(secret, app, key, installation, &narrowed).await
     }
 
     async fn issue(
         &self,
         secret: &SecretRef,
         app: &GithubApp,
-        key_path: &std::path::Path,
+        key: &mondenkind_store::SecretSource,
         installation: &Installation,
         narrowed: &mondenkind_store::github::Narrowed<'_>,
     ) -> Result<IssuedToken, MintError> {
         let wanted = Wanted {
             secret: secret.clone(),
+            version: (app.app_id, key_version(key)),
             installation: installation.id,
             repositories: repository_names(installation, &narrowed.repositories),
             permissions: {
@@ -212,11 +226,12 @@ impl Minter {
             debug!(%secret, installation = installation.id, "installation token from the cache");
             return Ok(cached);
         }
-        let key = std::fs::read_to_string(key_path).map_err(|source| MintError::Key {
-            path: key_path.display().to_string(),
-            source,
+        // Read only when minting: a file, or the key its owner stored.
+        let key = crate::secrets::read_source(secret, key).map_err(|error| MintError::Key {
+            path: secret.to_string(),
+            source: std::io::Error::other(error.to_string()),
         })?;
-        let jwt = app_jwt(&key, app.app_id, now)?;
+        let jwt = app_jwt(key.expose(), app.app_id, now)?;
         let api_base = self
             .api_base_override
             .clone()
@@ -503,11 +518,18 @@ pub(crate) mod tests {
     }
 
     /// The test key in a file of its own, since the tests run side by side.
-    fn key_file(tag: &str) -> std::path::PathBuf {
+    fn key_file(tag: &str) -> mondenkind_store::SecretSource {
         let path =
             std::env::temp_dir().join(format!("mondenkind-gh-{}-{tag}.pem", std::process::id()));
         std::fs::write(&path, KEY).unwrap();
-        path
+        mondenkind_store::SecretSource::File(path)
+    }
+
+    fn path_of(source: &mondenkind_store::SecretSource) -> &std::path::Path {
+        match source {
+            mondenkind_store::SecretSource::File(path) => path,
+            mondenkind_store::SecretSource::Stored { .. } => unreachable!("a file in the tests"),
+        }
     }
 
     fn scope(pairs: &[(&str, &str)]) -> Scope {
@@ -628,15 +650,51 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(lowered.token.expose(), "ghs_test_2");
-        let calls = seen.calls.lock().unwrap();
-        let (installation, body, _) = &calls[1];
-        assert_eq!(*installation, 1);
-        assert!(body.get("repositories").is_none(), "{body}");
+        {
+            let calls = seen.calls.lock().unwrap();
+            let (installation, body, _) = &calls[1];
+            assert_eq!(*installation, 1);
+            assert!(body.get("repositories").is_none(), "{body}");
+            assert_eq!(
+                body["permissions"],
+                serde_json::json!({"contents": "read", "issues": "write"})
+            );
+        }
+
+        // A key its owner stored: cached while it stays, minted anew once it is replaced, so
+        // that a secret stored again never gets the tokens of the one before.
+        let vault = crate::secrets::test_vault();
+        let stored = |value: &str| {
+            let (nonce, sealed) = vault.seal(&secret, value);
+            mondenkind_store::SecretSource::Stored { nonce, sealed }
+        };
+        let first = stored(KEY);
+        let tot = scope(&[("repositories", "acme/tot")]);
+        let before = seen.calls.lock().unwrap().len();
+        minter
+            .token_for(&secret, &app(), &first, &tot)
+            .await
+            .unwrap();
+        minter
+            .token_for(&secret, &app(), &first, &tot)
+            .await
+            .unwrap();
         assert_eq!(
-            body["permissions"],
-            serde_json::json!({"contents": "read", "issues": "write"})
+            seen.calls.lock().unwrap().len(),
+            before + 1,
+            "the file's token is not reused"
         );
-        std::fs::remove_file(key).unwrap();
+        let replaced = stored(KEY);
+        minter
+            .token_for(&secret, &app(), &replaced, &tot)
+            .await
+            .unwrap();
+        assert_eq!(
+            seen.calls.lock().unwrap().len(),
+            before + 2,
+            "replaced: minted anew"
+        );
+        std::fs::remove_file(path_of(&key)).unwrap();
     }
 
     #[test]
@@ -687,7 +745,7 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(issued.token.expose(), "ghs_test_1");
         assert_eq!(seen.calls.lock().unwrap()[0].0, 2);
-        std::fs::remove_file(key).unwrap();
+        std::fs::remove_file(path_of(&key)).unwrap();
     }
 
     #[tokio::test]
@@ -718,7 +776,7 @@ pub(crate) mod tests {
             calls[0].1["repositories"],
             serde_json::json!(["tot", "web"])
         );
-        std::fs::remove_file(key).unwrap();
+        std::fs::remove_file(path_of(&key)).unwrap();
     }
 
     #[tokio::test]
@@ -741,7 +799,9 @@ pub(crate) mod tests {
             matches!(error, MintError::GitHub(GithubError::Refused { status: 401, ref detail }) if detail == "Bad credentials"),
             "{error}"
         );
-        let missing = std::env::temp_dir().join("mondenkind-gh-missing.pem");
+        let missing = mondenkind_store::SecretSource::File(
+            std::env::temp_dir().join("mondenkind-gh-missing.pem"),
+        );
         let error = minter
             .token_for(
                 &secret,
@@ -752,7 +812,7 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, MintError::Key { .. }), "{error}");
-        std::fs::write(&key, "not a key").unwrap();
+        std::fs::write(path_of(&key), "not a key").unwrap();
         let error = minter
             .token_for(
                 &secret,
@@ -766,6 +826,6 @@ pub(crate) mod tests {
             matches!(error, MintError::GitHub(GithubError::KeyPem(_))),
             "{error}"
         );
-        std::fs::remove_file(key).unwrap();
+        std::fs::remove_file(path_of(&key)).unwrap();
     }
 }

@@ -12,12 +12,12 @@ use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use jiff::Timestamp;
 use mondenkind_api as api;
-use mondenkind_core::{IsolatedEnvironment, PermissionRequest, Policy, UserId};
-use tracing::info;
+use mondenkind_core::{IsolatedEnvironment, PermissionRequest, Policy, Principal, UserId};
+use tracing::{info, warn};
 
 use crate::api::{
     ApiError, ApiResult, ListQuery, environment_view, find_request, request_view, state_name,
@@ -53,6 +53,11 @@ pub fn user_router(state: UserApiState) -> Router {
         .route("/v1/requests/{id}/approve", post(approve))
         .route("/v1/requests/{id}/deny", post(deny))
         .route("/v1/requests/{id}/revoke", post(revoke))
+        .route("/v1/secrets", get(list_owned_secrets))
+        .route(
+            "/v1/secrets/{owner}/{name}",
+            put(store_owned_secret).delete(delete_owned_secret),
+        )
         .route(crate::jwt::JWKS_PATH, get(issuer_jwks))
         .route(crate::jwt::DISCOVERY_PATH, get(issuer_discovery))
         .with_state(state)
@@ -174,6 +179,149 @@ async fn get_request(
     let policy = read(&policy);
     let request = visible_request(&policy, &person, &id)?;
     Ok(Json(request_view(&policy, request)))
+}
+
+/// Whether `person` may store and delete the secrets of `owner`: their own, and those of the
+/// groups they are a member of.
+fn may_keep(policy: &crate::state::PersistentPolicy, person: &Person, owner: &Principal) -> bool {
+    match owner {
+        Principal::User(user) => *user == person.user,
+        Principal::Group(group) => policy.members(group).any(|member| *member == person.user),
+    }
+}
+
+/// The owner and name in a path, when `person` may keep that owner's secrets.
+fn kept(
+    policy: &crate::state::PersistentPolicy,
+    person: &Person,
+    owner: &str,
+    name: &str,
+) -> Result<(Principal, mondenkind_core::SecretName), ApiError> {
+    let owner: Principal = owner
+        .parse()
+        .map_err(|e| ApiError::invalid(format!("owner {owner:?}: {e}")))?;
+    let name = mondenkind_core::SecretName::new(name)
+        .map_err(|e| ApiError::invalid(format!("name {name:?}: {e}")))?;
+    if !may_keep(policy, person, &owner) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            api::ErrorCode::NotAnApprover,
+            format!(
+                "{} keeps only their own secrets and their groups' (user:{}, group:<a group of theirs>)",
+                person.user, person.user
+            ),
+        ));
+    }
+    Ok((owner, name))
+}
+
+/// The secrets `person` keeps, theirs and their groups', as stored: never the values.
+async fn list_owned_secrets(
+    State(UserApiState { policy, .. }): State<UserApiState>,
+    person: Person,
+) -> ApiResult<Vec<api::OwnedSecret>> {
+    let policy = read(&policy);
+    let stored = policy.store().owned_secrets().map_err(|error| {
+        warn!(%error, "could not read the owners' secrets");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            api::ErrorCode::Internal,
+            "the secrets could not be read",
+        )
+    })?;
+    Ok(Json(
+        stored
+            .into_iter()
+            .filter(|secret| may_keep(&policy, &person, &secret.owner))
+            .map(|secret| api::OwnedSecret {
+                owner: secret.owner.to_string(),
+                name: secret.name.to_string(),
+                kind: secret.spec.kind.name().to_owned(),
+                description: secret.spec.description,
+                updated_at: secret.updated_at,
+                updated_by: secret.updated_by.to_string(),
+            })
+            .collect(),
+    ))
+}
+
+/// The most a stored value may be: a token, a key.
+const VALUE_LIMIT: usize = 64 * 1024;
+
+/// Stores a secret of `owner`'s, as `person`, sealed with ProxyBox's key; replaces one of the
+/// same name. Environments then holding a set that names it use it.
+async fn store_owned_secret(
+    State(UserApiState { policy, .. }): State<UserApiState>,
+    person: Person,
+    Path((owner, name)): Path<(String, String)>,
+    Json(body): Json<api::StoreSecret>,
+) -> ApiResult<api::OwnedSecret> {
+    let vault = crate::secrets::vault().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            api::ErrorCode::InvalidRequest,
+            "this ProxyBox keeps no owners' secrets ([secrets] key_file is not configured)",
+        )
+    })?;
+    let value = body.value.trim();
+    if value.is_empty() || value.len() > VALUE_LIMIT {
+        return Err(ApiError::invalid(format!(
+            "value: between 1 and {VALUE_LIMIT} bytes"
+        )));
+    }
+    let config = body
+        .config
+        .as_ref()
+        .map_or_else(|| "{}".to_owned(), serde_json::Value::to_string);
+    let kind = mondenkind_store::SecretKind::from_parts(&body.kind, &config)
+        .map_err(|e| ApiError::invalid(format!("kind: {e}")))?;
+    let mut policy = write(&policy);
+    let (owner, name) = kept(&policy, &person, &owner, &name)?;
+    let secret_ref = mondenkind_core::SecretRef::new(owner.clone(), name.clone());
+    let (nonce, sealed) = vault.seal(&secret_ref, value);
+    let secret = mondenkind_store::OwnedSecret {
+        owner,
+        name,
+        spec: mondenkind_store::SecretSpec {
+            kind,
+            source: mondenkind_store::SecretSource::Stored { nonce, sealed },
+            description: body.description.clone(),
+        },
+        updated_at: Timestamp::now(),
+        updated_by: person.user.clone(),
+    };
+    policy.put_owned_secret(secret.clone())?;
+    info!(
+        secret = %secret_ref, kind = secret.spec.kind.name(), by = %person.user,
+        login = %person.login, device = %person.device, "owner's secret stored"
+    );
+    Ok(Json(api::OwnedSecret {
+        owner: secret.owner.to_string(),
+        name: secret.name.to_string(),
+        kind: secret.spec.kind.name().to_owned(),
+        description: secret.spec.description,
+        updated_at: secret.updated_at,
+        updated_by: secret.updated_by.to_string(),
+    }))
+}
+
+/// Forgets a secret of `owner`'s, as `person`.
+async fn delete_owned_secret(
+    State(UserApiState { policy, .. }): State<UserApiState>,
+    person: Person,
+    Path((owner, name)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let mut policy = write(&policy);
+    let (owner, name) = kept(&policy, &person, &owner, &name)?;
+    if !policy.delete_owned_secret(&owner, &name, &person.user, Timestamp::now())? {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            api::ErrorCode::UnknownSecret,
+            format!("{owner} stored no secret {name}"),
+        ));
+    }
+    info!(secret = %format!("{owner}/{name}"), by = %person.user, "owner's secret deleted");
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn approve(
@@ -312,33 +460,34 @@ mod tests {
         let environment = |id: &str, owner: Principal| {
             IsolatedEnvironment::new(EnvironmentId::new(id).unwrap(), owner)
         };
-        let policy = Policy::build(
-            vec![prod],
-            BTreeMap::from([
+        // The definitions the policy is built from, as ProxyBox has them, so that what
+        // rebuilds the policy (a stored secret) finds it whole.
+        let mut definitions = Definitions {
+            permission_sets: vec![prod],
+            attachments: BTreeMap::from([
                 (user("alice"), requests_prod.clone()),
                 (user("bob"), requests_prod.clone()),
                 (user("carol"), Attachment::default()),
                 (Principal::Group(ops.clone()), requests_prod),
             ]),
-            vec![
+            environments: vec![
                 environment("dev", user("alice")),
                 environment("other", user("bob")),
                 environment("shared", Principal::Group(ops.clone())),
             ],
-            BTreeMap::new(),
-            BTreeMap::from([(
+            members: BTreeMap::from([(
                 ops,
                 BTreeSet::from([UserId::new("alice").unwrap(), UserId::new("carol").unwrap()]),
             )]),
-        )
-        .unwrap();
-        let mut definitions = Definitions::default();
+            ..Definitions::default()
+        };
         for (name, login) in [("alice", "alice@example.com"), ("bob", "bob@example.com")] {
             definitions.contacts.insert(
                 UserId::new(name).unwrap(),
                 Contacts::from([(TAILSCALE_CHANNEL.to_owned(), login.to_owned())]),
             );
         }
+        let policy = definitions.policy().unwrap();
         let tailnet = FakeTailnet::new();
         let person = |hostname: &str, login: &str, address: Ipv4Addr| {
             tailnet.add_device_at(hostname, &[], Some(login), Some(address.into()));
@@ -375,6 +524,110 @@ mod tests {
             jwt,
         });
         (router, policy)
+    }
+
+    #[tokio::test]
+    async fn people_keep_their_own_secrets_and_their_groups_never_seeing_them_again() {
+        crate::secrets::test_vault();
+        let (router, policy) = router().await;
+        let put = |path: &str, body: Value| {
+            let router = router.clone();
+            let path = path.to_owned();
+            async move { call(&router, LAPTOP, "PUT", &path, Some(body)).await }
+        };
+        // Alice stores her token: told what was stored, never the value.
+        let (status, json) = put(
+            "/v1/secrets/user:alice/github",
+            json!({ "kind": "github-token", "value": "ghp_alice\n", "description": "mine" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["kind"], "github-token");
+        assert_eq!(json["updated_by"], "alice");
+        assert!(!json.to_string().contains("ghp_alice"), "{json}");
+        // And her group's, which she is a member of.
+        let (status, _) = put("/v1/secrets/group:ops/shared", json!({ "value": "s3cret" })).await;
+        assert_eq!(status, StatusCode::OK);
+        // Bob may keep neither.
+        for path in [
+            "/v1/secrets/user:alice/github",
+            "/v1/secrets/group:ops/shared",
+        ] {
+            let (status, json) = call(
+                &router,
+                BOBS_LAPTOP,
+                "PUT",
+                path,
+                Some(json!({ "value": "x" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {json}");
+        }
+        let (status, _) = call(
+            &router,
+            BOBS_LAPTOP,
+            "DELETE",
+            "/v1/secrets/user:alice/github",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Each sees what they keep; nobody sees a value.
+        let (status, json) = get(&router, LAPTOP, "/v1/secrets").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ids(&json, "name"), ["shared", "github"]);
+        assert!(!json.to_string().contains("s3cret") && !json.to_string().contains("ghp_alice"));
+        let (_, json) = get(&router, BOBS_LAPTOP, "/v1/secrets").await;
+        assert_eq!(json, json!([]));
+        // What she stored is what a granted environment would read, and on the trail.
+        {
+            let policy = read(&policy);
+            let secret: mondenkind_core::SecretRef = "user:alice/github".parse().unwrap();
+            let spec = crate::secrets::spec(&policy, &secret).unwrap();
+            assert_eq!(
+                crate::secrets::read_value(&secret, spec).unwrap().expose(),
+                "ghp_alice"
+            );
+            let trail = policy
+                .store()
+                .audit_since(Timestamp::now() - SignedDuration::from_hours(1), None)
+                .unwrap();
+            let stored: Vec<_> = trail.iter().filter(|e| e.kind == "secret.stored").collect();
+            assert_eq!(stored.len(), 2);
+            assert_eq!(stored[0].actor.as_deref(), Some("alice"));
+            assert_eq!(stored[0].via.as_deref(), Some("tailnet"));
+        }
+        // Bad input is refused, a kind's own rules included.
+        for body in [
+            json!({ "value": "" }),
+            json!({ "value": "x", "kind": "aws" }),
+            json!({ "value": "x", "kind": "github-app" }),
+        ] {
+            let (status, json) = put("/v1/secrets/user:alice/other", body.clone()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {json}");
+        }
+        // Gone once.
+        let (status, _) = call(
+            &router,
+            LAPTOP,
+            "DELETE",
+            "/v1/secrets/user:alice/github",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = call(
+            &router,
+            LAPTOP,
+            "DELETE",
+            "/v1/secrets/user:alice/github",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let policy = read(&policy);
+        let secret: mondenkind_core::SecretRef = "user:alice/github".parse().unwrap();
+        assert!(crate::secrets::spec(&policy, &secret).is_err());
     }
 
     #[tokio::test]

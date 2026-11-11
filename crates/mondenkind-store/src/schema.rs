@@ -209,6 +209,20 @@ const MIGRATIONS: &[&str] = &[
          ON audit_events (kind, environment_id, subject, detail, bucket)
          WHERE bucket IS NOT NULL;
      ALTER TABLE request_events ADD COLUMN via TEXT;",
+    // 18: secrets their owners store through ProxyBox, sealed with ProxyBox's key
+    "CREATE TABLE owned_secrets (
+         owner_kind TEXT NOT NULL CHECK (owner_kind IN ('user', 'group')),
+         owner_id TEXT NOT NULL,
+         name TEXT NOT NULL,
+         kind TEXT NOT NULL,
+         config TEXT NOT NULL DEFAULT '{}',
+         description TEXT NOT NULL DEFAULT '',
+         nonce BLOB NOT NULL,
+         sealed BLOB NOT NULL,
+         updated_at TEXT NOT NULL,
+         updated_by TEXT NOT NULL,
+         PRIMARY KEY (owner_kind, owner_id, name)
+     );",
 ];
 
 /// The schema version this build writes.

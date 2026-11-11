@@ -63,15 +63,6 @@ pub enum PolicyError {
     UnknownGroup(GroupId),
     #[error("group {group}: member {user} is not a declared user")]
     UnknownMember { group: GroupId, user: UserId },
-    /// A principal uses a permission set that asks for a secret the principal does not have.
-    #[error(
-        "{principal} uses permission set {permission_set}, which needs secret {secret}, but declares no such secret"
-    )]
-    UndeclaredSecret {
-        principal: Principal,
-        permission_set: PermissionSetId,
-        secret: SecretName,
-    },
     /// A request asks for a secret that none of the environment's principals declares.
     #[error("request {request}: environment {environment} has no access to secret {secret}")]
     SecretNotAvailable {
@@ -237,23 +228,9 @@ impl Policy {
                 });
             }
         }
-        for (principal, attachment) in &attachments {
-            let declared = secrets.get(principal);
-            for set_id in attachment.granted.iter().chain(&attachment.requestable) {
-                let set = &policy.permission_sets[set_id];
-                if let Some(missing) = set
-                    .secrets
-                    .iter()
-                    .find(|parameter| !declared.is_some_and(|d| d.contains(&parameter.name)))
-                {
-                    return Err(PolicyError::UndeclaredSecret {
-                        principal: principal.clone(),
-                        permission_set: set_id.clone(),
-                        secret: missing.name.clone(),
-                    });
-                }
-            }
-        }
+        // A set may ask a principal for a secret the principal has not declared: owners store
+        // their own secrets, often after the set is theirs to use. A secret missing when it is
+        // used is said so then.
         for (group, users) in &members {
             if !attachments.contains_key(&Principal::Group(group.clone())) {
                 return Err(PolicyError::UnknownGroup(group.clone()));
@@ -2639,38 +2616,16 @@ mod tests {
     }
 
     #[test]
-    fn sets_may_only_ask_principals_for_secrets_they_declare() {
-        let error = Policy::with_secrets(
+    fn sets_may_ask_principals_for_secrets_not_declared_yet() {
+        // An owner stores a secret after the set that names it is theirs: not an error.
+        let early = Policy::with_secrets(
             vec![secret_set("github", "github-token")],
             BTreeMap::from([(user("alice"), granted(&["github"]))]),
-            Vec::new(),
+            vec![environment("dev", user("alice"), &[])],
             BTreeMap::new(),
         )
-        .unwrap_err();
-        assert_eq!(
-            error,
-            PolicyError::UndeclaredSecret {
-                principal: user("alice"),
-                permission_set: set_id("github"),
-                secret: SecretName::new("github-token").unwrap(),
-            }
-        );
-
-        // Requestable sets are checked too.
-        let error = Policy::with_secrets(
-            vec![secret_set("github", "github-token")],
-            BTreeMap::from([(
-                user("alice"),
-                Attachment {
-                    granted: Vec::new(),
-                    requestable: vec![set_id("github")],
-                },
-            )]),
-            Vec::new(),
-            declare(&[("user:alice", &["other"])]),
-        )
-        .unwrap_err();
-        assert!(matches!(error, PolicyError::UndeclaredSecret { .. }));
+        .unwrap();
+        assert_eq!(early.declared_secrets(&user("alice")).count(), 0);
 
         let policy = Policy::with_secrets(
             vec![secret_set("github", "github-token")],

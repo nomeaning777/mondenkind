@@ -12,8 +12,9 @@ use std::ops::Deref;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use jiff::Timestamp;
+use mondenkind_core::SecretRef;
 use mondenkind_core::{PermissionRequest, Policy, PolicyError, RequestId, RequestLimits, UserId};
-use mondenkind_store::{AuditEvent, Definitions, Store, StoreError, Via};
+use mondenkind_store::{AuditEvent, Definitions, OwnedSecret, Store, StoreError, Via};
 use tracing::{error, info, warn};
 
 /// Shared, updatable policy. Approvals change it while the components keep reading it.
@@ -66,6 +67,12 @@ pub enum WriteError {
     /// The policy refused the change; nothing happened.
     #[error(transparent)]
     Policy(#[from] PolicyError),
+    /// An owner's secret would take a name the definitions give that owner; nothing happened.
+    #[error("{owner} has a secret {name} in the definitions; choose another name")]
+    Declared {
+        owner: mondenkind_core::Principal,
+        name: mondenkind_core::SecretName,
+    },
     /// A permission set narrows a secret beyond its definition; nothing happened.
     #[error(transparent)]
     Scope(#[from] Box<mondenkind_store::ScopeProblem>),
@@ -81,7 +88,10 @@ pub enum WriteError {
 pub struct PersistentPolicy {
     policy: Policy,
     /// What the policy was built from, kept for what the policy does not model: contacts.
+    /// The definitions as applied, with the secrets owners stored added.
     definitions: Definitions,
+    /// The definitions as applied, without the owners' secrets.
+    applied: Definitions,
     store: Arc<Store>,
     /// The audit trail's counts, which the proxies and the API add to.
     audit: Arc<crate::audit::Audit>,
@@ -99,6 +109,7 @@ impl PersistentPolicy {
     pub fn new(policy: Policy, definitions: Definitions, store: Arc<Store>) -> Self {
         Self {
             policy,
+            applied: definitions.clone(),
             definitions,
             audit: Arc::new(crate::audit::Audit::new(store.clone())),
             store,
@@ -112,16 +123,80 @@ impl PersistentPolicy {
 
     /// The policy as the store describes it, with every recorded request put back.
     pub fn load(store: Arc<Store>, limits: RequestLimits) -> Result<Self, LoadError> {
-        let definitions = store.definitions()?;
+        let applied = store.definitions()?;
+        let owned = store.owned_secrets()?;
+        let definitions = with_owned(&applied, &owned);
         let requests = store.requests()?;
         let policy = build(&definitions, limits, requests);
         info!(
             permission_sets = definitions.permission_sets.len(),
             environments = definitions.environments.len(),
+            owned_secrets = owned.len(),
             requests = policy.requests().count(),
             "state loaded from the store"
         );
-        Ok(Self::new(policy, definitions, store))
+        let mut loaded = Self::new(policy, definitions, store);
+        loaded.applied = applied;
+        Ok(loaded)
+    }
+
+    /// Stores a secret its owner gave (its value sealed already), as `secret.updated_by`,
+    /// and rebuilds the policy with it. A name the definitions declare for that owner is the
+    /// definitions', and refused.
+    pub fn put_owned_secret(&mut self, secret: OwnedSecret) -> Result<(), WriteError> {
+        if self.applied.secret(&secret.owner, &secret.name).is_some() {
+            return Err(WriteError::Declared {
+                owner: secret.owner.clone(),
+                name: secret.name.clone(),
+            });
+        }
+        let mut owned = self.store.owned_secrets()?;
+        owned.retain(|o| !(o.owner == secret.owner && o.name == secret.name));
+        owned.push(secret.clone());
+        let definitions = with_owned(&self.applied, &owned);
+        definitions.check_scopes()?;
+        self.store.put_owned_secret(&secret)?;
+        self.rebuild(definitions);
+        let event = AuditEvent::new("secret.stored", secret.updated_at)
+            .actor(&secret.updated_by)
+            .via(Via::Tailnet)
+            .subject(SecretRef::new(secret.owner.clone(), secret.name.clone()))
+            .detail(serde_json::json!({ "kind": secret.spec.kind.name() }));
+        if let Err(error) = self.store.record_audit(&event) {
+            error!(%error, "could not put a stored secret on the audit trail");
+        }
+        Ok(())
+    }
+
+    /// Forgets a secret its owner stored, as `by`; whether there was one.
+    pub fn delete_owned_secret(
+        &mut self,
+        owner: &mondenkind_core::Principal,
+        name: &mondenkind_core::SecretName,
+        by: &UserId,
+        now: Timestamp,
+    ) -> Result<bool, WriteError> {
+        if !self.store.delete_owned_secret(owner, name)? {
+            return Ok(false);
+        }
+        let owned = self.store.owned_secrets()?;
+        self.rebuild(with_owned(&self.applied, &owned));
+        let event = AuditEvent::new("secret.deleted", now)
+            .actor(by)
+            .via(Via::Tailnet)
+            .subject(SecretRef::new(owner.clone(), name.clone()));
+        if let Err(error) = self.store.record_audit(&event) {
+            error!(%error, "could not put a deleted secret on the audit trail");
+        }
+        Ok(true)
+    }
+
+    /// The policy from `definitions` (the applied ones with the owners' secrets), the
+    /// requests carried over.
+    fn rebuild(&mut self, definitions: Definitions) {
+        let requests = self.policy.requests().cloned().collect();
+        self.policy = build(&definitions, self.policy.request_limits(), requests);
+        self.definitions = definitions;
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -158,25 +233,26 @@ impl PersistentPolicy {
         via: Via,
         actor: Option<&UserId>,
     ) -> Result<(), WriteError> {
-        definitions.policy()?;
-        definitions.check_scopes()?;
-        definitions.check_mcp_servers()?;
+        let owned = self.store.owned_secrets()?;
+        let merged = with_owned(&definitions, &owned);
+        merged.policy()?;
+        merged.check_scopes()?;
+        merged.check_mcp_servers()?;
         self.store.replace_definitions(&definitions)?;
         crate::definitions::log_set_changes(
-            &self.definitions.permission_sets,
+            &self.applied.permission_sets,
             &definitions.permission_sets,
         );
         record_definitions(
             &self.store,
-            &self.definitions,
+            &self.applied,
             &definitions,
             via,
             actor,
             Timestamp::now(),
         );
-        let requests = self.policy.requests().cloned().collect();
-        self.policy = build(&definitions, self.policy.request_limits(), requests);
-        self.definitions = definitions;
+        self.applied = definitions;
+        self.rebuild(merged);
         info!(
             permission_sets = self.definitions.permission_sets.len(),
             environments = self.definitions.environments.len(),
@@ -259,6 +335,21 @@ impl PersistentPolicy {
         }
         (expired, outcome)
     }
+}
+
+/// `applied` with the secrets owners stored, each where the definitions declare none of that
+/// name for that owner (the definitions' own come first).
+pub fn with_owned(applied: &Definitions, owned: &[OwnedSecret]) -> Definitions {
+    let mut definitions = applied.clone();
+    for secret in owned {
+        definitions
+            .secrets
+            .entry(secret.owner.clone())
+            .or_default()
+            .entry(secret.name.clone())
+            .or_insert_with(|| secret.spec.clone());
+    }
+    definitions
 }
 
 /// Puts an application of the definitions on the audit trail: how many of what, and what
@@ -486,6 +577,101 @@ mod tests {
             BTreeMap::from([("slack".to_owned(), "U0ALICE".to_owned())]),
         );
         definitions
+    }
+
+    #[test]
+    fn owners_secrets_live_beside_the_definitions_which_keep_their_own_names() {
+        use mondenkind_store::{SecretKind, SecretSource, SecretSpec};
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut applied = definitions();
+        applied.secrets.insert(
+            Principal::User(alice()),
+            BTreeMap::from([(
+                mondenkind_core::SecretName::new("declared").unwrap(),
+                SecretSpec {
+                    kind: SecretKind::Opaque,
+                    source: SecretSource::File("/run/secrets/declared".into()),
+                    description: String::new(),
+                },
+            )]),
+        );
+        store.replace_definitions(&applied).unwrap();
+        let mut persistent =
+            PersistentPolicy::load(store.clone(), RequestLimits::default()).unwrap();
+        let owned = |name: &str| OwnedSecret {
+            owner: Principal::User(alice()),
+            name: mondenkind_core::SecretName::new(name).unwrap(),
+            spec: SecretSpec {
+                kind: SecretKind::GithubToken,
+                source: SecretSource::Stored {
+                    nonce: vec![0; 12],
+                    sealed: b"sealed".to_vec(),
+                },
+                description: String::new(),
+            },
+            updated_at: at("2026-11-10T12:00:00Z"),
+            updated_by: alice(),
+        };
+        // A name the definitions give the owner stays theirs.
+        assert!(matches!(
+            persistent.put_owned_secret(owned("declared")),
+            Err(WriteError::Declared { .. })
+        ));
+        persistent.put_owned_secret(owned("mine")).unwrap();
+        let mine = mondenkind_core::SecretName::new("mine").unwrap();
+        assert!(
+            persistent
+                .definitions()
+                .secret(&Principal::User(alice()), &mine)
+                .is_some()
+        );
+        // Definitions replaced: the owner's secret stays, and is not written among them.
+        persistent
+            .replace_definitions(definitions(), Via::AdminApi, None)
+            .unwrap();
+        assert!(
+            persistent
+                .definitions()
+                .secret(&Principal::User(alice()), &mine)
+                .is_some()
+        );
+        assert!(store.definitions().unwrap().secrets.is_empty());
+        // Loaded again from the store: still there.
+        let reloaded = PersistentPolicy::load(store.clone(), RequestLimits::default()).unwrap();
+        assert!(
+            reloaded
+                .definitions()
+                .secret(&Principal::User(alice()), &mine)
+                .is_some()
+        );
+        // Deleted: gone, once.
+        assert!(
+            persistent
+                .delete_owned_secret(
+                    &Principal::User(alice()),
+                    &mine,
+                    &alice(),
+                    at("2026-11-10T13:00:00Z")
+                )
+                .unwrap()
+        );
+        assert!(
+            persistent
+                .definitions()
+                .secret(&Principal::User(alice()), &mine)
+                .is_none()
+        );
+        assert!(
+            !persistent
+                .delete_owned_secret(
+                    &Principal::User(alice()),
+                    &mine,
+                    &alice(),
+                    at("2026-11-10T13:00:00Z")
+                )
+                .unwrap()
+        );
     }
 
     #[test]
