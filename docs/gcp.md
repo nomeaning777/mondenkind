@@ -55,8 +55,9 @@ another account, a `_json_key` login, a `POST` to `oauth2.googleapis.com/token` 
 Google login), a write without a credential, an exchange at STS of a token ProxyBox did not
 issue or issued to another environment. ProxyBox learns the credentials by watching the
 exchanges, which is why they are intercepted: the sandbox trusts ProxyBox's CA, and `mondenkind
-ca env` sets `CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE` and `PIP_CERT` for the tools that keep roots
-of their own (gcloud, pip); docker uses the system store, which `ca install --system` fills.
+ca env` sets `CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE`, `PIP_CERT` and `HTTPLIB2_CA_CERTS` for the
+tools that keep roots of their own (gcloud, pip, httplib2 as in gsutil and the Google API
+clients); docker uses the system store, which `ca install --system` fills.
 
 What stays: the Google tokens live in the environment for an hour, as they do on a GCE VM.
 
