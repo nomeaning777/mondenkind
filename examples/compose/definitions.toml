@@ -81,6 +81,33 @@ inject = [
 ]
 env = { CLAUDE_CODE_OAUTH_TOKEN = "mondenkind-injected" }
 
+# Codex: two ways in, an OpenAI API key or a Codex access token (ChatGPT Business/Enterprise,
+# made at chatgpt.com/admin/access-tokens). Codex takes a CODEX_ACCESS_TOKEN starting `at-` as
+# an access token, so the placeholder carries that prefix. It asks auth.openai.com who the token
+# belongs to, then talks to chatgpt.com's Codex backend; an access token is never refreshed.
+# As with `claude-code`, hold `codex` only in an environment that runs Codex and nothing else.
+[permission_sets.codex-api]
+description = "Codex with an OpenAI API key"
+http = [{ domain = "api.openai.com", methods = ["GET", "POST"], paths = ["/v1/**"] }]
+secrets = ["openai-key"]
+inject = [
+  { secret = "openai-key", domain = "api.openai.com", header = "Authorization", format = "Bearer {value}" },
+]
+env = { OPENAI_API_KEY = "mondenkind-injected" }
+
+[permission_sets.codex]
+description = "Codex with a ChatGPT workspace's Codex access token"
+http = [
+  { domain = "auth.openai.com", methods = ["GET"], paths = ["/api/accounts/v1/user-auth-credential/whoami"] },
+  { domain = "chatgpt.com", methods = ["GET", "POST"], paths = ["/backend-api/codex/**", "/backend-api/wham/**"] },
+]
+secrets = ["codex-token"]
+inject = [
+  { secret = "codex-token", domain = "auth.openai.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "codex-token", domain = "chatgpt.com", header = "Authorization", format = "Bearer {value}" },
+]
+env = { CODEX_ACCESS_TOKEN = "at-mondenkind-injected" }
+
 # Hermes Agent (docs/hermes.md), in two sets: what its installer (and `hermes update`) fetch,
 # to be held only while installing, and what the running gateway needs. Both are written as
 # `http` rules, so that each host allows only the methods and paths Hermes uses: fetches are
@@ -195,6 +222,8 @@ requestable_permission_sets = [
   "claude-code-install",
   "claude-code-api",
   "claude-code",
+  "codex-api",
+  "codex",
 ]
 # slack = "U0123ABCDE" # your Slack member ID, when using compose.slack.yaml
 
@@ -225,6 +254,15 @@ description = "a Claude subscription's token for Claude Code, from `claude setup
 [users.alice.secrets.anthropic-key]
 file = "/etc/mondenkind/secrets/anthropic-key"
 description = "an Anthropic API key"
+
+# Codex's credentials: whichever of the two is used.
+[users.alice.secrets.codex-token]
+file = "/etc/mondenkind/secrets/codex-token"
+description = "a Codex access token (at-...), from chatgpt.com/admin/access-tokens"
+
+[users.alice.secrets.openai-key]
+file = "/etc/mondenkind/secrets/openai-key"
+description = "an OpenAI API key"
 
 [environments.sandbox]
 owner = "user:alice"
