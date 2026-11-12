@@ -195,6 +195,7 @@ impl From<SecretError> for ApiError {
             SecretError::NeedsScope { .. } => {
                 (StatusCode::UNPROCESSABLE_ENTITY, Code::InvalidRequest)
             }
+            SecretError::NotReadable(_) => (StatusCode::FORBIDDEN, Code::SecretNotReadable),
         };
         Self::new(status, code, message)
     }
@@ -247,6 +248,11 @@ impl From<WriteError> for ApiError {
                 error.to_string(),
             ),
             WriteError::McpServer(error) => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                api::ErrorCode::InvalidRequest,
+                error.to_string(),
+            ),
+            WriteError::Variable(error) => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 api::ErrorCode::InvalidRequest,
                 error.to_string(),
@@ -435,8 +441,10 @@ async fn environment_env(
 }
 
 /// The `ETag` of `GET /v1/env`: a keyed hash of the variables and of the values of the secrets
-/// in files they stand for. The key is ProxyBox's own and made at start, so the tag says
-/// nothing about a value, and changes when ProxyBox restarts.
+/// in files they stand for, as far as those are handed out. The key is ProxyBox's own and
+/// made at start, so the tag says nothing about a value, and changes when ProxyBox restarts.
+/// A secret that stops being readable changes it, so that whoever wrote its value into a
+/// file asks again, is refused, and writes the file without it.
 fn env_tag(policy: &PersistentPolicy, variables: &[api::EnvVariable]) -> String {
     use ring::hmac;
     use std::sync::OnceLock;
@@ -449,16 +457,19 @@ fn env_tag(policy: &PersistentPolicy, variables: &[api::EnvVariable]) -> String 
     let mut context = hmac::Context::with_key(key);
     context.update(&serde_json::to_vec(variables).expect("plain data"));
     for secret in variables.iter().filter_map(|v| v.secret.as_deref()) {
-        let value = secret.parse::<SecretRef>().ok().and_then(|secret| {
-            let spec = secrets::spec(policy, &secret).ok()?;
-            match spec.kind {
-                SecretKind::GithubApp(_)
-                | SecretKind::GithubOauthApp(_)
-                | SecretKind::GithubUser(_) => None,
-                _ => secrets::read_value(&secret, spec).ok(),
+        let secret = secret.parse::<SecretRef>().ok();
+        let spec = secret
+            .as_ref()
+            .and_then(|secret| secrets::spec(policy, secret).ok());
+        // Whether it is handed out at all, for the minted ones too, whose value is not here.
+        let readable = spec.is_some_and(|spec| spec.readable && spec.kind.may_be_readable());
+        let value = match (secret, spec) {
+            (Some(secret), Some(spec)) if readable && !spec.kind.is_minted() => {
+                secrets::read_value(&secret, spec).ok()
             }
-        });
-        context.update(&[0]);
+            _ => None,
+        };
+        context.update(&[0, u8::from(readable)]);
         if let Some(value) = value {
             context.update(&[1]);
             context.update(value.expose().as_bytes());
@@ -1023,6 +1034,7 @@ async fn list_secrets(
                     .iter()
                     .map(injection_target)
                     .collect(),
+                readable: spec.readable && spec.kind.may_be_readable(),
             })
         })
         .collect();
@@ -1080,11 +1092,28 @@ async fn get_secret(
         .secret()
         .map(|(_, scope)| scope.clone())
         .unwrap_or_default();
-    let value = match secrets::resolve(&secret, &spec, &scope, &github, &policy).await {
+    let value = match secrets::resolve(&secret, &spec, &scope, &github).await {
         Ok(value) => value,
         Err(error) => {
             let subject = Subject::Secret(secret.clone());
             let event = match &error {
+                SecretError::NotReadable(_) => {
+                    let hosts: Vec<String> = grant
+                        .permission
+                        .injections()
+                        .iter()
+                        .map(|injection| injection_target(injection).domain)
+                        .collect();
+                    let advice = if hosts.is_empty() {
+                        "its owner did not make it readable, and no set you hold puts it into requests: tell the owner".to_owned()
+                    } else {
+                        format!(
+                            "ProxyBox puts it into requests to {}; give tools the placeholder `mondenkind-injected` where they insist on a value",
+                            hosts.join(", ")
+                        )
+                    };
+                    Event::refused(What::Secret, subject, "not handed out").advice(advice)
+                }
                 SecretError::NeedsScope { reason, .. } => {
                     Event::refused(What::Secret, subject, "the scope does not name the account")
                         .advice(reason.clone())
@@ -1700,6 +1729,11 @@ mod tests {
     /// `data`; both declare `shared` and grant it through `cloud`. alice's `vault` set grants
     /// `token`; `missing` is granted but its file does not exist.
     fn policy_with_secrets() -> (SharedPolicy, std::path::PathBuf) {
+        policy_with_secrets_where(true)
+    }
+
+    /// The same, with alice's `token` readable or not.
+    fn policy_with_secrets_where(token_readable: bool) -> (SharedPolicy, std::path::PathBuf) {
         use mondenkind_core::{GroupId, SecretName, SecretParameter};
         use mondenkind_store::{Definitions, SecretKind, SecretSource, SecretSpec, Secrets};
 
@@ -1760,6 +1794,7 @@ mod tests {
             kind,
             source: SecretSource::File(dir.join(file)),
             description: format!("{file} secret"),
+            readable: true,
         };
         let definitions = Definitions {
             permission_sets: vec![
@@ -1808,7 +1843,10 @@ mod tests {
                     Secrets::from([
                         (
                             SecretName::new("token").unwrap(),
-                            spec("token", SecretKind::GithubToken),
+                            SecretSpec {
+                                readable: token_readable,
+                                ..spec("token", SecretKind::GithubToken)
+                            },
                         ),
                         (
                             SecretName::new("missing").unwrap(),
@@ -1825,9 +1863,13 @@ mod tests {
                 ),
                 (
                     data,
+                    // Kept for ProxyBox to put into requests: never handed out.
                     Secrets::from([(
                         SecretName::new("shared").unwrap(),
-                        spec("shared", SecretKind::Opaque),
+                        SecretSpec {
+                            readable: false,
+                            ..spec("shared", SecretKind::Opaque)
+                        },
                     )]),
                 ),
             ]),
@@ -2798,6 +2840,30 @@ addresses = ["10.0.0.7/32"]
         assert_ne!(rotated.as_deref(), Some(tag.as_str()));
     }
 
+    #[test]
+    fn the_tag_changes_when_a_secret_stops_being_handed_out() {
+        let tag_of = |readable: bool| {
+            let (policy, dir) = policy_with_secrets_where(readable);
+            let policy = read(&policy);
+            let environment = policy.identify(DEV_IP.into()).unwrap();
+            let variables = declared_env(&policy, environment);
+            assert!(
+                variables.iter().any(|v| v.secret.is_some()),
+                "{variables:?}"
+            );
+            let tag = env_tag(&policy, &variables);
+            std::fs::remove_dir_all(dir).unwrap();
+            (tag, variables)
+        };
+        let (readable, variables) = tag_of(true);
+        let (concealed, same_variables) = tag_of(false);
+        // The variables and the value are the same; what is watched must still be read
+        // again, to find the value gone.
+        assert_eq!(variables, same_variables);
+        assert_eq!(readable, tag_of(true).0);
+        assert_ne!(readable, concealed);
+    }
+
     #[tokio::test]
     async fn secrets_are_listed_and_handed_out_with_their_reads_recorded() {
         let (policy, dir) = policy_with_secrets();
@@ -2821,6 +2887,13 @@ addresses = ["10.0.0.7/32"]
         assert_eq!(json[0]["kind"], "github-token");
         assert_eq!(json[0]["source"], "set:vault");
         assert!(json[0].get("expires_at").is_none());
+        let readable: Vec<_> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["readable"].as_bool().unwrap())
+            .collect();
+        assert_eq!(readable, [true, true, false, true]);
 
         // A bare name resolves to the owner's secret; the value comes from the file.
         let (status, json) = env(&policy, DEV_IP, "GET", "/v1/secrets/token", None).await;
@@ -2838,6 +2911,25 @@ addresses = ["10.0.0.7/32"]
         .await;
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["value"], "s3cret");
+        // One its owner did not make readable is granted and listed, but not handed out.
+        let (status, json) = env(
+            &policy,
+            DEV_IP,
+            "GET",
+            "/v1/secrets/group:data%2Fshared",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+        assert_eq!(json["code"], "secret_not_readable");
+        assert!(!json.to_string().contains("s3cret"), "{json}");
+        assert!(
+            read(&policy)
+                .store()
+                .secret_reads(&"group:data/shared".parse().unwrap())
+                .unwrap()
+                .is_empty()
+        );
         // The bare name is ambiguous between the groups.
         let (status, json) = env(&policy, DEV_IP, "GET", "/v1/secrets/shared", None).await;
         assert_eq!(status, StatusCode::CONFLICT, "{json}");

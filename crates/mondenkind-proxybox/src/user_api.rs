@@ -12,7 +12,7 @@ use axum::extract::{ConnectInfo, FromRequestParts, Path, Query, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::Response;
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use jiff::Timestamp;
 use mondenkind_api as api;
@@ -59,6 +59,10 @@ pub fn user_router(state: UserApiState) -> Router {
         .route(
             "/v1/secrets/{owner}/{name}",
             put(store_owned_secret).delete(delete_owned_secret),
+        )
+        .route(
+            "/v1/secrets/{owner}/{name}/readable",
+            delete(conceal_owned_secret),
         )
         .route("/v1/github/logins", post(start_github_login))
         .route("/v1/github/logins/{id}", get(github_login))
@@ -237,23 +241,29 @@ async fn list_owned_secrets(
         stored
             .into_iter()
             .filter(|secret| may_keep(&policy, &person, &secret.owner))
-            .map(|secret| api::OwnedSecret {
-                owner: secret.owner.to_string(),
-                name: secret.name.to_string(),
-                kind: secret.spec.kind.name().to_owned(),
-                description: secret.spec.description,
-                updated_at: secret.updated_at,
-                updated_by: secret.updated_by.to_string(),
-            })
+            .map(owned_view)
             .collect(),
     ))
+}
+
+fn owned_view(secret: mondenkind_store::OwnedSecret) -> api::OwnedSecret {
+    api::OwnedSecret {
+        owner: secret.owner.to_string(),
+        name: secret.name.to_string(),
+        kind: secret.spec.kind.name().to_owned(),
+        readable: secret.spec.readable && secret.spec.kind.may_be_readable(),
+        description: secret.spec.description,
+        updated_at: secret.updated_at,
+        updated_by: secret.updated_by.to_string(),
+    }
 }
 
 /// The most a stored value may be: a token, a key.
 const VALUE_LIMIT: usize = 64 * 1024;
 
 /// Stores a secret of `owner`'s, as `person`, sealed with ProxyBox's key; replaces one of the
-/// same name. Environments then holding a set that names it use it.
+/// same name. Environments then holding a set that names it use it. Whether they may read
+/// its value is said here, with the value, and nowhere else.
 async fn store_owned_secret(
     State(UserApiState { policy, .. }): State<UserApiState>,
     person: Person,
@@ -284,6 +294,12 @@ async fn store_owned_secret(
             "kind: a github-user comes from signing in: mondenkind user github login",
         ));
     }
+    if body.readable && !kind.may_be_readable() {
+        return Err(ApiError::invalid(format!(
+            "readable: a {} is never handed out",
+            kind.name()
+        )));
+    }
     let mut policy = write(&policy);
     let (owner, name) = kept(&policy, &person, &owner, &name)?;
     let secret_ref = mondenkind_core::SecretRef::new(owner.clone(), name.clone());
@@ -295,23 +311,49 @@ async fn store_owned_secret(
             kind,
             source: mondenkind_store::SecretSource::Stored { nonce, sealed },
             description: body.description.clone(),
+            readable: body.readable,
         },
         updated_at: Timestamp::now(),
         updated_by: person.user.clone(),
     };
     policy.put_owned_secret(secret.clone())?;
     info!(
-        secret = %secret_ref, kind = secret.spec.kind.name(), by = %person.user,
-        login = %person.login, device = %person.device, "owner's secret stored"
+        secret = %secret_ref, kind = secret.spec.kind.name(), readable = secret.spec.readable,
+        by = %person.user, login = %person.login, device = %person.device, "owner's secret stored"
     );
-    Ok(Json(api::OwnedSecret {
-        owner: secret.owner.to_string(),
-        name: secret.name.to_string(),
-        kind: secret.spec.kind.name().to_owned(),
-        description: secret.spec.description,
-        updated_at: secret.updated_at,
-        updated_by: secret.updated_by.to_string(),
-    }))
+    Ok(Json(owned_view(secret)))
+}
+
+/// Makes a secret of `owner`'s one that is not handed out, as `person`. There is no way
+/// back: only a new value, stored as readable, is read again.
+async fn conceal_owned_secret(
+    State(UserApiState { policy, .. }): State<UserApiState>,
+    person: Person,
+    Path((owner, name)): Path<(String, String)>,
+) -> ApiResult<api::OwnedSecret> {
+    let mut policy = write(&policy);
+    let (owner, name) = kept(&policy, &person, &owner, &name)?;
+    let concealed = policy.conceal_owned_secret(&owner, &name, &person.user, Timestamp::now())?;
+    let secret = policy
+        .store()
+        .owned_secrets()
+        .map_err(crate::state::WriteError::from)?
+        .into_iter()
+        .find(|secret| secret.owner == owner && secret.name == name)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                api::ErrorCode::UnknownSecret,
+                format!("{owner} stored no secret {name}"),
+            )
+        })?;
+    if concealed {
+        info!(
+            secret = %mondenkind_core::SecretRef::new(owner, name), by = %person.user,
+            login = %person.login, device = %person.device, "owner's secret is no longer handed out"
+        );
+    }
+    Ok(Json(owned_view(secret)))
 }
 
 /// Forgets a secret of `owner`'s, as `person`; a sign-in is ended on GitHub too.
@@ -677,6 +719,91 @@ mod tests {
             github_logins: Arc::new(crate::github_login::Logins::new(policy.clone(), github)),
         });
         (router, policy)
+    }
+
+    #[tokio::test]
+    async fn a_stored_secret_is_readable_only_if_stored_so_and_can_only_stop_being_so() {
+        crate::secrets::test_vault();
+        let (router, policy) = router().await;
+        let readable = |policy: &SharedPolicy, name: &str| {
+            let policy = read(policy);
+            let secret = format!("user:alice/{name}").parse().unwrap();
+            crate::secrets::spec(&policy, &secret).unwrap().readable
+        };
+        // Stored without a word about it: not handed out.
+        let path = "/v1/secrets/user:alice/quiet";
+        let (status, json) =
+            call(&router, LAPTOP, "PUT", path, Some(json!({ "value": "v1" }))).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["readable"], false);
+        assert!(!readable(&policy, "quiet"));
+        // Stored as readable, and listed so.
+        let path = "/v1/secrets/user:alice/open";
+        let body = json!({ "value": "v1", "readable": true });
+        let (status, json) = call(&router, LAPTOP, "PUT", path, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["readable"], true);
+        assert!(readable(&policy, "open"));
+        let (_, json) = get(&router, LAPTOP, "/v1/secrets").await;
+        assert_eq!(ids(&json, "name"), ["open", "quiet"]);
+        assert_eq!(json[0]["readable"], true);
+        assert_eq!(json[1]["readable"], false);
+
+        // Taken away, by its keeper only, once and for good.
+        let concealed = format!("{path}/readable");
+        let (status, _) = call(&router, BOBS_LAPTOP, "DELETE", &concealed, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(readable(&policy, "open"));
+        for _ in 0..2 {
+            let (status, json) = call(&router, LAPTOP, "DELETE", &concealed, None).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["readable"], false);
+            assert!(!readable(&policy, "open"));
+        }
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "DELETE",
+            "/v1/secrets/user:alice/nope/readable",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        // There is no call that gives it back; only a new value does.
+        for method in ["PUT", "POST", "PATCH"] {
+            let (status, _) = call(&router, LAPTOP, method, &concealed, Some(json!({}))).await;
+            assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+        }
+        let (status, json) =
+            call(&router, LAPTOP, "PUT", path, Some(json!({ "value": "v2" }))).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(!readable(&policy, "open"));
+        let body = json!({ "value": "v3", "readable": true });
+        let (status, _) = call(&router, LAPTOP, "PUT", path, Some(body)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(readable(&policy, "open"));
+
+        // What ProxyBox keeps for itself is never readable.
+        let body = json!({
+            "kind": "github-oauth-app", "value": "s", "readable": true,
+            "config": { "client_id": "Iv1.x" }
+        });
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/user:alice/login",
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap()
+                .contains("never handed out"),
+            "{json}"
+        );
     }
 
     #[tokio::test]

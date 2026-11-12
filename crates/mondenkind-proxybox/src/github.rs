@@ -137,12 +137,6 @@ pub enum MintError {
         #[source]
         source: std::io::Error,
     },
-    /// A token acting as a person is handed out only narrowed, and the scope names no
-    /// repositories to narrow it to.
-    #[error(
-        "a token acting as a person is handed out only narrowed to repositories; name them in the scope"
-    )]
-    NotNarrowed,
     /// The sign-in cannot serve any more.
     #[error("{0}; sign in again: mondenkind user github login")]
     SignIn(String),

@@ -492,6 +492,9 @@ pub struct SecretGrant {
     /// Where ProxyBox puts the value into requests by itself.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inject: Vec<InjectionTarget>,
+    /// Whether `GET /v1/secrets/{name}` hands the value out; otherwise it is only injected.
+    #[serde(default)]
+    pub readable: bool,
 }
 
 /// The value a permission set's `env` conventionally gives a variable that stands for a
@@ -554,6 +557,11 @@ pub struct StoreSecret {
     /// A GitHub App's `app_id`, `installations` and the rest, as a definitions file has them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
+    /// Whether environments that hold the secret may read its value. It can be said only
+    /// here, with the value; afterwards it can only be taken away
+    /// (`DELETE /v1/secrets/{owner}/{name}/readable`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readable: bool,
 }
 
 impl std::fmt::Debug for StoreSecret {
@@ -580,6 +588,9 @@ pub struct OwnedSecret {
     pub description: String,
     pub updated_at: Timestamp,
     pub updated_by: String,
+    /// Whether environments that hold it may read its value.
+    #[serde(default)]
+    pub readable: bool,
 }
 
 /// Answer of `DELETE /v1/secrets/{owner}/{name}` on the user API: what was forgotten.
@@ -759,6 +770,9 @@ pub enum ErrorCode {
     AmbiguousSecret,
     /// The secret is granted but its value could not be produced.
     SecretUnavailable,
+    /// The secret is granted, but only for ProxyBox to put into requests: its value is not
+    /// handed out.
+    SecretNotReadable,
     Internal,
     #[serde(other)]
     Unknown,

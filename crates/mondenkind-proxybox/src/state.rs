@@ -79,6 +79,10 @@ pub enum WriteError {
     /// A permission set names an MCP server that is not declared; nothing happened.
     #[error(transparent)]
     McpServer(#[from] mondenkind_store::UnknownMcpServer),
+    /// A permission set gives as a variable a secret that is not handed out; nothing
+    /// happened.
+    #[error(transparent)]
+    Variable(#[from] Box<mondenkind_store::UnreadableVariable>),
     /// The change took effect but was not recorded.
     #[error("the change took effect but could not be saved and will be lost on restart: {0}")]
     Store(#[from] StoreError),
@@ -170,7 +174,10 @@ impl PersistentPolicy {
             .actor(&secret.updated_by)
             .via(Via::Tailnet)
             .subject(SecretRef::new(secret.owner.clone(), secret.name.clone()))
-            .detail(serde_json::json!({ "kind": secret.spec.kind.name() }));
+            .detail(serde_json::json!({
+                "kind": secret.spec.kind.name(),
+                "readable": secret.spec.readable,
+            }));
         if let Err(error) = self.store.record_audit(&event) {
             error!(%error, "could not put a stored secret on the audit trail");
         }
@@ -204,6 +211,30 @@ impl PersistentPolicy {
             .and_then(|secrets| secrets.get_mut(&secret.name))
         {
             spec.source = mondenkind_store::SecretSource::Stored { nonce, sealed };
+        }
+        Ok(true)
+    }
+
+    /// Makes a secret its owner stored one that is not handed out, as `by`; whether it was
+    /// readable. Only a new value makes it readable again.
+    pub fn conceal_owned_secret(
+        &mut self,
+        owner: &mondenkind_core::Principal,
+        name: &mondenkind_core::SecretName,
+        by: &UserId,
+        now: Timestamp,
+    ) -> Result<bool, WriteError> {
+        if !self.store.conceal_owned_secret(owner, name)? {
+            return Ok(false);
+        }
+        let owned = self.store.owned_secrets()?;
+        self.rebuild(with_owned(&self.applied, &owned));
+        let event = AuditEvent::new("secret.concealed", now)
+            .actor(by)
+            .via(Via::Tailnet)
+            .subject(SecretRef::new(owner.clone(), name.clone()));
+        if let Err(error) = self.store.record_audit(&event) {
+            error!(%error, "could not put a concealed secret on the audit trail");
         }
         Ok(true)
     }
@@ -278,6 +309,7 @@ impl PersistentPolicy {
         merged.policy()?;
         merged.check_scopes()?;
         merged.check_mcp_servers()?;
+        merged.check_variables()?;
         self.store.replace_definitions(&definitions)?;
         crate::definitions::log_set_changes(
             &self.applied.permission_sets,
@@ -635,6 +667,7 @@ mod tests {
                     kind: SecretKind::Opaque,
                     source: SecretSource::File("/run/secrets/declared".into()),
                     description: String::new(),
+                    readable: false,
                 },
             )]),
         );
@@ -651,6 +684,7 @@ mod tests {
                     sealed: b"sealed".to_vec(),
                 },
                 description: String::new(),
+                readable: false,
             },
             updated_at: at("2026-11-10T12:00:00Z"),
             updated_by: alice(),

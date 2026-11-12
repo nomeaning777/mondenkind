@@ -123,7 +123,7 @@ use mondenkind_core::{
 };
 use mondenkind_store::{
     Contacts, Definitions, Forward, KindError, McpServerSpec, NodeSpec, ScopeProblem, SecretKind,
-    SecretSource, SecretSpec, Secrets, UnknownMcpServer,
+    SecretSource, SecretSpec, Secrets, UnknownMcpServer, UnreadableVariable,
 };
 use serde::Deserialize;
 
@@ -387,6 +387,8 @@ pub enum DefinitionsError {
     McpUrl { server: String, url: String },
     #[error(transparent)]
     UnknownMcpServer(#[from] UnknownMcpServer),
+    #[error(transparent)]
+    UnreadableVariable(#[from] Box<UnreadableVariable>),
     #[error("permission set {set}: inject {secret:?} into {domain:?}: {source}")]
     Inject {
         set: String,
@@ -804,6 +806,11 @@ pub struct SecretConfig {
     pub file: PathBuf,
     #[serde(default)]
     pub description: String,
+    /// Whether the value is handed out to environments that hold the secret (`mondenkind
+    /// secret get` and `exec`, a set's variables). Left out, the secret is only ever put
+    /// into requests (`inject`).
+    #[serde(default)]
+    pub readable: bool,
     /// `github-app` only.
     #[serde(default)]
     pub app_id: Option<u64>,
@@ -1038,6 +1045,7 @@ impl DefinitionsFile {
         definitions.policy()?;
         definitions.check_scopes()?;
         definitions.check_mcp_servers()?;
+        definitions.check_variables()?;
         Ok(definitions)
     }
 }
@@ -1127,12 +1135,23 @@ fn secret_specs(
                 source,
             }
         })?;
+        if config.readable && !kind.may_be_readable() {
+            return Err(DefinitionsError::SecretFields {
+                owner: owner.to_string(),
+                name: name.clone(),
+                detail: format!(
+                    "a {} is never handed out, so it cannot be readable",
+                    kind.name()
+                ),
+            });
+        }
         secrets.insert(
             secret_name,
             SecretSpec {
                 kind,
                 source: SecretSource::File(config.file),
                 description: config.description,
+                readable: config.readable,
             },
         );
     }
@@ -2147,6 +2166,48 @@ permission_sets = ["web"]
             matches!(clash, DefinitionsError::IncludeEnv { .. }),
             "{clash}"
         );
+    }
+
+    #[test]
+    fn a_secret_given_as_a_variable_must_be_readable() {
+        let with = |secret: &str, table: &str| {
+            definitions(&format!(
+                "[permission_sets.aws]\nsecrets = [\"aws-key\"]\n\
+                 {table} = {{ AWS_SECRET_ACCESS_KEY = {{ secret = \"aws-key\" }} }}\n\
+                 [users.alice]\nrequestable_permission_sets = [\"aws\"]\n\
+                 [users.alice.secrets.aws-key]\nfile = \"/run/secrets/aws\"\n{secret}"
+            ))
+        };
+        // Secrets are not handed out unless they say so.
+        for table in ["env", "exec_env"] {
+            let error = with("", table).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "permission set aws, used by user:alice: {table} AWS_SECRET_ACCESS_KEY takes the value of secret aws-key, which is not handed out; declare the secret with `readable = true`, or let ProxyBox put it into requests (`inject`) and give the variable a placeholder"
+                )
+            );
+        }
+        let parsed = with("readable = true\n", "exec_env").unwrap();
+        let alice: Principal = "user:alice".parse().unwrap();
+        let name = SecretName::new("aws-key").unwrap();
+        assert!(parsed.secret(&alice, &name).unwrap().readable);
+        // Injected only, a secret needs no such thing.
+        let injected = definitions(
+            "[permission_sets.aws]\nsecrets = [\"aws-key\"]\nenv = { AWS_KEY = \"mondenkind-injected\" }\n\
+             inject = [{ secret = \"aws-key\", domain = \"example.com\", header = \"Authorization\" }]\n\
+             [users.alice]\npermission_sets = [\"aws\"]\n\
+             [users.alice.secrets.aws-key]\nfile = \"/run/secrets/aws\"\n",
+        )
+        .unwrap();
+        assert!(!injected.secret(&alice, &name).unwrap().readable);
+        // What ProxyBox keeps for itself cannot be made readable.
+        let error = definitions(
+            "[groups.infra.secrets.login]\nkind = \"github-oauth-app\"\nclient_id = \"Iv1.x\"\n\
+             file = \"/run/secrets/login\"\nreadable = true\n",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("is never handed out"), "{error}");
     }
 
     #[test]

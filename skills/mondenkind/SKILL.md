@@ -73,8 +73,13 @@ environment already holds and ask for the rest:
 mondenkind secret list                    # what you may use
 eval "$(mondenkind env)"                  # the variables your grants say to set (GH_TOKEN='...' and the like)
 mondenkind secret exec --env NPM_TOKEN=npm-token -- npm publish   # a value for one command
-mondenkind secret get github-token        # the value itself, for a tool that must be handed it
+mondenkind secret get npm-token           # the value itself, for a tool that must be handed it
 ```
+
+Most secrets are not handed out at all (`secret list` says `not handed out`): ProxyBox puts
+them into your requests by itself, and `secret get` and `secret exec` refuse them. Give
+tools that insist on a token the placeholder `mondenkind-injected`, as `mondenkind env`
+already does where a set says so. Do not ask the owner for the value.
 
 Prefer `secret exec` to `secret get`: the value goes into that command's environment alone,
 never into your output. `--env NAME` without a secret takes a variable your sets declare for

@@ -90,6 +90,21 @@ pub struct UnknownMcpServer {
     pub server: McpServerId,
 }
 
+/// A permission set gives a principal's environments a secret as a variable, and the
+/// definitions declare that secret as one that is not handed out.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "permission set {permission_set}, used by {principal}: {table} {variable} takes the value of secret {secret}, which is not handed out; declare the secret with `readable = true`, or let ProxyBox put it into requests (`inject`) and give the variable a placeholder"
+)]
+pub struct UnreadableVariable {
+    pub principal: Principal,
+    pub permission_set: mondenkind_core::PermissionSetId,
+    /// `env` or `exec_env`.
+    pub table: &'static str,
+    pub variable: String,
+    pub secret: SecretName,
+}
+
 impl Definitions {
     /// The policy these definitions describe, or why they are inconsistent.
     pub fn policy(&self) -> Result<Policy, PolicyError> {
@@ -153,6 +168,45 @@ impl Definitions {
                             error,
                         })
                     })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks that every secret a permission set gives as a variable (`env`, `exec_env`) is
+    /// readable, for each principal that uses the set. Secrets their owners stored are left
+    /// out: owners change those on their own, and ProxyBox refuses them when they are read.
+    pub fn check_variables(&self) -> Result<(), Box<UnreadableVariable>> {
+        for (principal, attachment) in &self.attachments {
+            for set_id in attachment
+                .granted
+                .iter()
+                .chain(&attachment.requestable)
+                .chain(&attachment.selectable)
+            {
+                let Some(set) = self.permission_sets.iter().find(|s| s.id == *set_id) else {
+                    continue;
+                };
+                let tables = [("env", &set.env), ("exec_env", &set.exec_env)];
+                for (table, variables) in tables {
+                    for (variable, value) in variables {
+                        let mondenkind_core::EnvValue::Secret(name) = value else {
+                            continue;
+                        };
+                        let unreadable = self.secret(principal, name).is_some_and(|spec| {
+                            !spec.readable && matches!(spec.source, SecretSource::File(_))
+                        });
+                        if unreadable {
+                            return Err(Box::new(UnreadableVariable {
+                                principal: principal.clone(),
+                                permission_set: set_id.clone(),
+                                table,
+                                variable: variable.clone(),
+                                secret: name.clone(),
+                            }));
+                        }
+                    }
                 }
             }
         }
@@ -384,8 +438,8 @@ pub(crate) fn replace(
             };
             let (kind, config) = spec.kind.to_parts();
             transaction.execute(
-                "INSERT INTO secrets (owner_kind, owner_id, name, kind, config, source_kind, source, description)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO secrets (owner_kind, owner_id, name, kind, config, source_kind, source, description, readable)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     owner_kind,
                     owner_id,
@@ -395,6 +449,7 @@ pub(crate) fn replace(
                     source_kind,
                     source,
                     spec.description,
+                    spec.readable,
                 ],
             )?;
         }
@@ -626,7 +681,7 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 .insert(channel, external_id);
         }
         let mut statement = transaction.prepare(
-            "SELECT owner_kind, owner_id, name, kind, config, source_kind, source, description
+            "SELECT owner_kind, owner_id, name, kind, config, source_kind, source, description, readable
              FROM secrets ORDER BY owner_kind, owner_id, name",
         )?;
         let rows = statement.query_map([], |row| {
@@ -639,10 +694,21 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
+                row.get::<_, bool>(8)?,
             ))
         })?;
         for row in rows {
-            let (owner_kind, owner_id, name, kind, config, source_kind, source, description) = row?;
+            let (
+                owner_kind,
+                owner_id,
+                name,
+                kind,
+                config,
+                source_kind,
+                source,
+                description,
+                readable,
+            ) = row?;
             let owner = principal_from_row("secrets", &owner_kind, &owner_id)?;
             let kind = SecretKind::from_parts(&kind, &config)
                 .map_err(|e| corrupt("secrets", format!("{e}")))?;
@@ -658,6 +724,7 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                     kind,
                     source,
                     description,
+                    readable,
                 },
             );
         }
@@ -1023,8 +1090,7 @@ mod tests {
                         SecretSpec {
                             kind: SecretKind::GithubToken,
                             source: SecretSource::File("/run/secrets/infra-github".into()),
-                            description: "deploy bot".into(),
-                        },
+                            description: "deploy bot".into(), readable: true, },
                     ),
                     (
                         SecretName::new("github-app").unwrap(),
@@ -1035,8 +1101,7 @@ mod tests {
                             )
                             .unwrap(),
                             source: SecretSource::File("/run/secrets/infra-app.pem".into()),
-                            description: String::new(),
-                        },
+                            description: String::new(), readable: false, },
                     ),
                 ]),
             )]),

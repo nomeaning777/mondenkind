@@ -24,7 +24,7 @@ mod secrets;
 pub use audit::{AuditEvent, CountKey, Via};
 pub use definitions::{
     Contacts, Definitions, Forward, McpServerSpec, NodeSpec, ScopeProblem, Secrets,
-    UnknownMcpServer,
+    UnknownMcpServer, UnreadableVariable,
 };
 pub use owned::OwnedSecret;
 pub use requests::{ChannelPost, RecordedEvent};
@@ -177,6 +177,15 @@ impl Store {
     /// Stores (or replaces) a secret its owner stored, its value already sealed.
     pub fn put_owned_secret(&self, secret: &OwnedSecret) -> Result<(), StoreError> {
         self.with(|connection| owned::put(connection, secret))
+    }
+
+    /// Makes an owner's secret one that is not handed out; whether it was readable.
+    pub fn conceal_owned_secret(
+        &self,
+        owner: &mondenkind_core::Principal,
+        name: &mondenkind_core::SecretName,
+    ) -> Result<bool, StoreError> {
+        self.with(|connection| owned::conceal(connection, owner, name))
     }
 
     /// Every secret owners stored.

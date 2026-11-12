@@ -201,6 +201,7 @@ requestable_permission_sets = [
 # A sample value, mounted from demo-secrets/; real ones belong in files only ProxyBox reads.
 [users.alice.secrets.demo-token]
 file = "/etc/mondenkind/secrets/demo-token"
+readable = true # handed out too (`env` above, `mondenkind secret get`); left out, it is only injected
 description = "sample token"
 
 # Hermes's tokens, sample values here (how Hermes sees them is the set's `env`, above).

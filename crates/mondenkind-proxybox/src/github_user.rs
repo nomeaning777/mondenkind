@@ -866,6 +866,7 @@ pub(crate) mod tests {
                     kind,
                     source: SecretSource::Stored { nonce, sealed },
                     description: String::new(),
+                    readable: false,
                 },
                 updated_at: Timestamp::now(),
                 updated_by: alice(),
@@ -1002,27 +1003,23 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn only_narrowed_tokens_are_handed_out() {
+    async fn a_sign_in_is_never_handed_out() {
         let (minter, fake, policy) = minter().await;
-        let spec = crate::secrets::spec(&read(&policy), &github())
+        let mut spec = crate::secrets::spec(&read(&policy), &github())
             .unwrap()
             .clone();
-        let error = crate::secrets::resolve(&github(), &spec, &Scope::new(), &minter, &policy)
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(error, crate::secrets::SecretError::NeedsScope { .. }),
-            "{error}"
-        );
-        assert!(
-            error.to_string().contains("name them in the scope"),
-            "{error}"
-        );
+        // Not even one that somehow says it is readable.
+        for readable in [false, true] {
+            spec.readable = readable;
+            let error = crate::secrets::resolve(&github(), &spec, &whole("acme"), &minter)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, crate::secrets::SecretError::NotReadable(_)),
+                "{error}"
+            );
+        }
         assert_eq!(*fake.renewals.lock().unwrap(), 0);
-        let value = crate::secrets::resolve(&github(), &spec, &whole("acme"), &minter, &policy)
-            .await
-            .unwrap();
-        assert_eq!(value.secret.expose(), "ghu_scoped_1");
     }
 
     #[tokio::test]

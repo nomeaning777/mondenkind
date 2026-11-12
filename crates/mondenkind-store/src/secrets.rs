@@ -141,6 +141,24 @@ impl SecretKind {
     pub fn is_made_by_sign_in(&self) -> bool {
         matches!(self, SecretKind::GithubUser(_))
     }
+
+    /// Whether what is handed out is a token made on demand rather than the stored value.
+    pub fn is_minted(&self) -> bool {
+        matches!(
+            self,
+            SecretKind::GithubApp(_) | SecretKind::GithubOauthApp(_) | SecretKind::GithubUser(_)
+        )
+    }
+
+    /// Whether a secret of this kind may be readable at all. An OAuth App's client secret
+    /// is ProxyBox's own, and a sign-in reaches whatever its person does on GitHub: both
+    /// are never handed out.
+    pub fn may_be_readable(&self) -> bool {
+        !matches!(
+            self,
+            SecretKind::GithubOauthApp(_) | SecretKind::GithubUser(_)
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -165,6 +183,9 @@ pub struct SecretSpec {
     pub source: SecretSource,
     /// Shown to approvers and to the environment.
     pub description: String,
+    /// Whether its value is handed out to environments that hold it (`mondenkind secret
+    /// get` and `exec`, a set's variables). One that is not is only ever put into requests.
+    pub readable: bool,
 }
 
 #[cfg(test)]

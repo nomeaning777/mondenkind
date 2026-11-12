@@ -228,6 +228,20 @@ impl Client {
             .await
     }
 
+    /// Makes a secret of `owner`'s one that is not handed out, on the user API.
+    pub async fn conceal_owned_secret(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> Result<api::OwnedSecret, ClientError> {
+        self.call(
+            Method::DELETE,
+            &format!("/secrets/{owner}/{name}/readable"),
+            None::<&()>,
+        )
+        .await
+    }
+
     /// Forgets a secret of `owner`'s on the user API.
     pub async fn delete_owned_secret(
         &self,

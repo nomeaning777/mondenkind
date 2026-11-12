@@ -227,9 +227,13 @@ impl Machine {
                             &server.url,
                         ];
                         // `get` fails for a name Claude Code does not have.
-                        let Ok(said) = self.run(&claude, &["mcp", "get", &server.name]) else {
-                            self.run(&claude, &add)?;
-                            return Ok(Outcome::Registered);
+                        let said = match self.run(&claude, &["mcp", "get", &server.name]) {
+                            Ok(said) => said,
+                            Err(McpSetupError::Failed { .. }) => {
+                                self.run(&claude, &add)?;
+                                return Ok(Outcome::Registered);
+                            }
+                            Err(error) => return Err(error),
                         };
                         let field = |name: &str| {
                             said.lines()
@@ -273,18 +277,21 @@ impl Machine {
                     .iter()
                     .map(|server| {
                         // `get` fails for a name Codex does not have.
-                        if let Ok(said) = self.run(&codex, &["mcp", "get", &server.name, "--json"])
-                        {
-                            let had: Option<Value> = serde_json::from_str(&said).ok();
-                            let url = had
-                                .as_ref()
-                                .and_then(|had| had.pointer("/transport/url"))
-                                .and_then(Value::as_str);
-                            match server.judge(url) {
-                                Found::Same => return Ok(Outcome::Unchanged),
-                                Found::Other if !replace => return Ok(Outcome::Kept),
-                                Found::Ours | Found::Other => {}
+                        match self.run(&codex, &["mcp", "get", &server.name, "--json"]) {
+                            Ok(said) => {
+                                let had: Option<Value> = serde_json::from_str(&said).ok();
+                                let url = had
+                                    .as_ref()
+                                    .and_then(|had| had.pointer("/transport/url"))
+                                    .and_then(Value::as_str);
+                                match server.judge(url) {
+                                    Found::Same => return Ok(Outcome::Unchanged),
+                                    Found::Other if !replace => return Ok(Outcome::Kept),
+                                    Found::Ours | Found::Other => {}
+                                }
                             }
+                            Err(McpSetupError::Failed { .. }) => {}
+                            Err(error) => return Err(error),
                         }
                         // `add` replaces an entry of the same name.
                         self.run(&codex, &["mcp", "add", &server.name, "--url", &server.url])?;
@@ -336,15 +343,30 @@ impl Machine {
                 .to_string_lossy();
             format!("{name} {}", args.join(" "))
         };
-        let output = Command::new(program)
-            .args(args)
-            .current_dir(&self.home)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|source| McpSetupError::Run {
-                command: command(),
-                source,
-            })?;
+        // A command being written at this moment cannot be run yet; it can a moment later.
+        let mut tries = 0;
+        let output = loop {
+            let ran = Command::new(program)
+                .args(args)
+                .current_dir(&self.home)
+                .stdin(Stdio::null())
+                .output();
+            match ran {
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 20 =>
+                {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(source) => {
+                    return Err(McpSetupError::Run {
+                        command: command(),
+                        source,
+                    });
+                }
+                Ok(output) => break output,
+            }
+        };
         if output.status.success() {
             return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
         }

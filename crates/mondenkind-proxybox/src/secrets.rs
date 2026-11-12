@@ -43,6 +43,11 @@ pub enum SecretError {
     /// Granted, but the definitions no longer declare it, or its value cannot be read.
     #[error("secret {secret} is unavailable: {reason}")]
     Unavailable { secret: SecretRef, reason: String },
+    /// Its owner keeps it for ProxyBox to put into requests; its value is not handed out.
+    #[error(
+        "secret {0} is not handed out: ProxyBox puts it into requests by itself, and tools that insist on a value take the placeholder `mondenkind-injected`"
+    )]
+    NotReadable(SecretRef),
     /// The grant's scope does not say which account the token is for.
     #[error("secret {secret}: {reason}")]
     NeedsScope { secret: SecretRef, reason: String },
@@ -267,16 +272,18 @@ pub struct Value {
     pub expires_at: Option<Timestamp>,
 }
 
-/// The value of `secret` as `spec` and the grant's `scope` say: read from its file, or
-/// minted through `minter` for a GitHub App or a person signed in to GitHub (whose renewed
-/// sign-in is kept in `policy`). Holds no lock while it waits on GitHub.
+/// The value of `secret` to hand out, as `spec` and the grant's `scope` say: read from its
+/// file, or minted through `minter` for a GitHub App. Only a readable secret has one to
+/// hand out. Holds no lock while it waits on GitHub.
 pub async fn resolve(
     secret: &SecretRef,
     spec: &SecretSpec,
     scope: &Scope,
     minter: &Minter,
-    policy: &crate::state::SharedPolicy,
 ) -> Result<Value, SecretError> {
+    if !spec.readable || !spec.kind.may_be_readable() {
+        return Err(SecretError::NotReadable(secret.clone()));
+    }
     match &spec.kind {
         SecretKind::Opaque | SecretKind::GithubToken => Ok(Value {
             secret: read_value(secret, spec)?,
@@ -301,33 +308,8 @@ pub async fn resolve(
                 expires_at: Some(issued.expires_at),
             })
         }
-        SecretKind::GithubOauthApp(_) => Err(SecretError::Unavailable {
-            secret: secret.clone(),
-            reason: mondenkind_store::github::ScopeError::NotLent.to_string(),
-        }),
-        SecretKind::GithubUser(user) => {
-            // Handed out, a person's token is narrowed: the sign-in's own reaches every
-            // account the App is installed in.
-            if user
-                .narrow(scope)
-                .is_ok_and(|narrowed| narrowed.account.is_none())
-            {
-                return Err(SecretError::NeedsScope {
-                    secret: secret.clone(),
-                    reason: MintError::NotNarrowed.to_string(),
-                });
-            }
-            let issued = minter
-                .user_token(policy, secret, user, scope)
-                .await
-                .map_err(|error| SecretError::Unavailable {
-                    secret: secret.clone(),
-                    reason: error.to_string(),
-                })?;
-            Ok(Value {
-                secret: issued.token,
-                expires_at: Some(issued.expires_at),
-            })
+        SecretKind::GithubOauthApp(_) | SecretKind::GithubUser(_) => {
+            Err(SecretError::NotReadable(secret.clone()))
         }
     }
 }
@@ -434,6 +416,7 @@ mod tests {
             kind: mondenkind_store::SecretKind::GithubToken,
             source: SecretSource::File(path.clone()),
             description: String::new(),
+            readable: false,
         };
         assert_eq!(read_value(&secret, &spec).unwrap().expose(), "ghp_abc");
 

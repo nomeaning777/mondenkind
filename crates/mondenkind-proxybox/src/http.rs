@@ -1629,6 +1629,7 @@ mod tests {
             kind: SecretKind::Opaque,
             source: SecretSource::File(dir.join(file)),
             description: String::new(),
+            readable: false,
         };
         let definitions = Definitions {
             permission_sets: vec![
@@ -2242,6 +2243,7 @@ additional_groups = ["docs"]
                         kind,
                         source: SecretSource::File(key.to_owned()),
                         description: String::new(),
+                        readable: false,
                     },
                 )]),
             )]),

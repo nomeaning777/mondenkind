@@ -9,7 +9,13 @@ a cloud key. There are two kinds of place a value comes from:
   ([Secrets their owners store](#secrets-their-owners-store)). Nobody else, the administrator
   included, has to be asked.
 
-Either way ProxyBox reads the value only when an environment that holds a grant asks for it.
+Either way ProxyBox reads the value only when an environment that holds a grant uses it.
+
+There are two ways a value is used. ProxyBox **puts it into requests** by itself
+([Injection](#injection)), and the environment never sees it: every secret can be used so.
+Or the value is **handed out** to the environment (`mondenkind secret get` and `exec`, a
+set's variables), which only a secret marked `readable` allows. A secret is not readable
+unless it says so.
 
 ## Defining secrets
 
@@ -23,6 +29,7 @@ description = "personal access token, repo scope"
 
 [groups.infra.secrets.aws-key]
 file = "/etc/mondenkind/secrets/infra/aws-key"
+readable = true # handed out to the environments that hold it; left out, it is only injected
 ```
 
 - `kind` says what the secret is, which decides how it is used: what a scope means for it,
@@ -30,6 +37,11 @@ file = "/etc/mondenkind/secrets/infra/aws-key"
 - `file` is read when the secret is used; surrounding whitespace is ignored. Put the file
   where only ProxyBox can read it (a Docker secret, a mount from a secret manager, a file
   owned by ProxyBox's user). Rotating a secret is replacing the file.
+- `readable = true` lets environments that hold the secret read its value. Without it the
+  value is only ever put into requests, and reading it is refused (`secret_not_readable`).
+  A set that gives such a secret as a variable (`env`, `exec_env`) is refused when the
+  definitions are applied, since the variable could never be filled. A `github-oauth-app`
+  and a sign-in are never readable.
 
 A secret says what the value is. How tools in an environment see it (which variable, or a
 placeholder for a value ProxyBox injects) is the permission set's business: see
@@ -46,6 +58,8 @@ where ProxyBox's user API knows them by the device:
 export MONDENKIND_USER_API=http://mondenkind.example-tailnet.ts.net   # ProxyBox on the tailnet
 mondenkind user secret put github --kind github-token < token.txt     # user:<you>/github
 mondenkind user secret put deploy --owner group:infra --value-file key.txt
+mondenkind user secret put npm-token --readable < token.txt          # environments may read it
+mondenkind user secret conceal npm-token                             # ... and no longer may
 mondenkind user secret put app --kind github-app --config app.json --value-file app.pem
 mondenkind user secret list                                          # names, kinds, never values
 mondenkind user secret rm github
@@ -57,6 +71,11 @@ mondenkind user secret rm github
   with `app_id`, `installations` and the rest, as a definitions file has them, and the private
   key as the value. The value is read from standard input or a file, never from the command
   line. It is never given back: the list shows names, kinds, and who stored them when.
+- **Readable or not**: a secret is stored for ProxyBox to put into requests, and no
+  environment reads its value, unless it is stored with `--readable`. That can be said only
+  when a value is stored. Afterwards it can only be taken away (`conceal`), and nothing
+  gives it back but storing a new value: nobody who gets at the user API later can make a
+  value that was kept from the environments readable. The list shows which are readable.
 - **Names the definitions use** stay theirs: a name the definitions declare for that owner
   cannot be stored. The others may be used by any set, so a built-in set that names a secret
   (`builtin:github` names `github`) works with a secret its owner stored, without a line of
@@ -65,7 +84,8 @@ mondenkind user secret rm github
   using the secret says it is missing, and how to store it.
 - **Signing in to GitHub** stores a secret too, a `github-user`, which cannot be stored by
   hand ([GitHub as a person](#github-as-a-person-signing-in)).
-- **On the audit trail**: `secret.stored` and `secret.deleted`, with the person (`docs/audit.md`).
+- **On the audit trail**: `secret.stored`, `secret.concealed` and `secret.deleted`, with the
+  person (`docs/audit.md`).
 
 ProxyBox seals each value with AES-256-GCM under a key of its own, bound to the secret's
 owner and name, so that a sealed value moved to another secret does not open:
@@ -186,7 +206,8 @@ Which installation a token is for:
   opens nothing: any installation's token reads the public resources of any account, and
   GitHub refuses it the rest. So public repositories stay readable, with an authenticated
   rate limit, while writes reach only where the App is installed.
-- When handed out with `secret get`, the grant's scope must name repositories of one
+- When handed out with `secret get` (the secret being `readable`), the grant's scope must
+  name repositories of one
   account, or the App must have a `default`; otherwise the request is refused with a
   message asking for `--scope repositories=…`.
 
@@ -337,9 +358,8 @@ VM's `mondenkind/permission-sets` annotation (`docs/kubevirt.md`). The same goes
 `github-app`. Such a set writes its `inject` rules itself rather than including
 `builtin:github`, whose `github` comes without a scope: a set lends a secret with one scope.
 
-An environment may also ask for a narrowed token for a while
-(`mondenkind request --secret github --scope repositories=acme/tot --reason "..." --for 8h`),
-and `secret get` hands one out when the scope names repositories.
+A sign-in is never handed out: `secret get` refuses it, whatever the scope. Its tokens are
+only put into requests, by the sets that inject it.
 
 Tokens are cached until shortly before they expire, which is at most the eight hours of the
 user token they are made from, and never written anywhere. Only the App the person signed
@@ -451,8 +471,9 @@ Injection also serves relayed MCP servers: the requests ProxyBox makes to a serv
 get the same headers ([mcp.md](mcp.md)).
 
 `mondenkind secret list` shows where each secret is injected, as `-> api.github.com
-Authorization`. `secret get` returns the value itself even then; what tools should be told
-instead is the set's `env`, below.
+Authorization`, and whether it is handed out at all (`readable` or `not handed out`). A
+secret that is not readable is only injected: `secret get` refuses it, and what tools
+should be told instead is the placeholder in the set's `env`, below.
 
 If the value cannot be read when a request comes in, the request fails with `502` and the
 reason, rather than reaching the origin without credentials.
@@ -512,8 +533,8 @@ an approval. The API behind them is `GET /v1/env` and `GET /v1/gitconfig`.
 ## Using them from an environment
 
 ```sh
-mondenkind secret list                 # every secret the environment may read, with its source
-mondenkind secret get github-token     # the value
+mondenkind secret list                 # every secret the environment may use, with its source
+mondenkind secret get npm-token        # the value, of a readable secret
 mondenkind secret exec --env NPM_TOKEN=npm-token -- npm publish   # a command, with the value
 mondenkind secret exec --env AWS_SECRET_ACCESS_KEY -- aws s3 ls   # a variable of exec_env
 ```
@@ -525,6 +546,10 @@ as for `get`; `NAME` alone a variable the sets the environment holds declare in 
 Every secret is read before the command starts, and recorded as `get`'s reads are; if one
 cannot be read, nothing runs. The command takes the CLI's place, so its exit status and
 signals are its own; one that cannot be started gives 127 (not found) or 126.
+
+Only readable secrets are handed out, by `get` and `exec` alike. For one that is not,
+ProxyBox answers `403` (`secret_not_readable`), and `mondenkind env-log` says where it is
+injected instead.
 
 The API behind this is `GET /v1/secrets`, `GET /v1/secrets/{name}` and `GET /v1/exec-env`.
 

@@ -670,6 +670,7 @@ pub(crate) mod tests {
                         kind: SecretKind::Opaque,
                         source: SecretSource::File(key_file.to_owned()),
                         description: String::new(),
+                        readable: false,
                     },
                 )]),
             )]),

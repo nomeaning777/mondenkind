@@ -29,11 +29,11 @@ pub(crate) fn put(connection: &Connection, secret: &OwnedSecret) -> Result<(), S
     let (owner_kind, owner_id) = principal_row(&secret.owner);
     let (kind, config) = secret.spec.kind.to_parts();
     connection.execute(
-        "INSERT INTO owned_secrets (owner_kind, owner_id, name, kind, config, description, nonce, sealed, updated_at, updated_by)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        "INSERT INTO owned_secrets (owner_kind, owner_id, name, kind, config, description, nonce, sealed, updated_at, updated_by, readable)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
          ON CONFLICT (owner_kind, owner_id, name) DO UPDATE SET
              kind = excluded.kind, config = excluded.config, description = excluded.description,
-             nonce = excluded.nonce, sealed = excluded.sealed,
+             nonce = excluded.nonce, sealed = excluded.sealed, readable = excluded.readable,
              updated_at = excluded.updated_at, updated_by = excluded.updated_by",
         params![
             owner_kind,
@@ -46,6 +46,7 @@ pub(crate) fn put(connection: &Connection, secret: &OwnedSecret) -> Result<(), S
             sealed,
             secret.updated_at.to_string(),
             secret.updated_by.as_str(),
+            secret.spec.readable,
         ],
     )?;
     Ok(())
@@ -53,7 +54,7 @@ pub(crate) fn put(connection: &Connection, secret: &OwnedSecret) -> Result<(), S
 
 pub(crate) fn all(connection: &Connection) -> Result<Vec<OwnedSecret>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT owner_kind, owner_id, name, kind, config, description, nonce, sealed, updated_at, updated_by
+        "SELECT owner_kind, owner_id, name, kind, config, description, nonce, sealed, updated_at, updated_by, readable
          FROM owned_secrets ORDER BY owner_kind, owner_id, name",
     )?;
     let rows = statement.query_map([], |row| {
@@ -68,11 +69,24 @@ pub(crate) fn all(connection: &Connection) -> Result<Vec<OwnedSecret>, StoreErro
             row.get::<_, Vec<u8>>(7)?,
             row.get::<_, String>(8)?,
             row.get::<_, String>(9)?,
+            row.get::<_, bool>(10)?,
         ))
     })?;
     let mut secrets = Vec::new();
     for row in rows {
-        let (owner_kind, owner_id, name, kind, config, description, nonce, sealed, at, by) = row?;
+        let (
+            owner_kind,
+            owner_id,
+            name,
+            kind,
+            config,
+            description,
+            nonce,
+            sealed,
+            at,
+            by,
+            readable,
+        ) = row?;
         let bad = |problem: String| corrupt("owned_secrets", problem);
         secrets.push(OwnedSecret {
             owner: principal_from_row("owned_secrets", &owner_kind, &owner_id)?,
@@ -81,6 +95,7 @@ pub(crate) fn all(connection: &Connection) -> Result<Vec<OwnedSecret>, StoreErro
                 kind: SecretKind::from_parts(&kind, &config).map_err(|e| bad(e.to_string()))?,
                 source: SecretSource::Stored { nonce, sealed },
                 description,
+                readable,
             },
             updated_at: at
                 .parse()
@@ -116,6 +131,22 @@ pub(crate) fn renew(
     Ok(renewed > 0)
 }
 
+/// Makes `owner`'s `name` one that is never handed out again; whether it was readable. There
+/// is no way back but storing a new value.
+pub(crate) fn conceal(
+    connection: &Connection,
+    owner: &Principal,
+    name: &SecretName,
+) -> Result<bool, StoreError> {
+    let (owner_kind, owner_id) = principal_row(owner);
+    let changed = connection.execute(
+        "UPDATE owned_secrets SET readable = 0
+         WHERE owner_kind = ?1 AND owner_id = ?2 AND name = ?3 AND readable <> 0",
+        params![owner_kind, owner_id, name.as_str()],
+    )?;
+    Ok(changed > 0)
+}
+
 pub(crate) fn delete(
     connection: &Connection,
     owner: &Principal,
@@ -145,6 +176,7 @@ mod tests {
                     sealed: sealed.to_vec(),
                 },
                 description: "my token".into(),
+                readable: false,
             },
             updated_at: "2026-11-10T12:00:00Z".parse().unwrap(),
             updated_by: UserId::new("alice").unwrap(),
@@ -181,6 +213,28 @@ mod tests {
         let mut file = secret("user:alice", "x", b"");
         file.spec.source = SecretSource::File("/x".into());
         assert!(store.put_owned_secret(&file).is_err());
+    }
+
+    #[test]
+    fn a_readable_secret_can_only_stop_being_one() {
+        let store = Store::open_in_memory().unwrap();
+        let mut stored = secret("user:alice", "github", b"sealed-1");
+        stored.spec.readable = true;
+        store.put_owned_secret(&stored).unwrap();
+        assert!(store.owned_secrets().unwrap()[0].spec.readable);
+        let owner: Principal = "user:alice".parse().unwrap();
+        let name = SecretName::new("github").unwrap();
+        assert!(store.conceal_owned_secret(&owner, &name).unwrap());
+        assert!(!store.owned_secrets().unwrap()[0].spec.readable);
+        // Once, and only for a secret there is.
+        assert!(!store.conceal_owned_secret(&owner, &name).unwrap());
+        let other = SecretName::new("other").unwrap();
+        assert!(!store.conceal_owned_secret(&owner, &other).unwrap());
+        // A renewal leaves it as it is.
+        store
+            .renew_owned_secret(&owner, &name, &[7; 12], &[8; 12], b"sealed-2")
+            .unwrap();
+        assert!(!store.owned_secrets().unwrap()[0].spec.readable);
     }
 
     #[test]

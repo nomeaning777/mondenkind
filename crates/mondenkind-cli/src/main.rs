@@ -1079,8 +1079,15 @@ fn render_secret_grants(grants: &[api::SecretGrant]) -> String {
         .iter()
         .map(|grant| {
             let mut line = format!(
-                "{:width$}  {}  from {}",
-                grant.name, grant.kind, grant.source
+                "{:width$}  {}  {}  from {}",
+                grant.name,
+                grant.kind,
+                if grant.readable {
+                    "readable"
+                } else {
+                    "not handed out"
+                },
+                grant.source
             );
             if let Some(expires_at) = grant.expires_at {
                 line.push_str(&format!(" until {}", time(expires_at)));
@@ -1830,6 +1837,7 @@ mod tests {
                     paths: None,
                     always: false,
                 }],
+                readable: false,
             },
             api::SecretGrant {
                 name: "group:infra/app".into(),
@@ -1842,12 +1850,13 @@ mod tests {
                 source: "request:r1".into(),
                 expires_at: Some("2026-11-06T05:00:00Z".parse().unwrap()),
                 inject: Vec::new(),
+                readable: true,
             },
         ];
         assert_eq!(
             render_secret_grants(&grants),
-            "user:alice/github-token  github-token  from set:github  -> api.github.com Authorization  PAT\n\
-             group:infra/app          opaque  from request:r1 until 2026-11-06T05:00:00Z  {repositories=x/*}\n"
+            "user:alice/github-token  github-token  not handed out  from set:github  -> api.github.com Authorization  PAT\n\
+             group:infra/app          opaque  readable  from request:r1 until 2026-11-06T05:00:00Z  {repositories=x/*}\n"
         );
     }
 

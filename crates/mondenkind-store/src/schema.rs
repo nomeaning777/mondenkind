@@ -245,6 +245,9 @@ const MIGRATIONS: &[&str] = &[
      );",
     // 20: variables a set gives only to a command run with `mondenkind secret exec`
     "ALTER TABLE permission_sets ADD COLUMN exec_env TEXT NOT NULL DEFAULT '{}';",
+    // 21: whether a secret's value is handed out; the ones there were are not
+    "ALTER TABLE secrets ADD COLUMN readable INTEGER NOT NULL DEFAULT 0;
+     ALTER TABLE owned_secrets ADD COLUMN readable INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// The schema version this build writes.

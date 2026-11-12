@@ -75,6 +75,21 @@ pub enum SecretCommand {
         /// GitHub Enterprise Server, `host`.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
+        /// Let environments that hold the secret read its value (`mondenkind secret get`
+        /// and `exec`, a set's variables). Without it the secret is only ever put into
+        /// requests by ProxyBox. It can be said only here, with the value; afterwards it can
+        /// only be taken away (`mondenkind user secret conceal`).
+        #[arg(long)]
+        readable: bool,
+    },
+    /// Stop handing a readable secret's value out: from then on ProxyBox only puts it into
+    /// requests. There is no way back but storing a new value.
+    #[command(alias = "unreadable")]
+    Conceal {
+        name: String,
+        /// Whose: `user:<you>` (the default) or `group:<a group of yours>`.
+        #[arg(long)]
+        owner: Option<String>,
     },
     /// Forget a secret.
     Rm {
@@ -143,6 +158,7 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
             description,
             value_file,
             config,
+            readable,
         } => {
             let owner = owner_or_me(&client, owner).await?;
             let value = match value_file {
@@ -183,12 +199,32 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
                         value,
                         description,
                         config,
+                        readable,
                     },
                 )
                 .await?;
             Ok(format!(
-                "stored {}/{} ({})\n",
-                stored.owner, stored.name, stored.kind
+                "stored {}/{} ({}, {})\n",
+                stored.owner,
+                stored.name,
+                stored.kind,
+                handed_out(stored.readable)
+            ))
+        }
+        SecretCommand::Conceal { name, owner } => {
+            let owner = owner_or_me(&client, owner).await?;
+            let secret = client.conceal_owned_secret(&owner, &name).await?;
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&secret).expect("plain data")
+                ));
+            }
+            Ok(format!(
+                "{}/{} is {}\n",
+                secret.owner,
+                secret.name,
+                handed_out(secret.readable)
             ))
         }
         SecretCommand::Rm { name, owner } => {
@@ -285,6 +321,15 @@ fn ending(end: &api::SignInEnd) -> String {
 }
 
 /// One secret per line: owner/name, kind, who stored it when, what it is.
+/// What becomes of a secret's value, in words.
+fn handed_out(readable: bool) -> &'static str {
+    if readable {
+        "readable by environments that hold it"
+    } else {
+        "only put into requests, never handed out"
+    }
+}
+
 fn render(secrets: &[api::OwnedSecret]) -> String {
     if secrets.is_empty() {
         return "no secrets kept; `mondenkind user secret put <name>` stores one\n".to_owned();
@@ -299,8 +344,11 @@ fn render(secrets: &[api::OwnedSecret]) -> String {
         .map(|secret| {
             let id = format!("{}/{}", secret.owner, secret.name);
             let line = format!(
-                "{id:width$}  {:12}  {} by {}",
-                secret.kind, secret.updated_at, secret.updated_by
+                "{id:width$}  {:12}  {:8}  {} by {}",
+                secret.kind,
+                if secret.readable { "readable" } else { "-" },
+                secret.updated_at,
+                secret.updated_by
             );
             if secret.description.is_empty() {
                 format!("{line}\n")
@@ -325,6 +373,7 @@ mod tests {
                 description: "mine".into(),
                 updated_at: "2026-11-10T12:00:00Z".parse().unwrap(),
                 updated_by: "alice".into(),
+                readable: true,
             },
             api::OwnedSecret {
                 owner: "group:ops".into(),
@@ -333,12 +382,13 @@ mod tests {
                 description: String::new(),
                 updated_at: "2026-11-10T13:00:00Z".parse().unwrap(),
                 updated_by: "carol".into(),
+                readable: false,
             },
         ];
         assert_eq!(
             render(&secrets),
-            "user:alice/github  github-token  2026-11-10T12:00:00Z by alice  mine\n\
-             group:ops/deploy   opaque        2026-11-10T13:00:00Z by carol\n"
+            "user:alice/github  github-token  readable  2026-11-10T12:00:00Z by alice  mine\n\
+             group:ops/deploy   opaque        -         2026-11-10T13:00:00Z by carol\n"
         );
         assert!(render(&[]).contains("secret put"));
     }

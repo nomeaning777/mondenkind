@@ -149,7 +149,7 @@ denied.
 ## Secrets
 
 alice also holds `demo-secret`, a set that lends the sandbox her `demo-token` (a sample
-value from `demo-secrets/`). The sandbox can list and read what it holds:
+value from `demo-secrets/`, declared `readable`). The sandbox can list and read what it holds:
 
 ```sh
 mondenkind secret list            # ... from set:demo-secret  -> httpbin.org Authorization
