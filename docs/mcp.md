@@ -49,11 +49,37 @@ tool) or `--mcp context7:resolve-library-id,get-library-docs`.
 ```sh
 mondenkind mcp list                 # name, URL to register, tools, description
 mondenkind mcp url context7         # just the URL
-claude mcp add --transport http context7 "$(mondenkind mcp url context7)"
+mondenkind mcp setup                # register every server with the agents here
+mondenkind mcp setup context7 --into claude --into codex
 ```
 
 The URL is `<environment API>/v1/mcp/<name>`, plain HTTP, no token and no CA involved: the
 environment is known by its address, as for the rest of the API.
+
+`mondenkind mcp setup` registers the servers, under their names, with the agents in use on
+the machine, or with the ones `--into` names:
+
+| Agent    | Taken to be in use when | How it is told                                 |
+| -------- | ----------------------- | ---------------------------------------------- |
+| `claude` | `claude` is on `PATH`   | `claude mcp add --transport http --scope user` |
+| `codex`  | `codex` is on `PATH`    | `codex mcp add <name> --url <url>`             |
+| `cursor` | `~/.cursor` exists      | `mcpServers` in `~/.cursor/mcp.json`           |
+| `hermes` | `~/.hermes` exists      | `mcp_servers` in `~/.hermes/config.yaml`       |
+
+What an agent has under a server's name already decides what happens to it:
+
+- an entry with the same URL is left as it is, and nothing is written;
+- an entry of ProxyBox's at another URL (ProxyBox has moved) gets the new one; in the two
+  files what else the entry says is kept;
+- an entry that is something else, a server of your own under the same name, is kept and
+  reported; `--replace` takes the name over.
+
+The rest of the two files stays as it was written. A `mcp_servers` that Hermes's file
+writes on one line is not edited, and the command says so. Nothing is removed: a server no
+longer relayed stays registered and ProxyBox refuses it, saying what to ask for. Run the
+command again when another server has been approved; agents see what was registered when
+they start (Hermes: `/reload-mcp`; Cursor may ask to approve a server, `cursor-agent mcp
+enable <name>`).
 
 ## What ProxyBox does with the messages
 

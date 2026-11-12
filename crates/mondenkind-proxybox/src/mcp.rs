@@ -1053,7 +1053,7 @@ addresses = ["{DEV_IP}/32"]
         let out = rewrite_event(event, &allowed);
         assert_eq!(
             std::str::from_utf8(&out).unwrap(),
-            "id: 1\ndata: {\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"tools\":[{\"name\":\"a\"}]}}\n\n"
+            "id: 1\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"a\"}]}}\n\n"
         );
         let untouched = b": keep-alive\n\n";
         assert_eq!(rewrite_event(untouched, &allowed).as_ref(), untouched);

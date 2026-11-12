@@ -81,9 +81,11 @@ never into your output. `--env NAME` without a secret takes a variable your sets
 such commands (`exec_env`); the error lists the ones there are.
 
 MCP servers may be available through ProxyBox as well; `mondenkind mcp list` names them,
-the tools you may call on each, and the URL to register (`claude mcp add --transport http
-<name> "$(mondenkind mcp url <name>)"`). A tool that is not allowed answers with a JSON-RPC
-error; ask for it with `mondenkind request --mcp <name>:<tool>` if you need it.
+the tools you may call on each, and the URL to register. `mondenkind mcp setup` registers
+them with the agents on this machine (Claude Code, Codex, Cursor, Hermes); run it again
+after a server has been approved, and note that a running agent sees new servers only once
+it restarts or reloads them. A tool that is not allowed answers with a JSON-RPC error; ask
+for it with `mondenkind request --mcp <name>:<tool>` if you need it.
 
 GCP works through workload identity federation, by **roles**: `mondenkind gcp roles` lists the
 roles you hold; `mondenkind gcp adc --role <role> --impersonate <service account>` writes the

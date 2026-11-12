@@ -15,6 +15,7 @@ mod ca;
 mod client;
 mod endpoint;
 mod jks;
+mod mcp_setup;
 mod relay;
 mod setup;
 mod skill;
@@ -237,6 +238,21 @@ enum McpCommand {
     /// Print the URL to register for one server, as in
     /// `claude mcp add --transport http context7 "$(mondenkind mcp url context7)"`.
     Url { name: String },
+    /// Register the relayed servers with the agents of this machine: Claude Code and Codex
+    /// through their own commands, Cursor and Hermes in their configuration files. Run it
+    /// again when another server has been approved.
+    Setup {
+        /// Servers to register, by name; all of them when none is named.
+        names: Vec<String>,
+        /// The agents to register with; the ones in use here when none is named (`claude`
+        /// and `codex` on PATH, `~/.cursor`, `~/.hermes`).
+        #[arg(long, value_enum, value_name = "AGENT")]
+        into: Vec<mcp_setup::Agent>,
+        /// Also replace an entry of the same name that is not a relayed server of
+        /// ProxyBox's; such entries are kept otherwise.
+        #[arg(long)]
+        replace: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -332,6 +348,8 @@ enum Error {
     Ca(#[from] ca::CaError),
     #[error(transparent)]
     Skill(#[from] skill::SkillError),
+    #[error(transparent)]
+    McpSetup(#[from] mcp_setup::McpSetupError),
     #[error("the CA is not installed; run `mondenkind ca install` first")]
     CaNotInstalled,
     #[error("no MCP server named {0:?} is relayed to this environment; see `mondenkind mcp list`")]
@@ -812,8 +830,96 @@ async fn mcp(client: &Client, command: McpCommand, json: bool) -> Result<ExitCod
             };
             println!("{endpoint}{}", server.path);
         }
+        McpCommand::Setup {
+            names,
+            into,
+            replace,
+        } => {
+            let mut chosen = Vec::new();
+            for name in &names {
+                if !servers.iter().any(|s| &s.name == name) {
+                    return Err(Error::NoMcpServer(name.clone()));
+                }
+            }
+            for server in &servers {
+                if names.is_empty() || names.contains(&server.name) {
+                    chosen.push(mcp_setup::Server {
+                        name: server.name.clone(),
+                        url: format!("{endpoint}{}", server.path),
+                    });
+                }
+            }
+            if chosen.is_empty() {
+                if json {
+                    println!("[]");
+                } else {
+                    println!("no MCP servers");
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+            let machine = mcp_setup::Machine::current()?;
+            let agents = machine.agents(&into)?;
+            let mut report = Vec::new();
+            for agent in &agents {
+                let outcomes = machine.register(*agent, &chosen, replace)?;
+                report.push((*agent, outcomes));
+            }
+            if json {
+                let report: Vec<_> = report
+                    .iter()
+                    .map(|(agent, outcomes)| {
+                        let servers: Vec<_> = chosen
+                            .iter()
+                            .zip(outcomes)
+                            .map(|(s, outcome)| serde_json::json!({"name": s.name, "outcome": outcome}))
+                            .collect();
+                        serde_json::json!({"agent": agent, "servers": servers})
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                for (agent, outcomes) in &report {
+                    print!("{}", render_mcp_setup(*agent, &chosen, outcomes));
+                }
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// What `mcp setup` did with one agent, a line per outcome there was.
+fn render_mcp_setup(
+    agent: mcp_setup::Agent,
+    servers: &[mcp_setup::Server],
+    outcomes: &[mcp_setup::Outcome],
+) -> String {
+    use mcp_setup::Outcome;
+    let named = |wanted: Outcome| {
+        let names: Vec<&str> = servers
+            .iter()
+            .zip(outcomes)
+            .filter(|(_, outcome)| **outcome == wanted)
+            .map(|(server, _)| server.name.as_str())
+            .collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    };
+    let agent_name = agent.name();
+    let mut said = String::new();
+    if let Some(names) = named(Outcome::Registered) {
+        said.push_str(&format!(
+            "{agent_name}: registered {names} ({})\n",
+            agent.hint()
+        ));
+    }
+    if let Some(names) = named(Outcome::Unchanged) {
+        said.push_str(&format!("{agent_name}: already registered: {names}\n"));
+    }
+    if let Some(names) = named(Outcome::Kept) {
+        said.push_str(&format!(
+            "{agent_name}: kept {names}: registered there as something else; --replace takes the name over\n"
+        ));
+    }
+    said
 }
 
 fn render_mcp_servers(servers: &[api::McpServer], endpoint: &str) -> String {
