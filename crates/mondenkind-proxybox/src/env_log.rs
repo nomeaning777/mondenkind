@@ -473,11 +473,13 @@ pub fn judge(
     if granted_now(policy, environment, entry, now) {
         return Now::Granted;
     }
+    let request = refused_request(entry);
+    let covers = |permission: &Permission| covers(permission, &entry.subject, request);
     let item_covers = |item: &RequestedItem| match item {
         RequestedItem::Set(id) => policy
             .permission_set(id)
-            .is_some_and(|set| set.permissions.iter().any(|p| covers(p, &entry.subject))),
-        RequestedItem::Permission(permission) => covers(permission, &entry.subject),
+            .is_some_and(|set| set.permissions.iter().any(covers)),
+        RequestedItem::Permission(permission) => covers(permission),
     };
     if let Some(request) = policy
         .requests_of(&environment.id)
@@ -488,16 +490,19 @@ pub fn judge(
     }
     let sets: BTreeSet<PermissionSetId> = policy
         .requestable_sets(environment)
-        .filter(|set| set.permissions.iter().any(|p| covers(p, &entry.subject)))
+        .filter(|set| set.permissions.iter().any(covers))
         .map(|set| set.id.clone())
         .collect();
     if !sets.is_empty() {
         return Now::Requestable(sets.into_iter().collect());
     }
     match &entry.subject {
-        Subject::Host { name, port } if Subject::is_http_port(*port) => {
-            Now::Ask(format!("--domain {name}"))
-        }
+        // Reading is the easier thing to approve, so it is what a lookup or a read asks
+        // for; the host whole only once a request that changes something was refused.
+        Subject::Host { name, port } if Subject::is_http_port(*port) => match request {
+            Some((method, _)) if !is_read(method) => Now::Ask(format!("--domain {name}")),
+            _ => Now::Ask(format!("--read {name}")),
+        },
         Subject::Host { name, port } => Now::Ask(format!(
             "--tcp {name}:{}",
             port.expect("a port that is not an HTTP port is some port")
@@ -519,6 +524,21 @@ pub fn judge(
     }
 }
 
+/// The method and path of the request `entry` last refused, when it is about one.
+fn refused_request(entry: &Entry) -> Option<(&str, &str)> {
+    if entry.what != What::Http {
+        return None;
+    }
+    entry.example.as_deref()?.split_once(' ')
+}
+
+/// Whether `method` only reads: what `mondenkind request --read` asks for.
+fn is_read(method: &str) -> bool {
+    mondenkind_api::READ_METHODS
+        .iter()
+        .any(|read| read.eq_ignore_ascii_case(method))
+}
+
 /// Whether the policy allows what `entry` is about, as things stand.
 fn granted_now(
     policy: &Policy,
@@ -530,13 +550,18 @@ fn granted_now(
         Subject::Host { name, port } => {
             let mut grants = policy.effective_grants(environment, now);
             match entry.what {
-                // A request was refused by a grant's limits; only a grant without any makes
-                // the next one go.
+                // A request refused by a grant's limits goes once a grant's limits let it
+                // through. One refused before any request was read had no grant for the
+                // host at all, so any grant for the host is worth trying again: saying
+                // otherwise would have a granted `--read` asked for over and over.
                 What::Http => grants.any(|grant| {
                     grant
                         .permission
                         .http()
-                        .is_some_and(|access| access.covers_host(name) && access.is_unrestricted())
+                        .is_some_and(|access| match refused_request(entry) {
+                            Some((method, path)) => access.covers_request(name, method, path),
+                            None => access.covers_host(name),
+                        })
                 }),
                 _ if Subject::is_http_port(*port) => grants.any(|grant| {
                     grant.permission.covers_domain(name)
@@ -570,11 +595,18 @@ fn granted_now(
     }
 }
 
-/// Whether `permission`, if granted, would cover what `subject` is about.
-fn covers(permission: &Permission, subject: &Subject) -> bool {
+/// Whether `permission`, if granted, would cover what `subject` is about: for a refused
+/// `request` (its method and path), whether it would let that request through.
+fn covers(permission: &Permission, subject: &Subject, request: Option<(&str, &str)>) -> bool {
     match subject {
         Subject::Host { name, port } => match permission {
-            Permission::Http(access) => Subject::is_http_port(*port) && access.covers_host(name),
+            Permission::Http(access) => {
+                Subject::is_http_port(*port)
+                    && match request {
+                        Some((method, path)) => access.covers_request(name, method, path),
+                        None => access.covers_host(name),
+                    }
+            }
             Permission::Tcp(access) => match port {
                 Some(port) => access.allows(name, *port),
                 None => access.covers_host(name),
@@ -1041,6 +1073,92 @@ mod tests {
         }
 
         #[test]
+        fn a_read_refused_by_limits_asks_to_read_the_host() {
+            // HEAD is not in the grant, and reading is all it takes.
+            assert_eq!(
+                judged(
+                    Event::refused(
+                        What::Http,
+                        host("api.github.com", Some(443)),
+                        "method not allowed"
+                    )
+                    .example("HEAD /repos/x/y")
+                ),
+                Now::Ask("--read api.github.com".to_owned())
+            );
+            // What the grant lets through by now is worth trying again.
+            assert_eq!(
+                judged(
+                    Event::refused(
+                        What::Http,
+                        host("api.github.com", Some(443)),
+                        "method not allowed"
+                    )
+                    .example("GET /repos/x/y")
+                ),
+                Now::Granted
+            );
+        }
+
+        #[test]
+        fn a_host_refused_whole_is_granted_once_reading_it_is() {
+            // The grant is GET only, which is what `--read` gives: nothing more to ask for.
+            assert_eq!(
+                judged(Event::refused(
+                    What::Http,
+                    host("api.github.com", None),
+                    "not granted"
+                )),
+                Now::Granted
+            );
+        }
+
+        #[test]
+        fn a_pending_request_to_read_does_not_cover_a_write() {
+            let (mut policy, dev) = policy();
+            let read = |methods: &[&str]| {
+                let methods: Vec<String> = methods.iter().map(|m| (*m).to_owned()).collect();
+                RequestedItem::Permission(Permission::Http(
+                    HttpAccess::from_parts("api.github.com", Some(&methods), None).unwrap(),
+                ))
+            };
+            policy
+                .restore_request(
+                    PermissionRequest::new(
+                        RequestId::new("req-2").unwrap(),
+                        env("dev"),
+                        vec![read(&["GET", "HEAD"])],
+                        "read the API",
+                        None,
+                        at(0),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let log = EnvLog::new();
+            let refused = |example: &str| {
+                Event::refused(
+                    What::Http,
+                    host("api.github.com", Some(443)),
+                    "method not allowed",
+                )
+                .example(example)
+            };
+            log.record_at(&dev.id, refused("POST /repos/x/y/issues"), at(1));
+            let entry = log.entries_at(&dev.id, None, at(1)).remove(0);
+            assert_eq!(
+                judge(&policy, &dev, &entry, at(1)),
+                Now::Ask("--domain api.github.com".to_owned())
+            );
+            log.record_at(&dev.id, refused("HEAD /repos/x/y"), at(2));
+            let entry = log.entries_at(&dev.id, None, at(2)).remove(0);
+            assert_eq!(
+                judge(&policy, &dev, &entry, at(2)),
+                Now::Pending(RequestId::new("req-2").unwrap())
+            );
+        }
+
+        #[test]
         fn a_pending_request_that_covers_it_is_named() {
             assert_eq!(
                 judged(Event::refused(
@@ -1100,7 +1218,7 @@ mod tests {
                     host("example.org", None),
                     "not granted"
                 )),
-                Now::Ask("--domain example.org".to_owned())
+                Now::Ask("--read example.org".to_owned())
             );
             let other = McpServerId::new("other").unwrap();
             assert_eq!(

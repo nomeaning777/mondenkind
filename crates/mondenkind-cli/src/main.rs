@@ -130,7 +130,13 @@ struct RequestArgs {
     /// A permission set to ask for, by name; repeatable. See `status` for the names.
     #[arg(long = "set", value_name = "NAME", group = "items")]
     sets: Vec<String>,
-    /// A domain to ask for: exact, `*.suffix`, or `regex:...`; repeatable.
+    /// A domain to read from over HTTP(S), with GET and HEAD only: exact, `*.suffix`, or
+    /// `regex:...`; repeatable. Easier to approve than `--domain`; ProxyBox looks into the
+    /// requests, so the tools must trust its CA (`mondenkind ca`).
+    #[arg(long = "read", value_name = "DOMAIN", group = "items")]
+    read: Vec<String>,
+    /// A domain to ask for whole, every method and anything over TLS: exact, `*.suffix`, or
+    /// `regex:...`; repeatable.
     #[arg(long = "domain", value_name = "DOMAIN", group = "items")]
     domains: Vec<String>,
     /// A secret to ask for: a bare name means the owner's; repeatable.
@@ -1184,6 +1190,13 @@ fn submission(args: &RequestArgs) -> Result<api::SubmitRequest, Error> {
         args.sets
             .iter()
             .map(|set| api::RequestedItem::Set(set.clone()))
+            .chain(args.read.iter().map(|domain| {
+                api::RequestedItem::Permission(api::Permission::Http {
+                    domain: domain.clone(),
+                    methods: Some(api::READ_METHODS.map(str::to_owned).to_vec()),
+                    paths: None,
+                })
+            }))
             .chain(args.domains.iter().map(|domain| {
                 api::RequestedItem::Permission(api::Permission::Domain(domain.clone()))
             }))
@@ -1784,6 +1797,7 @@ mod tests {
     fn a_submission_lists_sets_then_domains_then_secrets() {
         let args = RequestArgs {
             sets: vec!["nodejs".into()],
+            read: vec!["docs.example.com".into()],
             domains: vec![
                 "*.example.net".into(),
                 "regex:cdn[0-9]+\\.example\\.com".into(),
@@ -1805,6 +1819,7 @@ mod tests {
             serde_json::json!({
                 "items": [
                     {"set": "nodejs"},
+                    {"permission": {"http": {"domain": "docs.example.com", "methods": ["GET", "HEAD"]}}},
                     {"permission": {"domain": "*.example.net"}},
                     {"permission": {"domain": "regex:cdn[0-9]+\\.example\\.com"}},
                     {"permission": {"secret": {"name": "github-app", "scope": {"repositories": "nomeaning777/tot"}}}},
@@ -1947,6 +1962,7 @@ mod tests {
     fn mcp_arguments_name_a_server_and_optionally_tools() {
         let args = RequestArgs {
             sets: vec![],
+            read: vec![],
             domains: vec![],
             secrets: vec![],
             mcp: vec!["context7".into(), "github:list_issues,get_issue".into()],

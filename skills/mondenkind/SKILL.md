@@ -45,11 +45,16 @@ access with the `mondenkind` command:
    mondenkind request --set nodejs --reason "npm install for the build" --for 2h --wait
    ```
 
-   Use `--set NAME` for a requestable set. If no set covers the host, ask for the host
-   itself: `--domain api.example.com` for one host, `--domain '*.example.com'` for a host
-   and everything below it. For something other than HTTP(S), such as SSH or a database,
-   ask for the host and port: `--tcp db.example.com:5432` (`--tcp host:22,6000-6010` for
-   several). Several `--set`, `--domain` and `--tcp` may be combined in one request.
+   Use `--set NAME` for a requestable set. If no set covers the host, ask to read it:
+   `--read docs.example.com` for one host, `--read '*.example.com'` for a host and
+   everything below it. That allows `GET` and `HEAD` only, which is enough to fetch pages,
+   packages and files, and is much easier for the owner to approve. Ask for the host whole,
+   `--domain api.example.com`, only when you must send something (`POST`, `PUT`, an
+   upload, a push) or the tool cannot trust ProxyBox's CA; say which in the reason. If you
+   hold `--read` and a write is refused, `env-log` says to ask for `--domain`. For
+   something other than HTTP(S), such as SSH or a database, ask for the host and port:
+   `--tcp db.example.com:5432` (`--tcp host:22,6000-6010` for several). Several `--set`,
+   `--read`, `--domain` and `--tcp` may be combined in one request.
    Pick a duration (`--for`) that covers the task; the owner may shorten it.
 
    The reason is read by a person. Say what you are doing and why the access is needed.

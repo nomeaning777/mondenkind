@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 /// Current version prefix of every path, as in `/v1/requests`.
 pub const VERSION_PREFIX: &str = "/v1";
 
+/// The methods that only read: what `mondenkind request --read` asks for, and what the
+/// environment log advises asking for first.
+pub const READ_METHODS: [&str; 2] = ["GET", "HEAD"];
+
 /// One permission, written as in the configuration file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -2526,7 +2526,7 @@ addresses = ["10.0.0.7/32"]
         assert_eq!(prod["sets"], json!(["prod"]));
         let other = by_target("example.org:443");
         assert_eq!(other["now"], "ask");
-        assert_eq!(other["arguments"], "--domain example.org");
+        assert_eq!(other["arguments"], "--read example.org");
 
         // A window must be a positive duration.
         for since in ["0s", "soon", "-1h"] {
