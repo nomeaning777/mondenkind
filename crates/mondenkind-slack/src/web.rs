@@ -35,6 +35,9 @@ impl fmt::Debug for Token {
     }
 }
 
+/// How long one call to Slack may take.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 #[derive(Debug, thiserror::Error)]
 pub enum WebApiError {
     #[error("could not load the system's root certificates: {0}")]
@@ -49,6 +52,11 @@ pub enum WebApiError {
     Body(#[source] hyper::Error),
     #[error("Slack answered HTTP {0}")]
     Status(StatusCode),
+    #[error("{method}: no answer from Slack within {limit:?}")]
+    Timeout {
+        method: String,
+        limit: std::time::Duration,
+    },
     /// Slack asks to wait; `retry_after` is in seconds when Slack said how long.
     #[error("rate limited by Slack (retry after {retry_after:?} seconds)")]
     RateLimited { retry_after: Option<u64> },
@@ -94,6 +102,20 @@ impl WebApi {
 
     /// Calls `method` with `body` and decodes the fields next to `"ok": true` into `T`.
     pub async fn call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        body: &impl Serialize,
+    ) -> Result<T, WebApiError> {
+        // A call that never ends would hold up whatever waits for it, for good.
+        tokio::time::timeout(CALL_TIMEOUT, self.call_unlimited(method, body))
+            .await
+            .map_err(|_| WebApiError::Timeout {
+                method: method.to_owned(),
+                limit: CALL_TIMEOUT,
+            })?
+    }
+
+    async fn call_unlimited<T: DeserializeOwned>(
         &self,
         method: &str,
         body: &impl Serialize,

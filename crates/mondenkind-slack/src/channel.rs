@@ -288,6 +288,12 @@ impl<H: DecisionHandler> ApprovalChannel for SlackChannel<H> {
 }
 
 impl<H: DecisionHandler> EnvelopeHandler for SlackChannel<H> {
+    /// Only a modal's submission is answered with something: what is wrong with its input.
+    /// A button is acknowledged as it arrives, and the decision made after.
+    fn answers(&self, envelope: &Envelope) -> bool {
+        envelope.kind == "interactive" && envelope.payload["type"] == "view_submission"
+    }
+
     async fn handle(&self, envelope: Envelope) -> Option<Value> {
         if envelope.kind != "interactive" {
             return None;

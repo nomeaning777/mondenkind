@@ -7,6 +7,11 @@
 //! (how a modal submission is answered). Slack closes connections every few hours after a
 //! `disconnect` message, and the app reconnects.
 //!
+//! A connection can also die without a word: a path in between forgets it, and nothing more
+//! arrives, no error either. So the app pings, and a connection that has been silent for too
+//! long is given up and opened anew; without that, buttons pressed in Slack would reach
+//! nobody until the process is restarted.
+//!
 //! This module moves envelopes and acknowledgements; what an envelope means is the handler's
 //! business.
 
@@ -43,6 +48,13 @@ pub struct Envelope {
 /// Slack retries envelopes that are not acknowledged within about three seconds, so a handler
 /// must return quickly and spawn anything slow.
 pub trait EnvelopeHandler: Send + Sync + 'static {
+    /// Whether the acknowledgement of `envelope` carries what `handle` returns, and so
+    /// waits for it. An envelope answered with nothing is acknowledged as it arrives, and
+    /// handled after: Slack marks a button as failed when the acknowledgement takes long.
+    fn answers(&self, _envelope: &Envelope) -> bool {
+        true
+    }
+
     fn handle(&self, envelope: Envelope) -> impl Future<Output = Option<Value>> + Send;
 }
 
@@ -54,6 +66,10 @@ pub enum SocketError {
     WebSocket(#[from] tokio_tungstenite::tungstenite::Error),
     #[error("Slack closed the connection")]
     Closed,
+    #[error("nothing from Slack for {0:?}; the connection is taken for dead")]
+    Silent(Duration),
+    #[error("no connection within {0:?}")]
+    ConnectTimeout(Duration),
 }
 
 /// Why a connection ended at Slack's request.
@@ -65,12 +81,21 @@ pub struct Disconnect {
 /// Longest wait between reconnection attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
+/// How often the app pings Slack, which answers each one.
+const PING_EVERY: Duration = Duration::from_secs(20);
+/// How long nothing may arrive, pongs included, before the connection is taken for dead.
+const SILENCE_LIMIT: Duration = Duration::from_secs(60);
+/// How long opening a connection may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// A Socket Mode client for one app.
 #[derive(Clone, Debug)]
 pub struct SocketMode {
     /// Bound to the app-level token.
     app: WebApi,
     debug_reconnects: bool,
+    ping_every: Duration,
+    silence_limit: Duration,
 }
 
 #[derive(Deserialize)]
@@ -85,12 +110,21 @@ impl SocketMode {
         Self {
             app,
             debug_reconnects: false,
+            ping_every: PING_EVERY,
+            silence_limit: SILENCE_LIMIT,
         }
     }
 
     /// Asks Slack to close every connection after 360 seconds, to exercise reconnection.
     pub fn with_debug_reconnects(mut self, on: bool) -> Self {
         self.debug_reconnects = on;
+        self
+    }
+
+    /// Pings every `ping_every`, and gives a connection up after `silence_limit` of nothing.
+    pub fn with_liveness(mut self, ping_every: Duration, silence_limit: Duration) -> Self {
+        self.ping_every = ping_every;
+        self.silence_limit = silence_limit;
         self
     }
 
@@ -117,16 +151,33 @@ impl SocketMode {
         &self,
         handler: &Arc<H>,
     ) -> Result<Disconnect, SocketError> {
-        let mut socket = self.connect().await?;
+        let mut socket = tokio::time::timeout(CONNECT_TIMEOUT, self.connect())
+            .await
+            .map_err(|_| SocketError::ConnectTimeout(CONNECT_TIMEOUT))??;
         let (acks, mut pending_acks) = mpsc::unbounded_channel::<Value>();
+        let mut heard = tokio::time::Instant::now();
+        let mut ping = tokio::time::interval_at(heard + self.ping_every, self.ping_every);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
+                _ = ping.tick() => {
+                    if heard.elapsed() >= self.silence_limit {
+                        return Err(SocketError::Silent(self.silence_limit));
+                    }
+                    // Sending may block on a dead connection; the limit holds there too.
+                    let left = self.silence_limit.saturating_sub(heard.elapsed());
+                    tokio::time::timeout(left, socket.send(WsMessage::Ping(Default::default())))
+                        .await
+                        .map_err(|_| SocketError::Silent(self.silence_limit))??;
+                }
                 ack = pending_acks.recv() => {
                     let ack = ack.expect("the sender lives as long as this loop");
                     socket.send(WsMessage::text(ack.to_string())).await?;
                 }
                 incoming = socket.next() => {
                     let message = incoming.ok_or(SocketError::Closed)??;
+                    // Anything at all, a pong included, says the connection lives.
+                    heard = tokio::time::Instant::now();
                     let text = match message {
                         WsMessage::Text(text) => text,
                         WsMessage::Close(frame) => {
@@ -142,11 +193,17 @@ impl SocketMode {
                         Incoming::Envelope(envelope) => {
                             let handler = handler.clone();
                             let acks = acks.clone();
+                            let mut ack = json!({ "envelope_id": envelope.envelope_id });
+                            if !handler.answers(&envelope) {
+                                // Acknowledged now; whatever handling takes, Slack has its answer.
+                                let _ = acks.send(ack);
+                                tokio::spawn(async move {
+                                    handler.handle(envelope).await;
+                                });
+                                continue;
+                            }
                             tokio::spawn(async move {
-                                let id = envelope.envelope_id.clone();
-                                let payload = handler.handle(envelope).await;
-                                let mut ack = json!({ "envelope_id": id });
-                                if let Some(payload) = payload {
+                                if let Some(payload) = handler.handle(envelope).await {
                                     ack["payload"] = payload;
                                 }
                                 // The loop may be gone; nothing to acknowledge to then.
@@ -303,6 +360,111 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].envelope_id, "e1");
         assert!(seen[0].accepts_response_payload);
+    }
+
+    /// Takes its time, and answers nothing: acknowledged before it is done.
+    struct Slow(Mutex<Vec<String>>);
+
+    impl EnvelopeHandler for Slow {
+        fn answers(&self, _envelope: &Envelope) -> bool {
+            false
+        }
+
+        async fn handle(&self, envelope: Envelope) -> Option<Value> {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            self.0.lock().unwrap().push(envelope.envelope_id);
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn an_envelope_answered_with_nothing_is_acknowledged_before_it_is_handled() {
+        let (url, received, _) = fake_socket(vec![vec![
+            envelope("e1", "interactive", json!({"type": "block_actions"})),
+            json!("expect-ack"),
+            json!({"type": "disconnect", "reason": "refresh_requested"}),
+        ]])
+        .await;
+        let (base, _) = fake_slack(StatusCode::OK, vec![], json!({"ok": true, "url": url})).await;
+        let socket = SocketMode::new(
+            WebApi::new(Token::new("xapp-test"))
+                .unwrap()
+                .with_base_url(base),
+        );
+        let handler = Arc::new(Slow(Mutex::new(Vec::new())));
+
+        socket.serve_once(&handler).await.unwrap();
+
+        // Slack has its acknowledgement while the handler is still at it.
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![json!({"envelope_id": "e1"})]
+        );
+        assert!(handler.0.lock().unwrap().is_empty());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while handler.0.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("handled after all");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_falls_silent_is_given_up_and_a_living_one_is_kept() {
+        // Slack accepts the connection and then says nothing, not even a pong.
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let url = format!("ws://{}/link/?ticket=1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let (base, _) = fake_slack(StatusCode::OK, vec![], json!({"ok": true, "url": url})).await;
+        let socket = SocketMode::new(
+            WebApi::new(Token::new("xapp-test"))
+                .unwrap()
+                .with_base_url(base),
+        )
+        .with_liveness(Duration::from_millis(50), Duration::from_millis(200));
+        let handler = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let ended = tokio::time::timeout(Duration::from_secs(5), socket.serve_once(&handler))
+            .await
+            .expect("given up");
+        assert!(matches!(ended, Err(SocketError::Silent(_))), "{ended:?}");
+
+        // One that answers the pings outlives the limit many times over.
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let url = format!("ws://{}/link/?ticket=1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            // Reading is what answers pings.
+            let reading = async { while socket.next().await.is_some() {} };
+            let _ = tokio::time::timeout(Duration::from_millis(800), reading).await;
+            socket
+                .send(WsMessage::text(
+                    json!({"type": "disconnect", "reason": "refresh_requested"}).to_string(),
+                ))
+                .await
+                .unwrap();
+            while socket.next().await.is_some() {}
+        });
+        let (base, _) = fake_slack(StatusCode::OK, vec![], json!({"ok": true, "url": url})).await;
+        let socket = SocketMode::new(
+            WebApi::new(Token::new("xapp-test"))
+                .unwrap()
+                .with_base_url(base),
+        )
+        .with_liveness(Duration::from_millis(50), Duration::from_millis(200));
+        let ended = tokio::time::timeout(Duration::from_secs(5), socket.serve_once(&handler))
+            .await
+            .expect("disconnected");
+        assert_eq!(ended.unwrap().reason, "refresh_requested");
     }
 
     #[tokio::test]
