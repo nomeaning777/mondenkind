@@ -146,7 +146,7 @@ inject = [
   ] },
   { secret = "llm-key", domain = "llm.example.com", header = "Authorization", format = "Bearer {value}" },
 ]
-# What Hermes reads from ~/.hermes/.env (`mondenkind env --dotenv` writes it): placeholders for
+# What Hermes reads from ~/.hermes/.env (`mondenkind env --dotenv --into` writes it): placeholders for
 # the tokens ProxyBox injects, and where the model is.
 env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_APP_TOKEN = "mondenkind-injected", OPENAI_API_KEY = "mondenkind-injected", OPENAI_BASE_URL = "https://llm.example.com/v1" }
 

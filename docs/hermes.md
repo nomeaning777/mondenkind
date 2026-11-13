@@ -168,8 +168,13 @@ as the user Hermes will run as:
 ```sh
 mondenkind request --set hermes-install --reason "install Hermes" --wait   # if not granted
 curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-interactive
-mondenkind env --dotenv > ~/.hermes/.env
+mondenkind env --dotenv --into ~/.hermes/.env
 ```
+
+`--into` keeps the variables in a block of the file between two marker lines, and replaces
+that block alone: what Hermes and you write elsewhere in `.env` stays, so the command is safe
+to run again when the sets change. It says so when the file sets one of the variables
+outside the block too; readers keep the last line.
 
 The installer downloads its own Python, Node.js and tools; Node.js needs `libatomic1`
 (Debian and Ubuntu), which the sandbox image carries. Point the model at the endpoint in

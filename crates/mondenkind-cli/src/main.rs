@@ -13,6 +13,7 @@ use mondenkind_api as api;
 
 mod ca;
 mod client;
+mod dotenv;
 mod endpoint;
 mod jks;
 mod mcp_setup;
@@ -319,6 +320,12 @@ struct EnvArgs {
     /// Print `NAME='value'` lines for a `.env` file instead of `export` lines for a shell.
     #[arg(long)]
     dotenv: bool,
+    /// With `--dotenv`, keep the lines in this file instead of printing them: in a block
+    /// between two marker lines, which alone is replaced at every run. Every other line of
+    /// the file stays as it is, so `mondenkind env --dotenv --into ~/.hermes/.env` is safe
+    /// to run again after you or the agent changed the file.
+    #[arg(long, value_name = "FILE", requires = "dotenv")]
+    into: Option<std::path::PathBuf>,
 }
 
 /// Port the HTTP(S) proxy listens on by default.
@@ -342,6 +349,17 @@ enum Error {
     Output(#[from] serde_json::Error),
     #[error(transparent)]
     Relay(#[from] relay::RelayError),
+    #[error(transparent)]
+    Dotenv(#[from] dotenv::DotenvError),
+    #[error("the sets' variables are unavailable, so the file is left as it is: {0}")]
+    NoSetVariables(#[source] ClientError),
+    #[error("{name}: secret {secret}: {error}; the file is left as it is")]
+    NoVariable {
+        name: String,
+        secret: String,
+        #[source]
+        error: Box<ClientError>,
+    },
     #[error(transparent)]
     Setup(#[from] setup::SetupError),
     #[error(transparent)]
@@ -459,7 +477,39 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Relay(_) | Command::Watch(_) | Command::User(_) => unreachable!("handled above"),
         Command::Env(args) => {
             let variables = env_variables(&client, &endpoint, &args).await?;
-            if cli.json {
+            if let Some(path) = &args.into {
+                let borrowed: Vec<(&str, String)> = variables
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.clone()))
+                    .collect();
+                let merged = dotenv::update(path, &render_dotenv(&borrowed))?;
+                for shadow in &merged.shadows {
+                    eprintln!("mondenkind: {}", render_shadow(path, shadow));
+                }
+                let outcome = match merged.text {
+                    Some(_) => "updated",
+                    None => "unchanged",
+                };
+                if cli.json {
+                    let shadowed: Vec<&str> =
+                        merged.shadows.iter().map(|s| s.name.as_str()).collect();
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "file": path,
+                            "outcome": outcome,
+                            "variables": variables.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+                            "also_set_outside": shadowed,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "{outcome}: {} ({} variables)",
+                        path.display(),
+                        variables.len()
+                    );
+                }
+            } else if cli.json {
                 let object: serde_json::Map<String, serde_json::Value> = variables
                     .into_iter()
                     .map(|(name, value)| (name, value.into()))
@@ -1320,6 +1370,14 @@ async fn env_variables(
                     (Some(value), _) => value,
                     (None, Some(secret)) => match client.secret(&secret).await {
                         Ok(value) => value.value,
+                        // A file kept by `--into` would lose the line it holds for this.
+                        Err(error) if args.into.is_some() => {
+                            return Err(Error::NoVariable {
+                                name: variable.name,
+                                secret,
+                                error: Box::new(error),
+                            });
+                        }
                         Err(error) => {
                             eprintln!("mondenkind: {}: secret {secret}: {error}", variable.name);
                             continue;
@@ -1330,6 +1388,8 @@ async fn env_variables(
                 variables.push((variable.name, value));
             }
         }
+        // A file kept by `--into` would lose the sets' variables it holds: leave it be.
+        Err(error) if args.into.is_some() => return Err(Error::NoSetVariables(error)),
         Err(error) => eprintln!("mondenkind: the sets' variables are unavailable: {error}"),
     }
     Ok(variables)
@@ -1350,6 +1410,22 @@ fn render_dotenv(variables: &[(&str, String)]) -> String {
         .iter()
         .map(|(name, value)| format!("{name}='{}'\n", value.replace('\'', "\\'")))
         .collect()
+}
+
+/// What to make of a variable the file sets outside the block too.
+fn render_shadow(path: &std::path::Path, shadow: &dotenv::Shadow) -> String {
+    let path = path.display();
+    if shadow.wins {
+        format!(
+            "{path} also sets {} after the block, and that line wins; remove it to use ProxyBox's",
+            shadow.name
+        )
+    } else {
+        format!(
+            "{path} also sets {} before the block, which the block overrides",
+            shadow.name
+        )
+    }
 }
 
 /// One line per request: id, outcome, what was asked.

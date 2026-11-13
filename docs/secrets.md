@@ -514,7 +514,8 @@ In the environment:
 
 ```sh
 eval "$(mondenkind env)"               # ProxyBox's API and CA, then the sets': export lines
-mondenkind env --dotenv > ~/.hermes/.env   # NAME='value' lines for a .env file
+mondenkind env --dotenv                    # NAME='value' lines for a .env file
+mondenkind env --dotenv --into ~/.hermes/.env   # kept in a block of the file; other lines stay
 mondenkind gitconfig > ~/.config/mondenkind/gitconfig   # the sets' entries, in git's format
 ```
 
