@@ -809,7 +809,8 @@ impl Policy {
 
     /// The grants an approved request gives `environment`. A set's permissions are granted as
     /// they are, while some principal still offers it; its secret parameters are bound to
-    /// that principal.
+    /// that principal. A secret asked for by itself is granted while its owner is still one
+    /// of the environment's principals.
     fn grants_of<'a>(
         &'a self,
         environment: &'a IsolatedEnvironment,
@@ -860,10 +861,22 @@ impl Policy {
                                 })
                                 .collect::<Vec<_>>()
                         }
-                        RequestedItem::Permission(permission) => vec![Grant {
-                            permission: permission.clone(),
-                            provenance: provenance(None),
-                        }],
+                        RequestedItem::Permission(permission) => {
+                            // A secret is its owner's to lend, and only to environments
+                            // that draw on that owner. An approval does not outlast that:
+                            // not when a group is taken away, and not when the
+                            // environment's name passes to another owner.
+                            let withdrawn = permission.secret().is_some_and(|(secret, _)| {
+                                !self.principals(environment).contains(&secret.owner)
+                            });
+                            if withdrawn {
+                                return Vec::new();
+                            }
+                            vec![Grant {
+                                permission: permission.clone(),
+                                provenance: provenance(None),
+                            }]
+                        }
                     }
                 })
             })
@@ -1913,6 +1926,76 @@ mod tests {
             policy.resolve_declared_secret(dev, &SecretName::new("notes-key").unwrap()),
             Ok(secret("user:alice/notes-key"))
         );
+    }
+
+    #[test]
+    fn a_secret_approved_by_itself_is_lent_while_its_owner_is_still_drawn_on() {
+        // `dev` is `owner`'s; alice draws on notes or does not.
+        let build = |owner: Principal, drawing: bool| {
+            Policy::build(
+                Vec::new(),
+                BTreeMap::from([
+                    (user("alice"), granted(&[])),
+                    (user("bob"), granted(&[])),
+                    (group("notes"), granted(&[])),
+                ]),
+                vec![environment("dev", owner, &[])],
+                declare(&[("group:notes", &["notes-key"]), ("user:alice", &["token"])]),
+                BTreeMap::new(),
+                if drawing {
+                    BTreeMap::from([(user("alice"), group_ids(&["notes"]))])
+                } else {
+                    BTreeMap::new()
+                },
+            )
+            .unwrap()
+        };
+        let lent = |policy: &Policy| -> Vec<String> {
+            policy
+                .secret_grants(policy.environment(&env_id("dev")).unwrap(), now())
+                .map(|grant| grant.permission.to_string())
+                .collect()
+        };
+        let ask = |id: &str, secret: &str| {
+            request(
+                id,
+                "dev",
+                vec![RequestedItem::Permission(Permission::Secret {
+                    secret: secret.parse().unwrap(),
+                    scope: crate::Scope::new(),
+                    inject: Vec::new(),
+                    ssh: Vec::new(),
+                })],
+            )
+        };
+
+        let mut policy = build(user("alice"), true);
+        for (id, secret) in [("r1", "group:notes/notes-key"), ("r2", "user:alice/token")] {
+            policy.submit_request(ask(id, secret)).unwrap();
+            policy
+                .approve_request(&request_id(id), &alice(), now(), None)
+                .unwrap();
+        }
+        assert_eq!(
+            lent(&policy),
+            ["secret group:notes/notes-key", "secret user:alice/token"]
+        );
+        let approved: Vec<PermissionRequest> = policy.requests().cloned().collect();
+        let restored = |mut policy: Policy| {
+            for request in &approved {
+                policy.restore_request(request.clone()).unwrap();
+            }
+            policy
+        };
+
+        // The definitions change and the approvals are put back as they were.
+        assert_eq!(lent(&restored(build(user("alice"), true))).len(), 2);
+        // alice no longer draws on notes: its key is no longer lent, hers still is.
+        let without = restored(build(user("alice"), false));
+        assert_eq!(lent(&without), ["secret user:alice/token"]);
+        assert_eq!(without.requests().count(), 2, "kept as history");
+        // The name `dev` is now an environment of bob's: nothing of alice's comes with it.
+        assert!(lent(&restored(build(user("bob"), true))).is_empty());
     }
 
     #[test]

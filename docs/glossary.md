@@ -59,7 +59,8 @@ missing: requestable sets, single permissions, secrets, GCP roles, MCP tools, fo
 duration. The **approver** (the owner, or any member of the owning group) decides over an
 **approval channel**, Slack today, or the admin API. Approval grants at once; expiry,
 denial and revocation end it. An approved set grants only while a principal of the
-environment still offers it, as requestable or selectable.
+environment still offers it, as requestable or selectable; an approved secret is lent only
+while its owner is still one of the environment's principals.
 
 **Definitions** — The TOML file an administrator writes: permission sets, users, groups,
 their secrets and contacts, MCP servers and, outside Kubernetes, the environments. Applying
