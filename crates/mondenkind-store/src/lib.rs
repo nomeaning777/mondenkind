@@ -28,7 +28,10 @@ pub use definitions::{
 };
 pub use owned::OwnedSecret;
 pub use requests::{ChannelPost, RecordedEvent};
-pub use secrets::{KIND_NAMES, KindError, SecretKind, SecretSource, SecretSpec, UnknownSecretKind};
+pub use secrets::{
+    KIND_NAMES, KindError, SecretKind, SecretSource, SecretSpec, SshKey, SshKeyError,
+    UnknownSecretKind,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -361,6 +364,56 @@ pub(crate) struct InjectionValue {
     pub(crate) when: Option<String>,
 }
 
+/// One SSH target as stored: `{"host": "bastion.example.com", "port": 2222, "host_keys":
+/// ["ssh-ed25519 AAAA..."], "users": ["alice:*"]}`.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct SshTargetValue {
+    host: String,
+    port: u16,
+    host_keys: Vec<String>,
+    users: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    any_client: bool,
+}
+
+pub(crate) fn ssh_targets_value(targets: &[mondenkind_core::SshTarget]) -> String {
+    let values: Vec<SshTargetValue> = targets
+        .iter()
+        .map(|target| {
+            let parts = target.parts();
+            SshTargetValue {
+                host: parts.host,
+                port: parts.port,
+                host_keys: parts.host_keys,
+                users: parts.users,
+                any_client: parts.any_client,
+            }
+        })
+        .collect();
+    serde_json::to_string(&values).expect("plain data")
+}
+
+pub(crate) fn ssh_targets_from_value(
+    table: &'static str,
+    value: &str,
+) -> Result<Vec<mondenkind_core::SshTarget>, StoreError> {
+    let bad = |e: &dyn std::fmt::Display| corrupt(table, format!("ssh {value:?}: {e}"));
+    let parsed: Vec<SshTargetValue> = serde_json::from_str(value).map_err(|e| bad(&e))?;
+    parsed
+        .into_iter()
+        .map(|target| {
+            mondenkind_core::SshTarget::from_parts(&mondenkind_core::SshTargetParts {
+                host: target.host,
+                port: target.port,
+                host_keys: target.host_keys,
+                users: target.users,
+                any_client: target.any_client,
+            })
+            .map_err(|e| bad(&e))
+        })
+        .collect()
+}
+
 /// A set's environment variables as stored: `{"GH_TOKEN": "mondenkind-injected",
 /// "AWS_SECRET_ACCESS_KEY": {"secret": "aws-key"}}`.
 pub(crate) fn env_value(
@@ -495,6 +548,7 @@ pub(crate) fn secret_from_value(
         secret,
         scope: parsed.scope,
         inject: Vec::new(),
+        ssh: Vec::new(),
     })
 }
 

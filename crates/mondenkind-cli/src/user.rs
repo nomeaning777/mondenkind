@@ -32,6 +32,35 @@ pub enum UserCommand {
     /// GitHub, as you: ProxyBox mints tokens acting as you, narrowed as permission sets say.
     #[command(subcommand)]
     Github(GithubCommand),
+    /// SSH keys ProxyBox makes and alone holds: environments log in with them where
+    /// permission sets say, and never get the private key. Only the public half is shown,
+    /// for you to register where the key should be accepted.
+    #[command(subcommand, name = "ssh-key")]
+    SshKey(SshKeyCommand),
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum SshKeyCommand {
+    /// Have ProxyBox make a key, and print its public half. A name you already keep is
+    /// refused; remove it first with `mondenkind user secret rm`.
+    Create {
+        /// The key's name, as permission sets name it.
+        name: String,
+        /// Whose: `user:<you>` (the default) or `group:<a group of yours>`.
+        #[arg(long)]
+        owner: Option<String>,
+        /// What it is for, for approvers and environments.
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Print the public halves of the keys you keep, as `authorized_keys` lines; of one
+    /// key when named.
+    List {
+        name: Option<String>,
+        /// Whose: `user:<you>` or `group:<a group of yours>`; every owner's otherwise.
+        #[arg(long)]
+        owner: Option<String>,
+    },
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -135,6 +164,7 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
     let client = Client::new(endpoint);
     let command = match args.command {
         UserCommand::Secret(command) => command,
+        UserCommand::SshKey(command) => return ssh_key(&client, command, json).await,
         UserCommand::Github(GithubCommand::Login { app, name }) => {
             return sign_in(&client, app, name, json).await;
         }
@@ -239,6 +269,51 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
             Ok(forgot(&deleted))
         }
     }
+}
+
+/// Runs an `ssh-key` command; what to print: public halves, one per line.
+async fn ssh_key(client: &Client, command: SshKeyCommand, json: bool) -> Result<String, UserError> {
+    let keys = match command {
+        SshKeyCommand::Create {
+            name,
+            owner,
+            description,
+        } => {
+            let owner = owner_or_me(client, owner).await?;
+            let made = client
+                .generate_ssh_key(&owner, &name, &api::GenerateSshKey { description })
+                .await?;
+            eprintln!(
+                "mondenkind: made {}/{}; register this public key where it should be accepted",
+                made.owner, made.name
+            );
+            vec![made]
+        }
+        SshKeyCommand::List { name, owner } => client
+            .owned_secrets()
+            .await?
+            .into_iter()
+            .filter(|secret| secret.public_key.is_some())
+            .filter(|secret| name.as_ref().is_none_or(|name| secret.name == *name))
+            .filter(|secret| owner.as_ref().is_none_or(|owner| secret.owner == *owner))
+            .collect(),
+    };
+    if json {
+        return Ok(format!(
+            "{}\n",
+            serde_json::to_string_pretty(&keys).expect("plain data")
+        ));
+    }
+    if keys.is_empty() {
+        return Ok(
+            "no SSH keys kept; `mondenkind user ssh-key create <name>` makes one\n".to_owned(),
+        );
+    }
+    Ok(keys
+        .iter()
+        .filter_map(|key| key.public_key.as_deref())
+        .map(|line| format!("{line}\n"))
+        .collect())
 }
 
 /// How often a sign-in is looked at while the person enters the code.
@@ -374,6 +449,7 @@ mod tests {
                 updated_at: "2026-11-10T12:00:00Z".parse().unwrap(),
                 updated_by: "alice".into(),
                 readable: true,
+                public_key: None,
             },
             api::OwnedSecret {
                 owner: "group:ops".into(),
@@ -383,6 +459,7 @@ mod tests {
                 updated_at: "2026-11-10T13:00:00Z".parse().unwrap(),
                 updated_by: "carol".into(),
                 readable: false,
+                public_key: None,
             },
         ];
         assert_eq!(

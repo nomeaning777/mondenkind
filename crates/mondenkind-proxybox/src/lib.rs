@@ -32,6 +32,7 @@ pub mod private_names;
 pub mod resolve;
 pub mod secrets;
 pub mod skills;
+pub mod ssh;
 pub mod state;
 pub mod tailnet;
 pub mod user_api;

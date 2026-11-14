@@ -452,6 +452,7 @@ mod tests {
                         "nomeaning777/tot".to_owned(),
                     )]),
                     inject: Vec::new(),
+                    ssh: Vec::new(),
                 }),
             ],
             "deploy",

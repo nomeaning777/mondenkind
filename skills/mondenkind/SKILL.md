@@ -149,6 +149,13 @@ host and the port. Where it does not, go through the proxy's `CONNECT`:
 `ssh -o ProxyCommand='nc -X connect -x <proxybox>:3128 %h %p' <host>`. Connect by name; an
 address is refused, and a port the grant does not name is refused with a message saying so.
 
+SSH with a key ProxyBox holds: `mondenkind ssh` lists such keys and the servers and login
+names each may log in to. Just run `ssh <user>@<host>` (or `scp`, `rsync`, Ansible); an
+agent answers for the key, which is never in this environment, so do not look for a key
+file or make one. `agent refused operation` means ProxyBox did not sign that login:
+`mondenkind env-log` says why (another login name, a server no set names, or a client
+other than OpenSSH where the set does not allow one).
+
 HTTP(S) needs no proxy variables: ports 80 and 443 are led to ProxyBox. A tool that must
 reach HTTPS on another port, or an environment without that redirect, goes through the
 forward proxy: `HTTPS_PROXY=http://<proxybox>:3128` for that one command, or

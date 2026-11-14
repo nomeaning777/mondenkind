@@ -900,6 +900,16 @@ impl PolicyRequestHandler {
                             mondenkind_store::github::ScopeError::NotLent
                         )));
                     }
+                    SecretKind::SshKey(_) => {
+                        // Refused when the definitions are applied, as above.
+                        warn!(%environment, %name, secret = %injected.secret, "rejected: an SSH key is never injected");
+                        self.secret_failed(environment, &injected.secret, "secret is an SSH key");
+                        return Err(bad_gateway(format!(
+                            "secret {} is unavailable: {}",
+                            injected.secret,
+                            mondenkind_store::github::ScopeError::SshOnly
+                        )));
+                    }
                     // One token for every request: the sign-in's own, or the one the scope
                     // narrows it to; GitHub refuses it what lies outside.
                     SecretKind::GithubUser(user) => Plan::User { user: user.clone() },
@@ -1618,6 +1628,7 @@ mod tests {
                 name: SecretName::new(secret).unwrap(),
                 scope: Default::default(),
                 inject,
+                ssh: Vec::new(),
             });
             set
         };
@@ -2207,6 +2218,7 @@ additional_groups = ["docs"]
                     .map(Injection::always)
                     .unwrap(),
             ],
+            ssh: Vec::new(),
         });
         let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
         dev.addresses
@@ -2415,6 +2427,7 @@ additional_groups = ["docs"]
                     .map(Injection::always)
                     .unwrap(),
             ],
+            ssh: Vec::new(),
         });
         let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
         dev.addresses

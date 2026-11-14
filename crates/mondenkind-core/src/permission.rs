@@ -17,10 +17,15 @@ pub enum Permission {
     Http(HttpAccess),
     /// Use one secret, within `scope`; `inject` says where the proxy puts it into requests.
     /// Requests made from an environment never carry injections; only sets do.
+    ///
+    /// `ssh` says where the secret, an SSH key ProxyBox holds, may log in: ProxyBox signs
+    /// such logins, and the servers are reached over raw TCP on their port. Only sets carry
+    /// these too.
     Secret {
         secret: SecretRef,
         scope: Scope,
         inject: Vec<Injection>,
+        ssh: Vec<crate::SshTarget>,
     },
     /// Call the tools of a relayed MCP server, within the access's limits.
     Mcp(McpAccess),
@@ -59,7 +64,40 @@ impl Permission {
             Self::Http(access) => access.covers_host(name),
             Self::Tcp(access) => access.covers_host(name),
             Self::GcpHost(domain) => domain.matches(name),
-            Self::Secret { .. } | Self::Mcp(_) | Self::Gcp(_) | Self::Jwt(_) => false,
+            Self::Secret { ssh, .. } => ssh.iter().any(|target| target.host() == name),
+            Self::Mcp(_) | Self::Gcp(_) | Self::Jwt(_) => false,
+        }
+    }
+
+    /// The servers this permission lets an SSH key log in to, if it is a secret's.
+    pub fn ssh(&self) -> &[crate::SshTarget] {
+        match self {
+            Self::Secret { ssh, .. } => ssh,
+            Self::Http(_)
+            | Self::Mcp(_)
+            | Self::Tcp(_)
+            | Self::Gcp(_)
+            | Self::GcpHost(_)
+            | Self::Jwt(_) => &[],
+        }
+    }
+
+    /// Whether this permission lets a raw TCP connection to `name` on `port` through: a
+    /// `tcp` rule, or the server of an SSH key.
+    pub fn allows_tcp(&self, name: &DomainName, port: u16) -> bool {
+        match self {
+            Self::Tcp(access) => access.allows(name, port),
+            Self::Secret { ssh, .. } => ssh.iter().any(|target| target.is_at(name, port)),
+            Self::Http(_) | Self::Mcp(_) | Self::Gcp(_) | Self::GcpHost(_) | Self::Jwt(_) => false,
+        }
+    }
+
+    /// Whether this permission names `name` for raw TCP, on whatever port.
+    pub fn covers_tcp_host(&self, name: &DomainName) -> bool {
+        match self {
+            Self::Tcp(access) => access.covers_host(name),
+            Self::Secret { ssh, .. } => ssh.iter().any(|target| target.host() == name),
+            Self::Http(_) | Self::Mcp(_) | Self::Gcp(_) | Self::GcpHost(_) | Self::Jwt(_) => false,
         }
     }
 
@@ -178,6 +216,7 @@ impl fmt::Display for Permission {
                 secret,
                 scope,
                 inject,
+                ssh,
             } => {
                 write!(f, "secret {secret}")?;
                 if !scope.is_empty() {
@@ -186,6 +225,9 @@ impl fmt::Display for Permission {
                 if !inject.is_empty() {
                     let targets: Vec<String> = inject.iter().map(|i| i.to_string()).collect();
                     write!(f, " -> {}", targets.join(", "))?;
+                }
+                for target in ssh {
+                    write!(f, " -> {target}")?;
                 }
                 Ok(())
             }
@@ -219,6 +261,7 @@ mod tests {
             secret: secret.clone(),
             scope: Scope::new(),
             inject: Vec::new(),
+            ssh: Vec::new(),
         };
         assert!(!whole.covers_domain(&name("example.com")));
         assert_eq!(whole.secret().unwrap().0, &secret);
@@ -227,6 +270,7 @@ mod tests {
             secret: secret.clone(),
             scope: Scope::from([("repositories".to_owned(), "nomeaning777/tot".to_owned())]),
             inject: Vec::new(),
+            ssh: Vec::new(),
         };
         assert_eq!(
             scoped.to_string(),
@@ -241,6 +285,7 @@ mod tests {
                     .unwrap(),
                 Injection::from_parts("github.com", "Authorization", None).unwrap(),
             ],
+            ssh: Vec::new(),
         };
         assert_eq!(
             injected.to_string(),

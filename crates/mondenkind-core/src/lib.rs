@@ -16,6 +16,7 @@ mod policy;
 mod principal;
 mod request;
 mod secret;
+mod ssh;
 mod tcp;
 
 pub use domain::{
@@ -45,5 +46,8 @@ pub use request::{PermissionRequest, RequestError, RequestState, RequestedItem};
 pub use secret::{
     FormatError, InjectWhen, Injection, InjectionError, Scope, SecretParameter, SecretRef,
     SecretRefError, display_scope,
+};
+pub use ssh::{
+    HOST_KEY_ALGORITHMS, HostKey, SshTarget, SshTargetError, SshTargetParts, UserPattern,
 };
 pub use tcp::{Ports, TcpAccess, TcpError};

@@ -501,6 +501,71 @@ pub struct SecretGrant {
     pub readable: bool,
 }
 
+/// One SSH key ProxyBox holds that an environment may log in with, from `GET /v1/ssh`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshKey {
+    /// `user:alice/bastion`.
+    pub secret: String,
+    /// `ssh-ed25519 AAAA... user:alice/bastion`: the public half.
+    pub public_key: String,
+    /// The servers it logs in to, from every set the environment holds that names it.
+    pub targets: Vec<SshTarget>,
+}
+
+/// One server an SSH key logs in to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshTarget {
+    pub host: String,
+    pub port: u16,
+    /// The server's public host keys, `ssh-ed25519 AAAA...`: what to trust it by.
+    pub host_keys: Vec<String>,
+    /// The login names allowed; `*` stands for any run of characters.
+    pub users: Vec<String>,
+    /// Whether clients that do not prove which server they talk to are signed for too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_client: bool,
+    /// `set:<id>` or `request:<id>`.
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+}
+
+/// Body of `POST /v1/ssh/sign`: what an SSH agent is asked to sign, passed on. Binary
+/// fields are base64.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshSign {
+    /// The key to sign with, as SSH carries it.
+    pub key: String,
+    /// What to sign: a public key login, and nothing else is signed.
+    pub data: String,
+    /// What the client's SSH said about the session, if it did
+    /// (`session-bind@openssh.com`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<SshBinding>,
+    /// Whether the agent was asked over a connection it had been forwarded on: by an SSH
+    /// client on another machine, then. The agent's own word, for ProxyBox to refuse on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forwarded: bool,
+}
+
+/// The server's proof that a session is with it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshBinding {
+    /// The server's host key, as SSH carries it.
+    pub host_key: String,
+    /// The server's signature over the session identifier.
+    pub signature: String,
+}
+
+/// Answer of `POST /v1/ssh/sign`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshSignature {
+    /// The signature as SSH carries it (`string algorithm`, `string signature`), in base64.
+    pub signature: String,
+}
+
 /// The value a permission set's `env` conventionally gives a variable that stands for a
 /// secret ProxyBox injects: tools that insist on a token get this, and ProxyBox puts the real
 /// one into the request, or drops it when none applies. `mondenkind-injected:<account>` also
@@ -595,6 +660,19 @@ pub struct OwnedSecret {
     /// Whether environments that hold it may read its value.
     #[serde(default)]
     pub readable: bool,
+    /// For an `ssh-key`: its public half, a line for an `authorized_keys` file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+}
+
+/// Body of `POST /v1/ssh-keys/{owner}/{name}` on the user API: an SSH key ProxyBox makes
+/// and alone holds. The answer is the secret, with the public half.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerateSshKey {
+    /// What it is for, for approvers and environments.
+    #[serde(default)]
+    pub description: String,
 }
 
 /// Answer of `DELETE /v1/secrets/{owner}/{name}` on the user API: what was forgotten.
@@ -777,6 +855,10 @@ pub enum ErrorCode {
     /// The secret is granted, but only for ProxyBox to put into requests: its value is not
     /// handed out.
     SecretNotReadable,
+    /// The owner already keeps a secret of that name, and making a key would replace it.
+    SecretExists,
+    /// ProxyBox does not sign this with the SSH key: not a login, or not one a set allows.
+    SshRefused,
     Internal,
     #[serde(other)]
     Unknown,

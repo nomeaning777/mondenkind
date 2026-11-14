@@ -476,9 +476,9 @@ pub fn judge(
     let request = refused_request(entry);
     let covers = |permission: &Permission| covers(permission, &entry.subject, request);
     let item_covers = |item: &RequestedItem| match item {
-        RequestedItem::Set(id) => policy
-            .permission_set(id)
-            .is_some_and(|set| set.permissions.iter().any(covers)),
+        RequestedItem::Set(id) => policy.permission_set(id).is_some_and(|set| {
+            set.permissions.iter().any(covers) || ssh_covers(set, &entry.subject)
+        }),
         RequestedItem::Permission(permission) => covers(permission),
     };
     if let Some(request) = policy
@@ -490,7 +490,7 @@ pub fn judge(
     }
     let sets: BTreeSet<PermissionSetId> = policy
         .requestable_sets(environment)
-        .filter(|set| set.permissions.iter().any(covers))
+        .filter(|set| set.permissions.iter().any(covers) || ssh_covers(set, &entry.subject))
         .map(|set| set.id.clone())
         .collect();
     if !sets.is_empty() {
@@ -567,14 +567,13 @@ fn granted_now(
                     grant.permission.covers_domain(name)
                         && port.is_none_or(|port| {
                             grant.permission.http().is_some()
-                                || grant.permission.tcp().is_some_and(|a| a.allows(name, port))
+                                || grant.permission.allows_tcp(name, port)
                         })
                 }),
                 _ => grants.any(|grant| {
                     grant
                         .permission
-                        .tcp()
-                        .is_some_and(|access| access.allows(name, port.expect("a raw TCP port")))
+                        .allows_tcp(name, port.expect("a raw TCP port"))
                 }),
             }
         }
@@ -595,6 +594,25 @@ fn granted_now(
     }
 }
 
+/// Whether `target` is the server at `name`, on `port` when the attempt had one.
+fn at(target: &mondenkind_core::SshTarget, name: &DomainName, port: Option<u16>) -> bool {
+    match port {
+        Some(port) => target.is_at(name, port),
+        None => target.host() == name,
+    }
+}
+
+/// Whether `set`, if held, would let an SSH key of its secrets log in where `subject` is.
+fn ssh_covers(set: &mondenkind_core::PermissionSet, subject: &Subject) -> bool {
+    let Subject::Host { name, port } = subject else {
+        return false;
+    };
+    set.secrets
+        .iter()
+        .flat_map(|parameter| &parameter.ssh)
+        .any(|target| at(target, name, *port))
+}
+
 /// Whether `permission`, if granted, would cover what `subject` is about: for a refused
 /// `request` (its method and path), whether it would let that request through.
 fn covers(permission: &Permission, subject: &Subject, request: Option<(&str, &str)>) -> bool {
@@ -612,10 +630,8 @@ fn covers(permission: &Permission, subject: &Subject, request: Option<(&str, &st
                 None => access.covers_host(name),
             },
             Permission::GcpHost(domain) => Subject::is_http_port(*port) && domain.matches(name),
-            Permission::Secret { .. }
-            | Permission::Mcp(_)
-            | Permission::Gcp(_)
-            | Permission::Jwt(_) => false,
+            Permission::Secret { ssh, .. } => ssh.iter().any(|target| at(target, name, *port)),
+            Permission::Mcp(_) | Permission::Gcp(_) | Permission::Jwt(_) => false,
         },
         Subject::Address { .. } => false,
         Subject::Mcp { server, tool } => permission.mcp().is_some_and(|access| {
@@ -997,6 +1013,7 @@ mod tests {
                         secret: token.clone(),
                         scope: Default::default(),
                         inject: vec![],
+                        ssh: Vec::new(),
                     }],
                 ),
             ];

@@ -20,6 +20,7 @@ mod mcp_setup;
 mod relay;
 mod setup;
 mod skill;
+mod ssh;
 mod user;
 mod watch;
 
@@ -87,6 +88,14 @@ enum Command {
     Jwt {
         #[command(subcommand)]
         command: Option<JwtCommand>,
+    },
+    /// SSH with keys ProxyBox holds and never hands out: lists them, and the servers and
+    /// login names the permission sets let each log in to, without a subcommand.
+    /// `mondenkind watch` answers SSH clients as their agent, so `ssh` just works for
+    /// those servers; when ssh says the agent refused, `mondenkind env-log` says why.
+    Ssh {
+        #[command(subcommand)]
+        command: Option<SshCommand>,
     },
     /// Skills ProxyBox hands out to agents (Agent Skills format), and their installation.
     #[command(subcommand)]
@@ -228,6 +237,18 @@ enum GcpCommand {
 }
 
 #[derive(Debug, Subcommand)]
+enum SshCommand {
+    /// Answer SSH clients as their agent until stopped, where `mondenkind watch` does not
+    /// run: point them at it with `SSH_AUTH_SOCK`, or `IdentityAgent` in `~/.ssh/config`.
+    /// Logs at the level RUST_LOG says (info by default).
+    Agent {
+        /// Where to listen; `ssh-agent.sock` in `/run/mondenkind/<uid>` by default.
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum JwtCommand {
     /// Print a token for an audience you hold. It is good for minutes: get a new one
     /// rather than keeping it.
@@ -364,6 +385,8 @@ enum Error {
     Setup(#[from] setup::SetupError),
     #[error(transparent)]
     Watch(#[from] watch::WatchError),
+    #[error(transparent)]
+    SshAgent(#[from] ssh::AgentError),
     #[error(transparent)]
     User(#[from] user::UserError),
     #[error("--timeout {0:#} is not a positive duration")]
@@ -526,6 +549,26 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                     print!("{}", render_exports(&variables));
                 }
             }
+        }
+        Command::Ssh { command: None } => {
+            let keys = client.ssh_keys().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&keys)?);
+            } else {
+                print!("{}", ssh::render(&keys));
+            }
+        }
+        Command::Ssh {
+            command: Some(SshCommand::Agent { socket }),
+        } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
+                .init();
+            let socket = socket.unwrap_or_else(|| watch::default_dir().join(ssh::SOCKET_NAME));
+            ssh::serve(client, socket).await?;
         }
         Command::Gitconfig => {
             let entries = client.gitconfig().await?;

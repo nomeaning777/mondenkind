@@ -154,6 +154,14 @@ pub enum ScopeError {
         "a github-oauth-app is for people to sign in with (mondenkind user github login); no set lends it"
     )]
     NotLent,
+    #[error(
+        "an ssh-key only signs SSH logins, where the set's `ssh` says; it is never put into requests (`inject`) or variables (`env`)"
+    )]
+    SshOnly,
+    #[error(
+        "the set's `ssh` logs in with it, which takes an ssh-key (mondenkind user ssh-key create), not a {0}"
+    )]
+    NotAnSshKey(&'static str),
     #[error("unknown scope key {0:?}")]
     UnknownKey(String),
     #[error("{0}")]

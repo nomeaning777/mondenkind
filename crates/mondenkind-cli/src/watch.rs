@@ -2,7 +2,10 @@
 //! that shells read them without asking ProxyBox: the variables in `env.sh` of a directory
 //! of the user's own (`/run/mondenkind/<uid>` by default), the same in `env` for systemd
 //! (`EnvironmentFile=-/run/mondenkind/%U/env`, read when the service starts), and the git
-//! configuration in `~/.config/mondenkind/gitconfig`, which git reads at every run.
+//! configuration in `~/.config/mondenkind/gitconfig`, which git reads at every run. Beside
+//! them it answers SSH clients as their agent, with the keys ProxyBox holds (see
+//! [`crate::ssh`]), and keeps `ssh_config` and `ssh_known_hosts` in `~/.config/mondenkind`,
+//! which lead OpenSSH to it for the servers the sets name.
 //!
 //! It asks every `--interval` with the `ETag` of the last answer, and reads the secrets the
 //! variables stand for again only when the answer changed (each read is recorded by
@@ -78,6 +81,13 @@ pub async fn run(client: &Client, args: &WatchArgs) -> Result<(), WatchError> {
         return watcher.tick(client).await;
     }
     info!(dir = %watcher.dir.display(), ?interval, "keeping the sets' variables and git configuration");
+    let (agent, socket) = (client.clone(), watcher.socket());
+    tokio::spawn(async move {
+        // Without it the files are still kept; SSH clients find no agent.
+        if let Err(error) = crate::ssh::serve(agent, socket).await {
+            warn!("no SSH agent: {error}");
+        }
+    });
     loop {
         if let Err(error) = watcher.tick(client).await {
             // ProxyBox away or a file unwritable: what was written stays, and so do the shells.
@@ -127,6 +137,11 @@ impl Watcher {
         }
     }
 
+    /// Where the SSH agent answers.
+    fn socket(&self) -> PathBuf {
+        self.dir.join(crate::ssh::SOCKET_NAME)
+    }
+
     /// Whether the files are still the ones this watcher wrote: an interrupted write, or
     /// another writer, means what it knew no longer describes them.
     fn files_are_mine(&self) -> bool {
@@ -166,6 +181,14 @@ impl Watcher {
             let entries = client.gitconfig().await?;
             let path = home.join(".config/mondenkind/gitconfig");
             replace(&path, &crate::setup::gitconfig(&entries), 0o644)?;
+            let keys = client.ssh_keys().await?;
+            let known_hosts = home.join(".config/mondenkind/ssh_known_hosts");
+            replace(&known_hosts, &crate::ssh::known_hosts(&keys), 0o644)?;
+            replace(
+                &home.join(".config/mondenkind/ssh_config"),
+                &crate::ssh::config(&keys, &self.socket(), &known_hosts),
+                0o644,
+            )?;
         }
         Ok(())
     }
@@ -177,7 +200,7 @@ impl Watcher {
         let generation = written_generation(&text).expect("env_script writes it");
         replace(
             &self.dir.join("env"),
-            &systemd_env(variables, &generation),
+            &systemd_env(variables, &generation, &self.socket()),
             0o600,
         )?;
         replace(&self.dir.join("env.sh"), &text, 0o600)?;
@@ -288,7 +311,11 @@ fn systemd_generation(text: &str) -> Option<String> {
 
 /// `env` for systemd's `EnvironmentFile=`: `NAME="value"` lines, with what is special inside
 /// double quotes escaped, and the generation it goes with.
-fn systemd_env(variables: &[(String, String)], generation: &str) -> String {
+fn systemd_env(variables: &[(String, String)], generation: &str, socket: &Path) -> String {
+    // The agent, for SSH clients in services, unless a set says another.
+    let agent = ("SSH_AUTH_SOCK".to_owned(), socket.display().to_string());
+    let declared = variables.iter().any(|(name, _)| *name == agent.0);
+    let variables = variables.iter().chain((!declared).then_some(&agent));
     let mut text = format!(
         "# Written by `mondenkind watch`: the variables this environment's permission sets declare,\n# for EnvironmentFile=-/run/mondenkind/%U/env (read when the service starts).\n{SYSTEMD_WRITTEN}{generation}\n",
     );
@@ -366,14 +393,16 @@ mod tests {
                     ("GH_TOKEN".into(), "mondenkind-injected".into()),
                     ("X".into(), "it's \"$HOME\" \\ `x`".into()),
                 ],
-                "0123"
+                "0123",
+                Path::new("/run/mondenkind/1000/ssh-agent.sock"),
             )
             .lines()
             .filter(|line| !line.starts_with('#'))
             .collect::<Vec<_>>(),
             [
                 "GH_TOKEN=\"mondenkind-injected\"",
-                "X=\"it's \\\"\\$HOME\\\" \\\\ \\`x\\`\""
+                "X=\"it's \\\"\\$HOME\\\" \\\\ \\`x\\`\"",
+                "SSH_AUTH_SOCK=\"/run/mondenkind/1000/ssh-agent.sock\""
             ]
         );
         assert!(is_name("GH_TOKEN") && is_name("_x1"));
@@ -449,7 +478,11 @@ mod tests {
         assert!(watcher.files_are_mine());
         std::fs::write(
             dir.join("env"),
-            systemd_env(&old, &written_generation(&env_script(&old)).unwrap()),
+            systemd_env(
+                &old,
+                &written_generation(&env_script(&old)).unwrap(),
+                &watcher.socket(),
+            ),
         )
         .unwrap();
         assert!(!watcher.files_are_mine(), "env says something else now");

@@ -31,15 +31,62 @@ pub enum SecretKind {
     /// A person signed in to GitHub through a `github-oauth-app`, whose refresh token is the
     /// value; user tokens are derived from it, narrowed by scope. Only the sign-in makes one.
     GithubUser(GithubUser),
+    /// An SSH key ProxyBox made and alone holds: the private key is the value, and never
+    /// leaves; ProxyBox signs SSH logins with it. Only its public half is shown.
+    SshKey(SshKey),
+}
+
+/// What is known of an `ssh-key` without opening it: its public half, as a line for an
+/// `authorized_keys` file (`ssh-ed25519 AAAA... comment`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshKey {
+    public_key: String,
+}
+
+/// An `ssh-key`'s configuration, as a row holds it.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshKeyConfig {
+    pub public_key: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("public_key {0:?} is not one line of `ssh-ed25519 <base64> [comment]`")]
+pub struct SshKeyError(String);
+
+impl SshKey {
+    pub fn new(public_key: &str) -> Result<Self, SshKeyError> {
+        let mut words = public_key.split(' ');
+        let well_formed = words.next() == Some("ssh-ed25519")
+            && words.next().is_some_and(|blob| {
+                !blob.is_empty()
+                    && blob
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+            })
+            && !public_key.contains(['\n', '\r']);
+        if !well_formed {
+            return Err(SshKeyError(public_key.to_owned()));
+        }
+        Ok(Self {
+            public_key: public_key.to_owned(),
+        })
+    }
+
+    /// The line for an `authorized_keys` file.
+    pub fn public_key(&self) -> &str {
+        &self.public_key
+    }
 }
 
 /// The kinds, as written in definitions.
-pub const KIND_NAMES: [&str; 5] = [
+pub const KIND_NAMES: [&str; 6] = [
     "opaque",
     "github-token",
     "github-app",
     "github-oauth-app",
     "github-user",
+    "ssh-key",
 ];
 
 impl SecretKind {
@@ -51,6 +98,7 @@ impl SecretKind {
             SecretKind::GithubApp(_) => "github-app",
             SecretKind::GithubOauthApp(_) => "github-oauth-app",
             SecretKind::GithubUser(_) => "github-user",
+            SecretKind::SshKey(_) => "ssh-key",
         }
     }
 
@@ -81,6 +129,10 @@ impl SecretKind {
                     GithubUser::from_config(config).map_err(KindError::GithubUser)?,
                 ))
             }
+            "ssh-key" => {
+                let config: SshKeyConfig = serde_json::from_str(config).map_err(config_error)?;
+                Ok(SecretKind::SshKey(SshKey::new(&config.public_key)?))
+            }
             other => Err(KindError::Unknown(UnknownSecretKind(other.to_owned()))),
         }
     }
@@ -98,6 +150,10 @@ impl SecretKind {
             SecretKind::GithubUser(user) => {
                 serde_json::to_string(&user.to_config()).expect("plain data")
             }
+            SecretKind::SshKey(key) => serde_json::to_string(&SshKeyConfig {
+                public_key: key.public_key.clone(),
+            })
+            .expect("plain data"),
         };
         (self.name(), config)
     }
@@ -116,6 +172,26 @@ impl SecretKind {
             SecretKind::GithubApp(app) => app.narrow(scope).map(|_| ()),
             SecretKind::GithubOauthApp(_) => Err(ScopeError::NotLent),
             SecretKind::GithubUser(user) => user.narrow(scope).map(|_| ()),
+            // The whole key or nothing: where it logs in is the set's `ssh` to say.
+            SecretKind::SshKey(_) => {
+                if scope.is_empty() {
+                    Ok(())
+                } else {
+                    Err(ScopeError::NotScopable)
+                }
+            }
+        }
+    }
+
+    /// Whether a set may use a secret of this kind as it does: put its value into requests
+    /// or variables (`as_value`), or log in over SSH with it (`for_ssh`). An SSH key only
+    /// signs logins, and nothing else does.
+    pub fn check_use(&self, as_value: bool, for_ssh: bool) -> Result<(), ScopeError> {
+        match self {
+            SecretKind::SshKey(_) if as_value => Err(ScopeError::SshOnly),
+            SecretKind::SshKey(_) => Ok(()),
+            _ if for_ssh => Err(ScopeError::NotAnSshKey(self.name())),
+            _ => Ok(()),
         }
     }
 }
@@ -133,6 +209,8 @@ pub enum KindError {
     GithubOauthApp(GithubAppError),
     #[error("github-user: {0}")]
     GithubUser(GithubAppError),
+    #[error("ssh-key: {0}")]
+    SshKey(#[from] SshKeyError),
 }
 
 impl SecretKind {
@@ -140,6 +218,12 @@ impl SecretKind {
     /// person signing in, never from a definitions file or a value someone sends.
     pub fn is_made_by_sign_in(&self) -> bool {
         matches!(self, SecretKind::GithubUser(_))
+    }
+
+    /// Whether only ProxyBox makes the value: an `ssh-key` is generated, so that the
+    /// private key has never been anywhere else.
+    pub fn is_generated(&self) -> bool {
+        matches!(self, SecretKind::SshKey(_))
     }
 
     /// Whether what is handed out is a token made on demand rather than the stored value.
@@ -151,12 +235,12 @@ impl SecretKind {
     }
 
     /// Whether a secret of this kind may be readable at all. An OAuth App's client secret
-    /// is ProxyBox's own, and a sign-in reaches whatever its person does on GitHub: both
-    /// are never handed out.
+    /// is ProxyBox's own, a sign-in reaches whatever its person does on GitHub, and an SSH
+    /// key is made so as never to leave: none is ever handed out.
     pub fn may_be_readable(&self) -> bool {
         !matches!(
             self,
-            SecretKind::GithubOauthApp(_) | SecretKind::GithubUser(_)
+            SecretKind::GithubOauthApp(_) | SecretKind::GithubUser(_) | SecretKind::SshKey(_)
         )
     }
 }
@@ -203,6 +287,7 @@ mod tests {
                 "github-user" => {
                     r#"{"app":"group:infra/login","client_id":"Iv1.x","login":"alice-gh","user_id":7}"#
                 }
+                "ssh-key" => r#"{"public_key":"ssh-ed25519 AAAAC3Nz user:alice/warpgate"}"#,
                 _ => "{}",
             };
             let kind = SecretKind::from_parts(name, config).unwrap();
@@ -214,7 +299,7 @@ mod tests {
         let error = SecretKind::from_parts("aws", "{}").unwrap_err();
         assert_eq!(
             error.to_string(),
-            "unknown secret kind \"aws\"; known kinds: opaque, github-token, github-app, github-oauth-app, github-user"
+            "unknown secret kind \"aws\"; known kinds: opaque, github-token, github-app, github-oauth-app, github-user, ssh-key"
         );
         assert!(matches!(
             SecretKind::from_parts("github-app", r#"{"app_id":1}"#).unwrap_err(),
@@ -242,6 +327,30 @@ mod tests {
     fn an_oauth_app_is_never_lent() {
         let app = SecretKind::from_parts("github-oauth-app", r#"{"client_id":"Iv1.x"}"#).unwrap();
         assert_eq!(app.check_scope(&Scope::new()), Err(ScopeError::NotLent));
+    }
+
+    #[test]
+    fn an_ssh_key_is_never_lent_as_a_value_and_its_public_half_is_one_line() {
+        let key =
+            SecretKind::from_parts("ssh-key", r#"{"public_key":"ssh-ed25519 AAAA"}"#).unwrap();
+        assert_eq!(key.check_scope(&Scope::new()), Ok(()));
+        assert_eq!(key.check_use(true, false), Err(ScopeError::SshOnly));
+        assert_eq!(key.check_use(false, true), Ok(()));
+        assert_eq!(
+            SecretKind::Opaque.check_use(true, true),
+            Err(ScopeError::NotAnSshKey("opaque"))
+        );
+        assert_eq!(SecretKind::Opaque.check_use(true, false), Ok(()));
+        assert!(!key.may_be_readable());
+        assert!(key.is_generated());
+        for bad in [
+            "",
+            "ssh-rsa AAAA",
+            "ssh-ed25519",
+            "ssh-ed25519 AA\nssh-ed25519 BB",
+        ] {
+            assert!(SshKey::new(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

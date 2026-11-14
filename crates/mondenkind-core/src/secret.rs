@@ -71,6 +71,8 @@ pub struct SecretParameter {
     /// Where the set puts the secret into requests. Nothing means the secret is only handed
     /// out.
     pub inject: Vec<Injection>,
+    /// Where the secret, an SSH key ProxyBox holds, may log in.
+    pub ssh: Vec<crate::SshTarget>,
 }
 
 impl SecretParameter {
@@ -79,6 +81,7 @@ impl SecretParameter {
             name,
             scope: Scope::new(),
             inject: Vec::new(),
+            ssh: Vec::new(),
         }
     }
 }

@@ -775,6 +775,7 @@ impl Policy {
                                     ),
                                     scope: parameter.scope.clone(),
                                     inject: parameter.inject.clone(),
+                                    ssh: parameter.ssh.clone(),
                                 });
                             set.permissions
                                 .iter()
@@ -1070,9 +1071,8 @@ impl Policy {
         now: Timestamp,
     ) -> bool {
         self.environment(environment).is_some_and(|environment| {
-            self.effective_grants(environment, now).any(
-                |grant| matches!(&grant.permission, Permission::Tcp(access) if access.covers_host(name)),
-            )
+            self.effective_grants(environment, now)
+                .any(|grant| grant.permission.covers_tcp_host(name))
         })
     }
 
@@ -1090,9 +1090,7 @@ impl Policy {
             return Decision::Deny(DenyReason::UnknownEnvironment);
         };
         self.effective_grants(environment, now)
-            .find(|grant| {
-                matches!(&grant.permission, Permission::Tcp(access) if access.allows(name, port))
-            })
+            .find(|grant| grant.permission.allows_tcp(name, port))
             .map(Decision::Allow)
             .unwrap_or(Decision::Deny(DenyReason::NoMatchingGrant))
     }
@@ -1173,6 +1171,7 @@ impl Policy {
                 secret,
                 scope,
                 inject,
+                ssh: _,
             } = &grant.permission
             else {
                 continue;
@@ -2827,6 +2826,7 @@ mod tests {
             name: SecretName::new("github-token").unwrap(),
             scope: Scope::new(),
             inject: vec![inject("api.github.com")],
+            ssh: Vec::new(),
         });
         let mut cloud = secret_set("cloud", "aws-key");
         cloud.secrets[0].inject.push(inject("aws.example.com"));
@@ -3104,6 +3104,7 @@ mod tests {
                     secret: secret.parse().unwrap(),
                     scope: crate::Scope::new(),
                     inject: Vec::new(),
+                    ssh: Vec::new(),
                 })],
             )
         };

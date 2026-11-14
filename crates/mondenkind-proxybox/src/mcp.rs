@@ -629,6 +629,7 @@ pub(crate) mod tests {
             name: SecretName::new("key").unwrap(),
             scope: Default::default(),
             inject: vec![Injection::from_parts("localhost", "X-Api-Key", None).unwrap()],
+            ssh: Vec::new(),
         });
         let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
         dev.addresses

@@ -94,6 +94,8 @@ pub fn environment_router(state: ApiState) -> Router {
         .route("/v1/requests/{id}", get(get_own_request))
         .route("/v1/secrets", get(list_secrets))
         .route("/v1/secrets/{name}", get(get_secret))
+        .route("/v1/ssh", get(list_ssh_keys))
+        .route("/v1/ssh/sign", post(sign_ssh))
         .route("/v1/ca", get(get_ca))
         .route("/v1/skills", get(crate::skills::list))
         .route("/v1/skills/{name}/{*path}", get(crate::skills::file))
@@ -262,6 +264,11 @@ impl From<WriteError> for ApiError {
                 api::ErrorCode::InvalidRequest,
                 error.to_string(),
             ),
+            WriteError::KeepsKey { .. } => Self::new(
+                StatusCode::CONFLICT,
+                api::ErrorCode::SecretExists,
+                error.to_string(),
+            ),
             WriteError::Store(_) => {
                 Self::new(S_INTERNAL, api::ErrorCode::Internal, error.to_string())
             }
@@ -287,6 +294,203 @@ pub(crate) fn identify(policy: &Policy, peer: IpAddr) -> Result<&IsolatedEnviron
 }
 
 // ---- environment routes ----
+
+/// An SSH key an environment holds: the secret, its public line, and each server it logs
+/// in to with the grant that says so.
+type HeldSshKey = (
+    mondenkind_core::SecretRef,
+    String,
+    Vec<(mondenkind_core::SshTarget, mondenkind_core::Grant)>,
+);
+
+/// The SSH keys `environment` may log in with now, each with its servers: grants of an
+/// `ssh-key` secret that say where it logs in.
+fn ssh_keys(
+    policy: &crate::state::PersistentPolicy,
+    environment: &IsolatedEnvironment,
+    now: Timestamp,
+) -> Vec<HeldSshKey> {
+    let mut keys: Vec<HeldSshKey> = Vec::new();
+    for grant in policy.secret_grants(environment, now) {
+        let targets = grant.permission.ssh();
+        let Some((secret, _)) = grant.permission.secret().filter(|_| !targets.is_empty()) else {
+            continue;
+        };
+        let Some(mondenkind_store::SecretKind::SshKey(key)) = policy
+            .definitions()
+            .secret(&secret.owner, &secret.name)
+            .map(|spec| &spec.kind)
+        else {
+            continue;
+        };
+        let at = match keys.iter().position(|(known, _, _)| known == secret) {
+            Some(at) => at,
+            None => {
+                keys.push((secret.clone(), key.public_key().to_owned(), Vec::new()));
+                keys.len() - 1
+            }
+        };
+        for target in targets {
+            keys[at].2.push((target.clone(), grant.clone()));
+        }
+    }
+    keys
+}
+
+async fn list_ssh_keys(
+    State(ApiState { policy, .. }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> ApiResult<Vec<api::SshKey>> {
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let keys = ssh_keys(&policy, environment, Timestamp::now())
+        .into_iter()
+        .map(|(secret, public_key, targets)| api::SshKey {
+            secret: secret.to_string(),
+            public_key,
+            targets: targets
+                .into_iter()
+                .map(|(target, grant)| {
+                    let parts = target.parts();
+                    api::SshTarget {
+                        host: parts.host,
+                        port: parts.port,
+                        host_keys: parts.host_keys,
+                        users: parts.users,
+                        any_client: parts.any_client,
+                        source: secrets::source_of(&grant),
+                        expires_at: secrets::expiry_of(&grant),
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(Json(keys))
+}
+
+/// The most that is signed: a login is a few hundred bytes.
+const SSH_DATA_LIMIT: usize = 16 * 1024;
+
+/// Signs a login with an SSH key ProxyBox holds, if a set the environment holds allows
+/// that login: to that server, under that name. The key stays here.
+async fn sign_ssh(
+    State(ApiState {
+        policy, env_log, ..
+    }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<api::SshSign>,
+) -> ApiResult<api::SshSignature> {
+    use crate::env_log::{Event, Subject, What};
+    use crate::ssh::{Binding, Login, Refusal};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    let decode = |field: &str, text: &str| {
+        STANDARD
+            .decode(text)
+            .ok()
+            .filter(|bytes| bytes.len() <= SSH_DATA_LIMIT)
+            .ok_or_else(|| ApiError::invalid(format!("{field}: not base64, or too long")))
+    };
+    let key = decode("key", &body.key)?;
+    let data = decode("data", &body.data)?;
+    let binding = body
+        .binding
+        .as_ref()
+        .map(|binding| {
+            Ok::<_, ApiError>(Binding {
+                host_key: decode("binding.host_key", &binding.host_key)?,
+                signature: decode("binding.signature", &binding.signature)?,
+            })
+        })
+        .transpose()?;
+    let refused = |refusal: &Refusal| {
+        ApiError::new(
+            StatusCode::FORBIDDEN,
+            api::ErrorCode::SshRefused,
+            refusal.to_string(),
+        )
+    };
+
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let now = Timestamp::now();
+    let keys = ssh_keys(&policy, environment, now);
+    let Some((secret, _, targets)) = keys
+        .iter()
+        .find(|(_, line, _)| crate::ssh::blob_of_line(line).as_deref() == Some(key.as_slice()))
+    else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            api::ErrorCode::UnknownSecret,
+            "no permission set this environment holds logs in with that key",
+        ));
+    };
+    let subject = Subject::Secret(secret.clone());
+    let decided = Login::parse(&data)
+        .ok_or(Refusal::NotALogin)
+        .and_then(|login| {
+            if login.key != key {
+                return Err(Refusal::OtherKey);
+            }
+            let targets: Vec<&mondenkind_core::SshTarget> =
+                targets.iter().map(|(target, _)| target).collect();
+            let allowed = crate::ssh::decide(&targets, &login, binding.as_ref(), body.forwarded)?;
+            Ok((
+                login.user.to_owned(),
+                allowed.target.clone(),
+                allowed.proved,
+            ))
+        });
+    let (user, target, proved) = match decided {
+        Ok(allowed) => allowed,
+        Err(refusal) => {
+            info!(environment = %environment.id, %secret, %refusal, "SSH login not signed");
+            let event = Event::refused(What::Secret, subject, "SSH login not signed")
+                .example(refusal.to_string());
+            env_log.record(
+                &environment.id,
+                match &refusal {
+                    Refusal::User { .. } | Refusal::UnknownServer => event.advice(
+                        "the key logs in only where and as whom the permission sets say (`mondenkind ssh`); ask the owner for another login",
+                    ),
+                    Refusal::Unproven => event.advice(
+                        "use OpenSSH's `ssh` (8.9 or later), or ask the owner to allow any client for this server",
+                    ),
+                    _ => event.advice("ProxyBox signs SSH logins from this environment only, and nothing else"),
+                },
+            );
+            return Err(refused(&refusal));
+        }
+    };
+    let value = secrets::spec(&policy, secret)
+        .and_then(|spec| secrets::read_value(secret, spec))
+        .map_err(|error| {
+            env_log.record(
+                &environment.id,
+                Event::failed(What::Secret, subject.clone(), "SSH key is unavailable")
+                    .advice("tell the owner; ProxyBox's log has the details"),
+            );
+            ApiError::from(error)
+        })?;
+    let signature = crate::ssh::sign(value.expose(), &data).map_err(|error| {
+        warn!(environment = %environment.id, %secret, %error, "SSH key could not sign");
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            api::ErrorCode::SecretUnavailable,
+            format!("secret {secret} is unavailable: {error}"),
+        )
+    })?;
+    let to = format!("{user}@{}:{}", target.host(), target.port());
+    info!(environment = %environment.id, %secret, %to, proved, "SSH login signed");
+    policy
+        .audit()
+        .ssh_signed(&environment.id, &secret.to_string(), &to, proved);
+    env_log.record(&environment.id, Event::allowed(What::Secret, subject));
+    Ok(Json(api::SshSignature {
+        signature: STANDARD.encode(signature),
+    }))
+}
 
 async fn environment(
     State(ApiState { policy, nodes, .. }): State<ApiState>,
@@ -1525,6 +1729,7 @@ fn requested_item(
                 secret,
                 scope: scope.clone(),
                 inject: Vec::new(),
+                ssh: Vec::new(),
             })
         }
         api::RequestedItem::Permission(api::Permission::Mcp { server, tools }) => {
@@ -2862,6 +3067,507 @@ addresses = ["10.0.0.7/32"]
         assert_eq!(variables, same_variables);
         assert_eq!(readable, tag_of(true).0);
         assert_ne!(readable, concealed);
+    }
+
+    #[tokio::test]
+    async fn an_ssh_login_is_signed_only_as_the_sets_say_and_the_key_stays() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+        use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+        // The server, with a host key of its own.
+        let random = ring::rand::SystemRandom::new();
+        let document = Ed25519KeyPair::generate_pkcs8(&random).unwrap();
+        let server = Ed25519KeyPair::from_pkcs8(document.as_ref()).unwrap();
+        let host_key = crate::ssh::public_blob(server.public_key().as_ref());
+        let definitions = crate::definitions::DefinitionsFile::parse(&format!(
+            "[permission_sets.bastion]\nsecrets = [\"bastion\"]\n\
+             ssh = [{{ secret = \"bastion\", host = \"bastion.example.com\", port = 2222, \
+             host_keys = [\"ssh-ed25519 {}\"], users = [\"alice:*\"] }}]\n\
+             [users.alice]\npermission_sets = [\"bastion\"]\n\
+             [environments.dev]\nowner = \"user:alice\"\naddresses = [\"10.0.0.5/32\"]\n\
+             [environments.other]\nowner = \"user:bob\"\naddresses = [\"10.0.0.9/32\"]\n\
+             [users.bob]\n",
+            STANDARD.encode(&host_key)
+        ))
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        // Alice's key, made by ProxyBox.
+        let secret: mondenkind_core::SecretRef = "user:alice/bastion".parse().unwrap();
+        let made = crate::ssh::generate(&secret.to_string()).unwrap();
+        let (nonce, sealed) = crate::secrets::test_vault().seal(&secret, &made.value);
+        crate::state::write(&policy)
+            .put_owned_secret(mondenkind_store::OwnedSecret {
+                owner: secret.owner.clone(),
+                name: secret.name.clone(),
+                spec: mondenkind_store::SecretSpec {
+                    kind: mondenkind_store::SecretKind::SshKey(
+                        mondenkind_store::SshKey::new(&made.public_key).unwrap(),
+                    ),
+                    source: mondenkind_store::SecretSource::Stored { nonce, sealed },
+                    description: String::new(),
+                    readable: false,
+                },
+                updated_at: Timestamp::now(),
+                updated_by: UserId::new("alice").unwrap(),
+            })
+            .unwrap();
+        let key = crate::ssh::blob_of_line(&made.public_key).unwrap();
+
+        // The environment sees the key's public half and where it logs in.
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/ssh", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json[0]["secret"], "user:alice/bastion");
+        assert_eq!(json[0]["public_key"], made.public_key);
+        assert_eq!(json[0]["targets"][0]["host"], "bastion.example.com");
+        assert_eq!(json[0]["targets"][0]["port"], 2222);
+        assert_eq!(json[0]["targets"][0]["users"], json!(["alice:*"]));
+        assert_eq!(json[0]["targets"][0]["source"], "set:bastion");
+        assert!(!json.to_string().contains(&made.value));
+        let (_, json) = env(&policy, Ipv4Addr::new(10, 0, 0, 9), "GET", "/v1/ssh", None).await;
+        assert_eq!(json, json!([]));
+
+        // A login, as a client asks its agent to sign it, with the server's proof.
+        let session = [7u8; 32];
+        let string = |out: &mut Vec<u8>, bytes: &[u8]| crate::ssh::put_string(out, bytes);
+        let login = |user: &str| {
+            let mut data = Vec::new();
+            string(&mut data, &session);
+            data.push(50);
+            string(&mut data, user.as_bytes());
+            string(&mut data, b"ssh-connection");
+            string(&mut data, b"publickey");
+            data.push(1);
+            string(&mut data, b"ssh-ed25519");
+            string(&mut data, &key);
+            data
+        };
+        let mut proof = Vec::new();
+        string(&mut proof, b"ssh-ed25519");
+        string(&mut proof, server.sign(&session).as_ref());
+        let body = |data: &[u8], bound: bool| {
+            let mut body = json!({ "key": STANDARD.encode(&key), "data": STANDARD.encode(data) });
+            if bound {
+                body["binding"] = json!({
+                    "host_key": STANDARD.encode(&host_key),
+                    "signature": STANDARD.encode(&proof),
+                });
+            }
+            body
+        };
+        let sign = |peer: Ipv4Addr, body: Value| {
+            let policy = policy.clone();
+            async move { env(&policy, peer, "POST", "/v1/ssh/sign", Some(body)).await }
+        };
+
+        let data = login("alice:db-1");
+        let (status, json) = sign(DEV_IP, body(&data, true)).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let signature = STANDARD
+            .decode(json["signature"].as_str().unwrap())
+            .unwrap();
+        assert!(crate::ssh::host_signed(&key, &data, &signature));
+
+        // Not under another name, not without the server's proof, not anything but a
+        // login, and not for an environment that does not hold the set.
+        let (status, json) = sign(DEV_IP, body(&login("root"), true)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+        assert_eq!(json["code"], "ssh_refused");
+        assert!(
+            json["message"].as_str().unwrap().contains("alice:*"),
+            "{json}"
+        );
+        let (status, json) = sign(DEV_IP, body(&data, false)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+        assert!(
+            json["message"].as_str().unwrap().contains("any_client"),
+            "{json}"
+        );
+        let (status, json) = sign(DEV_IP, body(b"pay alice one million", true)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+        let (status, json) = sign(Ipv4Addr::new(10, 0, 0, 9), body(&data, true)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        // Nor when the agent says it was asked through a forwarded connection.
+        let mut forwarded = body(&data, true);
+        forwarded["forwarded"] = json!(true);
+        let (status, json) = sign(DEV_IP, forwarded).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+        assert!(
+            json["message"].as_str().unwrap().contains("forwarded"),
+            "{json}"
+        );
+        // And the value is still not handed out.
+        let (status, _) = env(&policy, DEV_IP, "GET", "/v1/secrets/bastion", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    /// The whole way with the real programs: OpenSSH's `sshd` and `ssh`, the CLI's agent as
+    /// `mondenkind watch` serves it, and the files it writes; paramiko and Go's SSH where
+    /// `uv` and `go` can fetch them. Run with
+    /// `cargo build -p mondenkind-cli && cargo test -p mondenkind-proxybox ssh_for_real -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs sshd, ssh, ssh-keygen and the built CLI"]
+    async fn ssh_for_real() {
+        use std::path::Path;
+        use std::process::{Command, Stdio};
+
+        let dir = std::env::temp_dir().join(format!("mondenkind-ssh-{}", uuid::Uuid::new_v4()));
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let at = |name: &str| dir.join(name).display().to_string();
+        let output = |command: &mut Command| {
+            let output = command.stdin(Stdio::null()).output().unwrap();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        let me = output(Command::new("id").arg("-un")).1.trim().to_owned();
+
+        // The server: an sshd of this user's, with two host keys and one key let in.
+        for (kind, name) in [("ed25519", "host_ed25519"), ("rsa", "host_rsa")] {
+            let made = output(Command::new("ssh-keygen").args([
+                "-q",
+                "-t",
+                kind,
+                "-N",
+                "",
+                "-f",
+                &at(name),
+            ]));
+            assert!(made.0, "{}", made.2);
+        }
+        let host_keys: Vec<String> = ["host_ed25519.pub", "host_rsa.pub"]
+            .iter()
+            .map(|name| std::fs::read_to_string(dir.join(name)).unwrap())
+            .map(|line| {
+                line.split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let definitions = |any_client: bool| {
+            crate::definitions::DefinitionsFile::parse(&format!(
+                "[permission_sets.bastion]\nsecrets = [\"bastion\"]\n\
+                 ssh = [{{ secret = \"bastion\", host = \"localhost\", port = {port}, \
+                 host_keys = {host_keys:?}, users = [{me:?}], any_client = {any_client} }}]\n\
+                 [users.alice]\npermission_sets = [\"bastion\"]\n\
+                 [environments.dev]\nowner = \"user:alice\"\naddresses = [\"127.0.0.1/32\"]\n",
+            ))
+            .unwrap()
+            .into_definitions()
+            .unwrap()
+        };
+        let first = definitions(false);
+        let policy = crate::state::shared_in_memory_with(first.policy().unwrap(), first);
+        let secret: mondenkind_core::SecretRef = "user:alice/bastion".parse().unwrap();
+        let made = crate::ssh::generate(&secret.to_string()).unwrap();
+        let (nonce, sealed) = crate::secrets::test_vault().seal(&secret, &made.value);
+        crate::state::write(&policy)
+            .put_owned_secret(mondenkind_store::OwnedSecret {
+                owner: secret.owner.clone(),
+                name: secret.name.clone(),
+                spec: mondenkind_store::SecretSpec {
+                    kind: mondenkind_store::SecretKind::SshKey(
+                        mondenkind_store::SshKey::new(&made.public_key).unwrap(),
+                    ),
+                    source: mondenkind_store::SecretSource::Stored { nonce, sealed },
+                    description: String::new(),
+                    readable: false,
+                },
+                updated_at: Timestamp::now(),
+                updated_by: UserId::new("alice").unwrap(),
+            })
+            .unwrap();
+        std::fs::write(
+            dir.join("authorized_keys"),
+            format!("{}\n", made.public_key),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sshd_config"),
+            format!(
+                "Port {port}\nListenAddress 127.0.0.1\nHostKey {}\nHostKey {}\n\
+                 AuthorizedKeysFile {}\nPidFile {}\nUsePAM no\nStrictModes no\n\
+                 PasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+                 AllowAgentForwarding yes\n",
+                at("host_ed25519"),
+                at("host_rsa"),
+                at("authorized_keys"),
+                at("sshd.pid"),
+            ),
+        )
+        .unwrap();
+        let log = |name: &str| std::fs::File::create(dir.join(name)).unwrap();
+        /// Stops the programs when the trial ends, however it does.
+        struct Stopped(std::process::Child);
+        impl Drop for Stopped {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let _sshd = Stopped(
+            Command::new("/usr/sbin/sshd")
+                .args(["-D", "-e", "-f", &at("sshd_config")])
+                .stdin(Stdio::null())
+                .stderr(log("sshd.log"))
+                .spawn()
+                .unwrap(),
+        );
+
+        // ProxyBox's API for the environment, and the watcher: the agent and the files.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let router = environment_router(state(&policy));
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let cli = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/mondenkind");
+        let _watch = Stopped(
+            Command::new(&cli)
+                .args(["--api", &api, "watch", "--interval", "1s", "--dir"])
+                .arg(dir.join("run"))
+                .env("HOME", &home)
+                .stdin(Stdio::null())
+                .stdout(log("watch.log"))
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let socket = at("run/ssh-agent.sock");
+        let config = home.join(".config/mondenkind/ssh_config");
+        let known_hosts = home.join(".config/mondenkind/ssh_known_hosts");
+        for _ in 0..100 {
+            if config.exists() && Path::new(&socket).exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let watch_log = || std::fs::read_to_string(dir.join("watch.log")).unwrap_or_default();
+        assert!(config.exists(), "{}", watch_log());
+        println!("{}", std::fs::read_to_string(&config).unwrap());
+        // `ssh` reads `~/.ssh/config` of the account, whatever HOME says: name the file.
+        std::fs::write(
+            dir.join("config"),
+            format!("Include {}\n", config.display()),
+        )
+        .unwrap();
+
+        let quiet = [
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "PreferredAuthentications=publickey",
+            "-o",
+            "IdentityFile=none",
+            "-o",
+            "ConnectTimeout=10",
+        ];
+        let target = format!("{me}@localhost");
+        // OpenSSH, led by the written configuration alone: the port, the agent, the host keys.
+        let ssh = |extra: &[&str], command: &str| {
+            output(
+                Command::new("ssh")
+                    .args(["-F", &at("config")])
+                    .args(quiet)
+                    .args(extra)
+                    .args([target.as_str(), command])
+                    .env_remove("SSH_AUTH_SOCK"),
+            )
+        };
+        let reached = ssh(&[], "echo reached");
+        assert_eq!(reached.1, "reached\n", "{}\n{}", reached.2, watch_log());
+        println!("openssh, ed25519 host key: ok");
+        // The server proving itself with its RSA key, both ways of signing.
+        for algorithm in ["rsa-sha2-512", "rsa-sha2-256"] {
+            let reached = ssh(
+                &["-o", &format!("HostKeyAlgorithms={algorithm}")],
+                "echo reached",
+            );
+            assert_eq!(reached.1, "reached\n", "{}\n{}", reached.2, watch_log());
+            println!("openssh, {algorithm} host key: ok");
+        }
+
+        // OpenSSH led by SSH_AUTH_SOCK alone, with no configuration of ours.
+        let port_text = port.to_string();
+        let known = format!("UserKnownHostsFile={}", known_hosts.display());
+        let bare = [
+            "-F",
+            "/dev/null",
+            "-o",
+            "StrictHostKeyChecking=yes",
+            "-o",
+            known.as_str(),
+            "-p",
+            port_text.as_str(),
+        ];
+        let reached = output(
+            Command::new("ssh")
+                .args(bare)
+                .args(quiet)
+                .args([target.as_str(), "echo reached"])
+                .env("SSH_AUTH_SOCK", &socket),
+        );
+        assert_eq!(reached.1, "reached\n", "{}\n{}", reached.2, watch_log());
+        println!("openssh, SSH_AUTH_SOCK alone: ok");
+
+        // Forwarded (`ssh -A`): the SSH client on the other side is not signed for.
+        let inner = format!(
+            "ssh {} {} {target} echo reached-through",
+            bare.join(" "),
+            quiet.join(" ")
+        );
+        let through = output(
+            Command::new("ssh")
+                .args(["-A"])
+                .args(bare)
+                .args(quiet)
+                .args([target.as_str(), inner.as_str()])
+                .env("SSH_AUTH_SOCK", &socket),
+        );
+        assert!(!through.1.contains("reached-through"), "{}", through.1);
+        assert!(
+            through.2.contains("agent refused operation"),
+            "{}",
+            through.2
+        );
+        assert!(
+            watch_log().contains("forwarded connection"),
+            "{}",
+            watch_log()
+        );
+        println!("openssh, forwarded agent: refused");
+
+        // Clients that say nothing about the server: refused, until the set says any_client.
+        let paramiko = "import paramiko, sys\n\
+            c = paramiko.SSHClient()\n\
+            c.load_host_keys(sys.argv[1])\n\
+            c.connect('localhost', port=int(sys.argv[2]), username=sys.argv[3], look_for_keys=False)\n\
+            print(c.exec_command('echo reached')[1].read().decode(), end='')\n";
+        std::fs::write(dir.join("trial.py"), paramiko).unwrap();
+        std::fs::create_dir_all(dir.join("go")).unwrap();
+        std::fs::write(
+            dir.join("go/main.go"),
+            r#"package main
+
+import (
+	"fmt"
+	"net"
+	"os"
+
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
+	"golang.org/x/crypto/ssh/knownhosts"
+)
+
+func main() {
+	conn, err := net.Dial("unix", os.Getenv("SSH_AUTH_SOCK"))
+	if err != nil {
+		panic(err)
+	}
+	hosts, err := knownhosts.New(os.Args[1])
+	if err != nil {
+		panic(err)
+	}
+	client, err := ssh.Dial("tcp", "localhost:"+os.Args[2], &ssh.ClientConfig{
+		User:            os.Args[3],
+		Auth:            []ssh.AuthMethod{ssh.PublicKeysCallback(agent.NewClient(conn).Signers)},
+		HostKeyCallback: hosts,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	session, err := client.NewSession()
+	if err != nil {
+		panic(err)
+	}
+	out, _ := session.Output("echo reached")
+	fmt.Print(string(out))
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("go/go.mod"), "module trial\n\ngo 1.24\n").unwrap();
+        let known_hosts_text = known_hosts.display().to_string();
+        let arguments = [known_hosts_text.as_str(), port_text.as_str(), me.as_str()];
+        let mut others: Vec<(&str, Command)> = Vec::new();
+        // `UV` names the program where the one on PATH is a shim that does not run here.
+        let uv = std::env::var("UV").unwrap_or_else(|_| "uv".to_owned());
+        let mut python = Command::new(&uv);
+        python.args(["run", "--no-project", "--with", "paramiko", "python"]);
+        python.arg(dir.join("trial.py"));
+        if output(Command::new(&uv).args([
+            "run",
+            "--no-project",
+            "--with",
+            "paramiko",
+            "python",
+            "-c",
+            "import paramiko",
+        ]))
+        .0
+        {
+            others.push(("paramiko", python));
+        } else {
+            println!("paramiko: skipped, uv could not provide it");
+        }
+        if output(
+            Command::new("go")
+                .args(["mod", "tidy"])
+                .current_dir(dir.join("go")),
+        )
+        .0 && output(
+            Command::new("go")
+                .args(["build", "-o", "trial", "."])
+                .current_dir(dir.join("go")),
+        )
+        .0
+        {
+            others.push(("go", Command::new(dir.join("go/trial"))));
+        } else {
+            println!("go: skipped, the module could not be built");
+        }
+        for (name, command) in &mut others {
+            command.args(arguments).env("SSH_AUTH_SOCK", &socket);
+            let refused = output(command);
+            assert_ne!(refused.1, "reached\n", "{name}");
+            assert!(watch_log().contains("any_client"), "{}", watch_log());
+            println!("{name}, without any_client: refused");
+        }
+        crate::state::write(&policy)
+            .replace_definitions(definitions(true), mondenkind_store::Via::AdminApi, None)
+            .unwrap();
+        for (name, command) in &mut others {
+            let reached = output(command);
+            assert_eq!(
+                reached.1,
+                "reached\n",
+                "{name}: {}\n{}",
+                reached.2,
+                watch_log()
+            );
+            println!("{name}, with any_client: ok");
+        }
+        println!("{}", watch_log());
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

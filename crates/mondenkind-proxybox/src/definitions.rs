@@ -339,6 +339,15 @@ pub enum DefinitionsError {
     },
     #[error("permission set {set}: inject: secret {secret:?} is not among the set's secrets")]
     InjectSecret { set: String, secret: String },
+    #[error("permission set {set}: ssh: secret {secret:?} is not among the set's secrets")]
+    SshSecret { set: String, secret: String },
+    #[error("permission set {set}: ssh: {host}: {source}")]
+    Ssh {
+        set: String,
+        host: String,
+        #[source]
+        source: mondenkind_core::SshTargetError,
+    },
     #[error("permission set {set}: includes {included:?}, which is not a permission set")]
     Include { set: String, included: String },
     #[error("there is no built-in permission set {name}; `mondenkind-proxybox builtin` lists them")]
@@ -572,6 +581,10 @@ pub struct PermissionSetConfig {
     /// Where the proxy puts the set's secrets into requests.
     #[serde(default)]
     pub inject: Vec<InjectConfig>,
+    /// Where the set's SSH keys log in: ProxyBox signs such logins and the keys stay with
+    /// it. The server is reached on that port as with a `tcp` rule.
+    #[serde(default)]
+    pub ssh: Vec<SshConfig>,
     /// Environment variables an environment holding the set should have: a literal, or
     /// `{ secret = "name" }` for the value of one of the set's secrets.
     #[serde(default)]
@@ -639,6 +652,32 @@ impl PortSpec {
 }
 
 /// One secret of the set goes into one header of requests to the hosts `domain` matches.
+/// One server an SSH key of the set's may log in to.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SshConfig {
+    /// A name from the set's `secrets`: an `ssh-key`, which ProxyBox made
+    /// (`mondenkind user ssh-key create`).
+    pub secret: String,
+    /// The server's exact name.
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    /// The server's public host keys, `ssh-ed25519 AAAA...`, as `ssh-keyscan` prints them
+    /// after the name: what the environments trust it by, and what a login is tied to.
+    pub host_keys: Vec<String>,
+    /// The login names the key may be used for; `*` stands for any run of characters.
+    pub users: Vec<String>,
+    /// Sign for clients that do not prove which server they talk to (anything but
+    /// OpenSSH 8.9 and later): only the login name is checked then.
+    #[serde(default)]
+    pub any_client: bool,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct InjectConfig {
@@ -1119,6 +1158,11 @@ fn secret_specs(
                     "a github-user comes from its owner signing in (mondenkind user github login), not from definitions".to_owned(),
                 ));
             }
+            "ssh-key" => {
+                return Err(fields_error(
+                    "an ssh-key is made by ProxyBox for its owner (mondenkind user ssh-key create), not read from a file".to_owned(),
+                ));
+            }
             _ => {
                 if has_app_fields || config.host.is_some() || config.client_id.is_some() {
                     return Err(fields_error(format!(
@@ -1344,6 +1388,11 @@ fn resolve_set(
                     for injection in &parameter.inject {
                         if !existing.inject.contains(injection) {
                             existing.inject.push(injection.clone());
+                        }
+                    }
+                    for target in &parameter.ssh {
+                        if !existing.ssh.contains(target) {
+                            existing.ssh.push(target.clone());
                         }
                     }
                 }
@@ -1593,6 +1642,7 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
                     name: secret,
                     scope,
                     inject: Vec::new(),
+                    ssh: Vec::new(),
                 })
                 .map_err(|source| DefinitionsError::SecretParameter {
                     set: name.to_owned(),
@@ -1629,6 +1679,29 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
             source,
         })?;
         parameter.inject.push(injection);
+    }
+    for rule in set.ssh {
+        let parameter = permission_set
+            .secrets
+            .iter_mut()
+            .find(|parameter| parameter.name.as_str() == rule.secret)
+            .ok_or_else(|| DefinitionsError::SshSecret {
+                set: name.to_owned(),
+                secret: rule.secret.clone(),
+            })?;
+        let target = mondenkind_core::SshTarget::from_parts(&mondenkind_core::SshTargetParts {
+            host: rule.host.clone(),
+            port: rule.port,
+            host_keys: rule.host_keys,
+            users: rule.users,
+            any_client: rule.any_client,
+        })
+        .map_err(|source| DefinitionsError::Ssh {
+            set: name.to_owned(),
+            host: rule.host.clone(),
+            source,
+        })?;
+        parameter.ssh.push(target);
     }
     permission_set.max_request_duration = match set.max_request_duration {
         Some(LimitConfig::Span(span)) => Some(duration(
@@ -2165,6 +2238,76 @@ permission_sets = ["web"]
         assert!(
             matches!(clash, DefinitionsError::IncludeEnv { .. }),
             "{clash}"
+        );
+    }
+
+    #[test]
+    fn a_set_says_where_an_ssh_key_logs_in_and_that_server_is_reached() {
+        const KEY: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB";
+        let text = |rest: &str| {
+            format!(
+                "[permission_sets.bastion]\nsecrets = [\"bastion-key\"]\n\
+                 ssh = [{{ secret = \"bastion-key\", host = \"bastion.example.com\", port = 2222, \
+                 host_keys = [\"{KEY} bastion\"], users = [\"alice:*\"], any_client = true }}]\n\
+                 [users.alice]\npermission_sets = [\"bastion\"]\n\
+                 [environments.dev]\nowner = \"user:alice\"\naddresses = [\"10.0.0.5/32\"]\n{rest}"
+            )
+        };
+        let parsed = definitions(&text("")).unwrap();
+        let set = &parsed.permission_sets[0];
+        let target = &set.secrets[0].ssh[0];
+        assert_eq!(target.to_string(), "ssh alice:*@bastion.example.com:2222");
+        assert!(target.any_client());
+        assert_eq!(target.host_keys()[0].to_string(), KEY);
+
+        // The server is resolved and reached on its port, as with a `tcp` rule, and no other.
+        let policy = parsed.policy().unwrap();
+        let dev = EnvironmentId::new("dev").unwrap();
+        let name = |text: &str| mondenkind_core::DomainName::parse(text).unwrap();
+        let now = jiff::Timestamp::now();
+        let bastion = name("bastion.example.com");
+        assert!(policy.tcp_covers(&dev, &bastion, now));
+        assert!(policy.tcp_decision(&dev, &bastion, 2222, now).is_allowed());
+        assert!(!policy.tcp_decision(&dev, &bastion, 22, now).is_allowed());
+        assert!(
+            !policy
+                .tcp_decision(&dev, &name("other.example.com"), 2222, now)
+                .is_allowed()
+        );
+
+        // The port is 22 unless said; the key must be one of the set's secrets; the server's
+        // host keys and the logins must be said.
+        let short = definitions(
+            &text("")
+                .replace(", port = 2222", "")
+                .replace(", any_client = true", ""),
+        )
+        .unwrap();
+        let target = &short.permission_sets[0].secrets[0].ssh[0];
+        assert_eq!((target.port(), target.any_client()), (22, false));
+        let error = definitions(&text("").replace("secret = \"bastion-key\"", "secret = \"x\""))
+            .unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::SshSecret { .. }),
+            "{error}"
+        );
+        let error =
+            definitions(&text("").replace("users = [\"alice:*\"]", "users = []")).unwrap_err();
+        assert!(error.to_string().contains("users: none given"), "{error}");
+        let error = definitions(&text("").replace(KEY, "ssh-ed25519")).unwrap_err();
+        assert!(matches!(error, DefinitionsError::Ssh { .. }), "{error}");
+
+        // A secret that is no SSH key cannot log in anywhere.
+        let error = definitions(&text(
+            "[users.alice.secrets.bastion-key]\nfile = \"/run/secrets/key\"\n",
+        ))
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("takes an ssh-key (mondenkind user ssh-key create), not a opaque"),
+            "{error}"
         );
     }
 

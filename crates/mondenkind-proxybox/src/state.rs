@@ -73,6 +73,15 @@ pub enum WriteError {
         owner: mondenkind_core::Principal,
         name: mondenkind_core::SecretName,
     },
+    /// An owner's secret would replace a key ProxyBox made, which exists nowhere else;
+    /// nothing happened.
+    #[error(
+        "{owner} keeps the SSH key {name}, which a new value would destroy: whatever holds its public half would be locked out. Remove it first (mondenkind user secret rm) or choose another name"
+    )]
+    KeepsKey {
+        owner: mondenkind_core::Principal,
+        name: mondenkind_core::SecretName,
+    },
     /// A permission set narrows a secret beyond its definition; nothing happened.
     #[error(transparent)]
     Scope(#[from] Box<mondenkind_store::ScopeProblem>),
@@ -164,6 +173,16 @@ impl PersistentPolicy {
             });
         }
         let mut owned = self.store.owned_secrets()?;
+        // Whoever stores under the name, and whatever they store: a made key is only removed.
+        if owned
+            .iter()
+            .any(|o| o.owner == secret.owner && o.name == secret.name && o.spec.kind.is_generated())
+        {
+            return Err(WriteError::KeepsKey {
+                owner: secret.owner.clone(),
+                name: secret.name.clone(),
+            });
+        }
         owned.retain(|o| !(o.owner == secret.owner && o.name == secret.name));
         owned.push(secret.clone());
         let definitions = with_owned(&self.applied, &owned);

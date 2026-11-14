@@ -80,6 +80,7 @@ impl PermissionSet {
                 secret: SecretRef::new(principal.clone(), parameter.name.clone()),
                 scope: parameter.scope.clone(),
                 inject: parameter.inject.clone(),
+                ssh: parameter.ssh.clone(),
             });
         permissions.chain(secrets).map(move |permission| Grant {
             permission,
@@ -152,6 +153,7 @@ mod tests {
                 )
                 .unwrap(),
             ],
+            ssh: Vec::new(),
         });
         let infra = Principal::Group(crate::GroupId::new("infra").unwrap());
 
@@ -164,6 +166,7 @@ mod tests {
                 secret: "group:infra/github-token".parse().unwrap(),
                 scope: crate::Scope::new(),
                 inject: Vec::new(),
+                ssh: Vec::new(),
             }
         );
         assert_eq!(

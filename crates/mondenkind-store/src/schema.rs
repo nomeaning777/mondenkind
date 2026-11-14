@@ -248,6 +248,8 @@ const MIGRATIONS: &[&str] = &[
     // 21: whether a secret's value is handed out; the ones there were are not
     "ALTER TABLE secrets ADD COLUMN readable INTEGER NOT NULL DEFAULT 0;
      ALTER TABLE owned_secrets ADD COLUMN readable INTEGER NOT NULL DEFAULT 0;",
+    // 22: where a set lets an SSH key ProxyBox holds log in
+    "ALTER TABLE permission_set_secrets ADD COLUMN ssh TEXT NOT NULL DEFAULT '[]';",
 ];
 
 /// The schema version this build writes.

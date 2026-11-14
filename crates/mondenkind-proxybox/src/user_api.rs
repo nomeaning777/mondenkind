@@ -64,6 +64,7 @@ pub fn user_router(state: UserApiState) -> Router {
             "/v1/secrets/{owner}/{name}/readable",
             delete(conceal_owned_secret),
         )
+        .route("/v1/ssh-keys/{owner}/{name}", post(generate_ssh_key))
         .route("/v1/github/logins", post(start_github_login))
         .route("/v1/github/logins/{id}", get(github_login))
         .route(crate::jwt::JWKS_PATH, get(issuer_jwks))
@@ -252,6 +253,10 @@ fn owned_view(secret: mondenkind_store::OwnedSecret) -> api::OwnedSecret {
         name: secret.name.to_string(),
         kind: secret.spec.kind.name().to_owned(),
         readable: secret.spec.readable && secret.spec.kind.may_be_readable(),
+        public_key: match &secret.spec.kind {
+            mondenkind_store::SecretKind::SshKey(key) => Some(key.public_key().to_owned()),
+            _ => None,
+        },
         description: secret.spec.description,
         updated_at: secret.updated_at,
         updated_by: secret.updated_by.to_string(),
@@ -294,6 +299,11 @@ async fn store_owned_secret(
             "kind: a github-user comes from signing in: mondenkind user github login",
         ));
     }
+    if kind.is_generated() {
+        return Err(ApiError::invalid(
+            "kind: an ssh-key is made by ProxyBox, so that the private key is nowhere else: mondenkind user ssh-key create",
+        ));
+    }
     if body.readable && !kind.may_be_readable() {
         return Err(ApiError::invalid(format!(
             "readable: a {} is never handed out",
@@ -320,6 +330,72 @@ async fn store_owned_secret(
     info!(
         secret = %secret_ref, kind = secret.spec.kind.name(), readable = secret.spec.readable,
         by = %person.user, login = %person.login, device = %person.device, "owner's secret stored"
+    );
+    Ok(Json(owned_view(secret)))
+}
+
+/// Makes an SSH key for `owner`, as `person`, and keeps it as their secret: the private key
+/// sealed with ProxyBox's key and never shown, the public half in the answer. A name already
+/// kept is refused: a new key would lock out whatever the old one was registered with.
+async fn generate_ssh_key(
+    State(UserApiState { policy, .. }): State<UserApiState>,
+    person: Person,
+    Path((owner, name)): Path<(String, String)>,
+    body: Option<Json<api::GenerateSshKey>>,
+) -> ApiResult<api::OwnedSecret> {
+    let vault = crate::secrets::vault().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            api::ErrorCode::InvalidRequest,
+            "this ProxyBox keeps no owners' secrets ([secrets] key_file is not configured)",
+        )
+    })?;
+    let description = body.map(|Json(body)| body.description).unwrap_or_default();
+    let mut policy = write(&policy);
+    let (owner, name) = kept(&policy, &person, &owner, &name)?;
+    let secret_ref = mondenkind_core::SecretRef::new(owner.clone(), name.clone());
+    let exists = policy
+        .store()
+        .owned_secrets()
+        .map_err(crate::state::WriteError::from)?
+        .iter()
+        .any(|secret| secret.owner == owner && secret.name == name);
+    if exists {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            api::ErrorCode::SecretExists,
+            format!(
+                "{owner} already keeps a secret {name}; a new key would replace it and lock out whatever holds its public half. Remove it first (mondenkind user secret rm) or choose another name"
+            ),
+        ));
+    }
+    let made = crate::ssh::generate(&secret_ref.to_string()).map_err(|error| {
+        warn!(%error, secret = %secret_ref, "could not make an SSH key");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            api::ErrorCode::Internal,
+            "the key could not be made",
+        )
+    })?;
+    let key = mondenkind_store::SshKey::new(&made.public_key)
+        .map_err(|e| ApiError::invalid(format!("name: {e}")))?;
+    let (nonce, sealed) = vault.seal(&secret_ref, &made.value);
+    let secret = mondenkind_store::OwnedSecret {
+        owner,
+        name,
+        spec: mondenkind_store::SecretSpec {
+            kind: mondenkind_store::SecretKind::SshKey(key),
+            source: mondenkind_store::SecretSource::Stored { nonce, sealed },
+            description,
+            readable: false,
+        },
+        updated_at: Timestamp::now(),
+        updated_by: person.user.clone(),
+    };
+    policy.put_owned_secret(secret.clone())?;
+    info!(
+        secret = %secret_ref, by = %person.user, login = %person.login, device = %person.device,
+        "SSH key made for its owner"
     );
     Ok(Json(owned_view(secret)))
 }
@@ -719,6 +795,119 @@ mod tests {
             github_logins: Arc::new(crate::github_login::Logins::new(policy.clone(), github)),
         });
         (router, policy)
+    }
+
+    #[tokio::test]
+    async fn an_ssh_key_is_made_by_proxybox_and_only_its_public_half_is_shown() {
+        crate::secrets::test_vault();
+        let (router, policy) = router().await;
+        let path = "/v1/ssh-keys/user:alice/warpgate";
+        // Only for oneself and one's groups.
+        let (status, _) = call(&router, BOBS_LAPTOP, "POST", path, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let body = json!({ "description": "the bastion" });
+        let (status, made) = call(&router, LAPTOP, "POST", path, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{made}");
+        assert_eq!(made["kind"], "ssh-key");
+        assert_eq!(made["readable"], false);
+        assert_eq!(made["description"], "the bastion");
+        let line = made["public_key"].as_str().unwrap().to_owned();
+        assert!(
+            line.starts_with("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI"),
+            "{line}"
+        );
+        assert!(line.ends_with(" user:alice/warpgate"), "{line}");
+        // Listed with its public half, and nothing of the private one anywhere.
+        let (_, listed) = get(&router, LAPTOP, "/v1/secrets").await;
+        assert_eq!(listed[0]["public_key"], line);
+        let value = {
+            let policy = read(&policy);
+            let secret = "user:alice/warpgate".parse().unwrap();
+            let spec = crate::secrets::spec(&policy, &secret).unwrap();
+            assert!(!spec.readable && !spec.kind.may_be_readable());
+            crate::secrets::read_value(&secret, spec)
+                .unwrap()
+                .expose()
+                .to_owned()
+        };
+        assert!(!made.to_string().contains(&value) && !listed.to_string().contains(&value));
+        // What is kept is that key.
+        use ring::signature::KeyPair as _;
+        let pair = crate::ssh::key_pair(&value).unwrap();
+        let blob = crate::ssh::public_blob(pair.public_key().as_ref());
+        use base64::Engine as _;
+        assert_eq!(
+            line.split(' ').nth(1).unwrap(),
+            base64::engine::general_purpose::STANDARD.encode(blob)
+        );
+
+        // A set that would put the key into requests is refused while the key is kept.
+        let injecting = crate::definitions::DefinitionsFile::parse(
+            "[permission_sets.leak]\nsecrets = [\"warpgate\"]\n\
+             inject = [{ secret = \"warpgate\", domain = \"example.com\", header = \"X-Key\" }]\n\
+             [users.alice]\npermission_sets = [\"leak\"]\n",
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let error = write(&policy)
+            .replace_definitions(injecting, mondenkind_store::Via::AdminApi, None)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("only signs SSH logins"),
+            "{error}"
+        );
+
+        // A second key under the name would lock the first one's holders out: refused.
+        let (status, json) = call(&router, LAPTOP, "POST", path, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["code"], "secret_exists");
+        let (_, listed) = get(&router, LAPTOP, "/v1/secrets").await;
+        assert_eq!(listed[0]["public_key"], line);
+        // Nor is one stored from a value someone brings, or made readable.
+        let body = json!({
+            "kind": "ssh-key", "value": "x", "config": { "public_key": "ssh-ed25519 AAAA" }
+        });
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/user:alice/own",
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert!(
+            json["message"].as_str().unwrap().contains("ssh-key create"),
+            "{json}"
+        );
+        // Nor does anything else stored under its name take its place: the key would be gone.
+        let body = json!({ "value": "a token" });
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/user:alice/warpgate",
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["code"], "secret_exists");
+        let (_, listed) = get(&router, LAPTOP, "/v1/secrets").await;
+        assert_eq!(listed[0]["public_key"], line);
+        // Removed, the name is free again, and the key is another.
+        let (status, _) = call(
+            &router,
+            LAPTOP,
+            "DELETE",
+            "/v1/secrets/user:alice/warpgate",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, again) = call(&router, LAPTOP, "POST", path, None).await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_ne!(again["public_key"], line);
     }
 
     #[tokio::test]

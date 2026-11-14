@@ -16,7 +16,7 @@ use crate::{
     SecretKind, SecretSource, SecretSpec, StoreError, corrupt, env_from_value, env_value,
     gitconfig_from_value, gitconfig_value, http_from_value, http_value, injections_from_value,
     injections_value, jwt_from_value, jwt_value, mcp_from_value, mcp_value, secret_from_value,
-    secret_value, tcp_from_value, tcp_value,
+    secret_value, ssh_targets_from_value, ssh_targets_value, tcp_from_value, tcp_value,
 };
 
 /// Where a user can be reached, per channel: `slack` → `U0…`.
@@ -24,6 +24,14 @@ pub type Contacts = BTreeMap<String, String>;
 
 /// The secrets one principal declares, by name.
 pub type Secrets = BTreeMap<SecretName, SecretSpec>;
+
+/// Whether `set` gives `secret` as a variable (`env`, `exec_env`).
+fn names_as_variable(set: &PermissionSet, secret: &SecretName) -> bool {
+    set.env
+        .values()
+        .chain(set.exec_env.values())
+        .any(|value| matches!(value, mondenkind_core::EnvValue::Secret(name) if name == secret))
+}
 
 /// A permission set narrows a secret in a way its kind, for this principal, does not allow.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -160,14 +168,23 @@ impl Definitions {
                     let Some(spec) = self.secret(principal, &parameter.name) else {
                         continue;
                     };
-                    spec.kind.check_scope(&parameter.scope).map_err(|error| {
-                        Box::new(ScopeProblem {
-                            principal: principal.clone(),
-                            permission_set: set_id.clone(),
-                            secret: parameter.name.clone(),
-                            error,
+                    spec.kind
+                        .check_scope(&parameter.scope)
+                        .and_then(|()| {
+                            spec.kind.check_use(
+                                !parameter.inject.is_empty()
+                                    || names_as_variable(set, &parameter.name),
+                                !parameter.ssh.is_empty(),
+                            )
                         })
-                    })?;
+                        .map_err(|error| {
+                            Box::new(ScopeProblem {
+                                principal: principal.clone(),
+                                permission_set: set_id.clone(),
+                                secret: parameter.name.clone(),
+                                error,
+                            })
+                        })?;
                 }
             }
         }
@@ -367,14 +384,15 @@ pub(crate) fn replace(
         }
         for (position, parameter) in set.secrets.iter().enumerate() {
             transaction.execute(
-                "INSERT INTO permission_set_secrets (set_id, position, name, scope, inject)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO permission_set_secrets (set_id, position, name, scope, inject, ssh)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     set.id.as_str(),
                     position as i64,
                     parameter.name.as_str(),
                     serde_json::to_string(&parameter.scope).expect("plain data"),
                     injections_value(&parameter.inject),
+                    ssh_targets_value(&parameter.ssh),
                 ],
             )?;
         }
@@ -576,7 +594,7 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
             set.permissions.push(permission_from_row(&kind, &value)?);
         }
         let mut statement = transaction.prepare(
-            "SELECT set_id, name, scope, inject FROM permission_set_secrets
+            "SELECT set_id, name, scope, inject, ssh FROM permission_set_secrets
              ORDER BY set_id, position",
         )?;
         let rows = statement.query_map([], |row| {
@@ -585,10 +603,11 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })?;
         for row in rows {
-            let (set_id, name, scope, inject) = row?;
+            let (set_id, name, scope, inject, ssh) = row?;
             let set = sets.get_mut(&set_id).ok_or_else(|| {
                 corrupt(
                     "permission_set_secrets",
@@ -601,6 +620,7 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                     corrupt("permission_set_secrets", format!("scope {scope:?}: {e}"))
                 })?,
                 inject: injections_from_value("permission_set_secrets", &inject)?,
+                ssh: ssh_targets_from_value("permission_set_secrets", &ssh)?,
             });
         }
     }
@@ -916,6 +936,7 @@ mod tests {
                 secret: "group:infra/deploy-key".parse().unwrap(),
                 scope: mondenkind_core::Scope::new(),
                 inject: Vec::new(),
+                ssh: Vec::new(),
             }],
         );
         vault.secrets.push(mondenkind_core::SecretParameter::new(
@@ -931,6 +952,23 @@ mod tests {
                 mondenkind_core::SecretName::new("github-token").unwrap(),
             ),
         );
+        let mut bastion = mondenkind_core::SecretParameter::new(
+            mondenkind_core::SecretName::new("bastion-key").unwrap(),
+        );
+        bastion.ssh.push(
+            mondenkind_core::SshTarget::from_parts(&mondenkind_core::SshTargetParts {
+                host: "bastion.example.com".into(),
+                port: 2222,
+                host_keys: vec![
+                    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEB"
+                        .into(),
+                ],
+                users: vec!["alice:*".into(), "deploy".into()],
+                any_client: true,
+            })
+            .unwrap(),
+        );
+        vault.secrets.push(bastion);
         vault.secrets.push(mondenkind_core::SecretParameter {
             name: mondenkind_core::SecretName::new("github-app").unwrap(),
             scope: mondenkind_core::Scope::from([(
@@ -951,6 +989,7 @@ mod tests {
                 )
                 .unwrap(),
             ],
+            ssh: Vec::new(),
         });
 
         let mut attachments = BTreeMap::new();

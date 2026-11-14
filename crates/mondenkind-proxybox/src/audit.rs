@@ -88,6 +88,18 @@ impl Audit {
         );
     }
 
+    /// A login signed with an SSH key: `to` is `user@host:port`; `proved` says whether the
+    /// client showed which server it talks to.
+    pub fn ssh_signed(&self, environment: &EnvironmentId, secret: &str, to: &str, proved: bool) {
+        self.count(
+            "ssh.signed",
+            environment,
+            secret,
+            serde_json::json!({ "to": to, "server_proved": proved }),
+            Timestamp::now(),
+        );
+    }
+
     /// A token issued: `what` is `jwt:<audience>` or `gcp:<role>`; `how` says where it went
     /// (`api`, or the host it was put into a request for).
     pub fn token_issued(&self, environment: &EnvironmentId, what: &str, how: &str) {

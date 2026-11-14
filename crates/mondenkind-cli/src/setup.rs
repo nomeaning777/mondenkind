@@ -23,8 +23,11 @@
 //!   123 (`[ntp]`); the Internet's servers are out of reach, and the attempts were noise.
 //! - `git`: the git configuration the permission sets declare, into
 //!   `~/.config/mondenkind/gitconfig` of `--user`, included from their `~/.gitconfig`.
+//! - `ssh`: `~/.ssh/config` of `--user` includes `~/.config/mondenkind/ssh_config`, where
+//!   `mondenkind watch` says which servers an SSH key ProxyBox holds logs in to.
 //! - `watch`: `mondenkind watch` as a systemd unit running as `--user`, keeping the sets'
-//!   variables in `/run/mondenkind/<uid>` and the git configuration current.
+//!   variables in `/run/mondenkind/<uid>`, the git and SSH configuration current, and
+//!   answering SSH clients as their agent.
 //! - `skills`: the skills into the agents' directories of `--user`.
 //! - `boot`: a systemd unit running `mondenkind setup --refresh` at every boot.
 
@@ -47,6 +50,7 @@ pub enum Step {
     Relay,
     Time,
     Git,
+    Ssh,
     Watch,
     Skills,
     Boot,
@@ -62,6 +66,7 @@ impl Step {
             Step::Relay => "relay",
             Step::Time => "time",
             Step::Git => "git",
+            Step::Ssh => "ssh",
             Step::Watch => "watch",
             Step::Skills => "skills",
             Step::Boot => "boot",
@@ -277,6 +282,22 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
                 report.note(Step::Git, format!("{} entries for {user}", entries.len()));
             }
             None => report.note(Step::Git, "skipped: no user to write for"),
+        }
+    }
+    if wanted(Step::Ssh) {
+        match home_of(args.user.as_deref(), root)? {
+            Some((user, home)) => {
+                let dir = home.join(".ssh");
+                let had_dir = dir.exists();
+                let path = dir.join("config");
+                include_ssh_config(&path)?;
+                chown_tree(&user, if had_dir { &path } else { &dir })?;
+                report.note(
+                    Step::Ssh,
+                    format!("~/.ssh/config of {user} includes {SSH_CONFIG_INCLUDE}"),
+                );
+            }
+            None => report.note(Step::Ssh, "skipped: no user to write for"),
         }
     }
     if wanted(Step::Skills) {
@@ -748,6 +769,10 @@ const SHELL_SCRIPT: &str = r#"# Written by `mondenkind setup`: loads the variabl
 # declare, as `mondenkind watch` keeps them, when they changed since this shell last did.
 __mondenkind_load() {
   __mondenkind_dir="/run/mondenkind/${UID:-$(id -u)}"
+  # The agent `mondenkind watch` serves, for SSH clients that read only this; an agent
+  # the shell has already (a forwarded one, say) stays.
+  [ -n "${SSH_AUTH_SOCK-}" ] || [ ! -S "$__mondenkind_dir/ssh-agent.sock" ] \
+    || export SSH_AUTH_SOCK="$__mondenkind_dir/ssh-agent.sock"
   __mondenkind_generation=
   { read -r __mondenkind_generation < "$__mondenkind_dir/generation"; } 2>/dev/null || return 0
   [ "$__mondenkind_generation" = "${__mondenkind_loaded-}" ] && return 0
@@ -1051,6 +1076,36 @@ fn include_gitconfig(path: &Path, include: &str) -> Result<(), SetupError> {
     }
     text.push_str(&format!("[include]\n\tpath = {include}\n"));
     write(path, &text, 0o644)
+}
+
+/// Where the user's SSH configuration from the sets goes, as `~/.ssh/config` includes it.
+const SSH_CONFIG_INCLUDE: &str = "~/.config/mondenkind/ssh_config";
+
+/// Has the SSH configuration at `path` include ours, once: first, before any `Host` could
+/// make it apply to that host alone. OpenSSH skips an included file that is not there.
+fn include_ssh_config(path: &Path) -> Result<(), SetupError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    if existing.contains(SSH_CONFIG_INCLUDE) {
+        return Ok(());
+    }
+    let separator = if existing.is_empty() { "" } else { "\n" };
+    write(
+        path,
+        &format!("Include {SSH_CONFIG_INCLUDE}\n{separator}{existing}"),
+        0o600,
+    )?;
+    // OpenSSH refuses a configuration others could write, and expects the directory closed.
+    if let Some(dir) = path.parent() {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
+            |source| SetupError::Write {
+                path: dir.to_owned(),
+                source,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// The user to keep the variables for, and their uid: `--user`, else uid 1000.
@@ -1415,6 +1470,65 @@ __mondenkind_load; echo "unchanged A=$A"
              unchanged A=2\n",
             "{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The hook points SSH clients at the agent where there is one and nothing else did.
+    #[test]
+    fn the_hook_names_the_agent_only_where_nothing_else_did() {
+        let dir = std::env::temp_dir().join(format!("mondenkind-hook-{}", uuid::Uuid::new_v4()));
+        let run = dir.join("run");
+        std::fs::create_dir_all(&run).unwrap();
+        let hook = SHELL_SCRIPT.replace(
+            "/run/mondenkind/${UID:-$(id -u)}",
+            &run.display().to_string(),
+        );
+        std::fs::write(dir.join("hook.sh"), hook).unwrap();
+        let d = dir.display();
+        let script = format!(
+            r#"unset SSH_AUTH_SOCK
+. "{d}/hook.sh"; echo "no agent: ${{SSH_AUTH_SOCK-unset}}"
+SSH_AUTH_SOCK=/tmp/forwarded; __mondenkind_load; echo "another's: $SSH_AUTH_SOCK"
+"#
+        );
+        let sh = |script: &str| {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        assert_eq!(sh(&script), "no agent: unset\nanother's: /tmp/forwarded\n");
+        let _agent = std::os::unix::net::UnixListener::bind(run.join("ssh-agent.sock")).unwrap();
+        assert_eq!(
+            sh(&script),
+            format!("no agent: {d}/run/ssh-agent.sock\nanother's: /tmp/forwarded\n")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_ssh_configuration_includes_ours_first_and_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("mondenkind-ssh-{}", uuid::Uuid::new_v4()));
+        let path = dir.join(".ssh/config");
+        include_ssh_config(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Include ~/.config/mondenkind/ssh_config\n"
+        );
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&path), mode(&dir.join(".ssh"))), (0o600, 0o700));
+        // Before what is there: after a `Host` it would hold for that host alone.
+        std::fs::write(&path, "Host old\n  User me\n").unwrap();
+        include_ssh_config(&path).unwrap();
+        include_ssh_config(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Include ~/.config/mondenkind/ssh_config\n\nHost old\n  User me\n"
         );
         std::fs::remove_dir_all(&dir).unwrap();
     }

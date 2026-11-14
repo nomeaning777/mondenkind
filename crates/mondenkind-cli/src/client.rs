@@ -214,6 +214,21 @@ impl Client {
             .await
     }
 
+    /// Has ProxyBox make an SSH key for `owner`, on the user API.
+    pub async fn generate_ssh_key(
+        &self,
+        owner: &str,
+        name: &str,
+        body: &api::GenerateSshKey,
+    ) -> Result<api::OwnedSecret, ClientError> {
+        self.call(
+            Method::POST,
+            &format!("/ssh-keys/{owner}/{name}"),
+            Some(body),
+        )
+        .await
+    }
+
     /// Starts signing in to GitHub on the user API.
     pub async fn start_github_login(
         &self,
@@ -311,6 +326,16 @@ impl Client {
     /// The git configuration the sets this environment holds declare.
     pub async fn gitconfig(&self) -> Result<Vec<api::GitConfigEntry>, ClientError> {
         self.call(Method::GET, "/gitconfig", None::<&()>).await
+    }
+
+    /// The SSH keys ProxyBox holds for this environment, and where each logs in.
+    pub async fn ssh_keys(&self) -> Result<Vec<api::SshKey>, ClientError> {
+        self.call(Method::GET, "/ssh", None::<&()>).await
+    }
+
+    /// Has ProxyBox sign an SSH login, if a set allows it.
+    pub async fn ssh_sign(&self, body: &api::SshSign) -> Result<api::SshSignature, ClientError> {
+        self.call(Method::POST, "/ssh/sign", Some(body)).await
     }
 
     pub async fn mcp_servers(&self) -> Result<Vec<api::McpServer>, ClientError> {

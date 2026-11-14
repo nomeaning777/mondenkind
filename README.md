@@ -15,6 +15,7 @@ mondenkind provides:
   - Gives secrets directly to agents when injection is not possible.
     We recommend auth secret injection whenever possible.
 - Centralized MCP authorization proxy
+- SSH logins signed with keys the agents never hold ([docs/ssh.md](docs/ssh.md))
 - Inbound access to isolated environments (SSH or other methods)
 
 # Architecture
