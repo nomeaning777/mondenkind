@@ -46,8 +46,9 @@ lets a request through only when
 
 - it carries a credential ProxyBox saw being made from this environment's own tokens: the
   federated token STS answered, the service account token IAM Credentials answered, the
-  registry token a registry's `/v2/token` answered (`Bearer`, or docker's and pip's
-  `Basic oauth2accesstoken:…`);
+  registry token a registry's `/v2/token` answered (`Bearer`, or `Basic` as docker and pip
+  send it: `oauth2accesstoken:…`, and `_dcgcloud_token:…` from the credential helper that
+  `gcloud auth configure-docker` sets up);
 - or it carries none and only reads (`GET`, `HEAD`, `OPTIONS`); public downloads still work.
 
 Everything else is refused with a 403 and a line in `mondenkind env-log`: a `Bearer` from

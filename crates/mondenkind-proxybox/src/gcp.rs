@@ -124,6 +124,11 @@ pub struct PinRefusal {
 
 const ADVICE_USE_OWN: &str = "Google's hosts take only credentials from this environment's GCP roles here; set them up with `mondenkind gcp adc`";
 
+/// The `Basic` user names under which the password is an access token: what docker and pip
+/// are told to send, and what `docker-credential-gcloud` answers (the helper that
+/// `gcloud auth configure-docker` sets up).
+const TOKEN_USERS: [&str; 2] = ["oauth2accesstoken", "_dcgcloud_token"];
+
 /// The credential a request carries, as far as pinning cares.
 enum Credential {
     None,
@@ -248,8 +253,8 @@ impl Pinning {
     }
 
     /// Whether the request carries a credential known for the environment: `Bearer` one, or
-    /// `Basic` as `oauth2accesstoken` with one. A credential from elsewhere is a refusal, not
-    /// a mere absence.
+    /// `Basic` under one of [`TOKEN_USERS`] with one. A credential from elsewhere is a
+    /// refusal, not a mere absence.
     fn carried(
         &self,
         environment: &EnvironmentId,
@@ -264,7 +269,8 @@ impl Pinning {
                 advice: ADVICE_USE_OWN,
             }),
             Credential::Basic { user, password }
-                if user == "oauth2accesstoken" && self.knows(environment, &password, now) =>
+                if TOKEN_USERS.contains(&user.as_str())
+                    && self.knows(environment, &password, now) =>
             {
                 Ok(true)
             }
@@ -519,9 +525,19 @@ mod tests {
                 storage("POST", Some("Bearer ya29.ours")),
                 Ok(Inspection::none())
             );
+            for user in ["oauth2accesstoken", "_dcgcloud_token"] {
+                assert_eq!(
+                    storage("PUT", Some(&basic(user, "ya29.ours"))),
+                    Ok(Inspection::none()),
+                    "{user}"
+                );
+            }
+            // The name says the password is a token; under another name it is a password.
             assert_eq!(
-                storage("PUT", Some(&basic("oauth2accesstoken", "ya29.ours"))),
-                Ok(Inspection::none())
+                storage("PUT", Some(&basic("_json_key", "ya29.ours")))
+                    .unwrap_err()
+                    .reason,
+                "a key or password from elsewhere"
             );
             // Another environment does not know it; nobody does once it has expired.
             assert_eq!(
