@@ -506,8 +506,10 @@ pub struct SecretGrant {
 pub struct SshKey {
     /// `user:alice/bastion`.
     pub secret: String,
-    /// `ssh-ed25519 AAAA... user:alice/bastion`: the public half.
-    pub public_key: String,
+    /// `ssh-ed25519 AAAA... user:alice/bastion`: the public half. Absent while a set names
+    /// the key and its owner has not had ProxyBox make it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
     /// The servers it logs in to, from every set the environment holds that names it.
     pub targets: Vec<SshTarget>,
 }

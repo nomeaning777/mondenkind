@@ -176,7 +176,7 @@ fn blob_of(line: &str) -> Option<Vec<u8>> {
 fn identities(keys: &[api::SshKey]) -> Vec<u8> {
     let keys: Vec<(Vec<u8>, &str)> = keys
         .iter()
-        .filter_map(|key| Some((blob_of(&key.public_key)?, key.secret.as_str())))
+        .filter_map(|key| Some((blob_of(key.public_key.as_deref()?)?, key.secret.as_str())))
         .collect();
     let mut out = vec![IDENTITIES_ANSWER];
     out.extend_from_slice(&(keys.len() as u32).to_be_bytes());
@@ -390,6 +390,19 @@ pub fn config(keys: &[api::SshKey], socket: &Path, known_hosts: &Path) -> String
     text
 }
 
+/// What to say of a key a set names that nobody has made: logins fail until its owner does,
+/// from their own device.
+fn not_made(secret: &str) -> String {
+    let (owner, name) = secret.split_once('/').unwrap_or(("", secret));
+    let owner = match owner.strip_prefix("user:") {
+        Some(_) => String::new(),
+        None => format!(" --owner {owner}"),
+    };
+    format!(
+        "not made yet, so logins fail: its owner runs `mondenkind user ssh-key create {name}{owner}` on their own device, and registers the key it prints at the servers"
+    )
+}
+
 /// What `mondenkind ssh` prints: each key, and where it logs in.
 pub fn render(keys: &[api::SshKey]) -> String {
     if keys.is_empty() {
@@ -397,7 +410,11 @@ pub fn render(keys: &[api::SshKey]) -> String {
     }
     let mut text = String::new();
     for key in keys {
-        text.push_str(&format!("{}\n  {}\n", key.secret, key.public_key));
+        text.push_str(&format!("{}\n", key.secret));
+        match &key.public_key {
+            Some(public_key) => text.push_str(&format!("  {public_key}\n")),
+            None => text.push_str(&format!("  {}\n", not_made(&key.secret))),
+        }
         for target in &key.targets {
             let port = match target.port {
                 22 => String::new(),
@@ -466,10 +483,10 @@ mod tests {
     fn key(targets: Vec<api::SshTarget>) -> api::SshKey {
         api::SshKey {
             secret: "user:alice/bastion".into(),
-            public_key: format!(
+            public_key: Some(format!(
                 "ssh-ed25519 {} user:alice/bastion",
                 STANDARD.encode(b"blob")
-            ),
+            )),
             targets,
         }
     }
@@ -653,6 +670,28 @@ mod tests {
                 "user:alice/bastion\n  ssh-ed25519 {} user:alice/bastion\n  ssh -p 2222 <alice:*|deploy>@warpgate.example.com  (set:warpgate, any client)\n  ssh <alice:*>@plain.example.com  (set:warpgate)\n",
                 STANDARD.encode(b"blob")
             )
+        );
+    }
+
+    #[test]
+    fn a_key_nobody_made_is_said_with_how_to_make_it() {
+        let mut waiting = key(vec![target("plain.example.com", 22, "ssh-ed25519 CCCC")]);
+        waiting.public_key = None;
+        waiting.secret = "group:infra/bastion".into();
+        assert_eq!(
+            render(std::slice::from_ref(&waiting)),
+            "group:infra/bastion\n  not made yet, so logins fail: its owner runs `mondenkind user ssh-key create bastion --owner group:infra` on their own device, and registers the key it prints at the servers\n  ssh <alice:*>@plain.example.com  (set:warpgate)\n"
+        );
+        assert!(not_made("user:alice/bastion").contains("create bastion` on"));
+        // The agent has nothing to offer for it, but OpenSSH is led to the server all the
+        // same, and says the login was denied rather than that it does not know the host.
+        assert_eq!(
+            identities(std::slice::from_ref(&waiting)),
+            [IDENTITIES_ANSWER, 0, 0, 0, 0]
+        );
+        assert!(
+            known_hosts(std::slice::from_ref(&waiting))
+                .contains("plain.example.com ssh-ed25519 CCCC")
         );
     }
 

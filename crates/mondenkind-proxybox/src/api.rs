@@ -299,12 +299,13 @@ pub(crate) fn identify(policy: &Policy, peer: IpAddr) -> Result<&IsolatedEnviron
 /// in to with the grant that says so.
 type HeldSshKey = (
     mondenkind_core::SecretRef,
-    String,
+    Option<String>,
     Vec<(mondenkind_core::SshTarget, mondenkind_core::Grant)>,
 );
 
 /// The SSH keys `environment` may log in with now, each with its servers: grants of an
-/// `ssh-key` secret that say where it logs in.
+/// `ssh-key` secret that say where it logs in. One a set names that its owner has not made
+/// yet is there too, without a public half, so that the environment can say what is missing.
 fn ssh_keys(
     policy: &crate::state::PersistentPolicy,
     environment: &IsolatedEnvironment,
@@ -316,17 +317,20 @@ fn ssh_keys(
         let Some((secret, _)) = grant.permission.secret().filter(|_| !targets.is_empty()) else {
             continue;
         };
-        let Some(mondenkind_store::SecretKind::SshKey(key)) = policy
+        let public_key = match policy
             .definitions()
             .secret(&secret.owner, &secret.name)
             .map(|spec| &spec.kind)
-        else {
-            continue;
+        {
+            Some(mondenkind_store::SecretKind::SshKey(key)) => Some(key.public_key().to_owned()),
+            None => None,
+            // Another kind of secret under that name: nothing SSH can use.
+            Some(_) => continue,
         };
         let at = match keys.iter().position(|(known, _, _)| known == secret) {
             Some(at) => at,
             None => {
-                keys.push((secret.clone(), key.public_key().to_owned(), Vec::new()));
+                keys.push((secret.clone(), public_key, Vec::new()));
                 keys.len() - 1
             }
         };
@@ -416,10 +420,12 @@ async fn sign_ssh(
     let environment = identify(&policy, peer.ip())?;
     let now = Timestamp::now();
     let keys = ssh_keys(&policy, environment, now);
-    let Some((secret, _, targets)) = keys
-        .iter()
-        .find(|(_, line, _)| crate::ssh::blob_of_line(line).as_deref() == Some(key.as_slice()))
-    else {
+    let Some((secret, _, targets)) = keys.iter().find(|(_, line, _)| {
+        line.as_deref()
+            .and_then(crate::ssh::blob_of_line)
+            .as_deref()
+            == Some(key.as_slice())
+    }) else {
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             api::ErrorCode::UnknownSecret,
@@ -3095,6 +3101,12 @@ addresses = ["10.0.0.7/32"]
         .unwrap();
         let policy =
             crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        // Before the key is made, the environment sees what waits for it.
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/ssh", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json[0]["secret"], "user:alice/bastion");
+        assert!(json[0].get("public_key").is_none(), "{json}");
+        assert_eq!(json[0]["targets"][0]["host"], "bastion.example.com");
         // Alice's key, made by ProxyBox.
         let secret: mondenkind_core::SecretRef = "user:alice/bastion".parse().unwrap();
         let made = crate::ssh::generate(&secret.to_string()).unwrap();
