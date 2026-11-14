@@ -230,6 +230,9 @@ impl From<PolicyError> for ApiError {
             | PolicyError::UnknownPrincipal { .. }
             | PolicyError::UnknownGroup(_)
             | PolicyError::UnknownMember { .. }
+            | PolicyError::UndeclaredPrincipal(_)
+            | PolicyError::UnknownAdditionalGroup { .. }
+            | PolicyError::AdditionalGroupCycle(_)
             | PolicyError::NotSelectable { .. }
             | PolicyError::OverlappingAddresses { .. } => {
                 warn!(%error, "unexpected policy error in the API");
@@ -553,6 +556,11 @@ pub(crate) fn environment_view(
         owner: environment.owner.to_string(),
         approvers: policy
             .approvers(environment)
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        groups: policy
+            .groups(environment)
             .iter()
             .map(ToString::to_string)
             .collect(),
@@ -2046,6 +2054,7 @@ mod tests {
             contacts: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
+            additional_groups: BTreeMap::new(),
             nodes: BTreeMap::new(),
             kubernetes_namespaces: BTreeMap::new(),
             secrets: BTreeMap::from([
@@ -2833,6 +2842,13 @@ addresses = ["10.0.0.7/32"]
         assert_eq!(json["requestable_sets"][0]["id"], "prod");
         assert_eq!(json["requestable_sets"][0]["description"], "Production");
         assert_eq!(json["requestable_sets"][0]["max_request_duration"], "PT1H");
+        // It uses nobody's resources but its owner's, and so names no groups.
+        assert!(json.get("groups").is_none(), "{json}");
+
+        let (policy, dir) = policy_with_secrets();
+        let (_, json) = env(&policy, DEV_IP, "GET", "/v1/environment", None).await;
+        assert_eq!(json["groups"], json!(["data", "infra"]));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -3736,6 +3752,81 @@ func main() {
             read(&policy)
                 .identify("10.9.0.7".parse().unwrap())
                 .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_groups_principals_draw_on_come_with_the_definitions() {
+        let policy = policy();
+        let put = |body: &'static str| {
+            let mut request = Request::builder()
+                .method("PUT")
+                .uri("/v1/definitions")
+                .body(Body::from(body))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 40000))));
+            admin_router(state(&policy)).oneshot(request)
+        };
+        // carol draws on the group agent-a, which draws on notes; agent-a has an environment
+        // of its own as well.
+        let response = put(
+            "[permission_sets.notes]\ndomains = [\"notes.example.org\"]\n\
+             [users.carol]\nadditional_groups = [\"agent-a\"]\n\
+             [groups.agent-a]\nmembers = [\"carol\"]\nadditional_groups = [\"notes\"]\n\
+             [groups.notes]\npermission_sets = [\"notes\"]\n\
+             [environments.lab]\nowner = \"user:carol\"\naddresses = [\"10.9.0.0/24\"]\n\
+             [environments.agent]\nowner = \"group:agent-a\"\naddresses = [\"10.9.1.0/24\"]\n",
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        for (peer, groups) in [
+            (Ipv4Addr::new(10, 9, 0, 7), json!(["agent-a", "notes"])),
+            (Ipv4Addr::new(10, 9, 1, 7), json!(["notes"])),
+        ] {
+            let (status, json) = env(&policy, peer, "GET", "/v1/environment", None).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            assert_eq!(json["groups"], groups, "{json}");
+            assert_eq!(json["granted_sets"][0]["id"], "notes", "{json}");
+            assert_eq!(json["approvers"], json!(["carol"]), "{json}");
+        }
+        // The store has them, for the next start.
+        let stored = read(&policy).store().definitions().unwrap();
+        assert_eq!(
+            stored
+                .additional_groups
+                .iter()
+                .map(|(principal, groups)| format!(
+                    "{principal} -> {}",
+                    groups
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ))
+                .collect::<Vec<_>>(),
+            ["user:carol -> agent-a", "group:agent-a -> notes"]
+        );
+
+        // A group that draws on itself is refused, and what was applied stays.
+        let response = put("[groups.a]\nadditional_groups = [\"b\"]\n\
+             [groups.b]\nadditional_groups = [\"a\"]\n")
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let error: api::Error = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            error.message.contains("lead back to itself (a -> b -> a)"),
+            "{}",
+            error.message
+        );
+        assert!(
+            read(&policy)
+                .identify("10.9.1.7".parse().unwrap())
+                .is_some_and(|e| e.id.as_str() == "agent")
         );
     }
 

@@ -56,6 +56,9 @@ pub struct Definitions {
     pub secrets: BTreeMap<Principal, Secrets>,
     /// The users in each group; any of them approves requests from the group's environments.
     pub members: BTreeMap<GroupId, BTreeSet<UserId>>,
+    /// The groups each user and group draws on, as written: every environment the principal
+    /// is one of uses them too, and the ones they draw on in turn.
+    pub additional_groups: BTreeMap<Principal, BTreeSet<GroupId>>,
     /// The MCP servers ProxyBox relays, by name.
     pub mcp_servers: BTreeMap<McpServerId, McpServerSpec>,
     /// The tailnet node each environment gets, if it gets one.
@@ -125,6 +128,7 @@ impl Definitions {
                 .map(|(owner, secrets)| (owner.clone(), secrets.keys().cloned().collect()))
                 .collect(),
             self.members.clone(),
+            self.additional_groups.clone(),
         )
     }
 
@@ -341,6 +345,7 @@ pub(crate) fn replace(
          DELETE FROM environment_forwards;
          DELETE FROM environment_nodes;
          DELETE FROM group_members;
+         DELETE FROM principal_groups;
          DELETE FROM environment_sets;
          DELETE FROM environment_groups;
          DELETE FROM environment_addresses;
@@ -428,6 +433,17 @@ pub(crate) fn replace(
             transaction.execute(
                 "INSERT INTO group_members (group_id, user_id) VALUES (?1, ?2)",
                 params![group.as_str(), user.as_str()],
+            )?;
+        }
+    }
+
+    for (principal, groups) in &definitions.additional_groups {
+        let (kind, id) = principal_row(principal);
+        for group in groups {
+            transaction.execute(
+                "INSERT INTO principal_groups (principal_kind, principal_id, group_id)
+                 VALUES (?1, ?2, ?3)",
+                params![kind, id, group.as_str()],
             )?;
         }
     }
@@ -653,6 +669,29 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 .entry(id::<GroupId>("group_members", &group)?)
                 .or_default()
                 .insert(id::<UserId>("group_members", &user)?);
+        }
+        let mut statement = transaction.prepare(
+            "SELECT principal_kind, principal_id, group_id FROM principal_groups
+             ORDER BY principal_kind, principal_id, group_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (kind, principal_id, group) = row?;
+            definitions
+                .additional_groups
+                .entry(principal_from_row(
+                    "principal_groups",
+                    &kind,
+                    &principal_id,
+                )?)
+                .or_default()
+                .insert(id::<GroupId>("principal_groups", &group)?);
         }
         let mut statement = transaction.prepare(
             "SELECT principal_kind, principal_id, mode, set_id FROM attachments
@@ -1009,6 +1048,10 @@ mod tests {
                 selectable: Vec::new(),
             },
         );
+        attachments.insert(
+            Principal::Group(GroupId::new("shared").unwrap()),
+            Attachment::default(),
+        );
 
         let mut dev = IsolatedEnvironment::new(
             EnvironmentId::new("dev").unwrap(),
@@ -1121,6 +1164,19 @@ mod tests {
                 GroupId::new("infra").unwrap(),
                 BTreeSet::from([user("alice"), user("bob")]),
             )]),
+            additional_groups: BTreeMap::from([
+                (
+                    Principal::User(user("alice")),
+                    BTreeSet::from([
+                        GroupId::new("infra").unwrap(),
+                        GroupId::new("shared").unwrap(),
+                    ]),
+                ),
+                (
+                    Principal::Group(GroupId::new("infra").unwrap()),
+                    BTreeSet::from([GroupId::new("shared").unwrap()]),
+                ),
+            ]),
             secrets: BTreeMap::from([(
                 Principal::Group(GroupId::new("infra").unwrap()),
                 Secrets::from([
@@ -1162,6 +1218,7 @@ mod tests {
         assert_eq!(read.contacts, written.contacts);
         assert_eq!(read.secrets, written.secrets);
         assert_eq!(read.members, written.members);
+        assert_eq!(read.additional_groups, written.additional_groups);
         assert_eq!(read.mcp_servers, written.mcp_servers);
         assert_eq!(read.nodes, written.nodes);
         assert_eq!(read.kubernetes_namespaces, written.kubernetes_namespaces);
@@ -1189,6 +1246,18 @@ mod tests {
                 .declared_secrets(&Principal::Group(GroupId::new("infra").unwrap()))
                 .count(),
             2
+        );
+        // `dev` names infra; alice, its owner, draws on infra and on shared.
+        let dev = policy
+            .environment(&EnvironmentId::new("dev").unwrap())
+            .unwrap();
+        assert_eq!(
+            policy
+                .principals(dev)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["user:alice", "group:infra", "group:shared"]
         );
     }
 

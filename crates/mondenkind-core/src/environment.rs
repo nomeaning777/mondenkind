@@ -18,7 +18,9 @@ pub struct IsolatedEnvironment {
     /// The principal whose resources the environment uses and who approves its permission
     /// requests: the user, or any member of the group.
     pub owner: Principal,
-    /// Groups whose resources the environment may use in addition to the owner's.
+    /// Groups whose resources the environment may use in addition to the owner's, as the
+    /// environment itself names them. The groups its owner and these draw on in turn come on
+    /// top: the policy knows them ([`Policy::groups`](crate::Policy::groups)).
     ///
     /// Permission requests are still sent to the owner, not to these groups.
     pub additional_groups: BTreeSet<GroupId>,
@@ -38,9 +40,11 @@ impl IsolatedEnvironment {
         }
     }
 
-    /// Every principal whose resources the environment may use: the owner first, then the
-    /// additional groups. A group listed as both owner and additional group is yielded once.
-    pub fn principals(&self) -> impl Iterator<Item = Principal> + '_ {
+    /// The principals the environment names: the owner first, then its additional groups. A
+    /// group listed as both owner and additional group is yielded once. Whose resources the
+    /// environment may use is more than these where a principal draws on groups of its own:
+    /// ask the policy ([`Policy::principals`](crate::Policy::principals)).
+    pub fn named_principals(&self) -> impl Iterator<Item = Principal> + '_ {
         let owner = &self.owner;
         std::iter::once(owner.clone()).chain(
             self.additional_groups
@@ -72,9 +76,9 @@ mod tests {
     }
 
     #[test]
-    fn principals_start_with_the_owner() {
+    fn named_principals_start_with_the_owner() {
         let env = env(user("alice"), &["platform", "infra"]);
-        let principals: Vec<_> = env.principals().collect();
+        let principals: Vec<_> = env.named_principals().collect();
         assert_eq!(
             principals,
             vec![user("alice"), group("infra"), group("platform")]
@@ -82,16 +86,16 @@ mod tests {
     }
 
     #[test]
-    fn principals_do_not_repeat_an_owner_group() {
+    fn named_principals_do_not_repeat_an_owner_group() {
         let env = env(group("platform"), &["platform", "infra"]);
-        let principals: Vec<_> = env.principals().collect();
+        let principals: Vec<_> = env.named_principals().collect();
         assert_eq!(principals, vec![group("platform"), group("infra")]);
     }
 
     #[test]
     fn a_user_owner_and_a_group_of_the_same_name_are_both_kept() {
         let env = env(user("ops"), &["ops"]);
-        let principals: Vec<_> = env.principals().collect();
+        let principals: Vec<_> = env.named_principals().collect();
         assert_eq!(principals, vec![user("ops"), group("ops")]);
     }
 }

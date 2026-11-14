@@ -57,13 +57,17 @@ requestable_permission_sets = ["notes-writer"]
 | `sub`         | the environment's id (`dev`)                                                    |
 | `environment` | the same                                                                        |
 | `owner`       | the environment's owner: `user:alice` or `group:infra`                          |
-| `groups`      | the environment's additional groups, by name                                    |
+| `groups`      | the groups the environment draws on besides its owner, by name                  |
 | `sets`        | the permission sets behind the token, the ones holding the audience             |
 | `iat`, `exp`  | when it was made and when it ends: `token_lifetime` later, or with the approval |
 | `jti`         | a random id, new for every token                                                |
 | the others    | the sets' `claims` for the audience                                             |
 
 Tokens are ES256 (P-256), with the key's RFC 7638 thumbprint as `kid`.
+
+`groups` has the additional groups the environment names, and those its owner and they
+draw on in turn (`additional_groups` of a user or a group, `docs/secrets.md`): every group
+whose sets and secrets it uses.
 
 ## Into requests
 

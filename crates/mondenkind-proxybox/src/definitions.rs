@@ -69,6 +69,8 @@
 //! kubernetes_namespaces = ["dev-env"]  # VMs labelled mondenkind/environment there may be alice's
 //!                                      # (one user and any groups may claim a namespace; a VM then
 //!                                      # names its owner in its mondenkind/owner annotation)
+//! additional_groups = ["notes"]      # every environment of alice's uses what the group notes
+//!                                    # lends, as if it named the group itself
 //!
 //! [users.alice.secrets.github-token]
 //! kind = "github-token"              # opaque (the default), github-token or github-app
@@ -90,6 +92,11 @@
 //! permission_sets = ["cloud"]
 //! members = ["alice", "bob"]       # any member approves requests from the group's environments
 //! kubernetes_namespaces = ["infra-env"]
+//! additional_groups = ["notes"]    # so does every environment infra is a principal of; a
+//!                                  # group so drawn on may draw on others; circles are refused
+//!
+//! [groups.notes]                   # a credential several principals share is kept here once,
+//! permission_sets = ["notes"]      # with the set that lends it; alice and infra draw on it
 //!
 //! [environments.dev]
 //! owner = "user:alice"
@@ -802,6 +809,10 @@ pub struct UserConfig {
     /// user's environments, kept in step by the `kubernetes` subcommand.
     #[serde(default)]
     pub kubernetes_namespaces: Vec<String>,
+    /// Groups every environment of the user draws on, as if each named them among its own
+    /// `additional_groups`: they lend their sets and secrets, and decide nothing.
+    #[serde(default)]
+    pub additional_groups: Vec<String>,
     /// The user's secrets, by name.
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretConfig>,
@@ -828,6 +839,11 @@ pub struct GroupConfig {
     /// definition.
     #[serde(default)]
     pub selectable_permission_sets: Vec<String>,
+    /// Groups this one draws on: every environment that uses this group, as its owner or as
+    /// an additional group, uses them too. They lend their sets and secrets and decide
+    /// nothing; their members are not this group's. May nest; a circle is refused.
+    #[serde(default)]
+    pub additional_groups: Vec<String>,
     /// The group's secrets, by name.
     #[serde(default)]
     pub secrets: BTreeMap<String, SecretConfig>,
@@ -954,8 +970,13 @@ impl DefinitionsFile {
         let mut secrets: BTreeMap<Principal, Secrets> = BTreeMap::new();
         let mut contact_owners: BTreeMap<(&str, String), String> = BTreeMap::new();
         let mut kubernetes_namespaces: BTreeMap<String, BTreeSet<Principal>> = BTreeMap::new();
+        let mut additional_groups: BTreeMap<Principal, BTreeSet<GroupId>> = BTreeMap::new();
         for (name, user) in self.users {
             let id = UserId::new(&name).map_err(|e| DefinitionsError::UserId(name.clone(), e))?;
+            let drawn_on = group_ids(user.additional_groups)?;
+            if !drawn_on.is_empty() {
+                additional_groups.insert(Principal::User(id.clone()), drawn_on);
+            }
             if !user.secrets.is_empty() {
                 let owner = Principal::User(id.clone());
                 secrets.insert(owner.clone(), secret_specs(&owner, user.secrets)?);
@@ -1013,6 +1034,10 @@ impl DefinitionsFile {
                 members.insert(id.clone(), users);
             }
             let owner = Principal::Group(id);
+            let drawn_on = group_ids(group.additional_groups)?;
+            if !drawn_on.is_empty() {
+                additional_groups.insert(owner.clone(), drawn_on);
+            }
             if !group.secrets.is_empty() {
                 secrets.insert(owner.clone(), secret_specs(&owner, group.secrets)?);
             }
@@ -1077,6 +1102,7 @@ impl DefinitionsFile {
             contacts,
             secrets,
             members,
+            additional_groups,
             mcp_servers,
             nodes,
             kubernetes_namespaces,
@@ -1790,6 +1816,14 @@ fn attachment(
     })
 }
 
+/// The groups named in an `additional_groups`, each once.
+fn group_ids(names: Vec<String>) -> Result<BTreeSet<GroupId>, DefinitionsError> {
+    names
+        .into_iter()
+        .map(|group| GroupId::new(&group).map_err(|e| DefinitionsError::GroupId(group, e)))
+        .collect()
+}
+
 fn permission_set_ids(names: Vec<String>) -> Result<Vec<PermissionSetId>, DefinitionsError> {
     names
         .into_iter()
@@ -1811,11 +1845,7 @@ fn environment(
     })?;
     let mut environment = IsolatedEnvironment::new(id, owner);
     environment.addresses = env.addresses.into_iter().collect();
-    environment.additional_groups = env
-        .additional_groups
-        .into_iter()
-        .map(|group| GroupId::new(&group).map_err(|e| DefinitionsError::GroupId(group, e)))
-        .collect::<Result<_, _>>()?;
+    environment.additional_groups = group_ids(env.additional_groups)?;
     for set in permission_set_ids(env.permission_sets)? {
         if !environment.permission_sets.contains(&set) {
             environment.permission_sets.push(set);
@@ -3227,6 +3257,128 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
                 DefinitionsError::Policy(mondenkind_core::PolicyError::UnknownMember { .. })
             ),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn users_and_groups_name_the_groups_their_environments_draw_on() {
+        // A shared server and its key, kept once in the group notes, and used by a person's
+        // environments and by an agent's, which is a group of its own.
+        let text = r#"
+[mcp_servers.notes]
+url = "https://notes.example.com/mcp"
+
+[permission_sets.notes]
+mcp = [{ server = "notes" }]
+secrets = ["notes-key"]
+inject = [{ secret = "notes-key", domain = "notes.example.com", header = "Authorization", format = "Bearer {value}" }]
+
+[permission_sets.base]
+domains = ["base.example.com"]
+
+[users.alice]
+additional_groups = ["notes", "notes"]
+
+[users.bob]
+
+[groups.notes]
+permission_sets = ["notes"]
+members = ["bob"]
+additional_groups = ["base"]
+
+[groups.notes.secrets.notes-key]
+file = "/run/secrets/notes-key"
+
+[groups.base]
+permission_sets = ["base"]
+
+[groups.agent-a]
+members = ["alice"]
+additional_groups = ["notes"]
+
+[environments.dev]
+owner = "user:alice"
+
+[environments.agent]
+owner = "group:agent-a"
+
+[environments.other]
+owner = "user:bob"
+"#;
+        let defs = definitions(text).unwrap();
+        let named = |principal: &str| -> Vec<String> {
+            defs.additional_groups[&principal.parse::<Principal>().unwrap()]
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(named("user:alice"), ["notes"]);
+        assert_eq!(named("group:agent-a"), ["notes"]);
+        assert_eq!(named("group:notes"), ["base"]);
+        assert_eq!(defs.additional_groups.len(), 3);
+
+        let policy = defs.policy().unwrap();
+        let now = Timestamp::now();
+        let notes = mondenkind_core::McpServerId::new("notes").unwrap();
+        let alice = UserId::new("alice").unwrap();
+        for id in ["dev", "agent"] {
+            let environment = policy
+                .environment(&EnvironmentId::new(id).unwrap())
+                .unwrap();
+            assert!(
+                policy.mcp_servers(environment, now).contains_key(&notes),
+                "{id}"
+            );
+            // The key is the group's, whoever uses the group.
+            let secrets: Vec<String> = policy
+                .secret_grants(environment, now)
+                .filter_map(|grant| grant.permission.secret().map(|(s, _)| s.to_string()))
+                .collect();
+            assert_eq!(secrets, ["group:notes/notes-key"], "{id}");
+            assert!(
+                policy
+                    .check_domain(&environment.id, &name("base.example.com"), now)
+                    .is_allowed(),
+                "{id}"
+            );
+            // bob keeps the key as a member of notes, and decides nothing here.
+            assert_eq!(policy.approvers(environment), vec![&alice], "{id}");
+        }
+        let other = policy
+            .environment(&EnvironmentId::new("other").unwrap())
+            .unwrap();
+        assert!(policy.mcp_servers(other, now).is_empty());
+        assert!(policy.secret_grants(other, now).next().is_none());
+
+        let error = definitions("[users.alice]\nadditional_groups = [\"Bad Name\"]\n").unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::GroupId(ref n, _) if n == "Bad Name"),
+            "{error}"
+        );
+        // Only groups are drawn on: what a user has stays theirs.
+        for text in [
+            "[users.alice]\nadditional_groups = [\"ghosts\"]\n",
+            "[users.alice]\nadditional_groups = [\"bob\"]\n[users.bob]\n",
+            "[groups.infra]\nadditional_groups = [\"alice\"]\n[users.alice]\n",
+        ] {
+            let error = definitions(text).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    DefinitionsError::Policy(
+                        mondenkind_core::PolicyError::UnknownAdditionalGroup { .. }
+                    )
+                ),
+                "{text}: {error}"
+            );
+        }
+        let error = definitions(
+            "[groups.a]\nadditional_groups = [\"b\"]\n[groups.b]\nadditional_groups = [\"a\"]\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "group a: its additional groups lead back to itself (a -> b -> a)"
         );
     }
 

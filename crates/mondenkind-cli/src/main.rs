@@ -1623,6 +1623,9 @@ fn render_status(environment: &api::Environment) -> String {
             environment.approvers.join(", ")
         ));
     }
+    if !environment.groups.is_empty() {
+        out.push_str(&format!("groups: {}\n", environment.groups.join(", ")));
+    }
     if let Some(node) = &environment.tailnet {
         let addresses = node
             .addresses
@@ -1851,6 +1854,7 @@ mod tests {
             id: "sandbox".into(),
             owner: "user:alice".into(),
             approvers: vec!["alice".into()],
+            groups: vec![],
             tailnet: None,
             granted_sets: vec![api::PermissionSet {
                 id: "web".into(),
@@ -1881,11 +1885,18 @@ mod tests {
              \x20 gh      \n"
         );
         let empty = api::Environment {
+            groups: vec!["agent-a".into(), "notes".into()],
             granted_sets: vec![],
             requestable_sets: vec![],
             ..environment
         };
-        assert!(render_status(&empty).contains("granted:\n  (none)\n"));
+        let text = render_status(&empty);
+        assert!(text.contains("granted:\n  (none)\n"), "{text}");
+        // The groups it uses besides its owner, where there are any.
+        assert!(
+            text.contains("approvers: alice\ngroups: agent-a, notes\ngranted:"),
+            "{text}"
+        );
     }
 
     #[test]

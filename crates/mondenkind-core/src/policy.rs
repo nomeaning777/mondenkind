@@ -66,6 +66,21 @@ pub enum PolicyError {
     UnknownGroup(GroupId),
     #[error("group {group}: member {user} is not a declared user")]
     UnknownMember { group: GroupId, user: UserId },
+    #[error("{0} has additional groups but is not declared")]
+    UndeclaredPrincipal(Principal),
+    #[error("{principal}: additional group {group} is not a declared group")]
+    UnknownAdditionalGroup {
+        principal: Principal,
+        group: GroupId,
+    },
+    /// A group draws on itself, straight or through others. The groups on the way, from the
+    /// group back to it.
+    #[error(
+        "group {}: its additional groups lead back to itself ({})",
+        .0.first().map(ToString::to_string).unwrap_or_default(),
+        .0.iter().map(ToString::to_string).collect::<Vec<_>>().join(" -> ")
+    )]
+    AdditionalGroupCycle(Vec<GroupId>),
     /// A request asks for a secret that none of the environment's principals declares.
     #[error("request {request}: environment {environment} has no access to secret {secret}")]
     SecretNotAvailable {
@@ -164,6 +179,10 @@ pub struct Policy {
     secrets: BTreeMap<Principal, BTreeSet<SecretName>>,
     /// The users in each group: any of them approves requests from the group's environments.
     members: BTreeMap<GroupId, BTreeSet<UserId>>,
+    /// The groups each principal draws on, all the way: the additional groups it names,
+    /// theirs, and so on. An environment uses them as it uses the additional groups it names
+    /// itself. Only resources come this way: the people of a group stay its `members`.
+    additional_groups: BTreeMap<Principal, BTreeSet<GroupId>>,
     requests: BTreeMap<RequestId, PermissionRequest>,
     limits: RequestLimits,
 }
@@ -192,7 +211,8 @@ impl Policy {
         Self::with_secrets(permission_sets, attachments, environments, BTreeMap::new())
     }
 
-    /// Builds a policy with no group members; see [`build`](Self::build).
+    /// Builds a policy with no group members and no principal drawing on a group; see
+    /// [`build`](Self::build).
     pub fn with_secrets(
         permission_sets: Vec<PermissionSet>,
         attachments: BTreeMap<Principal, Attachment>,
@@ -205,19 +225,25 @@ impl Policy {
             environments,
             secrets,
             BTreeMap::new(),
+            BTreeMap::new(),
         )
     }
 
     /// Builds a policy, rejecting duplicate identifiers, attachments to unknown permission
     /// sets, environments of undeclared principals, permission sets that ask a principal for
-    /// a secret it does not declare, and members that are not declared users of declared
-    /// groups.
+    /// a secret it does not declare, members that are not declared users of declared
+    /// groups, and additional groups that are not declared or lead back to their group.
+    ///
+    /// `additional_groups` are the groups each principal names as ones it draws on: every
+    /// environment the principal is one of then uses them too, and the ones they name in
+    /// turn, as it uses the additional groups it names itself.
     pub fn build(
         permission_sets: Vec<PermissionSet>,
         attachments: BTreeMap<Principal, Attachment>,
         environments: Vec<IsolatedEnvironment>,
         secrets: BTreeMap<Principal, BTreeSet<SecretName>>,
         members: BTreeMap<GroupId, BTreeSet<UserId>>,
+        additional_groups: BTreeMap<Principal, BTreeSet<GroupId>>,
     ) -> Result<Self, PolicyError> {
         let mut policy = Self::default();
         for set in permission_sets {
@@ -257,6 +283,21 @@ impl Policy {
                 });
             }
         }
+        for (principal, groups) in &additional_groups {
+            if !attachments.contains_key(principal) {
+                return Err(PolicyError::UndeclaredPrincipal(principal.clone()));
+            }
+            if let Some(group) = groups
+                .iter()
+                .find(|group| !attachments.contains_key(&Principal::Group((*group).clone())))
+            {
+                return Err(PolicyError::UnknownAdditionalGroup {
+                    principal: principal.clone(),
+                    group: group.clone(),
+                });
+            }
+        }
+        policy.additional_groups = reached(&additional_groups)?;
         policy.attachments = attachments;
         policy.secrets = secrets;
         policy.members = members;
@@ -267,8 +308,9 @@ impl Policy {
             if let Some(error) = policy.find_overlap(&environment) {
                 return Err(error);
             }
+            // The groups its principals draw on are declared: that was checked above.
             let unknown = environment
-                .principals()
+                .named_principals()
                 .find(|principal| !policy.attachments.contains_key(principal));
             if let Some(principal) = unknown {
                 return Err(PolicyError::UnknownPrincipal {
@@ -327,6 +369,36 @@ impl Policy {
         self.permission_sets.get(id)
     }
 
+    /// The groups whose resources `environment` uses besides its owner's, in name order:
+    /// the additional groups it names, and the ones its owner and they draw on in turn.
+    pub fn groups(&self, environment: &IsolatedEnvironment) -> BTreeSet<GroupId> {
+        let mut groups = environment.additional_groups.clone();
+        if self.additional_groups.is_empty() {
+            return groups;
+        }
+        for principal in environment.named_principals() {
+            if let Some(reached) = self.additional_groups.get(&principal) {
+                groups.extend(reached.iter().cloned());
+            }
+        }
+        groups
+    }
+
+    /// Every principal whose resources `environment` may use: its owner first, then the
+    /// groups it draws on ([`groups`](Self::groups)), each once. They lend what they have;
+    /// none of them approves, which stays with the owner.
+    pub fn principals(&self, environment: &IsolatedEnvironment) -> Vec<Principal> {
+        let owner = &environment.owner;
+        std::iter::once(owner.clone())
+            .chain(
+                self.groups(environment)
+                    .into_iter()
+                    .map(Principal::Group)
+                    .filter(|group| group != owner),
+            )
+            .collect()
+    }
+
     /// Permission sets that `environment` may request, each once: what its principals make
     /// requestable, then what its owner may choose for it.
     pub fn requestable_sets<'a>(
@@ -334,8 +406,8 @@ impl Policy {
         environment: &'a IsolatedEnvironment,
     ) -> impl Iterator<Item = &'a PermissionSet> + 'a {
         let mut seen = BTreeSet::new();
-        environment
-            .principals()
+        self.principals(environment)
+            .into_iter()
             .flat_map(|principal| {
                 self.attachments
                     .get(&principal)
@@ -422,8 +494,9 @@ impl Policy {
     }
 
     /// Who may decide requests from `environment`: its owner, or every member of the group
-    /// that owns it. The additional groups do not approve; the owner vouches for the
-    /// environment. Empty when the owning group has no members.
+    /// that owns it. The groups it draws on do not approve, whether the environment names
+    /// them or a principal of its does; the owner vouches for the environment. Empty when
+    /// the owning group has no members.
     pub fn approvers<'a>(&'a self, environment: &'a IsolatedEnvironment) -> Vec<&'a UserId> {
         match &environment.owner {
             Principal::User(user) => vec![user],
@@ -495,9 +568,7 @@ impl Policy {
 
     /// Whether `secret` belongs to one of `environment`'s principals and is declared.
     fn secret_available_to(&self, environment: &IsolatedEnvironment, secret: &SecretRef) -> bool {
-        environment
-            .principals()
-            .any(|principal| principal == secret.owner)
+        self.principals(environment).contains(&secret.owner)
             && self
                 .secrets
                 .get(&secret.owner)
@@ -526,8 +597,9 @@ impl Policy {
         environment: &IsolatedEnvironment,
         name: &SecretName,
     ) -> Result<SecretRef, SecretLookupError> {
-        let mut candidates: Vec<SecretRef> = environment
-            .principals()
+        let mut candidates: Vec<SecretRef> = self
+            .principals(environment)
+            .into_iter()
             .filter(|principal| {
                 self.secrets
                     .get(principal)
@@ -717,8 +789,9 @@ impl Policy {
     }
 
     /// The principal that offers `set` to `environment` now: the owner, when it makes the set
-    /// requestable or may choose it for the environment, then the additional groups that make
-    /// it requestable. None when nobody does any more, and an approval of it grants nothing.
+    /// requestable or may choose it for the environment, then the groups it draws on that
+    /// make it requestable. None when nobody does any more, and an approval of it grants
+    /// nothing.
     fn offering_principal(
         &self,
         environment: &IsolatedEnvironment,
@@ -727,7 +800,7 @@ impl Policy {
         if self.selectable_for(environment, set) {
             return Some(environment.owner.clone());
         }
-        environment.principals().find(|principal| {
+        self.principals(environment).into_iter().find(|principal| {
             self.attachments
                 .get(principal)
                 .is_some_and(|attachment| attachment.requestable.contains(set))
@@ -797,14 +870,15 @@ impl Policy {
     }
 
     /// Every grant that applies to `environment` at `now`: the permission sets of its owner,
-    /// then those of its additional groups, then the ones chosen for it, bound to its owner,
+    /// then those of the groups it draws on, then the ones chosen for it, bound to its owner,
     /// then the grants of its approved requests that have not expired.
     pub fn effective_grants<'a>(
         &'a self,
         environment: &'a IsolatedEnvironment,
         now: Timestamp,
     ) -> impl Iterator<Item = Grant> + 'a {
-        let from_sets = environment.principals().flat_map(move |principal| {
+        let principals = self.principals(environment).into_iter();
+        let from_sets = principals.flat_map(move |principal| {
             self.attachments
                 .get(&principal)
                 .into_iter()
@@ -837,7 +911,7 @@ impl Policy {
     ) -> Vec<(&'a PermissionSet, Option<Principal>)> {
         let mut seen = std::collections::BTreeSet::new();
         let mut held = Vec::new();
-        for principal in environment.principals() {
+        for principal in self.principals(environment) {
             let Some(attachment) = self.attachments.get(&principal) else {
                 continue;
             };
@@ -975,7 +1049,7 @@ impl Policy {
         let mut identity = JwtIdentity {
             environment: environment.id.clone(),
             owner: environment.owner.clone(),
-            groups: environment.additional_groups.clone(),
+            groups: self.groups(environment),
             audience: audience.clone(),
             claims: Claims::new(),
             sets: BTreeSet::new(),
@@ -1232,6 +1306,65 @@ impl Policy {
             })
         })
     }
+}
+
+/// What each principal reaches by following `named` all the way: the groups it names, the
+/// ones they name, and so on. A group that so reaches itself is refused: nothing would come
+/// of it, and it is a mistake more likely than a meaning.
+fn reached(
+    named: &BTreeMap<Principal, BTreeSet<GroupId>>,
+) -> Result<BTreeMap<Principal, BTreeSet<GroupId>>, PolicyError> {
+    let mut all = BTreeMap::new();
+    for (principal, groups) in named {
+        let mut found: BTreeSet<GroupId> = BTreeSet::new();
+        let mut pending: Vec<&GroupId> = groups.iter().collect();
+        while let Some(group) = pending.pop() {
+            if !found.insert(group.clone()) {
+                continue;
+            }
+            if let Some(further) = named.get(&Principal::Group(group.clone())) {
+                pending.extend(further);
+            }
+        }
+        if let Principal::Group(group) = principal
+            && found.contains(group)
+        {
+            return Err(PolicyError::AdditionalGroupCycle(way_back(named, group)));
+        }
+        if !found.is_empty() {
+            all.insert(principal.clone(), found);
+        }
+    }
+    Ok(all)
+}
+
+/// A way from `group` back to itself along `named`, both ends included; for the error.
+fn way_back(named: &BTreeMap<Principal, BTreeSet<GroupId>>, group: &GroupId) -> Vec<GroupId> {
+    fn walk(
+        named: &BTreeMap<Principal, BTreeSet<GroupId>>,
+        target: &GroupId,
+        path: &mut Vec<GroupId>,
+        seen: &mut BTreeSet<GroupId>,
+    ) -> bool {
+        let at = path.last().expect("the path starts at the group").clone();
+        for next in named.get(&Principal::Group(at)).into_iter().flatten() {
+            if next == target {
+                path.push(next.clone());
+                return true;
+            }
+            if seen.insert(next.clone()) {
+                path.push(next.clone());
+                if walk(named, target, path, seen) {
+                    return true;
+                }
+                path.pop();
+            }
+        }
+        false
+    }
+    let mut path = vec![group.clone()];
+    walk(named, group, &mut path, &mut BTreeSet::new());
+    path
 }
 
 /// A secret some grant puts into requests to a host: what to inject, and under which grant.
@@ -1533,6 +1666,435 @@ mod tests {
         );
     }
 
+    fn group_ids(names: &[&str]) -> BTreeSet<GroupId> {
+        names.iter().map(|g| GroupId::new(*g).unwrap()).collect()
+    }
+
+    /// A set that allows `domain` and asks for the secret `notes-key`.
+    fn with_notes_key(id: &str, domain: &str) -> PermissionSet {
+        let mut set = suffix_set(id, &[domain]);
+        set.secrets.push(crate::SecretParameter::new(
+            SecretName::new("notes-key").unwrap(),
+        ));
+        set
+    }
+
+    /// The group `notes` (member carol) keeps `notes-key` and lends it with `notes`; on
+    /// request, with `notes-write`. It draws on `base` in turn. alice and the group
+    /// `agent-a` (member alice) draw on `notes`. `dev` is alice's, `agent` is agent-a's,
+    /// `other` is bob's, and `guest` is bob's and names agent-a itself.
+    fn drawing_policy() -> Policy {
+        Policy::build(
+            vec![
+                suffix_set("nodejs", &["npmjs.org"]),
+                with_notes_key("notes", "notes.example"),
+                with_notes_key("notes-write", "write.notes.example"),
+                suffix_set("notes-extra", &["extra.notes.example"]),
+                suffix_set("base", &["base.example"]),
+            ],
+            BTreeMap::from([
+                (user("alice"), granted(&["nodejs"])),
+                (user("bob"), granted(&[])),
+                (user("carol"), granted(&[])),
+                (group("agent-a"), granted(&[])),
+                (
+                    group("notes"),
+                    Attachment {
+                        granted: vec![set_id("notes")],
+                        requestable: vec![set_id("notes-write")],
+                        selectable: vec![set_id("notes-extra")],
+                    },
+                ),
+                (group("base"), granted(&["base"])),
+            ]),
+            vec![
+                environment("dev", user("alice"), &[]),
+                environment("agent", group("agent-a"), &[]),
+                environment("other", user("bob"), &[]),
+                environment("guest", user("bob"), &["agent-a"]),
+            ],
+            declare(&[
+                ("group:notes", &["notes-key"]),
+                ("user:alice", &["notes-key"]),
+            ]),
+            BTreeMap::from([
+                (GroupId::new("agent-a").unwrap(), BTreeSet::from([alice()])),
+                (
+                    GroupId::new("notes").unwrap(),
+                    BTreeSet::from([UserId::new("carol").unwrap()]),
+                ),
+            ]),
+            BTreeMap::from([
+                (user("alice"), group_ids(&["notes"])),
+                (group("agent-a"), group_ids(&["notes"])),
+                (group("notes"), group_ids(&["base"])),
+            ]),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn what_a_principal_draws_on_every_environment_of_it_uses() {
+        let policy = drawing_policy();
+        let environment = |id: &str| policy.environment(&env_id(id)).unwrap();
+
+        // Through the owner, through a group the environment names, and on from each.
+        assert_eq!(
+            policy.groups(environment("dev")),
+            group_ids(&["base", "notes"])
+        );
+        assert_eq!(
+            policy.principals(environment("dev")),
+            vec![user("alice"), group("base"), group("notes")]
+        );
+        assert_eq!(
+            policy.principals(environment("agent")),
+            vec![group("agent-a"), group("base"), group("notes")]
+        );
+        assert_eq!(
+            policy.groups(environment("guest")),
+            group_ids(&["agent-a", "base", "notes"])
+        );
+        assert_eq!(policy.principals(environment("other")), vec![user("bob")]);
+
+        for id in ["dev", "agent", "guest"] {
+            match policy.check_domain(&env_id(id), &name("notes.example"), now()) {
+                Decision::Allow(grant) => assert_eq!(
+                    grant.provenance,
+                    Provenance::Static {
+                        permission_set: set_id("notes"),
+                        principal: group("notes"),
+                    },
+                    "{id}"
+                ),
+                other => panic!("{id}: expected allow, got {other:?}"),
+            }
+            assert!(
+                policy
+                    .check_domain(&env_id(id), &name("base.example"), now())
+                    .is_allowed(),
+                "{id}"
+            );
+        }
+        for domain in ["notes.example", "base.example"] {
+            assert!(
+                !policy
+                    .check_domain(&env_id("other"), &name(domain), now())
+                    .is_allowed(),
+                "{domain}"
+            );
+        }
+        // What alice has stays alice's: the agent's environment has none of it.
+        assert!(
+            policy
+                .check_domain(&env_id("dev"), &name("npmjs.org"), now())
+                .is_allowed()
+        );
+        assert!(
+            !policy
+                .check_domain(&env_id("agent"), &name("npmjs.org"), now())
+                .is_allowed()
+        );
+
+        // The key lent is the group's, whoever draws on the group: alice's own of that
+        // name is asked for by no set of hers.
+        let notes_key = SecretName::new("notes-key").unwrap();
+        for id in ["dev", "agent", "guest"] {
+            let secrets: Vec<String> = policy
+                .secret_grants(environment(id), now())
+                .map(|grant| grant.permission.to_string())
+                .collect();
+            assert_eq!(secrets, ["secret group:notes/notes-key"], "{id}");
+            assert_eq!(
+                policy.resolve_secret(environment(id), &notes_key, now()),
+                Ok(secret("group:notes/notes-key")),
+                "{id}"
+            );
+        }
+        assert_eq!(policy.secret_grants(environment("other"), now()).count(), 0);
+    }
+
+    #[test]
+    fn drawing_on_a_group_lends_what_it_has_and_nothing_of_who_decides() {
+        let mut policy = drawing_policy();
+        let carol = UserId::new("carol").unwrap();
+        let ids = |sets: Vec<&PermissionSet>| -> Vec<String> {
+            sets.iter().map(|set| set.id.to_string()).collect()
+        };
+        {
+            let environment = |id: &str| policy.environment(&env_id(id)).unwrap();
+            // The owner decides, or the owning group's members. The members of a group
+            // drawn on decide nothing here.
+            assert_eq!(policy.approvers(environment("dev")), vec![&alice()]);
+            assert_eq!(policy.approvers(environment("agent")), vec![&alice()]);
+
+            // What the group makes requestable can be asked for. What it may choose for
+            // its own environments is not these environments' to have.
+            for id in ["dev", "agent"] {
+                assert_eq!(
+                    ids(policy.requestable_sets(environment(id)).collect()),
+                    ["notes-write"],
+                    "{id}"
+                );
+                assert!(!policy.selectable_for(environment(id), &set_id("notes-extra")));
+            }
+            assert!(
+                policy
+                    .requestable_sets(environment("other"))
+                    .next()
+                    .is_none()
+            );
+        }
+
+        policy
+            .submit_request(request(
+                "r1",
+                "agent",
+                vec![RequestedItem::Set(set_id("notes-write"))],
+            ))
+            .unwrap();
+        assert_eq!(
+            policy.approve_request(&request_id("r1"), &carol, now(), None),
+            Err(PolicyError::NotAnApprover {
+                request: request_id("r1"),
+                user: carol,
+            })
+        );
+        policy
+            .approve_request(&request_id("r1"), &alice(), now(), None)
+            .unwrap();
+        assert!(
+            policy
+                .check_domain(&env_id("agent"), &name("write.notes.example"), now())
+                .is_allowed()
+        );
+        // The set approved is bound to the group that offers it.
+        let agent = policy.environment(&env_id("agent")).unwrap();
+        assert!(policy.secret_grants(agent, now()).any(|grant| {
+            grant.permission.to_string() == "secret group:notes/notes-key"
+                && matches!(grant.provenance, Provenance::Approved { .. })
+        }));
+        assert_eq!(
+            policy
+                .held_sets(agent, now())
+                .into_iter()
+                .map(|(set, principal)| (set.id.to_string(), principal))
+                .collect::<Vec<_>>(),
+            vec![
+                ("base".to_owned(), Some(group("base"))),
+                ("notes".to_owned(), Some(group("notes"))),
+                ("notes-write".to_owned(), None),
+            ]
+        );
+
+        // A secret of a group drawn on can be asked for on its own; another's cannot.
+        let ask = |id: &str, environment: &str, secret: &str| {
+            request(
+                id,
+                environment,
+                vec![RequestedItem::Permission(Permission::Secret {
+                    secret: secret.parse().unwrap(),
+                    scope: crate::Scope::new(),
+                    inject: Vec::new(),
+                    ssh: Vec::new(),
+                })],
+            )
+        };
+        policy
+            .submit_request(ask("r2", "dev", "group:notes/notes-key"))
+            .unwrap();
+        assert!(matches!(
+            policy.submit_request(ask("r3", "other", "group:notes/notes-key")),
+            Err(PolicyError::SecretNotAvailable { .. })
+        ));
+        // By its bare name alice's own comes first, as with any group of hers.
+        let dev = policy.environment(&env_id("dev")).unwrap();
+        assert_eq!(
+            policy.resolve_declared_secret(dev, &SecretName::new("notes-key").unwrap()),
+            Ok(secret("user:alice/notes-key"))
+        );
+    }
+
+    #[test]
+    fn a_set_a_group_drawn_on_may_choose_is_not_the_environment_s_to_choose() {
+        let mut dev = environment("dev", user("alice"), &[]);
+        dev.permission_sets = vec![set_id("extra")];
+        let error = Policy::build(
+            vec![suffix_set("extra", &["extra.example"])],
+            BTreeMap::from([
+                (user("alice"), granted(&[])),
+                (
+                    group("notes"),
+                    Attachment {
+                        granted: Vec::new(),
+                        requestable: Vec::new(),
+                        selectable: vec![set_id("extra")],
+                    },
+                ),
+            ]),
+            vec![dev],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::from([(user("alice"), group_ids(&["notes"]))]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            PolicyError::NotSelectable {
+                environment: env_id("dev"),
+                owner: user("alice"),
+                permission_set: set_id("extra"),
+            }
+        );
+    }
+
+    #[test]
+    fn additional_groups_are_declared_groups_that_do_not_lead_back() {
+        let build = |additional: &[(Principal, &[&str])]| {
+            Policy::build(
+                Vec::new(),
+                BTreeMap::from([
+                    (user("alice"), granted(&[])),
+                    (group("a"), granted(&[])),
+                    (group("b"), granted(&[])),
+                    (group("c"), granted(&[])),
+                    (group("d"), granted(&[])),
+                ]),
+                vec![environment("dev", user("alice"), &[])],
+                BTreeMap::new(),
+                BTreeMap::new(),
+                additional
+                    .iter()
+                    .map(|(principal, groups)| (principal.clone(), group_ids(groups)))
+                    .collect(),
+            )
+        };
+        let id = |name: &str| GroupId::new(name).unwrap();
+
+        assert_eq!(
+            build(&[(user("alice"), &["ghosts"])]).unwrap_err(),
+            PolicyError::UnknownAdditionalGroup {
+                principal: user("alice"),
+                group: id("ghosts"),
+            }
+        );
+        assert_eq!(
+            build(&[(user("dave"), &["a"])]).unwrap_err(),
+            PolicyError::UndeclaredPrincipal(user("dave"))
+        );
+        assert_eq!(
+            build(&[(group("ghosts"), &["a"])]).unwrap_err(),
+            PolicyError::UndeclaredPrincipal(group("ghosts"))
+        );
+
+        // Straight back, and the long way round; alice is not what is wrong.
+        let error = build(&[(group("a"), &["a"])]).unwrap_err();
+        assert_eq!(
+            error,
+            PolicyError::AdditionalGroupCycle(vec![id("a"), id("a")])
+        );
+        assert_eq!(
+            error.to_string(),
+            "group a: its additional groups lead back to itself (a -> a)"
+        );
+        let error = build(&[
+            (user("alice"), &["a"]),
+            (group("a"), &["d", "b"]),
+            (group("b"), &["c"]),
+            (group("c"), &["a"]),
+        ])
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "group a: its additional groups lead back to itself (a -> b -> c -> a)"
+        );
+
+        // Two ways to one group are no circle, and the group comes once.
+        let policy = build(&[
+            (user("alice"), &["a"]),
+            (group("a"), &["b", "c"]),
+            (group("b"), &["d"]),
+            (group("c"), &["d"]),
+        ])
+        .unwrap();
+        let dev = policy.environment(&env_id("dev")).unwrap();
+        assert_eq!(
+            policy.principals(dev),
+            vec![
+                user("alice"),
+                group("a"),
+                group("b"),
+                group("c"),
+                group("d")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_group_named_twice_over_is_used_once() {
+        // `dev` names infra, which alice draws on as well; infra owns `shared` and is named
+        // there again.
+        let policy = Policy::build(
+            vec![suffix_set("cloud", &["amazonaws.com"])],
+            BTreeMap::from([
+                (user("alice"), granted(&[])),
+                (group("infra"), granted(&["cloud"])),
+            ]),
+            vec![
+                environment("dev", user("alice"), &["infra"]),
+                environment("shared", group("infra"), &["infra"]),
+            ],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::from([(user("alice"), group_ids(&["infra"]))]),
+        )
+        .unwrap();
+        for (id, principals) in [
+            ("dev", vec![user("alice"), group("infra")]),
+            ("shared", vec![group("infra")]),
+        ] {
+            let environment = policy.environment(&env_id(id)).unwrap();
+            assert_eq!(policy.principals(environment), principals, "{id}");
+            assert_eq!(
+                policy.effective_grants(environment, now()).count(),
+                1,
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_token_names_every_group_the_environment_draws_on() {
+        use crate::JwtAccess;
+        let audience = JwtAudience::new("wiki").unwrap();
+        let wiki = PermissionSet::new(
+            set_id("wiki"),
+            vec![Permission::Jwt(
+                JwtAccess::new(audience.clone(), Claims::new(), Vec::new()).unwrap(),
+            )],
+        );
+        // `dev` names team; alice, its owner, draws on docs, which lends the audience.
+        let policy = Policy::build(
+            vec![wiki],
+            BTreeMap::from([
+                (user("alice"), granted(&[])),
+                (group("team"), granted(&[])),
+                (group("docs"), granted(&["wiki"])),
+            ]),
+            vec![environment("dev", user("alice"), &["team"])],
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::from([(user("alice"), group_ids(&["docs"]))]),
+        )
+        .unwrap();
+        let identity = policy
+            .jwt_identity(&env_id("dev"), &audience, now())
+            .unwrap();
+        assert_eq!(identity.owner, user("alice"));
+        assert_eq!(identity.groups, group_ids(&["docs", "team"]));
+        assert_eq!(identity.sets, BTreeSet::from([set_id("wiki")]));
+    }
+
     #[test]
     fn effective_grants_list_owner_then_groups_then_approved() {
         let mut policy = policy();
@@ -1701,6 +2263,7 @@ mod tests {
                 GroupId::new("infra").unwrap(),
                 members.iter().map(|m| UserId::new(*m).unwrap()).collect(),
             )]),
+            BTreeMap::new(),
         )
         .unwrap()
     }
@@ -1800,6 +2363,7 @@ mod tests {
                 Vec::new(),
                 BTreeMap::new(),
                 members,
+                BTreeMap::new(),
             )
         };
         let infra = GroupId::new("infra").unwrap();

@@ -11,7 +11,8 @@ pub enum Provenance {
     /// environment.
     Static {
         permission_set: PermissionSetId,
-        /// The owner or additional group through which the environment received the set.
+        /// The owner, or the group the environment draws on, through which it received the
+        /// set.
         principal: Principal,
     },
     /// Granted by a user who approved a request made from the environment.

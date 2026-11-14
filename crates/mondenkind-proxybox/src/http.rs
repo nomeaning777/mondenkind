@@ -1700,6 +1700,7 @@ mod tests {
             contacts: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
+            additional_groups: BTreeMap::new(),
             nodes: BTreeMap::new(),
             kubernetes_namespaces: BTreeMap::new(),
             secrets: BTreeMap::from([
@@ -2245,6 +2246,7 @@ additional_groups = ["docs"]
             contacts: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
+            additional_groups: BTreeMap::new(),
             nodes: BTreeMap::new(),
             kubernetes_namespaces: BTreeMap::new(),
             secrets: BTreeMap::from([(

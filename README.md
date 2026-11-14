@@ -42,6 +42,9 @@ Examples
 ## Environment
 
 - Environment belongs to a user or a group.
+- It uses its owner's sets and secrets, and those of the groups it or its owner draws on
+  (`additional_groups`). A credential shared by people and an agent is kept once, in such a
+  group ([docs/secrets.md](docs/secrets.md#one-secret-for-several-principals)).
 
 ## DNS
 

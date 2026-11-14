@@ -135,6 +135,57 @@ Scopes are carried and shown as written; what they mean is up to the kind. `opaq
 tokens and do. A `github-oauth-app` is lent by no set
 ([GitHub as a person](#github-as-a-person-signing-in)).
 
+### One secret for several principals
+
+A set binds its secrets to whoever holds it, so two principals holding one set use two
+secrets. To have several use the same one, the key of a shared MCP server say, used by
+people and by an agent that is a group of its own, keep it in a group and have the others
+draw on that group:
+
+```toml
+[groups.notes] # the key, and the set that lends it
+permission_sets = ["notes"]
+members = ["carol"] # who keeps the key
+
+[groups.notes.secrets.notes-key]
+file = "/etc/mondenkind/secrets/notes/notes-key"
+
+[groups.agent-a] # an agent: credentials of its own, and the people who approve for it
+members = ["alice"]
+additional_groups = ["notes"]
+
+[users.alice]
+additional_groups = ["notes"]
+```
+
+- `additional_groups` of a user or a group names groups whose sets and secrets every
+  environment of theirs uses too: the environments they own, and those that name the group
+  among their own `additional_groups`. It is what an environment's `additional_groups`
+  says, said once for the principal. Nothing has to be written on the environments, and
+  with KubeVirt neither an annotation nor a claim on the namespace (`docs/kubevirt.md`).
+- The sets stay bound to the group drawn on: its secret is used (`group:notes/notes-key`),
+  not one of that name the drawing principal may have. By its bare name the environment
+  owner's comes first, as with any group ([below](#using-them-from-an-environment)).
+- It nests: a group drawn on may draw on others, and they come along. A group that leads
+  back to itself is refused when the definitions are applied.
+- Only resources are lent. The members of `notes` keep its secrets and approve for the
+  environments `notes` owns; they decide nothing for alice's or the agent's. Drawing on
+  `notes` gives no say over its secrets: only its members store or replace them. Requests
+  from an environment go to its owner as ever, also for a set `notes` makes requestable.
+  What `notes` may choose for environments of its own (`selectable_permission_sets`) is not
+  passed on.
+- Only groups are drawn on. What a user has, a sign-in to GitHub for one, is used by that
+  user's environments alone.
+- Every environment of the principal gets it. For one environment alone, name the group in
+  that environment's `additional_groups` instead.
+
+Drawing on a group opens all of it, as naming it on an environment does: what its sets
+lend, and any other secret of the group, which the environment may ask for by name and its
+own owner approves ([below](#using-them-from-an-environment)). So keep in such a group only
+what everyone who draws on it may have; a `readable` secret there can be read in each of
+their environments. `mondenkind status` lists the groups an environment uses, and tokens
+name them (`groups`, `docs/jwt.md`).
+
 ## GitHub Apps
 
 A `github-app` secret is a GitHub App's private key plus where the App is installed. From

@@ -343,6 +343,7 @@ pub(crate) mod tests {
                     .into_iter()
                     .collect(),
             )]),
+            BTreeMap::new(),
         )
         .unwrap();
         let mut definitions = mondenkind_store::Definitions::default();

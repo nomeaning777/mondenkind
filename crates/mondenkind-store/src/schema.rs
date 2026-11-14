@@ -250,6 +250,13 @@ const MIGRATIONS: &[&str] = &[
      ALTER TABLE owned_secrets ADD COLUMN readable INTEGER NOT NULL DEFAULT 0;",
     // 22: where a set lets an SSH key ProxyBox holds log in
     "ALTER TABLE permission_set_secrets ADD COLUMN ssh TEXT NOT NULL DEFAULT '[]';",
+    // 23: the groups a user or a group draws on, for every environment it is a principal of
+    "CREATE TABLE principal_groups (
+         principal_kind TEXT NOT NULL CHECK (principal_kind IN ('user', 'group')),
+         principal_id TEXT NOT NULL,
+         group_id TEXT NOT NULL REFERENCES groups(id),
+         PRIMARY KEY (principal_kind, principal_id, group_id)
+     );",
 ];
 
 /// The schema version this build writes.
@@ -325,6 +332,47 @@ mod tests {
                      VALUES ('user', 'alice', 'selectable', 0, 'web');",
             )
             .unwrap();
+    }
+
+    #[test]
+    fn a_store_from_before_principals_drew_on_groups_is_brought_up() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .unwrap();
+        for (index, migration) in MIGRATIONS[..22].iter().enumerate() {
+            let version = index + 1;
+            connection
+                .execute_batch(&format!(
+                    "BEGIN; {migration} PRAGMA user_version = {version}; COMMIT;"
+                ))
+                .unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO users (id) VALUES ('alice');
+                 INSERT INTO groups (id) VALUES ('agent-a'), ('notes');",
+            )
+            .unwrap();
+        migrate(&connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO principal_groups (principal_kind, principal_id, group_id)
+                     VALUES ('user', 'alice', 'notes'), ('group', 'agent-a', 'notes');",
+            )
+            .unwrap();
+        // Only a group there is can be drawn on, and each once.
+        for row in ["('user', 'alice', 'ghosts')", "('user', 'alice', 'notes')"] {
+            assert!(
+                connection
+                    .execute_batch(&format!(
+                        "INSERT INTO principal_groups (principal_kind, principal_id, group_id)
+                             VALUES {row};"
+                    ))
+                    .is_err(),
+                "{row}"
+            );
+        }
     }
 
     #[test]

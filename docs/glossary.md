@@ -9,14 +9,25 @@ its MCP relay. It holds the policy and decides on every attempt.
 
 **Environment** (`IsolatedEnvironment`) — One sandbox, VM or container behind ProxyBox, known
 by its addresses on the isolated network (`addresses`), or, with KubeVirt, by its VM. It
-belongs to one **owner**, a user or a group, and may draw on **additional groups**. An
+belongs to one **owner**, a user or a group, and may draw on **additional groups**: the ones
+it names itself, and the ones its owner and they name in turn. An
 environment holds what its principals' permission sets grant, plus the sets chosen for it
 alone, plus what its requests have been approved for. Its name is an `EnvironmentId`.
 
 **Principal** — Whoever a permission set is bound to and a secret belongs to: a **user**
 (`user:alice`, a person, reached over Slack or identified by a tailnet login) or a **group**
-(`group:infra`, a set of users with shared resources, any of whom approves for the group's
-environments). An environment's principals are its owner and its additional groups.
+(`group:infra`: sets and secrets kept in one place, with **members**, the users who keep its
+secrets and any of whom approves for the environments it owns). A group is also how an agent
+with credentials of its own is told from the people who answer for it. An environment's
+principals are its owner and the groups it draws on.
+
+**Additional groups** (`additional_groups`) — Groups whose sets and secrets are used besides
+the owner's. An environment names them for itself; a user or a group names them for every
+environment it is a principal of, and what a group so named names in turn comes along. This
+lends resources and nothing else: the sets stay bound to the group, so its secrets are used;
+its members do not approve for these environments; and those who draw on it do not get to
+keep its secrets. A credential shared by people and an agent is kept once, in a group they
+draw on (`docs/secrets.md`).
 
 **Permission** — One thing an environment may do: resolve and reach a host (`domains`), make
 some requests to a host (`http`: methods and path patterns, intercepted and checked), reach

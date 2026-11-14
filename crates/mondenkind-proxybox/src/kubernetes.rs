@@ -1183,4 +1183,66 @@ mod tests {
                 .contains(&GroupId::new("ops").unwrap())
         );
     }
+
+    #[test]
+    fn groups_a_principal_draws_on_take_no_claim_and_no_annotation() {
+        // notes claims no namespace. alice draws on it, and so does the agent's group.
+        const DRAWN: &str = "[permission_sets.notes]\ndomains = [\"notes.example.com\"]\n\
+                             [users.alice]\nkubernetes_namespaces = [\"dev-env\"]\nadditional_groups = [\"notes\"]\n\
+                             [groups.agent-a]\nkubernetes_namespaces = [\"dev-env\"]\nmembers = [\"alice\"]\nadditional_groups = [\"notes\"]\n\
+                             [groups.notes]\npermission_sets = [\"notes\"]\n";
+        let mut mine = workload_at("dev-env", "vm-1", "dev", &["10.42.2.1"]);
+        mine.owner = Some("user:alice".parse().unwrap());
+        let mut agent = workload_at("dev-env", "vm-2", "agent", &["10.42.2.2"]);
+        agent.owner = Some("group:agent-a".parse().unwrap());
+        // What a VM names is its maker's word, and still takes the group's claim.
+        let mut named = workload_at("dev-env", "vm-3", "named", &["10.42.2.3"]);
+        named.owner = Some("user:alice".parse().unwrap());
+        named.additional_groups = vec![GroupId::new("notes").unwrap()];
+        let compiled = compile(DRAWN, &[mine, agent, named]).unwrap();
+        assert_eq!(
+            compiled.added,
+            [
+                ("agent".to_owned(), "dev-env/vm-2".to_owned()),
+                ("dev".to_owned(), "dev-env/vm-1".to_owned()),
+            ]
+        );
+        assert_eq!(compiled.skipped.len(), 1, "{:?}", compiled.skipped);
+        assert!(
+            compiled.skipped[0]
+                .1
+                .contains("group:notes does not claim namespace dev-env"),
+            "{:?}",
+            compiled.skipped
+        );
+
+        let policy = DefinitionsFile::parse(&compiled.text)
+            .unwrap()
+            .into_definitions()
+            .unwrap()
+            .policy()
+            .unwrap();
+        let notes = GroupId::new("notes").unwrap();
+        for id in ["dev", "agent"] {
+            let environment = policy
+                .environment(&EnvironmentId::new(id).unwrap())
+                .unwrap();
+            assert!(environment.additional_groups.is_empty(), "{id}");
+            assert_eq!(
+                policy.groups(environment),
+                std::collections::BTreeSet::from([notes.clone()]),
+                "{id}"
+            );
+            assert!(
+                policy
+                    .check_domain(
+                        &environment.id,
+                        &mondenkind_core::DomainName::parse("notes.example.com").unwrap(),
+                        jiff::Timestamp::now(),
+                    )
+                    .is_allowed(),
+                "{id}"
+            );
+        }
+    }
 }

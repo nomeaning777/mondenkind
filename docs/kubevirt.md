@@ -109,7 +109,12 @@ virt-launcher pod, owned and shaped as its annotations say, within what the file
   principal owns the VM. A VM cannot name anyone else: the file is the operator's, and a
   namespace is opened to a principal there.
 - `mondenkind/additional-groups: "infra"` (comma separated, `group:` may prefix each) adds
-  groups claiming the namespace, whose resources the environment may use too.
+  groups claiming the namespace, whose resources the environment may use too. Groups the
+  owner draws on in the file (`additional_groups` of the user or the group,
+  [docs/secrets.md](secrets.md#one-secret-for-several-principals)) take neither the
+  annotation nor a claim: every VM of that owner uses them. An annotation still takes the
+  claim, so when a group moves from the VMs' annotations into the file, take it off the
+  annotations before taking the namespace off the group.
 - `mondenkind/permission-sets: "tot, builtin:github-read"` (comma separated) chooses sets
   for this environment alone, among its owner's `selectable_permission_sets`, bound to the
   owner. One the owner may not choose is left out, and said so in the sidecar's log; the

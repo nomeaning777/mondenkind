@@ -402,6 +402,10 @@ pub struct Environment {
     /// members.
     #[serde(default)]
     pub approvers: Vec<String>,
+    /// The groups whose sets and secrets the environment uses besides its owner's, by name:
+    /// the additional groups it names, and the ones its owner and they draw on in turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<String>,
     /// Permission sets the environment holds without asking.
     pub granted_sets: Vec<PermissionSet>,
     /// Permission sets the environment may ask for.
