@@ -9,6 +9,7 @@ use mondenkind_core::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use crate::definitions::{principal_from_row, principal_row};
 use crate::{
     StoreError, corrupt, http_from_value, http_value, jwt_from_value, jwt_value, mcp_from_value,
     mcp_value, secret_from_value, secret_value, tcp_from_value, tcp_value,
@@ -205,11 +206,14 @@ pub(crate) fn record(
         )
         .optional()?
         .is_some();
+    // Whose the environment was is said once, when the request is first recorded: what
+    // happens to the request later does not change under whom it was made.
+    let (owner_kind, owner_id) = request.owner.as_ref().map(principal_row).unzip();
     transaction.execute(
         "INSERT INTO requests
              (id, environment_id, reason, requested_for_secs, requested_at,
-              state, decided_by, decided_at, expires_at, denial_reason)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+              state, decided_by, decided_at, expires_at, denial_reason, owner_kind, owner_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT (id) DO UPDATE SET
              state = excluded.state,
              decided_by = excluded.decided_by,
@@ -227,6 +231,8 @@ pub(crate) fn record(
             decided_at,
             expires_at,
             denial_reason,
+            owner_kind,
+            owner_id,
         ],
     )?;
     if !existed {
@@ -281,35 +287,55 @@ pub(crate) fn read_all(connection: &mut Connection) -> Result<Vec<PermissionRequ
     {
         let mut statement = transaction.prepare(
             "SELECT id, environment_id, reason, requested_for_secs, requested_at,
-                    state, decided_by, decided_at, expires_at, denial_reason
+                    state, decided_by, decided_at, expires_at, denial_reason,
+                    owner_kind, owner_id
              FROM requests ORDER BY requested_at, id",
         )?;
         let rows = statement.query_map([], |row| {
             Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                row.get::<_, Option<String>>(9)?,
+                (
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                ),
+                (
+                    row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<String>>(11)?,
+                ),
             ))
         })?;
         for row in rows {
-            let (id, environment, reason, for_secs, at, state, by, decided_at, expires, denial) =
-                row?;
+            let (
+                (id, environment, reason, for_secs, at, state, by, decided_at, expires, denial),
+                owner,
+            ) = row?;
             let id: RequestId = id
                 .parse()
                 .map_err(|e| corrupt("requests", format!("id {id:?}: {e}")))?;
             let environment: EnvironmentId = environment
                 .parse()
                 .map_err(|e| corrupt("requests", format!("environment_id {environment:?}: {e}")))?;
+            let owner = match owner {
+                (Some(kind), Some(owner)) => Some(principal_from_row("requests", &kind, &owner)?),
+                (None, None) => None,
+                _ => {
+                    return Err(corrupt(
+                        "requests",
+                        format!("request {id}: half an owner is recorded"),
+                    ));
+                }
+            };
             requests.push(PermissionRequest {
                 id,
                 environment,
+                owner,
                 items: Vec::new(),
                 reason,
                 requested_for: for_secs.map(SignedDuration::from_secs),
@@ -586,6 +612,42 @@ mod tests {
         assert_eq!(
             store.channel_posts().unwrap(),
             BTreeMap::from([(r.id.clone(), vec![again, bob])])
+        );
+    }
+
+    #[test]
+    fn a_request_keeps_the_owner_it_was_made_under() {
+        let store = Store::open_in_memory().unwrap();
+        let mut made = request("r1");
+        made.owner = Some("group:infra".parse().unwrap());
+        store
+            .record_request(&made, at("2026-11-06T10:00:01Z"))
+            .unwrap();
+        assert_eq!(store.requests().unwrap(), vec![made.clone()]);
+
+        // It is said once. What becomes of the request later is recorded; under whom it was
+        // made does not change, whatever a later record says.
+        let mut decided = made.clone();
+        decided.owner = Some("user:bob".parse().unwrap());
+        decided
+            .approve(alice(), at("2026-11-06T10:05:00Z"), None)
+            .unwrap();
+        store
+            .record_request(&decided, at("2026-11-06T10:05:00Z"))
+            .unwrap();
+        let read = store.requests().unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].owner, made.owner);
+        assert_eq!(read[0].state, decided.state);
+
+        // A row with half an owner is not read as one with none.
+        store
+            .execute("UPDATE requests SET owner_id = NULL")
+            .unwrap();
+        let error = store.requests().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "requests: request r1: half an owner is recorded"
         );
     }
 

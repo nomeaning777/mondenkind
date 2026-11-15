@@ -270,6 +270,7 @@ mod tests {
         PermissionRequest {
             id: "r1".into(),
             environment: "dev".into(),
+            owner: None,
             items: vec![
                 RequestedItem::Set("prod".into()),
                 RequestedItem::Permission(Permission::Domain("*.npmjs.org".into())),

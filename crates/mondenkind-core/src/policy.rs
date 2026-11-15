@@ -116,6 +116,16 @@ pub enum PolicyError {
     NoApprover(EnvironmentId),
     #[error("request {request}: {user} is not one of its approvers")]
     NotAnApprover { request: RequestId, user: UserId },
+    /// The request was made under the environment's name when the environment was someone
+    /// else's.
+    #[error(
+        "request {request} was made when environment {environment} was {owner}'s; nobody decides it for the environment that has the name now"
+    )]
+    RequestOfAnotherOwner {
+        request: RequestId,
+        environment: EnvironmentId,
+        owner: Principal,
+    },
     #[error(
         "request {request}: the approval must expire, and no later than {max:#} after approval"
     )]
@@ -475,14 +485,47 @@ impl Policy {
         self.requests.values()
     }
 
-    /// Requests made from `environment`, in id order.
+    /// The requests that are `environment`'s, in id order
+    /// ([`is_request_of`](Self::is_request_of)).
     pub fn requests_of<'a>(
         &'a self,
-        environment: &'a EnvironmentId,
+        environment: &'a IsolatedEnvironment,
     ) -> impl Iterator<Item = &'a PermissionRequest> + 'a {
         self.requests
             .values()
-            .filter(move |request| request.environment == *environment)
+            .filter(move |request| self.is_request_of(environment, request))
+    }
+
+    /// Whether `request` is `environment`'s: made under its name, while the environment was
+    /// its present owner's. A request is the owner's environment's and no other's: when the
+    /// name comes to be another owner's environment, what was asked and approved before is
+    /// kept, and is neither shown to the new one, nor decided for it, nor in force there. A
+    /// request recorded before owners were kept goes by the name alone.
+    pub fn is_request_of(
+        &self,
+        environment: &IsolatedEnvironment,
+        request: &PermissionRequest,
+    ) -> bool {
+        request.environment == environment.id
+            && request
+                .owner
+                .as_ref()
+                .is_none_or(|owner| *owner == environment.owner)
+    }
+
+    /// Whether an approval of `request`, one of `environment`'s, holds as far as whose the
+    /// environment is goes. A request recorded before owners were kept says nothing of whose
+    /// the environment was when it was approved, and so holds only while the user who
+    /// approved it still approves for the environment.
+    fn approval_stands(
+        &self,
+        environment: &IsolatedEnvironment,
+        request: &PermissionRequest,
+    ) -> bool {
+        match (&request.owner, &request.state) {
+            (None, RequestState::Approved { by, .. }) => self.approvers(environment).contains(&by),
+            _ => true,
+        }
     }
 
     /// The user who decides requests from `environment`: its owner.
@@ -504,12 +547,11 @@ impl Policy {
         }
     }
 
-    /// Records a pending request after checking that its environment exists and that every
-    /// permission set it names is requestable by that environment.
     /// Puts back a request recorded earlier, in whatever state it reached, without the checks
     /// of [`submit_request`](Self::submit_request): the definitions may have changed since it
     /// was submitted, and the record is kept as history either way. A request for an
-    /// environment that no longer exists is inert; a set that no longer exists grants nothing.
+    /// environment that no longer exists is inert, as is one made when the environment was
+    /// another owner's; a set that no longer exists grants nothing.
     pub fn restore_request(&mut self, request: PermissionRequest) -> Result<(), PolicyError> {
         if self.requests.contains_key(&request.id) {
             return Err(PolicyError::DuplicateRequest(request.id));
@@ -518,7 +560,10 @@ impl Policy {
         Ok(())
     }
 
-    pub fn submit_request(&mut self, request: PermissionRequest) -> Result<(), PolicyError> {
+    /// Records a pending request after checking that its environment exists and that every
+    /// permission set it names is requestable by that environment. The request is recorded
+    /// as that environment's under its present owner.
+    pub fn submit_request(&mut self, mut request: PermissionRequest) -> Result<(), PolicyError> {
         if !request.is_pending() {
             return Err(RequestError::NotPending(request.id.clone()).into());
         }
@@ -562,6 +607,7 @@ impl Policy {
                 ) => {}
             }
         }
+        request.owner = Some(environment.owner.clone());
         self.requests.insert(request.id.clone(), request);
         Ok(())
     }
@@ -775,6 +821,17 @@ impl Policy {
             .environments
             .get(&request.environment)
             .ok_or_else(|| PolicyError::UnknownEnvironment(request.environment.clone()))?;
+        // Whoever approves for the environment now answers for it as it is now, not for
+        // what was asked from the name when it was someone else's.
+        if let Some(owner) = &request.owner
+            && *owner != environment.owner
+        {
+            return Err(PolicyError::RequestOfAnotherOwner {
+                request: request.id.clone(),
+                environment: environment.id.clone(),
+                owner: owner.clone(),
+            });
+        }
         let approvers = self.approvers(environment);
         if approvers.is_empty() {
             return Err(PolicyError::NoApprover(environment.id.clone()));
@@ -807,17 +864,22 @@ impl Policy {
         })
     }
 
-    /// The grants an approved request gives `environment`. A set's permissions are granted as
-    /// they are, while some principal still offers it; its secret parameters are bound to
-    /// that principal. A secret asked for by itself is granted while its owner is still one
-    /// of the environment's principals.
+    /// The grants an approved request gives `environment`, which the request is one of. A
+    /// set's permissions are granted as they are, while some principal still offers it; its
+    /// secret parameters are bound to that principal. A secret asked for by itself is granted
+    /// while its owner is still one of the environment's principals. Nothing is granted by an
+    /// approval that no longer stands ([`approval_stands`](Self::approval_stands)).
     fn grants_of<'a>(
         &'a self,
         environment: &'a IsolatedEnvironment,
         request: &'a PermissionRequest,
     ) -> impl Iterator<Item = Grant> + 'a {
         let decision = match &request.state {
-            RequestState::Approved { by, at, expires_at } => Some((by.clone(), *at, *expires_at)),
+            RequestState::Approved { by, at, expires_at }
+                if self.approval_stands(environment, request) =>
+            {
+                Some((by.clone(), *at, *expires_at))
+            }
             _ => None,
         };
         decision
@@ -906,7 +968,7 @@ impl Policy {
             .flat_map(move |set| set.bind(environment.owner.clone()));
         let from_sets = from_sets.chain(chosen);
         let approved = self
-            .requests_of(&environment.id)
+            .requests_of(environment)
             .flat_map(move |request| self.grants_of(environment, request));
         from_sets
             .chain(approved)
@@ -943,11 +1005,13 @@ impl Policy {
                 held.push((set, Some(environment.owner.clone())));
             }
         }
-        for request in self.requests_of(&environment.id) {
+        for request in self.requests_of(environment) {
             let RequestState::Approved { expires_at, .. } = &request.state else {
                 continue;
             };
-            if expires_at.is_some_and(|expiry| expiry <= now) {
+            if expires_at.is_some_and(|expiry| expiry <= now)
+                || !self.approval_stands(environment, request)
+            {
                 continue;
             }
             for item in &request.items {
@@ -2320,7 +2384,12 @@ mod tests {
             policy.submit_request(decided),
             Err(PolicyError::Request(RequestError::NotPending(_)))
         ));
-        assert_eq!(policy.requests_of(&env_id("dev")).count(), 1);
+        assert_eq!(
+            policy
+                .requests_of(policy.environment(&env_id("dev")).unwrap())
+                .count(),
+            1
+        );
     }
 
     /// The fixture plus users bob and carol, with `infra` having `members`.
@@ -3076,11 +3145,230 @@ mod tests {
             }) if *request == request_id("kept")
         ));
         assert_eq!(policy.requests().count(), 2);
-        assert_eq!(policy.requests_of(&env_id("dev")).count(), 1);
+        assert_eq!(
+            policy
+                .requests_of(policy.environment(&env_id("dev")).unwrap())
+                .count(),
+            1
+        );
         assert_eq!(
             policy.restore_request(kept).unwrap_err(),
             PolicyError::DuplicateRequest(request_id("kept"))
         );
+    }
+
+    #[test]
+    fn a_request_is_the_environment_s_only_under_the_owner_it_was_made_under() {
+        let requestable = |sets: &[&str]| Attachment {
+            granted: Vec::new(),
+            requestable: sets.iter().map(|s| set_id(s)).collect(),
+            selectable: Vec::new(),
+        };
+        // `dev` is `owner`'s; everybody may request `prod`; infra has `members`.
+        let build = |owner: Principal, members: &[&str]| {
+            Policy::build(
+                vec![suffix_set("prod", &["prod.example.net"])],
+                BTreeMap::from([
+                    (user("alice"), requestable(&["prod"])),
+                    (user("bob"), requestable(&["prod"])),
+                    (group("infra"), requestable(&["prod"])),
+                ]),
+                vec![environment("dev", owner, &[])],
+                BTreeMap::new(),
+                BTreeMap::from([(
+                    GroupId::new("infra").unwrap(),
+                    members.iter().map(|m| UserId::new(*m).unwrap()).collect(),
+                )]),
+                BTreeMap::new(),
+            )
+            .unwrap()
+        };
+        let bob = UserId::new("bob").unwrap();
+        let reaches = |policy: &Policy, domain: &str| {
+            policy
+                .check_domain(&env_id("dev"), &name(domain), now())
+                .is_allowed()
+        };
+
+        // alice's `dev` asks for a set and two hosts; she approves the set and one host.
+        let mut policy = build(user("alice"), &["alice", "bob"]);
+        for (id, item) in [
+            ("r-set", RequestedItem::Set(set_id("prod"))),
+            ("r-host", RequestedItem::Permission(exact("example.com"))),
+            ("r-open", RequestedItem::Permission(exact("example.org"))),
+        ] {
+            policy
+                .submit_request(request(id, "dev", vec![item]))
+                .unwrap();
+        }
+        for id in ["r-set", "r-host"] {
+            policy
+                .approve_request(&request_id(id), &alice(), now(), None)
+                .unwrap();
+        }
+        assert!(
+            policy
+                .requests()
+                .all(|request| request.owner == Some(user("alice")))
+        );
+        let recorded: Vec<PermissionRequest> = policy.requests().cloned().collect();
+        let restored = |mut policy: Policy| {
+            for request in &recorded {
+                policy.restore_request(request.clone()).unwrap();
+            }
+            policy
+        };
+
+        // Still alice's, as after a restart of the VM or of ProxyBox: all as it was.
+        let same = restored(build(user("alice"), &["alice", "bob"]));
+        assert!(reaches(&same, "prod.example.net") && reaches(&same, "example.com"));
+        let dev = same.environment(&env_id("dev")).unwrap();
+        assert_eq!(same.requests_of(dev).count(), 3);
+
+        // The name is now another owner's environment: bob's, or a group's that alice is
+        // even a member of. Either could ask for `prod`, and neither has approved a thing.
+        for owner in [user("bob"), group("infra")] {
+            let mut other = restored(build(owner.clone(), &["alice", "bob"]));
+            assert!(!reaches(&other, "prod.example.net"), "{owner}");
+            assert!(!reaches(&other, "example.com"), "{owner}");
+            let dev = other.environment(&env_id("dev")).unwrap();
+            assert_eq!(other.requests_of(dev).count(), 0, "{owner}");
+            assert!(other.held_sets(dev, now()).is_empty(), "{owner}");
+            assert!(
+                recorded
+                    .iter()
+                    .all(|request| !other.is_request_of(dev, request)),
+                "{owner}"
+            );
+            // Kept, and nobody's to decide: not the present approvers', not alice's.
+            assert_eq!(other.requests().count(), 3, "{owner}");
+            for by in [&alice(), &bob] {
+                let error = other
+                    .approve_request(&request_id("r-open"), by, now(), None)
+                    .unwrap_err();
+                assert_eq!(
+                    error,
+                    PolicyError::RequestOfAnotherOwner {
+                        request: request_id("r-open"),
+                        environment: env_id("dev"),
+                        owner: user("alice"),
+                    },
+                    "{owner}"
+                );
+                assert_eq!(
+                    error.to_string(),
+                    "request r-open was made when environment dev was user:alice's; nobody decides it for the environment that has the name now"
+                );
+                assert!(matches!(
+                    other.deny_request(&request_id("r-open"), by, now(), None),
+                    Err(PolicyError::RequestOfAnotherOwner { .. })
+                ));
+                assert!(matches!(
+                    other.revoke_request(&request_id("r-set"), by, now()),
+                    Err(PolicyError::RequestOfAnotherOwner { .. })
+                ));
+            }
+            // What nobody decided runs out as ever.
+            assert_eq!(
+                other.expire_overdue_requests(now() + SignedDuration::from_hours(2)),
+                vec![request_id("r-open")],
+                "{owner}"
+            );
+        }
+
+        // Back with alice, what she approved holds again.
+        let back = restored(build(user("alice"), &[]));
+        assert!(reaches(&back, "prod.example.net") && reaches(&back, "example.com"));
+    }
+
+    #[test]
+    fn an_approval_outlasts_the_membership_of_who_gave_it() {
+        // `shared` is infra's. alice approves for it, and then leaves the group.
+        let mut policy = policy_with_members(&["alice", "bob"]);
+        policy
+            .submit_request(request(
+                "r1",
+                "shared",
+                vec![RequestedItem::Permission(exact("example.com"))],
+            ))
+            .unwrap();
+        policy
+            .approve_request(&request_id("r1"), &alice(), now(), None)
+            .unwrap();
+        let approved = policy.request(&request_id("r1")).unwrap().clone();
+        assert_eq!(approved.owner, Some(group("infra")));
+
+        let mut later = policy_with_members(&["bob"]);
+        later.restore_request(approved).unwrap();
+        let reaches = |policy: &Policy| {
+            policy
+                .check_domain(&env_id("shared"), &name("example.com"), now())
+                .is_allowed()
+        };
+        // The group approved, through her; it still owns the environment.
+        assert!(reaches(&later));
+        // Who is still there may take it back.
+        assert!(matches!(
+            later.revoke_request(&request_id("r1"), &alice(), now()),
+            Err(PolicyError::NotAnApprover { .. })
+        ));
+        later
+            .revoke_request(&request_id("r1"), &UserId::new("bob").unwrap(), now())
+            .unwrap();
+        assert!(!reaches(&later));
+    }
+
+    #[test]
+    fn an_approval_recorded_without_an_owner_holds_while_its_approver_still_approves() {
+        let bob = UserId::new("bob").unwrap();
+        let example = || vec![RequestedItem::Permission(exact("example.com"))];
+        let approved = |id: &str, environment: &str| {
+            let mut request = request(id, environment, example());
+            request.approve(alice(), now(), None).unwrap();
+            assert_eq!(request.owner, None);
+            request
+        };
+        let reaches = |policy: &Policy, environment: &str| {
+            policy
+                .check_domain(&env_id(environment), &name("example.com"), now())
+                .is_allowed()
+        };
+
+        // A group's environment: alice approved, and is a member or no longer is.
+        for (members, holds) in [(&["alice", "bob"][..], true), (&["bob"][..], false)] {
+            let mut policy = policy_with_members(members);
+            policy.restore_request(approved("old", "shared")).unwrap();
+            assert_eq!(reaches(&policy, "shared"), holds, "{members:?}");
+        }
+
+        // A user's environment: still alice's, or the name is bob's now.
+        let mut alices = policy();
+        alices.restore_request(approved("old", "dev")).unwrap();
+        assert!(reaches(&alices, "dev"));
+        let mut bobs = Policy::new(
+            Vec::new(),
+            declared(),
+            vec![environment("dev", user("bob"), &[])],
+        )
+        .unwrap();
+        bobs.restore_request(approved("old", "dev")).unwrap();
+        assert!(!reaches(&bobs, "dev"));
+        // Nothing says whose it was, so it goes by the name: bob sees it and may end it.
+        let dev = bobs.environment(&env_id("dev")).unwrap();
+        assert_eq!(bobs.requests_of(dev).count(), 1);
+        assert!(bobs.held_sets(dev, now()).is_empty());
+        bobs.revoke_request(&request_id("old"), &bob, now())
+            .unwrap();
+
+        // One not decided yet is decided by who approves now, as before.
+        let mut policy = policy();
+        policy
+            .restore_request(request("open", "dev", example()))
+            .unwrap();
+        policy
+            .approve_request(&request_id("open"), &alice(), now(), None)
+            .unwrap();
+        assert!(reaches(&policy, "dev"));
     }
 
     #[test]

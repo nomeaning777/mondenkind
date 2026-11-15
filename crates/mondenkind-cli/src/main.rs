@@ -2165,6 +2165,7 @@ mod tests {
         let request = api::PermissionRequest {
             id: "r1".into(),
             environment: "sandbox".into(),
+            owner: None,
             items: vec![
                 api::RequestedItem::Set("nodejs".into()),
                 api::RequestedItem::Permission(api::Permission::Domain("*.example.net".into())),

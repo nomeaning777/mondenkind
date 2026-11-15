@@ -620,8 +620,9 @@ mondenkind request --secret github-app --scope repositories=nomeaning777/tot --r
 
 A bare name is resolved the same way at request time; the approver sees the full name.
 Such an approval lends the secret while its owner is still one of the environment's
-principals. Once the group is taken from the environment or from its owner, or the
-environment's name passes to another owner, the approval stays on record and lends nothing.
+principals. Once the group is taken from the environment or from its owner, the approval
+stays on record and lends nothing; and no approval follows an environment's name to another
+owner (`docs/glossary.md`, "Permission request").
 
 ## What ProxyBox records
 

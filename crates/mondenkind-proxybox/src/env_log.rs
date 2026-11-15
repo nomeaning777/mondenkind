@@ -482,7 +482,7 @@ pub fn judge(
         RequestedItem::Permission(permission) => covers(permission),
     };
     if let Some(request) = policy
-        .requests_of(&environment.id)
+        .requests_of(environment)
         .filter(|request| request.state == RequestState::Pending)
         .find(|request| request.items.iter().any(item_covers))
     {

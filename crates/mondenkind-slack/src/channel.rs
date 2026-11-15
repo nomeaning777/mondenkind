@@ -367,6 +367,7 @@ mod tests {
         PermissionRequest {
             id: "r1".into(),
             environment: "dev".into(),
+            owner: None,
             items: vec![RequestedItem::Set("prod".into())],
             reason: "deploy".into(),
             requested_for: Some("1h".parse().unwrap()),

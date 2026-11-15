@@ -257,6 +257,9 @@ const MIGRATIONS: &[&str] = &[
          group_id TEXT NOT NULL REFERENCES groups(id),
          PRIMARY KEY (principal_kind, principal_id, group_id)
      );",
+    // 24: whose the environment was when a request was made; the ones there were do not say
+    "ALTER TABLE requests ADD COLUMN owner_kind TEXT CHECK (owner_kind IN ('user', 'group'));
+     ALTER TABLE requests ADD COLUMN owner_id TEXT;",
 ];
 
 /// The schema version this build writes.
@@ -373,6 +376,43 @@ mod tests {
                 "{row}"
             );
         }
+    }
+
+    #[test]
+    fn requests_from_before_owners_were_kept_say_none() {
+        let connection = Connection::open_in_memory().unwrap();
+        for (index, migration) in MIGRATIONS[..23].iter().enumerate() {
+            let version = index + 1;
+            connection
+                .execute_batch(&format!(
+                    "BEGIN; {migration} PRAGMA user_version = {version}; COMMIT;"
+                ))
+                .unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO requests (id, environment_id, reason, requested_at, state, decided_by, decided_at)
+                     VALUES ('r1', 'dev', '', '2026-11-06T10:00:00Z', 'approved', 'alice', '2026-11-06T10:05:00Z');",
+            )
+            .unwrap();
+        migrate(&connection).unwrap();
+        let owner: (Option<String>, Option<String>) = connection
+            .query_row(
+                "SELECT owner_kind, owner_id FROM requests WHERE id = 'r1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(owner, (None, None));
+        // An owner is a user or a group.
+        assert!(
+            connection
+                .execute_batch("UPDATE requests SET owner_kind = 'team', owner_id = 'x'")
+                .is_err()
+        );
+        connection
+            .execute_batch("UPDATE requests SET owner_kind = 'group', owner_id = 'infra'")
+            .unwrap();
     }
 
     #[test]

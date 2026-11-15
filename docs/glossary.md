@@ -60,7 +60,14 @@ duration. The **approver** (the owner, or any member of the owning group) decide
 **approval channel**, Slack today, or the admin API. Approval grants at once; expiry,
 denial and revocation end it. An approved set grants only while a principal of the
 environment still offers it, as requestable or selectable; an approved secret is lent only
-while its owner is still one of the environment's principals.
+while its owner is still one of the environment's principals. A request is the
+environment's under the owner it had when the request was made: an environment that stops
+and comes back under its name has its approvals again, while one of that name with another
+owner has none of them. They are kept on record, and neither shown to the new one, nor
+decided for it, nor in force there. Who approved does not matter afterwards: a group
+approves through a member, and the approval holds when that member has left. An approval
+recorded before ProxyBox kept the owner (schema 24) does not say whose the environment was,
+and holds while the user who gave it still approves for the environment.
 
 **Definitions** — The TOML file an administrator writes: permission sets, users, groups,
 their secrets and contacts, MCP servers and, outside Kubernetes, the environments. Applying

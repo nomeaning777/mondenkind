@@ -2,7 +2,7 @@
 
 use jiff::{SignedDuration, Timestamp};
 
-use crate::{EnvironmentId, Permission, PermissionSetId, RequestId, UserId};
+use crate::{EnvironmentId, Permission, PermissionSetId, Principal, RequestId, UserId};
 
 /// One thing a request asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,6 +56,12 @@ pub enum RequestError {
 pub struct PermissionRequest {
     pub id: RequestId,
     pub environment: EnvironmentId,
+    /// Whose the environment was when the request was made. The request is the environment
+    /// of that owner's: should the name come to be another owner's environment, the request
+    /// is neither shown to it, nor decided for it, nor in force there. The policy fills it in
+    /// when it takes the request; `None` before that, and for requests recorded before owners
+    /// were kept.
+    pub owner: Option<Principal>,
     /// Never empty.
     pub items: Vec<RequestedItem>,
     /// Written by the requester for the approver.
@@ -85,6 +91,7 @@ impl PermissionRequest {
         Ok(Self {
             id,
             environment,
+            owner: None,
             items,
             reason: reason.into(),
             requested_for,

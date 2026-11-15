@@ -215,7 +215,9 @@ impl From<PolicyError> for ApiError {
                 (S::FORBIDDEN, Code::NotRequestable)
             }
             PolicyError::NoApprover(_) => (S::CONFLICT, Code::NoApprover),
-            PolicyError::NotAnApprover { .. } => (S::FORBIDDEN, Code::NotAnApprover),
+            PolicyError::NotAnApprover { .. } | PolicyError::RequestOfAnotherOwner { .. } => {
+                (S::FORBIDDEN, Code::NotAnApprover)
+            }
             PolicyError::ApprovalTooLong { .. } => (S::UNPROCESSABLE_ENTITY, Code::ApprovalTooLong),
             PolicyError::ExpiryNotAfterApproval(_) => {
                 (S::UNPROCESSABLE_ENTITY, Code::InvalidRequest)
@@ -1417,10 +1419,10 @@ async fn list_own_requests(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> ApiResult<Vec<api::PermissionRequest>> {
     let policy = read(&policy);
-    let environment = identify(&policy, peer.ip())?.id.clone();
+    let environment = identify(&policy, peer.ip())?;
     Ok(Json(
         policy
-            .requests_of(&environment)
+            .requests_of(environment)
             .map(|request| request_view(&policy, request))
             .collect(),
     ))
@@ -1432,10 +1434,11 @@ async fn get_own_request(
     Path(id): Path<String>,
 ) -> ApiResult<api::PermissionRequest> {
     let policy = read(&policy);
-    let environment = identify(&policy, peer.ip())?.id.clone();
+    let environment = identify(&policy, peer.ip())?;
     let request = find_request(&policy, &id)?;
-    if request.environment != environment {
-        // Not revealing other environments' requests, not even their existence.
+    if !policy.is_request_of(environment, request) {
+        // Not revealing other environments' requests, not even their existence: those of
+        // other names, and those made under this name when it was another owner's.
         return Err(ApiError::unknown_request(&id));
     }
     Ok(Json(request_view(&policy, request)))
@@ -1866,6 +1869,7 @@ pub(crate) fn request_view(policy: &Policy, request: &PermissionRequest) -> api:
     api::PermissionRequest {
         id: request.id.to_string(),
         environment: request.environment.to_string(),
+        owner: request.owner.as_ref().map(ToString::to_string),
         items: request.items.iter().map(item_view).collect(),
         reason: request.reason.clone(),
         requested_for: request.requested_for.map(duration_to_span),
@@ -3753,6 +3757,106 @@ func main() {
                 .identify("10.9.0.7".parse().unwrap())
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn a_name_that_passes_to_another_owner_takes_no_request_along() {
+        let policy = policy();
+        let put = |owner: &str| {
+            let mut request = Request::builder()
+                .method("PUT")
+                .uri("/v1/definitions")
+                .body(Body::from(format!(
+                    "[users.alice]\n[users.bob]\n\
+                     [environments.dev]\nowner = \"user:{owner}\"\naddresses = [\"{DEV_IP}/32\"]\n"
+                )))
+                .unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from((Ipv4Addr::LOCALHOST, 40000))));
+            admin_router(state(&policy)).oneshot(request)
+        };
+        let ask =
+            |domain: &str| json!({"items": [{"permission": {"domain": domain}}], "reason": "docs"});
+        let approve = |id: &str, by: &str| {
+            let (policy, path) = (&policy, format!("/v1/requests/{id}/approve"));
+            let body = json!({"by": by, "expires_in": "30m"});
+            async move { admin(policy, "POST", &path, Some(body)).await }
+        };
+        let reaches = |domain: &str| {
+            read(&policy)
+                .check_domain(
+                    &EnvironmentId::new("dev").unwrap(),
+                    &DomainName::parse(domain).unwrap(),
+                    Timestamp::now(),
+                )
+                .is_allowed()
+        };
+
+        // alice's `dev` asks twice, and she approves the first.
+        let approved = submit(&policy, ask("example.org")).await;
+        let open = submit(&policy, ask("example.net")).await;
+        let (status, json) = approve(&approved, "alice").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["owner"], "user:alice");
+        assert!(reaches("example.org"));
+
+        // The definitions change: the name and the address are an environment of bob's.
+        assert_eq!(put("bob").await.unwrap().status(), StatusCode::OK);
+        assert!(!reaches("example.org"));
+        // It is shown none of what alice's asked.
+        let (_, json) = env(&policy, DEV_IP, "GET", "/v1/requests", None).await;
+        assert_eq!(json, json!([]));
+        for id in [&approved, &open] {
+            let path = format!("/v1/requests/{id}");
+            let (status, json) = env(&policy, DEV_IP, "GET", &path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+            assert_eq!(json["code"], "unknown_request");
+        }
+        // The operator sees them still, with whose they were; nobody decides them for bob's.
+        let (status, json) = admin(&policy, "GET", &format!("/v1/requests/{open}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["state"], "pending");
+        assert_eq!(json["owner"], "user:alice");
+        for by in ["bob", "alice"] {
+            let (status, json) = approve(&open, by).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+            assert_eq!(json["code"], "not_an_approver");
+            assert!(
+                json["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("was made when environment dev was user:alice's"),
+                "{json}"
+            );
+        }
+        // What bob's asks is bob's, and holds once he approves it.
+        let bobs = submit(&policy, ask("example.com")).await;
+        let (status, json) = approve(&bobs, "bob").await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["owner"], "user:bob");
+        assert!(reaches("example.com"));
+        let (_, json) = env(&policy, DEV_IP, "GET", "/v1/requests", None).await;
+        assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+
+        // Back with alice, her approval holds again and bob's does not.
+        assert_eq!(put("alice").await.unwrap().status(), StatusCode::OK);
+        assert!(reaches("example.org"));
+        assert!(!reaches("example.com"));
+        // Across a restart too: the store says under whom each was made.
+        let stored = read(&policy).store().requests().unwrap();
+        let owners: BTreeMap<String, String> = stored
+            .iter()
+            .map(|request| {
+                (
+                    request.id.to_string(),
+                    request.owner.as_ref().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(owners[&approved], "user:alice");
+        assert_eq!(owners[&open], "user:alice");
+        assert_eq!(owners[&bobs], "user:bob");
     }
 
     #[tokio::test]

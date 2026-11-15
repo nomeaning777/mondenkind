@@ -61,7 +61,9 @@ pub fn channel() -> (Notifications, mpsc::UnboundedReceiver<RequestEvent>) {
 
 /// Receiver side: owns the channel and remembers what it posted. Every approver of the
 /// environment is reached at the contact the definitions give them for the channel, as
-/// they stand at posting time; one decision updates every post.
+/// they stand at posting time; one decision updates every post. A request made when the
+/// environment's name was another owner's is posted to nobody: it is not the present
+/// approvers' to see or decide.
 pub struct Notifier {
     policy: SharedPolicy,
     channel: Box<dyn ApprovalChannel>,
@@ -116,6 +118,14 @@ impl Notifier {
                 warn!(request = %id, environment = %request.environment, "request belongs to an unknown environment");
                 return;
             };
+            // Events are handled after the fact, and the definitions may have changed in
+            // between. A request is the environment's under the owner it was made under: one
+            // made when the name was someone else's is none of the present approvers' to
+            // hear of, and they could not decide it either.
+            if !policy.is_request_of(environment, request) {
+                warn!(request = %id, environment = %request.environment, "the environment passed to another owner before the request was posted; not posting it");
+                return;
+            }
             let approvers = policy.approvers(environment);
             if approvers.is_empty() {
                 warn!(request = %id, environment = %request.environment, "nobody can approve this request; not posting it");
@@ -470,6 +480,67 @@ pub(crate) mod tests {
                     state: "denied".into()
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_is_not_posted_to_whoever_has_the_name_by_then() {
+        let channel = FakeChannel::default();
+        let (notifications, mut notifier, policy) = notifier(channel.clone());
+        let id = submit(&policy, "r4", "dev");
+        notifications.submitted(&id);
+
+        // Before the notifier gets to it, the name `dev` becomes an environment of bob's,
+        // who is reached on the channel as well.
+        let prod = PermissionSetId::new("prod").unwrap();
+        let attachment = Attachment {
+            granted: Vec::new(),
+            requestable: vec![prod.clone()],
+            selectable: Vec::new(),
+        };
+        let bobs = |id: &str| {
+            IsolatedEnvironment::new(
+                EnvironmentId::new(id).unwrap(),
+                Principal::User(user("bob")),
+            )
+        };
+        let mut definitions = mondenkind_store::Definitions {
+            permission_sets: vec![PermissionSet::new(prod, Vec::new())],
+            attachments: BTreeMap::from([
+                (Principal::User(user("alice")), attachment.clone()),
+                (Principal::User(user("bob")), attachment),
+            ]),
+            environments: vec![bobs("dev"), bobs("other")],
+            ..Default::default()
+        };
+        for (name, contact) in [("alice", "D0ALICE"), ("bob", "D0BOB")] {
+            definitions.contacts.insert(
+                user(name),
+                BTreeMap::from([("fake".to_owned(), contact.to_owned())]),
+            );
+        }
+        crate::state::write(&policy)
+            .replace_definitions(definitions, mondenkind_store::Via::AdminOperator, None)
+            .unwrap();
+
+        // What alice's environment asked is none of bob's to hear of, and alice no longer
+        // decides for the name.
+        let event = notifier.events.recv().await.unwrap();
+        notifier.handle(event).await;
+        assert!(channel.calls.lock().unwrap().is_empty());
+        assert!(notifier.posted.is_empty());
+        assert!(read(&policy).store().channel_posts().unwrap().is_empty());
+
+        // What bob's own asks reaches him.
+        let mine = submit(&policy, "r5", "dev");
+        notifier.handle(RequestEvent::Submitted(mine)).await;
+        assert_eq!(
+            *channel.calls.lock().unwrap(),
+            vec![Call::Post {
+                to: "D0BOB".into(),
+                request: "r5".into(),
+                state: "pending".into()
+            }]
         );
     }
 

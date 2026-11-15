@@ -117,6 +117,12 @@ pub enum RequestState {
 pub struct PermissionRequest {
     pub id: String,
     pub environment: String,
+    /// Whose the environment was when the request was made, `user:alice` or `group:infra`:
+    /// the request is that owner's environment's, and nothing of it holds for an
+    /// environment of the same name that is someone else's. Absent on requests recorded
+    /// before owners were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
     pub items: Vec<RequestedItem>,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -958,6 +964,7 @@ mod tests {
         let request = PermissionRequest {
             id: "r1".into(),
             environment: "dev".into(),
+            owner: Some("user:alice".into()),
             items: vec![RequestedItem::Set("prod".into())],
             reason: "deploy".into(),
             requested_for: None,
@@ -975,6 +982,7 @@ mod tests {
             json!({
                 "id": "r1",
                 "environment": "dev",
+                "owner": "user:alice",
                 "items": [{"set": "prod"}],
                 "reason": "deploy",
                 "requested_at": "2026-11-05T10:00:00Z",

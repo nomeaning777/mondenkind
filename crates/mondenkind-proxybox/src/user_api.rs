@@ -110,19 +110,31 @@ fn approves_for(policy: &Policy, user: &UserId, environment: &IsolatedEnvironmen
     policy.approvers(environment).contains(&user)
 }
 
-/// The request `id` if `person` approves for its environment. Otherwise it is unknown to
-/// them: other people's requests are not revealed, not even their existence.
+/// Whether `request` is one `person` decides: made from an environment they approve for,
+/// while it was its present owner's. What was asked under the name when the environment was
+/// someone else's is not theirs to see or decide.
+fn decides(policy: &Policy, person: &Person, request: &PermissionRequest) -> bool {
+    policy
+        .environment(&request.environment)
+        .is_some_and(|environment| {
+            approves_for(policy, &person.user, environment)
+                && policy.is_request_of(environment, request)
+        })
+}
+
+/// The request `id` if `person` decides it. Otherwise it is unknown to them: other people's
+/// requests are not revealed, not even their existence.
 fn visible_request<'a>(
     policy: &'a Policy,
     person: &Person,
     id: &str,
 ) -> Result<&'a PermissionRequest, ApiError> {
     let request = find_request(policy, id)?;
-    policy
-        .environment(&request.environment)
-        .filter(|environment| approves_for(policy, &person.user, environment))
-        .map(|_| request)
-        .ok_or_else(|| ApiError::unknown_request(id))
+    if decides(policy, person, request) {
+        Ok(request)
+    } else {
+        Err(ApiError::unknown_request(id))
+    }
 }
 
 /// The issuer's public keys, for the programs on the tailnet that check its tokens. They
@@ -169,11 +181,7 @@ async fn list_requests(
     Ok(Json(
         policy
             .requests()
-            .filter(|request| {
-                policy
-                    .environment(&request.environment)
-                    .is_some_and(|environment| approves_for(&policy, &person.user, environment))
-            })
+            .filter(|request| decides(&policy, &person, request))
             .filter(|request| wanted.is_none_or(|state| state_name(&request.state) == state))
             .map(|request| request_view(&policy, request))
             .collect(),
@@ -1471,6 +1479,69 @@ mod tests {
         let (status, json) = get(&router, SERVER, "/v1/requests").await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(json["code"], "unknown_person");
+    }
+
+    #[tokio::test]
+    async fn what_was_asked_under_a_name_is_unknown_to_its_next_owner() {
+        let (router, policy) = router().await;
+        let open = submit(&policy, "dev");
+        let approved = submit(&policy, "dev");
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "POST",
+            &format!("/v1/requests/{approved}/approve"),
+            Some(json!({"expires_in": "30m"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["owner"], "user:alice");
+        let holds = || {
+            read(&policy)
+                .check_domain(
+                    &EnvironmentId::new("dev").unwrap(),
+                    &DomainName::parse("prod.example.net").unwrap(),
+                    Timestamp::now(),
+                )
+                .is_allowed()
+        };
+        assert!(holds());
+
+        // The name `dev` becomes an environment of bob's, who may ask for `prod` as well.
+        let mut definitions = read(&policy).definitions().clone();
+        definitions
+            .environments
+            .iter_mut()
+            .find(|environment| environment.id.as_str() == "dev")
+            .unwrap()
+            .owner = Principal::User(UserId::new("bob").unwrap());
+        write(&policy)
+            .replace_definitions(definitions, Via::AdminOperator, None)
+            .unwrap();
+        assert!(!holds());
+
+        // bob approves for it now, and knows nothing of what was asked while it was alice's.
+        let (_, json) = get(&router, BOBS_LAPTOP, "/v1/environments").await;
+        assert_eq!(ids(&json, "id"), ["dev", "other"]);
+        let (_, json) = get(&router, BOBS_LAPTOP, "/v1/requests").await;
+        assert_eq!(json, json!([]));
+        for (method, path, body) in [
+            ("GET", format!("/v1/requests/{open}"), None),
+            (
+                "POST",
+                format!("/v1/requests/{open}/approve"),
+                Some(json!({})),
+            ),
+            ("POST", format!("/v1/requests/{approved}/revoke"), None),
+        ] {
+            let (status, json) = call(&router, BOBS_LAPTOP, method, &path, body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert_eq!(json["code"], "unknown_request", "{method} {path}");
+        }
+        // Nor are they alice's to decide any more: the environment is not hers.
+        let (_, json) = get(&router, LAPTOP, "/v1/requests").await;
+        assert_eq!(json, json!([]));
+        assert!(!holds());
     }
 
     #[tokio::test]

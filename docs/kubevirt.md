@@ -107,7 +107,10 @@ virt-launcher pod, owned and shaped as its annotations say, within what the file
 - `mondenkind/owner: "group:infra"` names the owner, one of the principals claiming the
   namespace. When exactly one principal claims it, the annotation may be left out and that
   principal owns the VM. A VM cannot name anyone else: the file is the operator's, and a
-  namespace is opened to a principal there.
+  namespace is opened to a principal there. What was approved for an environment is its
+  under that owner: a VM that stops and starts again has its approvals back, while a VM
+  that takes the name with another owner, or whose owner is changed, has none of them and
+  asks again.
 - `mondenkind/additional-groups: "infra"` (comma separated, `group:` may prefix each) adds
   groups claiming the namespace, whose resources the environment may use too. Groups the
   owner draws on in the file (`additional_groups` of the user or the group,
