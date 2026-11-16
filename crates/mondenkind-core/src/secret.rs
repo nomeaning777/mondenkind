@@ -200,7 +200,8 @@ impl Injection {
         self.when
     }
 
-    /// Limits the injection to the paths the patterns match (`*` one segment, `**` any).
+    /// Limits the injection to the paths the patterns match (`*` one segment, `**` any
+    /// number, text around one `*`).
     pub fn on_paths(mut self, patterns: &[String]) -> Result<Self, InjectionError> {
         let patterns = patterns
             .iter()

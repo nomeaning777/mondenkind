@@ -497,7 +497,8 @@ inject = [
   was not given for, and carry data out that way. Credentials in query strings or request
   bodies are not looked for.
 - `paths` limits an injection to requests for those paths (`*` one segment, `**` any
-  number), and on those paths it wins over an injection of the same header without paths.
+  number, text around one `*` such as `*.git`), and on those paths it wins over an injection
+  of the same header without paths.
   That is how two tokens share a host and a header: Slack's app token goes to
   `apps.connections.open`, its bot token everywhere else.
 

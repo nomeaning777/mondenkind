@@ -21,7 +21,9 @@ pub enum HttpError {
     Method(String),
     #[error("path pattern {0:?} must start with '/'")]
     PathStart(String),
-    #[error("path pattern {0:?}: segment {1:?} may not contain '*' alongside other characters")]
+    #[error(
+        "path pattern {0:?}: segment {1:?} has more than one '*'; a segment is '*', '**', or text around one '*'"
+    )]
     PathSegment(String, String),
 }
 
@@ -65,9 +67,12 @@ enum Segment {
     One,
     /// Any run of segments, including none (`**`).
     Rest,
+    /// Any one segment that starts and ends as written around a `*` (`*.zip`, `v*`, `@*`).
+    Affixed { prefix: String, suffix: String },
 }
 
-/// A path pattern: `/repos/nomeaning777/**`, `/users/*/keys`. The query is never matched.
+/// A path pattern: `/repos/nomeaning777/**`, `/users/*/keys`, `/**/@v/*.zip`. Segments are
+/// compared as the request has them, percent-encoding included. The query is never matched.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PathPattern {
     text: String,
@@ -104,6 +109,13 @@ fn matches(pattern: &[Segment], path: &[&str]) -> bool {
         Some((Segment::One, rest)) => !path.is_empty() && matches(rest, &path[1..]),
         Some((Segment::Literal(text), rest)) => {
             path.first().is_some_and(|s| s == text) && matches(rest, &path[1..])
+        }
+        Some((Segment::Affixed { prefix, suffix }, rest)) => {
+            path.first().is_some_and(|s| {
+                s.len() >= prefix.len() + suffix.len()
+                    && s.starts_with(prefix.as_str())
+                    && s.ends_with(suffix.as_str())
+            }) && matches(rest, &path[1..])
         }
     }
 }
@@ -175,10 +187,14 @@ impl FromStr for PathPattern {
             .map(|segment| match segment {
                 "*" => Ok(Segment::One),
                 "**" => Ok(Segment::Rest),
-                text if text.contains('*') => {
-                    Err(HttpError::PathSegment(value.to_owned(), text.to_owned()))
-                }
-                text => Ok(Segment::Literal(text.to_owned())),
+                text => match text.split_once('*') {
+                    None => Ok(Segment::Literal(text.to_owned())),
+                    Some((prefix, suffix)) if !suffix.contains('*') => Ok(Segment::Affixed {
+                        prefix: prefix.to_owned(),
+                        suffix: suffix.to_owned(),
+                    }),
+                    Some(_) => Err(HttpError::PathSegment(value.to_owned(), text.to_owned())),
+                },
             })
             .collect::<Result<_, _>>()?;
         Ok(Self {
@@ -370,9 +386,50 @@ mod tests {
             Err(HttpError::PathStart(_))
         ));
         assert!(matches!(
-            "/re*po".parse::<PathPattern>(),
+            "/re*p*o".parse::<PathPattern>(),
             Err(HttpError::PathSegment(..))
         ));
+        assert!(matches!(
+            "/***".parse::<PathPattern>(),
+            Err(HttpError::PathSegment(..))
+        ));
+    }
+
+    #[test]
+    fn a_segment_may_be_text_around_one_star() {
+        // What Go's module proxy serves as archives, and nothing else of a version.
+        let archives = pattern("/**/@v/*.zip");
+        assert!(archives.matches("/github.com/pkg/errors/@v/v0.9.1.zip"));
+        assert!(archives.matches("/golang.org/toolchain/@v/v0.0.1-go1.23.4.linux-amd64.zip"));
+        assert!(!archives.matches("/github.com/pkg/errors/@v/list"));
+        assert!(!archives.matches("/github.com/pkg/errors/@v/v0.9.1.info"));
+        assert!(!archives.matches("/github.com/pkg/errors/@v/v0.9.1.mod"));
+        assert!(!archives.matches("/github.com/pkg/errors/@latest"));
+        assert!(!archives.matches("/github.com/pkg/errors/@v/v0.9.1.zip/extra"));
+        // The query is no part of the path, so it cannot stand in for the ending.
+        assert!(!archives.matches("/github.com/pkg/errors/@v/list?x=.zip"));
+
+        // npm's tarballs, with and without a scope; the documents about a package are not.
+        let plain = pattern("/*/-/*.tgz");
+        let scoped = pattern("/@*/*/-/*.tgz");
+        assert!(plain.matches("/lodash/-/lodash-4.17.21.tgz"));
+        assert!(plain.matches("/@types%2fnode/-/node-20.11.0.tgz"));
+        assert!(!plain.matches("/lodash"));
+        assert!(!plain.matches("/lodash/4.17.21"));
+        assert!(!plain.matches("/-/v1/search"));
+        assert!(scoped.matches("/@types/node/-/node-20.11.0.tgz"));
+        assert!(!scoped.matches("/types/node/-/node-20.11.0.tgz"));
+        assert!(!scoped.matches("/@types/node"));
+
+        // The star may be empty, and stands for one segment only.
+        assert!(pattern("/v*").matches("/v"));
+        assert!(pattern("/v*").matches("/v2"));
+        assert!(!pattern("/v*").matches("/x2"));
+        assert!(!pattern("/v*").matches("/v2/x"));
+        assert!(pattern("/lib*.so").matches("/libz.so"));
+        assert!(!pattern("/lib*.so").matches("/lib.s"));
+        assert!(!pattern("/ab*ba").matches("/aba"));
+        assert_eq!(pattern("/**/@v/*.zip").to_string(), "/**/@v/*.zip");
     }
 
     #[test]

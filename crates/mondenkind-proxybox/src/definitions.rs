@@ -731,8 +731,9 @@ pub struct InjectConfig {
     /// `{value}` (the default), or text around `{value}` or `{basic:<user>}`.
     #[serde(default)]
     pub format: Option<String>,
-    /// Only requests for these paths (`*` one segment, `**` any); every path when omitted.
-    /// On those paths it wins over an injection of the same header without paths.
+    /// Only requests for these paths (`*` one segment, `**` any number, text around one
+    /// `*`); every path when omitted. On those paths it wins over an injection of the same
+    /// header without paths.
     #[serde(default)]
     pub paths: Option<Vec<String>>,
     /// `placeholder` (the default): only requests whose header carries `mondenkind-injected`
@@ -797,7 +798,8 @@ pub struct JwtInjectConfig {
 }
 
 /// Limited HTTP access: the domain, and the methods and path patterns allowed (omitted:
-/// any). Paths match by segment; `*` is one segment, `**` any number.
+/// any). Paths match by segment: text as it is, `*` for one segment, `**` for any number,
+/// or text around one `*` (`*.zip`).
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HttpRuleConfig {
@@ -2860,7 +2862,9 @@ inject = [{{ secret = "token", domain = "api.example.com", header = "Authorizati
                 )
             };
             let definitions = resolve(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert!(!set(&definitions, "x").permissions.is_empty(), "{name}");
+            // It allows something, or lends a secret to what other sets allow.
+            let x = set(&definitions, "x");
+            assert!(!x.permissions.is_empty() || !x.secrets.is_empty(), "{name}");
         }
     }
 
@@ -2885,10 +2889,18 @@ file = "/etc/mondenkind/secrets/alice/github"
             .map(|set| set.id.as_str())
             .collect();
         names.sort();
-        // Those named are taken in; an instance with parameters lends to `dev` and is no set.
+        // Those named are taken in, with the built-in sets they include themselves; an
+        // instance with parameters lends to `dev` and is no set.
         assert_eq!(
             names,
-            ["builtin:go", "builtin:python", "builtin:rust", "dev"]
+            [
+                "builtin:go",
+                "builtin:go-toolchain",
+                "builtin:python",
+                "builtin:python-toolchain",
+                "builtin:rust",
+                "dev"
+            ]
         );
         let dev = set(&definitions, "dev");
         // Naming no limit of its own, it has the shortest of the sets it includes.
@@ -2995,6 +3007,285 @@ includes = [{ set = "builtin:github-enterprise", with = { host = "lab.example.or
                 .contains("only built-in sets take parameters")
         );
         assert!(refused("[permission_sets.a]\n[permission_sets.g]\nincludes = [{ set = \"a\", with = { x = \"y\" } }]\n").contains("only built-in sets take parameters"));
+    }
+
+    /// The policy of alice's environment `dev`, with `sets` granted to her.
+    fn granted(sets: &[&str]) -> Policy {
+        let sets: Vec<String> = sets.iter().map(|set| format!("{set:?}")).collect();
+        policy(&format!(
+            "[users.alice]\npermission_sets = [{}]\n[environments.dev]\nowner = \"user:alice\"\naddresses = [\"10.0.0.5/32\"]\n",
+            sets.join(", ")
+        ))
+        .unwrap()
+    }
+
+    fn asks(policy: &Policy, method: &str, host: &str, path: &str) -> bool {
+        let dev = EnvironmentId::new("dev").unwrap();
+        policy
+            .check_request(&dev, &name(host), method, path, Timestamp::now())
+            .is_allowed()
+    }
+
+    #[test]
+    fn a_languages_set_is_its_toolchain_and_its_registry() {
+        let toolchains = [
+            (
+                "nodejs.org",
+                "/dist/v24.14.1/node-v24.14.1-linux-x64.tar.xz",
+            ),
+            (
+                "repo.yarnpkg.com",
+                "/4.5.0/packages/yarnpkg-cli/bin/yarn.js",
+            ),
+            ("get.pnpm.io", "/install.sh"),
+            ("astral.sh", "/uv/install.sh"),
+            (
+                "releases.astral.sh",
+                "/github/uv/releases/download/0.12.9/x.tar.gz",
+            ),
+            (
+                "github.com",
+                "/astral-sh/python-build-standalone/releases/download/20261101/cpython.tar.gz",
+            ),
+            ("go.dev", "/dl/go1.27.3.linux-amd64.tar.gz"),
+            ("dl.google.com", "/go/go1.27.3.linux-amd64.tar.gz"),
+            ("cache.ruby-lang.org", "/pub/ruby/4.0/ruby-4.0.2.tar.gz"),
+        ];
+        let registries = [
+            ("registry.npmjs.org", "/lodash"),
+            ("registry.npmjs.org", "/lodash/-/lodash-4.17.21.tgz"),
+            ("registry.yarnpkg.com", "/lodash"),
+            ("pypi.org", "/simple/six/"),
+            (
+                "files.pythonhosted.org",
+                "/packages/94/e7/b2c6/six-1.17.0.tar.gz",
+            ),
+            ("proxy.golang.org", "/github.com/pkg/errors/@v/list"),
+            ("sum.golang.org", "/lookup/github.com/pkg/errors@v0.9.1"),
+            ("index.golang.org", "/index"),
+            ("index.rubygems.org", "/info/rake"),
+            ("rubygems.org", "/gems/rake-13.2.1.gem"),
+        ];
+
+        // The languages' sets allow what they did before their toolchains were sets.
+        let languages = granted(&[
+            "builtin:node",
+            "builtin:python",
+            "builtin:go",
+            "builtin:ruby",
+        ]);
+        for (host, path) in toolchains.iter().chain(&registries) {
+            assert!(asks(&languages, "GET", host, path), "{host}{path}");
+            assert!(!asks(&languages, "POST", host, path), "{host}{path}");
+        }
+
+        // The toolchains fetch the languages, and no package.
+        let alone = granted(&[
+            "builtin:node-toolchain",
+            "builtin:python-toolchain",
+            "builtin:go-toolchain",
+            "builtin:ruby-toolchain",
+        ]);
+        for (host, path) in &toolchains {
+            assert!(asks(&alone, "GET", host, path), "{host}{path}");
+        }
+        for (host, path) in &registries {
+            assert!(!asks(&alone, "GET", host, path), "{host}{path}");
+        }
+    }
+
+    #[test]
+    fn takumi_guard_sets_open_the_public_registries_for_files_alone() {
+        let guarded = granted(&[
+            "builtin:takumi-guard-npm",
+            "builtin:takumi-guard-pypi",
+            "builtin:takumi-guard-go",
+        ]);
+
+        // Guard: what resolves a dependency, and where each file is asked for.
+        for (host, path) in [
+            ("npm.flatt.tech", "/lodash"),
+            ("npm.flatt.tech", "/@types%2fnode"),
+            ("npm.flatt.tech", "/lodash/-/lodash-4.17.21.tgz"),
+            ("pypi.flatt.tech", "/simple/six/"),
+            (
+                "pypi.flatt.tech",
+                "/files/packages/94/e7/b2c6/six-1.17.0.tar.gz",
+            ),
+            ("golang.flatt.tech", "/github.com/pkg/errors/@v/list"),
+            ("golang.flatt.tech", "/github.com/pkg/errors/@v/v0.9.1.zip"),
+            ("golang.flatt.tech", "/sumdb/sum.golang.org/supported"),
+        ] {
+            assert!(asks(&guarded, "GET", host, path), "{host}{path}");
+        }
+
+        // The public registries: the files Guard sends a client on to, and the checksums.
+        for (host, path) in [
+            ("registry.npmjs.org", "/lodash/-/lodash-4.17.21.tgz"),
+            ("registry.npmjs.org", "/@types/node/-/node-20.11.0.tgz"),
+            ("registry.npmjs.org", "/@types%2fnode/-/node-20.11.0.tgz"),
+            (
+                "files.pythonhosted.org",
+                "/packages/94/e7/b2c6/six-1.17.0.tar.gz",
+            ),
+            ("proxy.golang.org", "/github.com/pkg/errors/@v/v0.9.1.zip"),
+            (
+                "proxy.golang.org",
+                "/golang.org/toolchain/@v/v0.0.1-go1.27.3.linux-amd64.zip",
+            ),
+            ("sum.golang.org", "/lookup/github.com/pkg/errors@v0.9.1"),
+            ("sum.golang.org", "/tile/8/0/001"),
+        ] {
+            assert!(asks(&guarded, "GET", host, path), "{host}{path}");
+            assert!(asks(&guarded, "HEAD", host, path), "{host}{path}");
+        }
+
+        // Nothing there resolves a dependency, which would be a way around Guard.
+        for (host, path) in [
+            ("registry.npmjs.org", "/lodash"),
+            ("registry.npmjs.org", "/@types%2fnode"),
+            ("registry.npmjs.org", "/@types/node"),
+            ("registry.npmjs.org", "/lodash/4.17.21"),
+            ("registry.npmjs.org", "/lodash/latest"),
+            ("registry.npmjs.org", "/-/v1/search"),
+            ("registry.npmjs.org", "/-/npm/v1/keys"),
+            ("registry.yarnpkg.com", "/lodash"),
+            ("registry.yarnpkg.com", "/lodash/-/lodash-4.17.21.tgz"),
+            ("pypi.org", "/simple/six/"),
+            ("pypi.org", "/pypi/six/json"),
+            ("proxy.golang.org", "/github.com/pkg/errors/@v/list"),
+            ("proxy.golang.org", "/github.com/pkg/errors/@v/v0.9.1.info"),
+            ("proxy.golang.org", "/github.com/pkg/errors/@v/v0.9.1.mod"),
+            ("proxy.golang.org", "/github.com/pkg/errors/@latest"),
+            ("proxy.golang.org", "/sumdb/sum.golang.org/latest"),
+            ("index.golang.org", "/index"),
+        ] {
+            assert!(!asks(&guarded, "GET", host, path), "{host}{path}");
+        }
+
+        // Fetches only: nothing is published through Guard, and nothing of its API for
+        // tokens is reached where a set names the paths.
+        assert!(!asks(&guarded, "PUT", "npm.flatt.tech", "/lodash"));
+        assert!(!asks(
+            &guarded,
+            "POST",
+            "npm.flatt.tech",
+            "/-/npm/v1/security/advisories/bulk"
+        ));
+        assert!(!asks(
+            &guarded,
+            "POST",
+            "npm.flatt.tech",
+            "/api/v1/tokens/regenerate"
+        ));
+        assert!(!asks(
+            &guarded,
+            "DELETE",
+            "npm.flatt.tech",
+            "/api/v1/tokens"
+        ));
+        assert!(!asks(
+            &guarded,
+            "GET",
+            "pypi.flatt.tech",
+            "/api/v1/tokens/status"
+        ));
+        assert!(!asks(
+            &guarded,
+            "POST",
+            "registry.npmjs.org",
+            "/lodash/-/lodash-4.17.21.tgz"
+        ));
+
+        // The sets point the tools at Guard themselves.
+        let definitions = resolve(
+            "[permission_sets.x]\nincludes = [\"builtin:takumi-guard-npm\", \"builtin:takumi-guard-pypi\", \"builtin:takumi-guard-go\"]\n",
+        )
+        .unwrap();
+        let env = &set(&definitions, "x").env;
+        for (variable, value) in [
+            ("NPM_CONFIG_REGISTRY", "https://npm.flatt.tech/"),
+            ("pnpm_config_registry", "https://npm.flatt.tech/"),
+            ("YARN_NPM_REGISTRY_SERVER", "https://npm.flatt.tech/"),
+            ("COREPACK_NPM_REGISTRY", "https://npm.flatt.tech"),
+            ("PIP_INDEX_URL", "https://pypi.flatt.tech/simple/"),
+            ("UV_DEFAULT_INDEX", "https://pypi.flatt.tech/simple/"),
+            ("GOPROXY", "https://golang.flatt.tech"),
+        ] {
+            assert_eq!(env[variable], EnvValue::Literal(value.into()), "{variable}");
+        }
+    }
+
+    #[test]
+    fn the_takumi_guard_token_goes_into_what_other_sets_allow() {
+        use base64::Engine as _;
+        use mondenkind_core::InjectWhen;
+
+        let text = |sets: &str| {
+            format!(
+                "[users.alice]\npermission_sets = [{sets}]\n[users.alice.secrets.takumi-guard]\nfile = \"/etc/mondenkind/secrets/alice/takumi-guard\"\n[environments.dev]\nowner = \"user:alice\"\naddresses = [\"10.0.0.5/32\"]\n"
+            )
+        };
+        let dev = EnvironmentId::new("dev").unwrap();
+        let headers = |policy: &Policy, host: &str| -> Vec<(String, String, InjectWhen)> {
+            policy
+                .injections(&dev, &name(host), Timestamp::now())
+                .iter()
+                .map(|injected| {
+                    (
+                        injected.injection.header().to_owned(),
+                        injected.injection.render("tg_anon_x"),
+                        injected.injection.when(),
+                    )
+                })
+                .collect()
+        };
+        let authorization =
+            |value: String| vec![("Authorization".to_owned(), value, InjectWhen::Always)];
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("token:tg_anon_x")
+        );
+
+        let with_token = policy(&text(
+            "\"builtin:takumi-guard-npm\", \"builtin:takumi-guard-pypi\", \"builtin:takumi-guard-go\", \"builtin:takumi-guard-token\"",
+        ))
+        .unwrap();
+        // As each registry's clients send it: npm's as a Bearer, the others as a password.
+        assert_eq!(
+            headers(&with_token, "npm.flatt.tech"),
+            authorization("Bearer tg_anon_x".to_owned())
+        );
+        assert_eq!(
+            headers(&with_token, "pypi.flatt.tech"),
+            authorization(basic.clone())
+        );
+        assert_eq!(
+            headers(&with_token, "golang.flatt.tech"),
+            authorization(basic)
+        );
+        // It stays with Guard: the public registries a client is sent on to get none.
+        for host in [
+            "registry.npmjs.org",
+            "files.pythonhosted.org",
+            "proxy.golang.org",
+            "sum.golang.org",
+        ] {
+            assert!(headers(&with_token, host).is_empty(), "{host}");
+        }
+        assert!(asks(&with_token, "GET", "npm.flatt.tech", "/lodash"));
+
+        // Alone the set opens nothing, Guard included.
+        let alone = policy(&text("\"builtin:takumi-guard-token\"")).unwrap();
+        assert!(!asks(&alone, "GET", "npm.flatt.tech", "/lodash"));
+        assert!(!asks(&alone, "GET", "registry.npmjs.org", "/lodash"));
+
+        // The secret is the owner's under the name the set says, or another the include names.
+        let definitions = resolve(
+            "[permission_sets.g]\nincludes = [{ set = \"builtin:takumi-guard-token\", with = { token = \"guard-org\" } }]\n",
+        )
+        .unwrap();
+        assert_eq!(set(&definitions, "g").secrets[0].name.as_str(), "guard-org");
     }
 
     #[test]

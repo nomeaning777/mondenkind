@@ -86,6 +86,21 @@ curl -s -X POST https://api.github.com/zen   # 403: POST /zen on api.github.com 
 curl -s https://api.github.com/user          # 403: GET /user ...
 ```
 
+A rule's `paths` are patterns matched segment by segment: a segment is text as it is, `*`
+for any one segment, `**` for any number of them, or text around one `*` (`*.zip`, `v*`):
+
+```toml
+http = [
+  { domain = "api.github.com", methods = ["GET"], paths = [
+    "/repos/nomeaning777/*/issues/**",
+    "/zen",
+  ] },
+  { domain = "proxy.golang.org", methods = ["GET", "HEAD"], paths = [
+    "/**/@v/*.zip",
+  ] }, # archives alone
+]
+```
+
 Paths are compared as the client sent them. One with a `.` or `..` segment, percent-encoded
 or not (`/repos/nomeaning777/../other`, `%2e%2e`, `..%2f`), is answered `400` and not
 forwarded, whatever the grants: an origin resolves such segments, so what it would serve is

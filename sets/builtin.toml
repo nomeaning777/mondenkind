@@ -7,6 +7,11 @@
 # Toolchains and package registries, one set per language, all of them fetches only: GET and
 # HEAD on the hosts and paths the tools read from, so that nothing is published or uploaded
 # through them. Publishing (crates.io, npm, PyPI, RubyGems) is deliberately left out.
+#
+# Where the packages can also come through Takumi Guard (further down), what fetches the
+# language itself is a set of its own, `<language>-toolchain`, which the language's set
+# includes. A deployment that wants the packages through Guard alone names that set and
+# Guard's, and not the language's, which opens the registry itself.
 [permission_sets.rust]
 description = "Rust: rustup and the toolchains, crates.io's index and crates"
 max_request_duration = "8h"
@@ -21,45 +26,71 @@ http = [
   ] }, # search, download redirects
 ]
 
-[permission_sets.node]
-description = "Node.js: its downloads, the npm registry, yarn and pnpm"
+[permission_sets.node-toolchain]
+description = "Node.js itself: its downloads, and where yarn and pnpm are fetched from"
 max_request_duration = "8h"
 http = [
   { domain = "nodejs.org", methods = ["GET", "HEAD"], paths = ["/dist/**", "/download/**"] },
-  { domain = "registry.npmjs.org", methods = ["GET", "HEAD"] },
-  { domain = "registry.yarnpkg.com", methods = ["GET", "HEAD"] },
   { domain = "repo.yarnpkg.com", methods = ["GET", "HEAD"] },
   { domain = "get.pnpm.io", methods = ["GET", "HEAD"] },
 ]
 
-[permission_sets.python]
-description = "Python: PyPI, and uv with the Python builds it installs"
+[permission_sets.node]
+description = "Node.js: its downloads, the npm registry, yarn and pnpm"
+max_request_duration = "8h"
+includes = ["builtin:node-toolchain"]
+http = [
+  { domain = "registry.npmjs.org", methods = ["GET", "HEAD"] },
+  { domain = "registry.yarnpkg.com", methods = ["GET", "HEAD"] },
+]
+
+[permission_sets.python-toolchain]
+description = "Python itself: uv, and the Python builds it installs"
 max_request_duration = "8h"
 http = [
-  { domain = "pypi.org", methods = ["GET", "HEAD"], paths = ["/simple/**", "/pypi/**"] },
-  { domain = "files.pythonhosted.org", methods = ["GET", "HEAD"], paths = ["/packages/**"] },
   { domain = "astral.sh", methods = ["GET", "HEAD"], paths = ["/uv/**"] }, # uv's installer
   { domain = "releases.astral.sh", methods = ["GET", "HEAD"] },
   { domain = "github.com", methods = ["GET", "HEAD"], paths = ["/astral-sh/*/releases/download/**"] },
   { domain = "*.githubusercontent.com", methods = ["GET", "HEAD"] }, # where GitHub's release assets are served from
 ]
 
-[permission_sets.go]
-description = "Go: its downloads, the module proxy and checksum database"
+[permission_sets.python]
+description = "Python: PyPI, and uv with the Python builds it installs"
+max_request_duration = "8h"
+includes = ["builtin:python-toolchain"]
+http = [
+  { domain = "pypi.org", methods = ["GET", "HEAD"], paths = ["/simple/**", "/pypi/**"] },
+  { domain = "files.pythonhosted.org", methods = ["GET", "HEAD"], paths = ["/packages/**"] },
+]
+
+[permission_sets.go-toolchain]
+description = "Go itself: its downloads"
 max_request_duration = "8h"
 http = [
   { domain = "go.dev", methods = ["GET", "HEAD"], paths = ["/dl/**"] },
   { domain = "dl.google.com", methods = ["GET", "HEAD"], paths = ["/go/**"] },
+]
+
+[permission_sets.go]
+description = "Go: its downloads, the module proxy and checksum database"
+max_request_duration = "8h"
+includes = ["builtin:go-toolchain"]
+http = [
   { domain = "proxy.golang.org", methods = ["GET", "HEAD"] },
   { domain = "sum.golang.org", methods = ["GET", "HEAD"] },
   { domain = "index.golang.org", methods = ["GET", "HEAD"] },
 ]
 
+[permission_sets.ruby-toolchain]
+description = "Ruby itself: its sources"
+max_request_duration = "8h"
+http = [{ domain = "cache.ruby-lang.org", methods = ["GET", "HEAD"], paths = ["/pub/**"] }]
+
 [permission_sets.ruby]
 description = "Ruby: its sources, and RubyGems"
 max_request_duration = "8h"
+includes = ["builtin:ruby-toolchain"]
 http = [
-  { domain = "cache.ruby-lang.org", methods = ["GET", "HEAD"], paths = ["/pub/**"] },
   { domain = "index.rubygems.org", methods = ["GET", "HEAD"] }, # the compact index
   { domain = "rubygems.org", methods = ["GET", "HEAD"], paths = [
     "/api/v1/**",
@@ -95,6 +126,66 @@ http = [
 description = "dprint: its plugins"
 max_request_duration = "8h"
 http = [{ domain = "plugins.dprint.dev", methods = ["GET"] }]
+
+# Package registries through Takumi Guard (https://shisho.dev/docs/t/guard/), a proxy in front
+# of the public registries that refuses the packages known to be malicious. Guard answers
+# what resolves a dependency (names, versions, metadata) itself, and sends the client on to
+# the public registry for each file it lets through. So a set opens Guard's host and, at the
+# public one, the paths of those files and nothing else: no version is resolved there, and a
+# tool that was not pointed at Guard is refused, not served around it. `env` points the tools
+# at Guard. Fetches only, as the languages' sets, in whose place these are given (with the
+# `-toolchain` set, where the language itself is fetched too): beside `builtin:node`, say,
+# the registry is open whole and Guard is only the default. What Guard sends where is in
+# https://shisho.dev/docs/t/guard/architecture/registry-forwarding/
+[permission_sets.takumi-guard-npm]
+description = "npm packages through Takumi Guard, which refuses the malicious ones"
+max_request_duration = "8h"
+http = [
+  { domain = "npm.flatt.tech", methods = ["GET", "HEAD"] },
+  # the tarballs, /<package>/-/<file>.tgz, of a package with a scope or without
+  { domain = "registry.npmjs.org", methods = ["GET", "HEAD"], paths = ["/*/-/*.tgz", "/@*/*/-/*.tgz"] },
+]
+# npm, and pnpm, which reads the first or the second by its version; yarn from 2 on; corepack,
+# for the package managers it fetches
+env = { NPM_CONFIG_REGISTRY = "https://npm.flatt.tech/", pnpm_config_registry = "https://npm.flatt.tech/", YARN_NPM_REGISTRY_SERVER = "https://npm.flatt.tech/", COREPACK_NPM_REGISTRY = "https://npm.flatt.tech" }
+
+[permission_sets.takumi-guard-pypi]
+description = "PyPI packages through Takumi Guard, which refuses the malicious ones"
+max_request_duration = "8h"
+http = [
+  { domain = "pypi.flatt.tech", methods = ["GET", "HEAD"], paths = ["/simple/**", "/files/**"] },
+  { domain = "files.pythonhosted.org", methods = ["GET", "HEAD"], paths = ["/packages/**"] },
+]
+# pip, and uv, which reads neither pip's variable nor its configuration
+env = { PIP_INDEX_URL = "https://pypi.flatt.tech/simple/", UV_DEFAULT_INDEX = "https://pypi.flatt.tech/simple/" }
+
+[permission_sets.takumi-guard-go]
+description = "Go modules through Takumi Guard, which refuses the malicious ones"
+max_request_duration = "8h"
+http = [
+  { domain = "golang.flatt.tech", methods = ["GET", "HEAD"] },
+  { domain = "proxy.golang.org", methods = ["GET", "HEAD"], paths = ["/**/@v/*.zip"] }, # the modules' archives
+  { domain = "sum.golang.org", methods = ["GET", "HEAD"] }, # the checksum database, which Guard does not carry
+]
+# Without `direct` after it, which would fetch what Guard refuses from where it is hosted.
+env = { GOPROXY = "https://golang.flatt.tech" }
+
+# Guard with a token: the owner's secret named `takumi-guard` (`token` names another), which
+# ProxyBox puts into every request to Guard, so that Guard knows whose installs they are. Its
+# notices about packages found malicious after they were installed go to that account, and
+# its limits count by the token, not by the address, which every environment behind one
+# ProxyBox shares. It opens nothing itself: give it beside the sets above. The environment
+# never has the token.
+[permission_sets.takumi-guard-token]
+description = "Takumi Guard with the owner's token, put into the requests by ProxyBox"
+parameters = { token = { secret = "takumi-guard" } }
+secrets = ["${token}"]
+inject = [
+  # npm's clients send the token as a Bearer, the others as the password of HTTP Basic
+  { secret = "${token}", domain = "npm.flatt.tech", header = "Authorization", format = "Bearer {value}", when = "always" },
+  { secret = "${token}", domain = "pypi.flatt.tech", header = "Authorization", format = "Basic {basic:token}", when = "always" },
+  { secret = "${token}", domain = "golang.flatt.tech", header = "Authorization", format = "Basic {basic:token}", when = "always" },
+]
 
 # Distributions' package mirrors, for apt.
 [permission_sets.debian]

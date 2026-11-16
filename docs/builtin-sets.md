@@ -6,22 +6,30 @@ toolchains, package registries, distributions' mirrors and GitHub. They live in
 with the prefix `builtin:`. `mondenkind-proxybox builtin` prints them as this ProxyBox has
 them.
 
-| Set                         | What it lets through                                                   |
-| --------------------------- | ---------------------------------------------------------------------- |
-| `builtin:rust`              | rustup and the toolchains, crates.io's index and crates (fetches only) |
-| `builtin:node`              | Node.js downloads, npm, yarn, pnpm (fetches only)                      |
-| `builtin:python`            | PyPI, uv and the Python builds it installs (fetches only)              |
-| `builtin:go`                | Go downloads, the module proxy, the checksum database                  |
-| `builtin:ruby`              | Ruby sources, RubyGems (fetches only)                                  |
-| `builtin:bazel`             | the Bazel Central Registry, its mirror, Bazel's releases               |
-| `builtin:mise`              | mise and the versions of the tools it installs                         |
-| `builtin:dprint`            | dprint's plugins                                                       |
-| `builtin:debian`            | Debian's package mirrors                                               |
-| `builtin:ubuntu`            | Ubuntu's package mirrors                                               |
-| `builtin:github-read`       | GitHub without a token: clones, archives, raw files, the public API    |
-| `builtin:github-ssh`        | SSH to GitHub                                                          |
-| `builtin:github`            | GitHub with the owner's token, put into the requests by ProxyBox       |
-| `builtin:github-enterprise` | a GitHub Enterprise Server with the owner's token (needs `host`)       |
+| Set                          | What it lets through                                                   |
+| ---------------------------- | ---------------------------------------------------------------------- |
+| `builtin:rust`               | rustup and the toolchains, crates.io's index and crates (fetches only) |
+| `builtin:node`               | Node.js downloads, npm, yarn, pnpm (fetches only)                      |
+| `builtin:python`             | PyPI, uv and the Python builds it installs (fetches only)              |
+| `builtin:go`                 | Go downloads, the module proxy, the checksum database                  |
+| `builtin:ruby`               | Ruby sources, RubyGems (fetches only)                                  |
+| `builtin:node-toolchain`     | Node.js itself, without the npm registry                               |
+| `builtin:python-toolchain`   | uv and the Python builds it installs, without PyPI                     |
+| `builtin:go-toolchain`       | Go's downloads, without the module proxy                               |
+| `builtin:ruby-toolchain`     | Ruby's sources, without RubyGems                                       |
+| `builtin:takumi-guard-npm`   | npm packages through Takumi Guard; of npm's registry, the tarballs     |
+| `builtin:takumi-guard-pypi`  | PyPI packages through Takumi Guard; of PyPI, the files                 |
+| `builtin:takumi-guard-go`    | Go modules through Takumi Guard; of Go's proxy, the archives           |
+| `builtin:takumi-guard-token` | the owner's Takumi Guard token, put into the requests to Guard         |
+| `builtin:bazel`              | the Bazel Central Registry, its mirror, Bazel's releases               |
+| `builtin:mise`               | mise and the versions of the tools it installs                         |
+| `builtin:dprint`             | dprint's plugins                                                       |
+| `builtin:debian`             | Debian's package mirrors                                               |
+| `builtin:ubuntu`             | Ubuntu's package mirrors                                               |
+| `builtin:github-read`        | GitHub without a token: clones, archives, raw files, the public API    |
+| `builtin:github-ssh`         | SSH to GitHub                                                          |
+| `builtin:github`             | GitHub with the owner's token, put into the requests by ProxyBox       |
+| `builtin:github-enterprise`  | a GitHub Enterprise Server with the owner's token (needs `host`)       |
 
 ## Naming them
 
@@ -41,8 +49,9 @@ includes = [
 ]
 ```
 
-Only the sets named are taken in, and they appear under these names in `mondenkind status`,
-in requests and in Slack. No set of the definitions' own may start with `builtin:`. The same
+Only the sets named are taken in, with the built-in ones they include themselves (a
+language's set includes its toolchain's), and they appear under these names in
+`mondenkind status`, in requests and in Slack. No set of the definitions' own may start with `builtin:`. The same
 goes for `permission_sets`, `selectable_permission_sets` and an environment's choice.
 
 A set that includes built-in ones can say more, and less: entries of its own are added, and
@@ -91,6 +100,80 @@ includes = [
   with one is named only through `includes` with `with`.
 - The same built-in set may be included more than once with different values, one GitHub
   Enterprise Server per set.
+
+## Packages through Takumi Guard
+
+[Takumi Guard](https://shisho.dev/docs/t/guard/) is a proxy in front of the public registries
+that refuses the packages known to be malicious. What resolves a dependency (names, versions,
+metadata) it answers itself; for each file it lets through, it sends the client on to the
+public registry. `builtin:takumi-guard-npm`, `-pypi` and `-go` open just that: Guard's host,
+and at the public registry the paths of those files, as Guard's
+[account of what it forwards](https://shisho.dev/docs/t/guard/architecture/registry-forwarding/)
+lists them.
+
+```toml
+[permission_sets.dev]
+description = "Node.js and Go, with their packages through Takumi Guard"
+includes = [
+  "builtin:node-toolchain", # Node.js itself
+  "builtin:takumi-guard-npm", # its packages
+  "builtin:go-toolchain",
+  "builtin:takumi-guard-go",
+]
+
+[users.alice]
+permission_sets = ["dev"]
+# the registries themselves, when someone approves
+requestable_permission_sets = ["builtin:node", "builtin:go"]
+```
+
+- **Guard is the only way to resolve a dependency.** The public registry answers nothing
+  about names and versions, so a tool that was not pointed at Guard is refused by ProxyBox
+  (`403`) and installs nothing around it. That holds without the language's own set only:
+  `builtin:node` opens the registry whole, and beside it Guard is merely what the tools use
+  first. Left requestable, the language's set is the way out a person approves, for when
+  Guard is down or refuses wrongly.
+- **The sets point the tools at Guard.** Their `env` has `NPM_CONFIG_REGISTRY` and
+  `pnpm_config_registry` (npm, and pnpm, which reads one or the other by its version),
+  `YARN_NPM_REGISTRY_SERVER` (yarn from 2 on), `COREPACK_NPM_REGISTRY`, `PIP_INDEX_URL`,
+  `UV_DEFAULT_INDEX` and `GOPROXY`. A project's own configuration naming the public registry
+  either loses to these variables or is refused there.
+- **What Guard does not see**: a file whose address is already known is fetched from the
+  public registry without a question to Guard, since that is where Guard sends the clients
+  too. A lock file written without Guard may hold such addresses, and some tools use them as
+  they are (npm does not: it asks the registry it is configured with). Dependencies fetched
+  from git are no registry's matter either.
+- Guard serves RubyGems and Packagist as well; there are no sets for those yet.
+
+### With a token
+
+Guard works without an account, and then counts requests by address: 2,000 a minute, which
+every environment behind one ProxyBox shares. With a token it counts by the token, and tells
+the token's owner when a package they installed is found malicious afterwards.
+
+`builtin:takumi-guard-token` has ProxyBox put the owner's secret `takumi-guard` into every
+request to Guard. It opens nothing itself, so it goes beside the sets above:
+
+```toml
+[permission_sets.dev]
+includes = [
+  "builtin:node-toolchain",
+  "builtin:takumi-guard-npm",
+  "builtin:takumi-guard-token",
+]
+```
+
+```sh
+mondenkind user secret put takumi-guard < token.txt   # a tg_anon_... or tg_org_... token
+```
+
+- The token is that of whoever the set is bound to: each user's own, or one kept in a group
+  the users draw on (`additional_groups`, [secrets.md](secrets.md)).
+- The environment never has it, and a token of its own in a request to Guard is replaced.
+- Until the secret is stored, requests to Guard fail (`502`), as with any secret that cannot
+  be read: give the set to principals that have one.
+- `{ set = "builtin:takumi-guard-token", with = { token = "guard-org" } }` names another
+  secret.
 
 ## What they may hold
 
