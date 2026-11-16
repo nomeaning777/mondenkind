@@ -1,6 +1,6 @@
 ---
 name: mondenkind
-description: Network access from inside a mondenkind environment. Use when a host does not resolve, a request gets 403 or CONNECT fails, a token or MCP server is needed, or a tool rejects the certificate issuer. Explains how to see what ProxyBox refused and what to ask for (`mondenkind env-log`), ask the owner for more with `mondenkind request`, use secrets and MCP servers through ProxyBox, and trust its CA.
+description: Network access from inside a mondenkind environment. Use when a host does not resolve, a request gets 403 or CONNECT fails, a token or MCP server is needed, a tool rejects the certificate issuer, or another environment (another agent's, say) is to be reached or served. Explains how to see what ProxyBox refused and what to ask for (`mondenkind env-log`), ask the owner for more with `mondenkind request`, use secrets and MCP servers through ProxyBox, and trust its CA.
 ---
 
 # Network access in a mondenkind environment
@@ -148,6 +148,16 @@ host and the port. Where it does not, go through the proxy's `CONNECT`:
 `ALL_PROXY=http://<proxybox>:3128` for tools that speak it, or
 `ssh -o ProxyCommand='nc -X connect -x <proxybox>:3128 %h %p' <host>`. Connect by name; an
 address is refused, and a port the grant does not name is refused with a message saying so.
+
+Other environments, another agent's say, are reached by name as well. `mondenkind status`
+lists them under `reaches`, each with the ports open to you there
+(`researcher.env.mondenkind.internal :9900`), and under `serves` the name and ports by which
+others reach you. Connect to the name and the port; an address is refused. This access comes
+with permission sets alone: when `env-log` names a set, ask for it with `mondenkind request
+--set`; when it names none, tell the user, since another environment cannot be asked for by
+itself. What you serve to others must listen on the address `serves` shows, not on
+`localhost` alone, and must give that name, not `localhost`, wherever it tells callers its
+own URL. The other side sees the connection come from ProxyBox and is not told who you are.
 
 SSH with a key ProxyBox holds: `mondenkind ssh` lists such keys and the servers and login
 names each may log in to. Just run `ssh <user>@<host>` (or `scp`, `rsync`, Ansible); an

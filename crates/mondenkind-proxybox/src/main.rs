@@ -228,6 +228,8 @@ enum Error {
 /// What `load` reads from the configuration file.
 struct Servers {
     dns: DnsConfig,
+    /// The names environments have for one another (`[dns] environment_domain`).
+    environment_names: mondenkind_proxybox::environment_names::EnvironmentNames,
     http: HttpConfig,
     tcp: TcpConfig,
     ntp: mondenkind_proxybox::config::NtpConfig,
@@ -324,6 +326,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
     let config = Config::parse(&text).map_err(config_error)?;
     config.check_tailscale().map_err(config_error)?;
     config.check_tcp().map_err(config_error)?;
+    let environment_names = config.environment_names().map_err(config_error)?;
     let issuer = config.check_issuer().map_err(config_error)?;
     let limits = config.request_limits().map_err(config_error)?;
     let audit_retention = config.audit_retention().map_err(config_error)?;
@@ -351,6 +354,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
     let admin_token_file = config.admin_token_file();
     Ok(Servers {
         dns: config.dns,
+        environment_names,
         http: config.http,
         tcp: config.tcp,
         ntp: config.ntp,
@@ -639,8 +643,14 @@ async fn run(
     // What becomes of each environment's attempts, for the agent inside it to read.
     let env_log = Arc::new(EnvLog::new());
     env_log.count_on(mondenkind_proxybox::state::read(&policy).audit().clone());
+    let environment_names = servers.environment_names.clone();
+    info!(
+        domain = %environment_names.domain(),
+        "environments reach one another as <environment>.<domain>, where their sets and what they open say so"
+    );
     let mut query_handler = PolicyQueryHandler::new(policy.clone(), resolver.clone())
         .with_tcp_addresses(tcp_addresses.clone())
+        .with_environment_names(environment_names.clone())
         .with_env_log(env_log.clone());
     if let Some(names) = &private_names {
         query_handler = query_handler.with_private_names(names.clone());
@@ -661,7 +671,7 @@ async fn run(
     let tls = authority.server_config()?;
     // Every connection to an origin, the proxies' and the token minter's, takes the same
     // roads: the host's network for public names, the node for the tailnet's.
-    let mut origins = Origins::new(resolver);
+    let mut origins = Origins::new(resolver).with_environment_names(environment_names.clone());
     if let Some(names) = &private_names {
         origins = origins.with_private(names.clone());
     }
@@ -669,6 +679,7 @@ async fn run(
     let github = Arc::new(mondenkind_proxybox::github::Minter::new(origins.clone())?);
     let connect_handler = |tls| {
         let mut handler = PolicyConnectHandler::with_origins(policy.clone(), origins.clone())
+            .with_environment_names(environment_names.clone())
             .with_env_log(env_log.clone());
         if let Some(gcp) = &gcp {
             handler = handler.with_gcp(gcp.clone());
@@ -797,6 +808,7 @@ async fn run(
             tcp_transparent: servers.tcp.transparent_listen.first().map(|a| a.port()),
             tcp_addresses: servers.tcp.addresses.to_string(),
         },
+        environment_names: environment_names.clone(),
     };
     // The key that seals owners' secrets, when they may store them.
     if let Some(key_file) = &servers.secrets_key {
@@ -902,6 +914,7 @@ async fn run(
                     policy.clone(),
                     github.clone(),
                 )),
+                environment_names: environment_names.clone(),
             })
             .into_make_service_with_connect_info::<TailnetPeer>();
             let serve = async move { axum::serve(listener, service).await };

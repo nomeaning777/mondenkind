@@ -7,7 +7,8 @@
 //! `mondenkind/environment` in a claimed namespace, owned by the principal its annotation
 //! names among those claiming the namespace (or the one principal claiming it), with the
 //! additional groups it names likewise and the sets it chooses among the owner's selectable
-//! ones, at the addresses the VMI reports, with a tailnet node when the VMI asks for one, and
+//! ones, at the addresses the VMI reports, with a tailnet node when the VMI asks for one and
+//! the ports it says it opens to other environments, and
 //! applies the result over the admin API. Then it follows the
 //! cluster: a change is applied within a moment, and the whole picture is taken afresh every
 //! `resync` and whenever the file changes.
@@ -56,6 +57,10 @@ pub const FORWARD_ANNOTATION: &str = "mondenkind/forward";
 /// The annotation choosing sets for the environment alone, comma separated, among its owner's
 /// `selectable_permission_sets`; any other is left out with a warning.
 pub const PERMISSION_SETS_ANNOTATION: &str = "mondenkind/permission-sets";
+/// The annotation listing the ports the environment opens to other environments: `port` or
+/// `port:port` (of its name, in the workload), comma separated, such as `9900, 80:8080`. Who
+/// reaches them is for the others' permission sets to say (`environments`).
+pub const SERVE_ANNOTATION: &str = "mondenkind/serve";
 
 /// How long changes are left to settle before the definitions are applied.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -77,6 +82,9 @@ pub struct Workload {
     pub hostname: Option<String>,
     /// Ports on the node and the ports in the workload they lead to.
     pub forwards: Vec<(u16, u16)>,
+    /// Ports the workload opens to other environments, under its name, and the ports in the
+    /// workload they lead to.
+    pub serve: Vec<(u16, u16)>,
     /// The owner the workload names, if it names one.
     pub owner: Option<Principal>,
     /// The additional groups the workload names.
@@ -102,6 +110,10 @@ pub enum WorkloadError {
     Forward(String),
     #[error("annotation {FORWARD_ANNOTATION}: port {0} is forwarded twice")]
     DuplicateForward(u16),
+    #[error("annotation {SERVE_ANNOTATION}: {0:?} is not `port` or `port:port`, both non-zero")]
+    Serve(String),
+    #[error("annotation {SERVE_ANNOTATION}: port {0} is served twice")]
+    DuplicateServe(u16),
     #[error("status.interfaces: {0:?} is not an address")]
     Address(String),
     #[error("annotation {OWNER_ANNOTATION}: {0:?}: {1}")]
@@ -129,7 +141,15 @@ impl Workload {
                 .filter(|value| !value.is_empty())
         };
         let forwards = match annotation(FORWARD_ANNOTATION) {
-            Some(text) => parse_forwards(&text)?,
+            Some(text) => parse_ports(
+                &text,
+                WorkloadError::Forward,
+                WorkloadError::DuplicateForward,
+            )?,
+            None => Vec::new(),
+        };
+        let serve = match annotation(SERVE_ANNOTATION) {
+            Some(text) => parse_ports(&text, WorkloadError::Serve, WorkloadError::DuplicateServe)?,
             None => Vec::new(),
         };
         let owner = match annotation(OWNER_ANNOTATION) {
@@ -169,6 +189,7 @@ impl Workload {
             addresses,
             hostname: annotation(HOSTNAME_ANNOTATION),
             forwards,
+            serve,
             owner,
             additional_groups,
             permission_sets,
@@ -181,23 +202,28 @@ impl Workload {
     }
 }
 
-/// `22, 2222:8080` -> `[(22, 22), (2222, 8080)]`.
-fn parse_forwards(text: &str) -> Result<Vec<(u16, u16)>, WorkloadError> {
-    let mut forwards: Vec<(u16, u16)> = Vec::new();
+/// `22, 2222:8080` -> `[(22, 22), (2222, 8080)]`: ports outside, and the ports in the
+/// workload they lead to. An entry that is not one is `bad`; a port outside said `twice`.
+fn parse_ports(
+    text: &str,
+    bad: impl Fn(String) -> WorkloadError,
+    twice: impl Fn(u16) -> WorkloadError,
+) -> Result<Vec<(u16, u16)>, WorkloadError> {
+    let mut ports: Vec<(u16, u16)> = Vec::new();
     for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-        let bad = || WorkloadError::Forward(entry.to_owned());
-        let (node, workload) = entry.split_once(':').unwrap_or((entry, entry));
-        let port: u16 = node.trim().parse().map_err(|_| bad())?;
+        let bad = || bad(entry.to_owned());
+        let (outside, workload) = entry.split_once(':').unwrap_or((entry, entry));
+        let port: u16 = outside.trim().parse().map_err(|_| bad())?;
         let to: u16 = workload.trim().parse().map_err(|_| bad())?;
         if port == 0 || to == 0 {
             return Err(bad());
         }
-        if forwards.iter().any(|(p, _)| *p == port) {
-            return Err(WorkloadError::DuplicateForward(port));
+        if ports.iter().any(|(p, _)| *p == port) {
+            return Err(twice(port));
         }
-        forwards.push((port, to));
+        ports.push((port, to));
     }
-    Ok(forwards)
+    Ok(ports)
 }
 
 /// The addresses `status.interfaces` reports, loopback and link-local ones left out.
@@ -228,6 +254,28 @@ fn reported_addresses(data: &serde_json::Value) -> Result<Vec<IpAddr>, WorkloadE
 /// The `[environments.<name>]` table for `workload`, owned by `owner`, with the additional
 /// groups and the sets the workload names.
 pub fn environment_table(workload: &Workload, owner: &Principal) -> toml::Table {
+    // Where ports of the workload are reached: its IPv4 address when it has one, which is
+    // what the address book's answers lead to.
+    let target = workload
+        .addresses
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or(workload.addresses.first())
+        .expect("a workload has an address");
+    let leading = |ports: &[(u16, u16)]| {
+        ports
+            .iter()
+            .map(|(port, to)| {
+                let mut entry = toml::Table::new();
+                entry.insert("port".into(), toml::Value::Integer(i64::from(*port)));
+                entry.insert(
+                    "to".into(),
+                    toml::Value::String(SocketAddr::new(*target, *to).to_string()),
+                );
+                toml::Value::Table(entry)
+            })
+            .collect::<Vec<_>>()
+    };
     let mut table = toml::Table::new();
     table.insert("owner".into(), toml::Value::String(owner.to_string()));
     if !workload.permission_sets.is_empty() {
@@ -272,28 +320,15 @@ pub fn environment_table(workload: &Workload, owner: &Principal) -> toml::Table 
             .unwrap_or_else(|| workload.environment.clone());
         tailnet.insert("hostname".into(), toml::Value::String(hostname));
         if !workload.forwards.is_empty() {
-            let target = workload
-                .addresses
-                .iter()
-                .find(|a| a.is_ipv4())
-                .or(workload.addresses.first())
-                .expect("a workload has an address");
-            let forwards = workload
-                .forwards
-                .iter()
-                .map(|(port, to)| {
-                    let mut forward = toml::Table::new();
-                    forward.insert("port".into(), toml::Value::Integer(i64::from(*port)));
-                    forward.insert(
-                        "to".into(),
-                        toml::Value::String(SocketAddr::new(*target, *to).to_string()),
-                    );
-                    toml::Value::Table(forward)
-                })
-                .collect();
-            tailnet.insert("forward".into(), toml::Value::Array(forwards));
+            tailnet.insert(
+                "forward".into(),
+                toml::Value::Array(leading(&workload.forwards)),
+            );
         }
         table.insert("tailnet".into(), toml::Value::Table(tailnet));
+    }
+    if !workload.serve.is_empty() {
+        table.insert("serve".into(), toml::Value::Array(leading(&workload.serve)));
     }
     table
 }
@@ -780,7 +815,7 @@ async fn follow(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mondenkind_core::{EnvironmentId, UserId};
+    use mondenkind_core::{EnvironmentDecision, EnvironmentDenied, EnvironmentId, UserId};
 
     fn vmi(
         namespace: &str,
@@ -839,6 +874,28 @@ mod tests {
         );
         assert_eq!(workload.hostname, None);
         assert_eq!(workload.forwards, [(22, 22), (2222, 8080)]);
+        assert!(workload.serve.is_empty());
+
+        // What it opens to other environments is written as the forwards are.
+        let serving = |annotation: &str| {
+            Workload::from_vmi(&vmi(
+                "dev-env",
+                "vm-1",
+                &[LABEL],
+                &[(SERVE_ANNOTATION, annotation)],
+                &["10.0.0.1"],
+            ))
+        };
+        let open = serving(" 9900, 80:8080 ,").unwrap();
+        assert_eq!(open.serve, [(9900, 9900), (80, 8080)]);
+        assert!(open.forwards.is_empty());
+        assert!(!open.wants_node());
+        assert!(matches!(serving("a2a"), Err(WorkloadError::Serve(e)) if e == "a2a"));
+        assert!(matches!(serving("9900:0"), Err(WorkloadError::Serve(_))));
+        assert!(matches!(
+            serving("9900, 9900:8080"),
+            Err(WorkloadError::DuplicateServe(9900))
+        ));
 
         let named = vmi(
             "dev-env",
@@ -954,6 +1011,7 @@ mod tests {
             addresses: addresses.iter().map(|a| a.parse().unwrap()).collect(),
             hostname: None,
             forwards: vec![(22, 22), (2222, 8080)],
+            serve: Vec::new(),
             owner: None,
             additional_groups: Vec::new(),
             permission_sets: Vec::new(),
@@ -1011,6 +1069,108 @@ mod tests {
         // No environments at all leaves the document as it was.
         let (text, _) = merge("[users.alice]\n", &[]).unwrap();
         assert!(!text.contains("environments"), "{text}");
+    }
+
+    const AGENTS: &str = "[permission_sets.ask-research]\n\
+                          environments = [{ owner = \"group:research\", ports = [9900] }]\n\
+                          [groups.hermes]\nkubernetes_namespaces = [\"hermes-env\"]\n\
+                          permission_sets = [\"ask-research\"]\n\
+                          [groups.research]\nkubernetes_namespaces = [\"research-env\"]\n\
+                          [users.mallory]\nkubernetes_namespaces = [\"aaa-env\"]\n";
+
+    /// A workload that opens `serve`, and asks for no node.
+    fn agent(namespace: &str, name: &str, environment: &str, addresses: &[&str]) -> Workload {
+        Workload {
+            forwards: Vec::new(),
+            ..workload_at(namespace, name, environment, addresses)
+        }
+    }
+
+    fn reach(definitions: &mondenkind_store::Definitions, port: u16) -> EnvironmentDecision {
+        definitions.policy().unwrap().environment_decision(
+            &EnvironmentId::new("hermes").unwrap(),
+            &EnvironmentId::new("researcher").unwrap(),
+            port,
+            jiff::Timestamp::now(),
+        )
+    }
+
+    #[test]
+    fn a_workload_opens_ports_to_other_environments_at_its_own_address() {
+        let hermes = agent("hermes-env", "vm-h", "hermes", &["10.42.1.1"]);
+        let mut researcher = agent(
+            "research-env",
+            "vm-r",
+            "researcher",
+            &["fd7a::2", "10.42.2.1"],
+        );
+        researcher.serve = vec![(9900, 9900), (80, 8080)];
+        let compiled = compile(AGENTS, &[hermes.clone(), researcher.clone()]).unwrap();
+        assert!(compiled.skipped.is_empty(), "{:?}", compiled.skipped);
+        let definitions = DefinitionsFile::parse(&compiled.text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let served = definitions
+            .environments
+            .iter()
+            .find(|e| e.id.as_str() == "researcher")
+            .unwrap();
+        // At its IPv4 address, which is where an answer from the address book leads; no
+        // node comes of it.
+        assert_eq!(
+            served
+                .serve
+                .iter()
+                .map(|(port, to)| format!("{port} -> {to}"))
+                .collect::<Vec<_>>(),
+            ["80 -> 10.42.2.1:8080", "9900 -> 10.42.2.1:9900"]
+        );
+        assert!(definitions.nodes.is_empty());
+        assert!(matches!(
+            reach(&definitions, 9900),
+            EnvironmentDecision::Allow { to, .. } if to == "10.42.2.1:9900".parse().unwrap()
+        ));
+        // The set has 9900; that the workload opens 80 as well gives nobody 80.
+        assert_eq!(
+            reach(&definitions, 80),
+            EnvironmentDecision::Deny(EnvironmentDenied::PortNotGranted)
+        );
+
+        // A workload with an IPv6 address alone is served there.
+        let mut six = agent("research-env", "vm-6", "researcher", &["fd7a::6"]);
+        six.serve = vec![(9900, 9900)];
+        let compiled = compile(AGENTS, &[hermes.clone(), six]).unwrap();
+        let definitions = DefinitionsFile::parse(&compiled.text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        assert!(matches!(
+            reach(&definitions, 9900),
+            EnvironmentDecision::Allow { to, .. } if to == "[fd7a::6]:9900".parse().unwrap()
+        ));
+
+        // A workload of someone else's that carries the name, and comes first by its
+        // namespace, has the name: the set reaches group research's environments, and this
+        // is none of them, whatever it opens.
+        let mut taker = agent("aaa-env", "vm-x", "researcher", &["10.42.9.9"]);
+        taker.serve = vec![(9900, 9900)];
+        let compiled = compile(AGENTS, &[hermes, researcher, taker]).unwrap();
+        assert_eq!(
+            compiled.skipped,
+            [(
+                "research-env/vm-r".to_owned(),
+                "environment researcher is already aaa-env/vm-x's".to_owned()
+            )]
+        );
+        let definitions = DefinitionsFile::parse(&compiled.text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        assert_eq!(
+            reach(&definitions, 9900),
+            EnvironmentDecision::Deny(EnvironmentDenied::NoMatchingGrant)
+        );
     }
 
     #[test]

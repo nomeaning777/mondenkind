@@ -216,6 +216,128 @@ pub(crate) mod tests {
         shared_in_memory(policy)
     }
 
+    pub(crate) const HERMES_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 1);
+    pub(crate) const WRITER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 2);
+    pub(crate) const RESEARCHER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 11);
+    pub(crate) const LIBRARIAN_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 12);
+    pub(crate) const WIDE_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 66);
+
+    /// Environments that reach one another.
+    ///
+    /// - `hermes` (group hermes) reaches every environment of group research on 9900.
+    /// - `writer` (alice's) reaches the one called `researcher`, of group research, on 80,
+    ///   443 and 9900 to 9902.
+    /// - `researcher` is `owner`'s, if anyone's: it opens 9900, 9901 (which leads to 8080
+    ///   inside), 80 (to 8000) and 443 (to 8443).
+    /// - `librarian` (group research) opens 9900.
+    /// - `wide` (mallory's) holds the widest grants there are for hosts, every name over
+    ///   HTTP(S) and over raw TCP on every port, and none for environments.
+    pub(crate) fn agents(owner: Option<&str>) -> SharedPolicy {
+        let principal = |text: &str| text.parse::<Principal>().unwrap();
+        let strings = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let reaching = |environment: Option<&str>, ports: &[&str]| {
+            Permission::Environment(
+                mondenkind_core::EnvironmentAccess::from_parts(
+                    "group:research",
+                    environment,
+                    &strings(ports),
+                )
+                .unwrap(),
+            )
+        };
+        let set = |name: &str, permissions| {
+            PermissionSet::new(PermissionSetId::new(name).unwrap(), permissions)
+        };
+        let serving = |name: &str, owner: &str, address: Ipv4Addr, ports: &[(u16, u16)]| {
+            let mut environment =
+                IsolatedEnvironment::new(EnvironmentId::new(name).unwrap(), principal(owner));
+            environment
+                .addresses
+                .insert(format!("{address}/32").parse().unwrap());
+            environment.serve = ports
+                .iter()
+                .map(|(port, inside)| (*port, std::net::SocketAddr::from((address, *inside))))
+                .collect();
+            environment
+        };
+        let granted = |sets: &[&str]| Attachment {
+            granted: sets
+                .iter()
+                .map(|s| PermissionSetId::new(*s).unwrap())
+                .collect(),
+            requestable: Vec::new(),
+            selectable: Vec::new(),
+        };
+        let mut environments = vec![
+            serving("hermes", "group:hermes", HERMES_IP, &[]),
+            serving("writer", "user:alice", WRITER_IP, &[]),
+            serving("librarian", "group:research", LIBRARIAN_IP, &[(9900, 9900)]),
+            serving("wide", "user:mallory", WIDE_IP, &[]),
+        ];
+        if let Some(owner) = owner {
+            environments.push(serving(
+                "researcher",
+                owner,
+                RESEARCHER_IP,
+                &[(9900, 9900), (9901, 8080), (80, 8000), (443, 8443)],
+            ));
+        }
+        let policy = Policy::new(
+            vec![
+                set("ask-research", vec![reaching(None, &["9900"])]),
+                set(
+                    "ask-researcher",
+                    vec![reaching(Some("researcher"), &["80", "443", "9900-9902"])],
+                ),
+                set(
+                    "everything",
+                    vec![
+                        Permission::domain("regex:.*".parse().unwrap()),
+                        Permission::Tcp(
+                            mondenkind_core::TcpAccess::from_parts(
+                                "regex:.*",
+                                &strings(&["1-65535"]),
+                            )
+                            .unwrap(),
+                        ),
+                    ],
+                ),
+            ],
+            BTreeMap::from([
+                (principal("group:hermes"), granted(&["ask-research"])),
+                (principal("user:alice"), granted(&["ask-researcher"])),
+                (principal("user:mallory"), granted(&["everything"])),
+                (principal("group:research"), Attachment::default()),
+                (principal("group:writers"), Attachment::default()),
+            ]),
+            environments,
+        )
+        .unwrap();
+        shared_in_memory(policy)
+    }
+
+    #[test]
+    fn these_checks_know_nothing_of_the_environments_names() {
+        // What `wide` holds lets it resolve and reach any name as a host, an environment's
+        // name among them as far as these checks go: that such a name is never taken for a
+        // host is the business of whoever asks them (the DNS and the connect handler).
+        let policy = agents(Some("group:research"));
+        let name = "researcher.env.mondenkind.internal";
+        assert!(authorize(&policy, WIDE_IP.into(), name).is_ok());
+        assert!(authorize_tcp(&policy, WIDE_IP.into(), name, 9900).is_ok());
+        // An access to environments, for its part, covers no name at all.
+        for peer in [HERMES_IP, WRITER_IP] {
+            assert_eq!(
+                authorize(&policy, peer.into(), name).err(),
+                Some(AccessDenied::NoMatchingGrant)
+            );
+            assert_eq!(
+                authorize_tcp(&policy, peer.into(), name, 9900).err(),
+                Some(AccessDenied::NoMatchingGrant)
+            );
+        }
+    }
+
     #[test]
     fn raw_tcp_takes_a_grant_for_the_host_and_the_port() {
         let policy = policy();

@@ -133,6 +133,12 @@ virt-launcher pod, owned and shaped as its annotations say, within what the file
 - `mondenkind/forward: "22"` asks for a tailnet node and opens its port 22 to the VM's
   (`"22, 2222:8080"` opens two); `mondenkind/hostname` names the node, which is otherwise
   named after the environment.
+- `mondenkind/serve: "9900"` opens the VM's port 9900 to other environments, under the
+  name `<environment>.env.mondenkind.internal` (`"9900, 80:8080"` opens two, the second
+  leading to 8080 in the VM). Which environments reach it is for their permission sets to say
+  (`environments`), and ProxyBox carries the connections: VMs still reach nothing but
+  ProxyBox ([environments.md](environments.md)). The policy must let ProxyBox in on those
+  ports; the example's lets it in on every port.
 
 A VM whose annotations name a principal the namespace is not open to, or none where it
 must, is left out and said so in the sidecar's log. The NetworkPolicy selects on the label,

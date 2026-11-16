@@ -59,6 +59,12 @@
 //!   { audience = "notes-mcp", claims = { roles = ["reader"] }, inject = { domain = "notes.internal.example", header = "Authorization", format = "Bearer {value}" } },
 //! ]
 //!
+//! [permission_sets.ask-research]     # other environments, on the ports they open (`serve`):
+//! environments = [
+//!   { owner = "group:research", ports = [9900] },                                  # every one of the group's
+//!   { owner = "user:alice", environment = "notes", ports = [8080, "9000-9010"] },  # or one, by name
+//! ]
+//!
 //! [users.alice]
 //! permission_sets = ["nodejs"]
 //! requestable_permission_sets = ["prod", "github"]
@@ -107,6 +113,9 @@
 //! # a node of its own on the tailnet (needs [tailscale]); its port 22 leads to the
 //! # sandbox, for the environment's approvers
 //! tailnet = { hostname = "dev", forward = [{ port = 22, to = "10.0.0.5:22" }] }
+//! # ports it opens to other environments, each leading to an address inside it; reached
+//! # under the environment's name, by environments whose sets say so (`environments`)
+//! serve = [{ port = 9900, to = "10.0.0.5:9900" }]
 //! ```
 //!
 //! A domain is matched exactly, unless it starts with `*.`, which also matches every name below
@@ -181,6 +190,12 @@ pub enum DefinitionsError {
         #[source]
         source: mondenkind_core::TcpError,
     },
+    #[error("permission set {set}: environments: {source}")]
+    EnvironmentRule {
+        set: String,
+        #[source]
+        source: mondenkind_core::EnvironmentAccessError,
+    },
     #[error("permission set {set}: gcp role {role:?}: {source}")]
     GcpRole {
         set: String,
@@ -230,6 +245,8 @@ pub enum DefinitionsError {
         port: u16,
         to: SocketAddr,
     },
+    #[error("environment {environment}: port {port} is served twice")]
+    DuplicateServe { environment: String, port: u16 },
     #[error(
         "{principal}: kubernetes namespace {namespace:?} is not a DNS label \
          (1 to 63 of a-z, 0-9 and -, not at the ends)"
@@ -571,6 +588,10 @@ pub struct PermissionSetConfig {
     /// Hosts reachable over raw TCP on the given ports; nothing inside is checked.
     #[serde(default)]
     pub tcp: Vec<TcpRuleConfig>,
+    /// Other environments, reachable over raw TCP on those of the given ports that they
+    /// open (`serve`): every environment of an owner, or one of them.
+    #[serde(default)]
+    pub environments: Vec<EnvironmentRuleConfig>,
     /// Roles towards GCP, as claims in the tokens the environments get for the workload
     /// identity pool.
     #[serde(default)]
@@ -638,6 +659,21 @@ pub struct McpRuleConfig {
 pub struct TcpRuleConfig {
     pub domain: String,
     /// Each a port (`5432`) or a range (`"6000-6010"`).
+    pub ports: Vec<PortSpec>,
+}
+
+/// Raw TCP to other environments on `ports`: every environment of `owner`, or the one
+/// named. The owner is always said: an environment is reached while it is that owner's, and
+/// a name that another owner's environment comes to carry is not what was meant.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentRuleConfig {
+    /// `user:<name>` or `group:<name>`.
+    pub owner: String,
+    /// One environment of the owner's, by name. Omitted: every one, those made later too.
+    #[serde(default)]
+    pub environment: Option<String>,
+    /// Each a port (`9900`) or a range (`"9900-9910"`).
     pub ports: Vec<PortSpec>,
 }
 
@@ -912,6 +948,20 @@ pub struct EnvironmentConfig {
     /// The environment's node on the tailnet, if it gets one.
     #[serde(default)]
     pub tailnet: Option<EnvironmentTailnet>,
+    /// Ports the environment opens to other environments, which reach them under its name
+    /// when a set of theirs says so (`environments`).
+    #[serde(default)]
+    pub serve: Vec<ServeConfig>,
+}
+
+/// A port of an environment's name and the address inside the environment it leads to.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServeConfig {
+    /// The port other environments connect to.
+    pub port: u16,
+    /// `ip:port` inside the environment's addresses.
+    pub to: SocketAddr,
 }
 
 /// An environment's presence on the tailnet.
@@ -1587,6 +1637,19 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
             })?;
         permissions.push(Permission::Tcp(access));
     }
+    for rule in &set.environments {
+        let ports: Vec<String> = rule.ports.iter().map(PortSpec::text).collect();
+        let access = mondenkind_core::EnvironmentAccess::from_parts(
+            &rule.owner,
+            rule.environment.as_deref(),
+            &ports,
+        )
+        .map_err(|source| DefinitionsError::EnvironmentRule {
+            set: name.to_owned(),
+            source,
+        })?;
+        permissions.push(Permission::Environment(access));
+    }
     for role in &set.gcp {
         let role = mondenkind_core::GcpRole::new(role.as_str()).map_err(|source| {
             DefinitionsError::GcpRole {
@@ -1849,6 +1912,15 @@ fn environment(
     for set in permission_set_ids(env.permission_sets)? {
         if !environment.permission_sets.contains(&set) {
             environment.permission_sets.push(set);
+        }
+    }
+    // Where each leads is checked with the policy: inside the environment, and nowhere else.
+    for serve in env.serve {
+        if environment.serve.insert(serve.port, serve.to).is_some() {
+            return Err(DefinitionsError::DuplicateServe {
+                environment: name.to_owned(),
+                port: serve.port,
+            });
         }
     }
     Ok(environment)
@@ -3856,5 +3928,233 @@ owner = "user:bob"
         }
         let error = with("{ port = 22 }").unwrap_err();
         assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
+    }
+
+    #[test]
+    fn environments_rules_say_whose_environments_and_maybe_which() {
+        let with = |rules: &str| {
+            definitions(&format!(
+                "[groups.research]\n[users.alice]\n[permission_sets.ask]\nenvironments = [{rules}]\n"
+            ))
+        };
+        let parsed = with(
+            "{ owner = \"group:research\", ports = [9900] }, \
+             { owner = \"user:alice\", environment = \"notes\", ports = [8080, \"9000-9010\"] }",
+        )
+        .unwrap();
+        let shown: Vec<String> = parsed.permission_sets[0]
+            .permissions
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "environment group:research/*:9900",
+                "environment user:alice/notes:8080,9000-9010"
+            ]
+        );
+
+        // The owner is always said, and is someone the definitions declare.
+        let error = with("{ environment = \"notes\", ports = [9900] }").unwrap_err();
+        assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
+        let error = with("{ owner = \"research\", ports = [9900] }").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "permission set ask: environments: owner \"research\": a principal is written \"user:<name>\" or \"group:<name>\""
+        );
+        let error = with("{ owner = \"group:reserach\", ports = [9900] }").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "permission set ask: group:reserach, whose environments it reaches, is not a declared user or group"
+        );
+        let error = with("{ owner = \"group:research\", environment = \"Notes\", ports = [9900] }")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("permission set ask: environments: environment \"Notes\": "),
+            "{error}"
+        );
+        let error = with("{ owner = \"group:research\", ports = [] }").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "permission set ask: environments: ports: no ports"
+        );
+        let error = with("{ owner = \"group:research\", ports = [0] }").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "permission set ask: environments: ports: port 0 cannot be granted"
+        );
+        let error =
+            with("{ owner = \"group:research\", ports = [9900], domain = \"x\" }").unwrap_err();
+        assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
+
+        // An included set's rules come along like any permission.
+        let parsed = definitions(
+            "[groups.research]\n\
+             [permission_sets.ask]\nenvironments = [{ owner = \"group:research\", ports = [9900] }]\n\
+             [permission_sets.agent]\nincludes = [\"ask\"]\ndomains = [\"example.com\"]\n",
+        )
+        .unwrap();
+        let agent = set(&parsed, "agent");
+        assert!(
+            agent
+                .permissions
+                .iter()
+                .any(|p| p.to_string() == "environment group:research/*:9900"),
+            "{:?}",
+            agent.permissions
+        );
+    }
+
+    #[test]
+    fn an_environment_opens_ports_that_lead_into_it() {
+        let with = |serve: &str| {
+            definitions(&format!(
+                "[users.alice]\n[environments.dev]\nowner = \"user:alice\"\n\
+                 addresses = [\"10.0.0.0/24\"]\nserve = [{serve}]\n"
+            ))
+        };
+        let parsed =
+            with("{ port = 9900, to = \"10.0.0.5:9900\" }, { port = 80, to = \"10.0.0.6:8080\" }")
+                .unwrap();
+        assert_eq!(
+            parsed.environments[0]
+                .serve
+                .iter()
+                .map(|(port, to)| format!("{port} -> {to}"))
+                .collect::<Vec<_>>(),
+            ["80 -> 10.0.0.6:8080", "9900 -> 10.0.0.5:9900"]
+        );
+
+        // Nowhere but into the environment: not ProxyBox's own loopback, where the admin
+        // API listens, nor anything else ProxyBox could connect to.
+        let error = with("{ port = 9900, to = \"127.0.0.1:9090\" }").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "environment dev: serve 9900 -> 127.0.0.1:9090: the address is outside the environment's addresses"
+        );
+        let error = with("{ port = 9900, to = \"10.0.1.5:9900\" }").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DefinitionsError::Policy(mondenkind_core::PolicyError::ServeTarget { .. })
+            ),
+            "{error}"
+        );
+        let error = with(
+            "{ port = 9900, to = \"10.0.0.5:9900\" }, { port = 9900, to = \"10.0.0.5:9901\" }",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "environment dev: port 9900 is served twice"
+        );
+        for bad in [
+            "{ port = 0, to = \"10.0.0.5:9900\" }",
+            "{ port = 9900, to = \"10.0.0.5:0\" }",
+        ] {
+            let error = with(bad).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    DefinitionsError::Policy(mondenkind_core::PolicyError::ServePort { .. })
+                ),
+                "{error}"
+            );
+        }
+        let error = with("{ port = 9900 }").unwrap_err();
+        assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
+    }
+
+    #[test]
+    fn environments_reach_one_another_as_the_definitions_say() {
+        use mondenkind_core::{EnvironmentDecision, EnvironmentDenied};
+
+        // Who reaches: every environment of group hermes (the set is the group's), and of
+        // alice's only `writer` (the set is chosen for it). What is reached: every
+        // environment of group research, or the one called `researcher`.
+        let policy = policy(
+            r#"
+[permission_sets.ask-research]
+environments = [{ owner = "group:research", ports = [9900] }]
+
+[permission_sets.ask-researcher]
+environments = [{ owner = "group:research", environment = "researcher", ports = [9900] }]
+
+[groups.hermes]
+permission_sets = ["ask-research"]
+
+[groups.research]
+
+[users.alice]
+selectable_permission_sets = ["ask-researcher"]
+
+[environments.hermes-1]
+owner = "group:hermes"
+addresses = ["10.0.0.1/32"]
+
+[environments.hermes-2]
+owner = "group:hermes"
+addresses = ["10.0.0.2/32"]
+
+[environments.writer]
+owner = "user:alice"
+addresses = ["10.0.0.3/32"]
+permission_sets = ["ask-researcher"]
+
+[environments.notes]
+owner = "user:alice"
+addresses = ["10.0.0.4/32"]
+
+[environments.researcher]
+owner = "group:research"
+addresses = ["10.0.0.11/32"]
+serve = [{ port = 9900, to = "10.0.0.11:9900" }]
+
+[environments.librarian]
+owner = "group:research"
+addresses = ["10.0.0.12/32"]
+serve = [{ port = 9900, to = "10.0.0.12:9900" }]
+"#,
+        )
+        .unwrap();
+        let now = jiff::Timestamp::now();
+        let reach = |from: &str, to: &str| {
+            policy.environment_decision(
+                &EnvironmentId::new(from).unwrap(),
+                &EnvironmentId::new(to).unwrap(),
+                9900,
+                now,
+            )
+        };
+        for from in ["hermes-1", "hermes-2"] {
+            for (to, address) in [
+                ("researcher", "10.0.0.11:9900"),
+                ("librarian", "10.0.0.12:9900"),
+            ] {
+                assert!(
+                    matches!(
+                        reach(from, to),
+                        EnvironmentDecision::Allow { to, .. } if to == address.parse().unwrap()
+                    ),
+                    "{from} -> {to}"
+                );
+            }
+        }
+        assert!(reach("writer", "researcher").is_allowed());
+        assert_eq!(
+            reach("writer", "librarian"),
+            EnvironmentDecision::Deny(EnvironmentDenied::NoMatchingGrant)
+        );
+        assert_eq!(
+            reach("notes", "researcher"),
+            EnvironmentDecision::Deny(EnvironmentDenied::NoMatchingGrant)
+        );
+        assert_eq!(
+            reach("researcher", "hermes-1"),
+            EnvironmentDecision::Deny(EnvironmentDenied::NoMatchingGrant)
+        );
     }
 }

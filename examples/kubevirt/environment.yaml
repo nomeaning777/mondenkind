@@ -17,7 +17,8 @@ spec:
       - { key: mondenkind/environment, operator: Exists }
   policyTypes: ["Ingress", "Egress"]
   ingress:
-    # Only ProxyBox gets in: the forwards from the environment's tailnet node.
+    # Only ProxyBox gets in: the forwards from the environment's tailnet node, and what it
+    # carries from other environments to the ports this one opens to them.
     - from:
         - namespaceSelector:
             matchLabels: { kubernetes.io/metadata.name: mondenkind }
@@ -107,6 +108,7 @@ spec:
         # mondenkind/additional-groups: "infra" # groups claiming the namespace, whose resources it may use
         # mondenkind/permission-sets: "tot" # sets for this VM alone, among the owner's selectable_permission_sets
         # mondenkind/hostname: dev # the node's name on the tailnet; the environment's name otherwise
+        # mondenkind/serve: "9900" # the VM's port 9900, for other environments whose sets reach this one (docs/environments.md)
     spec:
       domain:
         cpu: { cores: 2 }

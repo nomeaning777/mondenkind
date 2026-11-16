@@ -5,6 +5,7 @@
 //! [dns]
 //! listen = ["0.0.0.0:53"]
 //! upstream = ["1.1.1.1:53", "1.0.0.1:53"]
+//! # environment_domain = "env.mondenkind.internal"  # environments reach one another as <name>.<this>
 //!
 //! [http]
 //! listen = ["0.0.0.0:3128"]               # forward proxy, for HTTP_PROXY-style clients
@@ -94,6 +95,8 @@ pub enum ConfigError {
     Tailscale(String),
     #[error("[tcp]: {0}")]
     Tcp(String),
+    #[error("[dns]: {0}")]
+    Dns(String),
     #[error("[issuer]: {0}")]
     Issuer(String),
     #[error("[gcp]: {0}")]
@@ -175,10 +178,20 @@ pub struct DnsConfig {
     /// Resolvers that allowed queries are forwarded to. At least one is required to run.
     #[serde(default)]
     pub upstream: Vec<SocketAddr>,
+    /// The domain under which environments have names for one another:
+    /// `<environment>.<domain>` is the environment, for those whose permission sets reach it
+    /// (`environments`), on the ports it opens (`serve`). Names under it are ProxyBox's alone:
+    /// none is asked of the resolvers, and no other grant covers one.
+    #[serde(default = "default_environment_domain")]
+    pub environment_domain: String,
 }
 
 fn default_listen() -> Vec<SocketAddr> {
     vec![SocketAddr::from(([0, 0, 0, 0], 53))]
+}
+
+fn default_environment_domain() -> String {
+    crate::environment_names::DEFAULT_DOMAIN.to_owned()
 }
 
 impl Default for DnsConfig {
@@ -186,6 +199,7 @@ impl Default for DnsConfig {
         Self {
             listen: default_listen(),
             upstream: Vec::new(),
+            environment_domain: default_environment_domain(),
         }
     }
 }
@@ -789,6 +803,24 @@ impl Config {
         }))
     }
 
+    /// The names environments have for one another, under `[dns] environment_domain`: a
+    /// domain name of two labels or more, so that it cannot take a whole top-level domain
+    /// away from the names outside.
+    pub fn environment_names(
+        &self,
+    ) -> Result<crate::environment_names::EnvironmentNames, ConfigError> {
+        let domain = &self.dns.environment_domain;
+        let names = crate::environment_names::EnvironmentNames::new(domain)
+            .map_err(|error| ConfigError::Dns(format!("environment_domain {domain:?}: {error}")))?;
+        if !names.domain().as_str().contains('.') {
+            return Err(ConfigError::Dns(format!(
+                "environment_domain {domain:?} is a single label; use a domain of your own, such as {}",
+                crate::environment_names::DEFAULT_DOMAIN
+            )));
+        }
+        Ok(names)
+    }
+
     /// The `[tcp]` section's own consistency: the range must hold a few addresses, and must
     /// not be one the environments could really reach.
     pub fn check_tcp(&self) -> Result<(), ConfigError> {
@@ -883,6 +915,7 @@ ca_dir = "/tmp/ca"
                     "[::1]:5353".parse().unwrap()
                 ],
                 upstream: vec!["1.1.1.1:53".parse().unwrap()],
+                environment_domain: "env.mondenkind.internal".to_owned(),
             }
         );
         assert_eq!(config.http.listen, vec!["127.0.0.1:3128".parse().unwrap()]);
@@ -987,6 +1020,31 @@ ca_dir = "/tmp/ca"
                 "{error}"
             );
             assert!(error.to_string().contains("apply"), "{error}");
+        }
+    }
+
+    #[test]
+    fn environments_are_named_under_a_domain_of_two_labels_or_more() {
+        let config = Config::parse("").unwrap();
+        assert_eq!(config.dns.environment_domain, "env.mondenkind.internal");
+        assert_eq!(
+            config.environment_names().unwrap().domain().as_str(),
+            "env.mondenkind.internal"
+        );
+
+        let config = Config::parse("[dns]\nenvironment_domain = \"Agents.Example.\"\n").unwrap();
+        assert_eq!(
+            config.environment_names().unwrap().domain().as_str(),
+            "agents.example"
+        );
+
+        // Not a whole top-level domain, and nothing that is no domain name.
+        for bad in ["internal", "com.", "", "agents example", ".example"] {
+            let config =
+                Config::parse(&format!("[dns]\nenvironment_domain = \"{bad}\"\n")).unwrap();
+            let error = config.environment_names().unwrap_err();
+            assert!(matches!(error, ConfigError::Dns(_)), "{bad}: {error}");
+            assert!(error.to_string().starts_with("[dns]: "), "{error}");
         }
     }
 

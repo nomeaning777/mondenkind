@@ -88,6 +88,14 @@ pub enum Subject {
     Host { name: DomainName, port: Option<u16> },
     /// A literal address, which no grant covers.
     Address { address: IpAddr, port: Option<u16> },
+    /// Another environment, under the name it was asked for by, with the port when the
+    /// attempt had one. Not a host: nothing that grants a host reaches it, and it is not
+    /// asked for by itself.
+    Environment {
+        environment: EnvironmentId,
+        name: DomainName,
+        port: Option<u16>,
+    },
     /// A relayed MCP server, and a tool of it when the attempt named one.
     Mcp {
         server: McpServerId,
@@ -110,6 +118,14 @@ impl Subject {
         Self::Address { address, port }
     }
 
+    pub fn environment(environment: EnvironmentId, name: DomainName, port: Option<u16>) -> Self {
+        Self::Environment {
+            environment,
+            name,
+            port,
+        }
+    }
+
     pub fn mcp(server: McpServerId, tool: Option<&str>) -> Self {
         Self::Mcp {
             server,
@@ -126,10 +142,20 @@ impl Subject {
 impl std::fmt::Display for Subject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Subject::Host { name, port: None } => write!(f, "{name}"),
+            Subject::Host { name, port: None }
+            | Subject::Environment {
+                name, port: None, ..
+            } => {
+                write!(f, "{name}")
+            }
             Subject::Host {
                 name,
                 port: Some(port),
+            }
+            | Subject::Environment {
+                name,
+                port: Some(port),
+                ..
             } => write!(f, "{name}:{port}"),
             Subject::Address {
                 address,
@@ -474,7 +500,7 @@ pub fn judge(
         return Now::Granted;
     }
     let request = refused_request(entry);
-    let covers = |permission: &Permission| covers(permission, &entry.subject, request);
+    let covers = |permission: &Permission| covers(policy, permission, &entry.subject, request);
     let item_covers = |item: &RequestedItem| match item {
         RequestedItem::Set(id) => policy.permission_set(id).is_some_and(|set| {
             set.permissions.iter().any(covers) || ssh_covers(set, &entry.subject)
@@ -510,6 +536,12 @@ pub fn judge(
         Subject::Address { .. } => {
             Now::Advice("connect by name; addresses are never granted".to_owned())
         }
+        // Reached through sets alone, so that there is nothing to ask for when no set that
+        // may be asked for reaches it.
+        Subject::Environment { port, .. } => Now::Advice(format!(
+            "no permission set you may ask for reaches this environment{}, and other environments are not asked for by themselves; tell the user",
+            if port.is_some() { " on this port" } else { "" }
+        )),
         Subject::Mcp { server, tool: None } => Now::Ask(format!("--mcp {server}")),
         Subject::Mcp {
             server,
@@ -578,6 +610,18 @@ fn granted_now(
             }
         }
         Subject::Address { .. } => false,
+        Subject::Environment {
+            environment: other,
+            port,
+            ..
+        } => match port {
+            Some(port) => policy
+                .environment_decision(&environment.id, other, *port, now)
+                .is_allowed(),
+            None => policy
+                .environment_covered(&environment.id, other, now)
+                .is_ok(),
+        },
         Subject::Mcp { server, tool } => match tool {
             Some(tool) => policy
                 .check_tool(&environment.id, server, tool, now)
@@ -615,7 +659,12 @@ fn ssh_covers(set: &mondenkind_core::PermissionSet, subject: &Subject) -> bool {
 
 /// Whether `permission`, if granted, would cover what `subject` is about: for a refused
 /// `request` (its method and path), whether it would let that request through.
-fn covers(permission: &Permission, subject: &Subject, request: Option<(&str, &str)>) -> bool {
+fn covers(
+    policy: &Policy,
+    permission: &Permission,
+    subject: &Subject,
+    request: Option<(&str, &str)>,
+) -> bool {
     match subject {
         Subject::Host { name, port } => match permission {
             Permission::Http(access) => {
@@ -632,8 +681,22 @@ fn covers(permission: &Permission, subject: &Subject, request: Option<(&str, &st
             Permission::GcpHost(domain) => Subject::is_http_port(*port) && domain.matches(name),
             Permission::Secret { ssh, .. } => ssh.iter().any(|target| at(target, name, *port)),
             Permission::Mcp(_) | Permission::Gcp(_) | Permission::Jwt(_) => false,
+            // An environment is not a host: its name is not decided as one.
+            Permission::Environment(_) => false,
         },
         Subject::Address { .. } => false,
+        Subject::Environment {
+            environment: other,
+            port,
+            ..
+        } => permission.environment().is_some_and(|access| {
+            let reaches = match policy.environment(other) {
+                Some(other) => access.covers(other),
+                // Not there now: an access that names it is the one to hold when it is back.
+                None => access.names(other),
+            };
+            reaches && port.is_none_or(|port| access.ports.contains(port))
+        }),
         Subject::Mcp { server, tool } => permission.mcp().is_some_and(|access| {
             access.server == *server && tool.as_deref().is_none_or(|tool| access.tools.allows(tool))
         }),
@@ -1300,6 +1363,192 @@ mod tests {
                     host("api.github.com", Some(443))
                 )),
                 Now::Nothing
+            );
+        }
+
+        /// alice's `writer` may ask for `ask-research` (every environment of group
+        /// research, on 9900) and `ask-notes` (bob's `notes`, on 8080, which is not there).
+        /// `researcher`, of group research, opens 9900.
+        fn agents() -> (Policy, IsolatedEnvironment) {
+            let alice = Principal::User(UserId::new("alice").unwrap());
+            let research: Principal = "group:research".parse().unwrap();
+            let reaching = |owner: &str, environment: Option<&str>, port: &str| {
+                Permission::Environment(
+                    mondenkind_core::EnvironmentAccess::from_parts(
+                        owner,
+                        environment,
+                        &[port.to_owned()],
+                    )
+                    .unwrap(),
+                )
+            };
+            let mut writer = IsolatedEnvironment::new(env("writer"), alice.clone());
+            writer.addresses.insert("10.0.1.2/32".parse().unwrap());
+            let mut researcher = IsolatedEnvironment::new(env("researcher"), research.clone());
+            researcher.addresses.insert("10.0.1.11/32".parse().unwrap());
+            researcher
+                .serve
+                .insert(9900, "10.0.1.11:9900".parse().unwrap());
+            let policy = Policy::new(
+                vec![
+                    set(
+                        "ask-research",
+                        vec![reaching("group:research", None, "9900")],
+                    ),
+                    set(
+                        "ask-notes",
+                        vec![reaching("user:bob", Some("notes"), "8080")],
+                    ),
+                ],
+                BTreeMap::from([
+                    (
+                        alice,
+                        Attachment {
+                            granted: Vec::new(),
+                            requestable: ids(&["ask-research", "ask-notes"]),
+                            selectable: Vec::new(),
+                        },
+                    ),
+                    (research, Attachment::default()),
+                    ("user:bob".parse().unwrap(), Attachment::default()),
+                ]),
+                vec![writer.clone(), researcher],
+            )
+            .unwrap();
+            (policy, writer)
+        }
+
+        fn another(environment: &str, port: Option<u16>) -> Subject {
+            Subject::environment(
+                env(environment),
+                DomainName::parse(&format!("{environment}.env.mondenkind.internal")).unwrap(),
+                port,
+            )
+        }
+
+        fn judged_with(policy: &Policy, writer: &IsolatedEnvironment, event: Event) -> Now {
+            let log = EnvLog::new();
+            log.record_at(&writer.id, event, at(0));
+            let entries = log.entries_at(&writer.id, None, at(1));
+            judge(policy, writer, &entries[0], at(1))
+        }
+
+        #[test]
+        fn another_environment_is_asked_for_through_a_set_or_not_at_all() {
+            let (mut policy, writer) = agents();
+            let refused = |subject: Subject, reason: &str| {
+                Event::refused(
+                    if matches!(subject, Subject::Environment { port: None, .. }) {
+                        What::Dns
+                    } else {
+                        What::Connect
+                    },
+                    subject,
+                    reason,
+                )
+            };
+            // As the agent would name it.
+            assert_eq!(
+                another("researcher", Some(9900)).to_string(),
+                "researcher.env.mondenkind.internal:9900"
+            );
+            assert_eq!(
+                another("researcher", None).to_string(),
+                "researcher.env.mondenkind.internal"
+            );
+
+            // A set that may be asked for reaches it: a lookup, and a connection on a port
+            // the set has.
+            for port in [None, Some(9900)] {
+                assert_eq!(
+                    judged_with(
+                        &policy,
+                        &writer,
+                        refused(another("researcher", port), "not granted")
+                    ),
+                    Now::Requestable(ids(&["ask-research"])),
+                    "{port:?}"
+                );
+            }
+            // An environment that is not there, by the set that names it.
+            assert_eq!(
+                judged_with(
+                    &policy,
+                    &writer,
+                    refused(another("notes", Some(8080)), "not granted")
+                ),
+                Now::Requestable(ids(&["ask-notes"]))
+            );
+            // No set has the port, or reaches the environment: there is nothing to ask
+            // for, least of all the thing itself.
+            for subject in [
+                another("researcher", Some(22)),
+                another("stranger", Some(9900)),
+            ] {
+                assert!(
+                    matches!(
+                        judged_with(&policy, &writer, refused(subject.clone(), "port is not granted")),
+                        Now::Advice(text) if text.contains("tell the user")
+                    ),
+                    "{subject}"
+                );
+            }
+
+            // Asked for, then approved.
+            policy
+                .submit_request(
+                    PermissionRequest::new(
+                        RequestId::new("req-2").unwrap(),
+                        env("writer"),
+                        vec![RequestedItem::Set(
+                            PermissionSetId::new("ask-research").unwrap(),
+                        )],
+                        "ask the researcher",
+                        None,
+                        at(0),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                judged_with(
+                    &policy,
+                    &writer,
+                    refused(another("researcher", Some(9900)), "not granted")
+                ),
+                Now::Pending(RequestId::new("req-2").unwrap())
+            );
+            policy
+                .approve_request(
+                    &RequestId::new("req-2").unwrap(),
+                    &UserId::new("alice").unwrap(),
+                    at(0),
+                    None,
+                )
+                .unwrap();
+            for port in [None, Some(9900)] {
+                assert_eq!(
+                    judged_with(
+                        &policy,
+                        &writer,
+                        refused(another("researcher", port), "not granted")
+                    ),
+                    Now::Granted,
+                    "{port:?}"
+                );
+            }
+            // Granted, and still not a port the environment opens: the advice stands.
+            assert_eq!(
+                judged_with(
+                    &policy,
+                    &writer,
+                    refused(
+                        another("researcher", Some(9900)),
+                        "the environment does not open this port"
+                    )
+                    .advice("not a matter of your permission")
+                ),
+                Now::Advice("not a matter of your permission".to_owned())
             );
         }
     }

@@ -58,6 +58,8 @@ pub struct ApiState {
     pub jwt: Option<std::sync::Arc<crate::jwt::Jwt>>,
     /// ProxyBox's listeners, for `GET /v1/setup`.
     pub listeners: Listeners,
+    /// The names environments have for one another.
+    pub environment_names: crate::environment_names::EnvironmentNames,
 }
 
 /// The ports ProxyBox listens on, as `GET /v1/setup` tells the environments; `None` for a
@@ -211,9 +213,9 @@ impl From<PolicyError> for ApiError {
         let (status, code) = match error {
             PolicyError::UnknownEnvironment(_) => (S::FORBIDDEN, Code::UnknownEnvironment),
             PolicyError::UnknownRequest(_) => (S::NOT_FOUND, Code::UnknownRequest),
-            PolicyError::NotRequestable { .. } | PolicyError::SecretNotAvailable { .. } => {
-                (S::FORBIDDEN, Code::NotRequestable)
-            }
+            PolicyError::NotRequestable { .. }
+            | PolicyError::SecretNotAvailable { .. }
+            | PolicyError::EnvironmentNotRequestable(_) => (S::FORBIDDEN, Code::NotRequestable),
             PolicyError::NoApprover(_) => (S::CONFLICT, Code::NoApprover),
             PolicyError::NotAnApprover { .. } | PolicyError::RequestOfAnotherOwner { .. } => {
                 (S::FORBIDDEN, Code::NotAnApprover)
@@ -236,7 +238,10 @@ impl From<PolicyError> for ApiError {
             | PolicyError::UnknownAdditionalGroup { .. }
             | PolicyError::AdditionalGroupCycle(_)
             | PolicyError::NotSelectable { .. }
-            | PolicyError::OverlappingAddresses { .. } => {
+            | PolicyError::OverlappingAddresses { .. }
+            | PolicyError::ServePort { .. }
+            | PolicyError::ServeTarget { .. }
+            | PolicyError::UnknownEnvironmentOwner { .. } => {
                 warn!(%error, "unexpected policy error in the API");
                 (S::INTERNAL_SERVER_ERROR, Code::Internal)
             }
@@ -504,7 +509,12 @@ async fn sign_ssh(
 }
 
 async fn environment(
-    State(ApiState { policy, nodes, .. }): State<ApiState>,
+    State(ApiState {
+        policy,
+        nodes,
+        environment_names,
+        ..
+    }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> ApiResult<api::Environment> {
     let policy = read(&policy);
@@ -512,17 +522,47 @@ async fn environment(
     Ok(Json(environment_view(
         &policy,
         nodes.as_deref(),
+        &environment_names,
         environment,
     )))
 }
 
 /// An environment as it and its approvers see it: the grants it holds now, the sets it may
-/// ask for, and its tailnet node if its definition gives it one.
+/// ask for, its tailnet node if its definition gives it one, what it opens to other
+/// environments, and the ones it reaches itself.
 pub(crate) fn environment_view(
     policy: &PersistentPolicy,
     nodes: Option<&Nodes>,
+    names: &crate::environment_names::EnvironmentNames,
     environment: &IsolatedEnvironment,
 ) -> api::Environment {
+    // Under its name, if it has one: an identifier of the longest kind is no label.
+    let serve = names
+        .name_of(&environment.id)
+        .filter(|_| !environment.serve.is_empty())
+        .map(|name| api::Serve {
+            name: name.to_string(),
+            ports: environment
+                .serve
+                .iter()
+                .map(|(port, to)| api::ServedPort {
+                    port: *port,
+                    to: to.to_string(),
+                })
+                .collect(),
+        });
+    let reaches = policy
+        .reached_environments(environment, Timestamp::now())
+        .into_iter()
+        .filter_map(|reached| {
+            Some(api::Reached {
+                environment: reached.environment.id.to_string(),
+                owner: reached.environment.owner.to_string(),
+                name: names.name_of(&reached.environment.id)?.to_string(),
+                ports: reached.ports,
+            })
+        })
+        .collect();
     let tailnet = policy
         .definitions()
         .nodes
@@ -576,6 +616,8 @@ pub(crate) fn environment_view(
             })
             .collect(),
         tailnet,
+        serve,
+        reaches,
     }
 }
 
@@ -1784,6 +1826,20 @@ fn requested_item(
                 .map_err(|e| ApiError::invalid(format!("jwt: {e}")))?;
             RequestedItem::Permission(Permission::Jwt(mondenkind_core::JwtAccess::plain(audience)))
         }
+        // Read as written; the policy is what refuses it, as it would from anywhere.
+        api::RequestedItem::Permission(api::Permission::Environment {
+            owner,
+            environment,
+            ports,
+        }) => {
+            let access = mondenkind_core::EnvironmentAccess::from_parts(
+                owner,
+                environment.as_deref(),
+                ports,
+            )
+            .map_err(|e| ApiError::invalid(format!("environment: {e}")))?;
+            RequestedItem::Permission(Permission::Environment(access))
+        }
     })
 }
 
@@ -1829,6 +1885,14 @@ fn item_view(item: &RequestedItem) -> api::RequestedItem {
             api::RequestedItem::Permission(api::Permission::Secret {
                 name: secret.to_string(),
                 scope: scope.clone(),
+            })
+        }
+        RequestedItem::Permission(Permission::Environment(access)) => {
+            let (owner, environment, ports) = access.parts();
+            api::RequestedItem::Permission(api::Permission::Environment {
+                owner,
+                environment,
+                ports,
             })
         }
     }
@@ -2123,6 +2187,7 @@ mod tests {
             gcp: None,
             jwt: None,
             listeners: Listeners::default(),
+            environment_names: Default::default(),
         }
     }
 
@@ -2856,6 +2921,80 @@ addresses = ["10.0.0.7/32"]
     }
 
     #[tokio::test]
+    async fn an_environment_sees_what_it_opens_and_which_environments_it_reaches() {
+        use crate::access::tests::{HERMES_IP, RESEARCHER_IP, WIDE_IP, WRITER_IP, agents};
+
+        let policy = agents(Some("group:research"));
+        let seen = |peer: Ipv4Addr| {
+            let policy = policy.clone();
+            async move {
+                let (status, json) = env(&policy, peer, "GET", "/v1/environment", None).await;
+                assert_eq!(status, StatusCode::OK, "{json}");
+                json
+            }
+        };
+
+        // What it opens, under the name the others connect to.
+        let researcher = seen(RESEARCHER_IP).await;
+        assert_eq!(
+            researcher["serve"],
+            json!({
+                "name": "researcher.env.mondenkind.internal",
+                "ports": [
+                    { "port": 80, "to": "10.0.1.11:8000" },
+                    { "port": 443, "to": "10.0.1.11:8443" },
+                    { "port": 9900, "to": "10.0.1.11:9900" },
+                    { "port": 9901, "to": "10.0.1.11:8080" },
+                ],
+            })
+        );
+        assert!(researcher.get("reaches").is_none(), "{researcher}");
+
+        // What it reaches: every environment of the owner its set says, or the one named,
+        // each with the ports open to it there.
+        let hermes = seen(HERMES_IP).await;
+        assert_eq!(
+            hermes["reaches"],
+            json!([
+                {
+                    "environment": "librarian",
+                    "owner": "group:research",
+                    "name": "librarian.env.mondenkind.internal",
+                    "ports": [9900],
+                },
+                {
+                    "environment": "researcher",
+                    "owner": "group:research",
+                    "name": "researcher.env.mondenkind.internal",
+                    "ports": [9900],
+                },
+            ])
+        );
+        assert!(hermes.get("serve").is_none(), "{hermes}");
+        assert_eq!(
+            seen(WRITER_IP).await["reaches"],
+            json!([{
+                "environment": "researcher",
+                "owner": "group:research",
+                "name": "researcher.env.mondenkind.internal",
+                "ports": [80, 443, 9900, 9901],
+            }])
+        );
+        // Grants for hosts, however wide, reach no environment.
+        let wide = seen(WIDE_IP).await;
+        assert!(wide.get("reaches").is_none(), "{wide}");
+        assert!(wide.get("serve").is_none(), "{wide}");
+
+        // The name with another owner is no longer among what is reached.
+        let taken = agents(Some("group:writers"));
+        let (_, json) = env(&taken, WRITER_IP, "GET", "/v1/environment", None).await;
+        assert!(json.get("reaches").is_none(), "{json}");
+        let (_, json) = env(&taken, HERMES_IP, "GET", "/v1/environment", None).await;
+        assert_eq!(json["reaches"].as_array().unwrap().len(), 1, "{json}");
+        assert_eq!(json["reaches"][0]["environment"], "librarian");
+    }
+
+    #[tokio::test]
     async fn unknown_peers_are_forbidden_everywhere() {
         let policy = policy();
         for (method, path, body) in [
@@ -2949,6 +3088,16 @@ addresses = ["10.0.0.7/32"]
             (
                 json!({"items": [{"set": "web"}], "reason": ""}),
                 "not_requestable",
+            ),
+            // Other environments are reached through sets, never by a request of one's own:
+            // whoever approves answers for the environment that asks, not for the other.
+            (
+                json!({"items": [{"permission": {"environment": {"owner": "user:bob", "ports": ["9900"]}}}], "reason": ""}),
+                "not_requestable",
+            ),
+            (
+                json!({"items": [{"permission": {"environment": {"owner": "bob", "ports": ["9900"]}}}], "reason": ""}),
+                "invalid_request",
             ),
         ] {
             let (status, json) =

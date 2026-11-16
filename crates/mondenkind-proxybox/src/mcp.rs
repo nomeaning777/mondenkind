@@ -699,6 +699,7 @@ pub(crate) mod tests {
             gcp: None,
             jwt: None,
             listeners: Default::default(),
+            environment_names: Default::default(),
         }
     }
 

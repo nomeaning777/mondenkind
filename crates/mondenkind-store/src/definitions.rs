@@ -14,9 +14,10 @@ use rusqlite::{Connection, Transaction, params};
 
 use crate::{
     SecretKind, SecretSource, SecretSpec, StoreError, corrupt, env_from_value, env_value,
-    gitconfig_from_value, gitconfig_value, http_from_value, http_value, injections_from_value,
-    injections_value, jwt_from_value, jwt_value, mcp_from_value, mcp_value, secret_from_value,
-    secret_value, ssh_targets_from_value, ssh_targets_value, tcp_from_value, tcp_value,
+    environment_from_value, environment_value, gitconfig_from_value, gitconfig_value,
+    http_from_value, http_value, injections_from_value, injections_value, jwt_from_value,
+    jwt_value, mcp_from_value, mcp_value, secret_from_value, secret_value, ssh_targets_from_value,
+    ssh_targets_value, tcp_from_value, tcp_value,
 };
 
 /// Where a user can be reached, per channel: `slack` → `U0…`.
@@ -250,6 +251,7 @@ const KIND_TCP: &str = "tcp";
 const KIND_GCP: &str = "gcp";
 const KIND_GCP_HOST: &str = "gcp-host";
 const KIND_JWT: &str = "jwt";
+const KIND_ENVIRONMENT: &str = "environment";
 const SOURCE_FILE: &str = "file";
 const MODE_GRANTED: &str = "granted";
 const MODE_REQUESTABLE: &str = "requestable";
@@ -292,6 +294,7 @@ fn permission_row(permission: &Permission) -> (&'static str, String) {
         Permission::Gcp(role) => (KIND_GCP, role.to_string()),
         Permission::GcpHost(domain) => (KIND_GCP_HOST, domain.to_string()),
         Permission::Jwt(access) => (KIND_JWT, jwt_value(access)),
+        Permission::Environment(access) => (KIND_ENVIRONMENT, environment_value(access)),
     }
 }
 
@@ -314,6 +317,7 @@ fn permission_from_row(kind: &str, value: &str) -> Result<Permission, StoreError
             .map(Permission::GcpHost)
             .map_err(|e| corrupt("permissions", format!("gcp host {value:?}: {e}"))),
         KIND_JWT => jwt_from_value("permissions", value),
+        KIND_ENVIRONMENT => environment_from_value("permissions", value),
         other => Err(corrupt(
             "permissions",
             format!("unknown permission kind {other:?}"),
@@ -349,6 +353,7 @@ pub(crate) fn replace(
          DELETE FROM environment_sets;
          DELETE FROM environment_groups;
          DELETE FROM environment_addresses;
+         DELETE FROM environment_serves;
          DELETE FROM environments;
          DELETE FROM attachments;
          DELETE FROM secrets;
@@ -511,6 +516,12 @@ pub(crate) fn replace(
             transaction.execute(
                 "INSERT INTO environment_sets (environment_id, position, set_id) VALUES (?1, ?2, ?3)",
                 params![environment.id.as_str(), position as i64, set.as_str()],
+            )?;
+        }
+        for (port, to) in &environment.serve {
+            transaction.execute(
+                "INSERT INTO environment_serves (environment_id, port, target) VALUES (?1, ?2, ?3)",
+                params![environment.id.as_str(), port, to.to_string()],
             )?;
         }
     }
@@ -857,6 +868,26 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 .permission_sets
                 .push(id::<PermissionSetId>("environment_sets", &set_id)?);
         }
+        let mut statement = transaction.prepare(
+            "SELECT environment_id, port, target FROM environment_serves ORDER BY environment_id, port",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, u16>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (env_id, port, target) = row?;
+            let environment = environments.get_mut(&env_id).ok_or_else(|| {
+                corrupt("environment_serves", format!("orphan row for {env_id:?}"))
+            })?;
+            let to: SocketAddr = target
+                .parse()
+                .map_err(|e| corrupt("environment_serves", format!("{target:?}: {e}")))?;
+            environment.serve.insert(port, to);
+        }
         definitions.environments = environments.into_values().collect();
     }
 
@@ -1061,6 +1092,9 @@ mod tests {
         dev.addresses.insert("fd00::/64".parse().unwrap());
         dev.additional_groups.insert(GroupId::new("infra").unwrap());
         dev.permission_sets = vec![set_id("prod"), set_id("vault")];
+        // What it opens to other environments, on either of its addresses.
+        dev.serve.insert(9900, "10.0.0.5:9900".parse().unwrap());
+        dev.serve.insert(80, "[fd00::5]:8080".parse().unwrap());
 
         let mut docs = PermissionSet::new(
             set_id("docs"),
@@ -1114,6 +1148,21 @@ mod tests {
             )
             .unwrap(),
         ));
+        // Other environments: every one of a group's, and one of a user's by name.
+        for (owner, environment, ports) in [
+            ("group:infra", None, vec!["9900".to_owned()]),
+            (
+                "user:alice",
+                Some("dev"),
+                vec!["80".to_owned(), "9900-9910".to_owned()],
+            ),
+        ] {
+            web.permissions
+                .push(mondenkind_core::Permission::Environment(
+                    mondenkind_core::EnvironmentAccess::from_parts(owner, environment, &ports)
+                        .unwrap(),
+                ));
+        }
         let mut definitions = Definitions {
             mcp_servers: BTreeMap::from([(
                 McpServerId::new("context7").unwrap(),
@@ -1225,6 +1274,32 @@ mod tests {
         assert_eq!(
             read.permission_sets[0].permissions[0].to_string(),
             "mcp context7 get-library-docs"
+        );
+        let web = read
+            .permission_sets
+            .iter()
+            .find(|set| set.id.as_str() == "web")
+            .unwrap();
+        let reached: Vec<String> = web
+            .permissions
+            .iter()
+            .filter(|permission| permission.environment().is_some())
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            reached,
+            [
+                "environment group:infra/*:9900",
+                "environment user:alice/dev:80,9900-9910"
+            ]
+        );
+        assert_eq!(
+            read.environments[0]
+                .serve
+                .iter()
+                .map(|(port, to)| format!("{port} -> {to}"))
+                .collect::<Vec<_>>(),
+            ["80 -> [fd00::5]:8080", "9900 -> 10.0.0.5:9900"]
         );
         read.check_mcp_servers().unwrap();
         let mut orphan = read.clone();

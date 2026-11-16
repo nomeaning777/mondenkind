@@ -17,6 +17,8 @@ mondenkind provides:
 - Centralized MCP authorization proxy
 - SSH logins signed with keys the agents never hold ([docs/ssh.md](docs/ssh.md))
 - Inbound access to isolated environments (SSH or other methods)
+- Connections from one environment to another, such as agents calling agents, where the
+  one opens a port and the other's permission sets reach it ([docs/environments.md](docs/environments.md))
 
 # Architecture
 

@@ -699,6 +699,43 @@ pub(crate) fn tcp_from_value(
         .map_err(|e| corrupt(table, format!("tcp {value:?}: {e}")))
 }
 
+/// An access to other environments as stored:
+/// `{"owner": "group:research", "environment": "researcher-agent", "ports": ["9900"]}`,
+/// without `environment` when every environment of the owner's is meant.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct EnvironmentValue {
+    pub(crate) owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) environment: Option<String>,
+    pub(crate) ports: Vec<String>,
+}
+
+pub(crate) fn environment_value(access: &mondenkind_core::EnvironmentAccess) -> String {
+    let (owner, environment, ports) = access.parts();
+    serde_json::to_string(&EnvironmentValue {
+        owner,
+        environment,
+        ports,
+    })
+    .expect("plain data")
+}
+
+pub(crate) fn environment_from_value(
+    table: &'static str,
+    value: &str,
+) -> Result<mondenkind_core::Permission, StoreError> {
+    let bad =
+        |error: &dyn std::fmt::Display| corrupt(table, format!("environment {value:?}: {error}"));
+    let parsed: EnvironmentValue = serde_json::from_str(value).map_err(|e| bad(&e))?;
+    mondenkind_core::EnvironmentAccess::from_parts(
+        &parsed.owner,
+        parsed.environment.as_deref(),
+        &parsed.ports,
+    )
+    .map(mondenkind_core::Permission::Environment)
+    .map_err(|e| bad(&e))
+}
+
 /// A corrupt-row error for `table`.
 fn corrupt(table: &'static str, problem: impl ToString) -> StoreError {
     StoreError::Corrupt {

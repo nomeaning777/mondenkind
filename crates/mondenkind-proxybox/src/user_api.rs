@@ -43,6 +43,8 @@ pub struct UserApiState {
     pub jwt: Option<Arc<crate::jwt::Jwt>>,
     /// People signing in to GitHub.
     pub github_logins: Arc<crate::github_login::Logins>,
+    /// The names environments have for one another.
+    pub environment_names: crate::environment_names::EnvironmentNames,
 }
 
 /// Routes for people. Serve with `into_make_service_with_connect_info::<TailnetPeer>()`.
@@ -157,7 +159,12 @@ async fn me(person: Person) -> ApiResult<api::Me> {
 
 /// The environments the person approves for.
 async fn environments(
-    State(UserApiState { policy, nodes, .. }): State<UserApiState>,
+    State(UserApiState {
+        policy,
+        nodes,
+        environment_names,
+        ..
+    }): State<UserApiState>,
     person: Person,
 ) -> ApiResult<Vec<api::Environment>> {
     let policy = read(&policy);
@@ -165,7 +172,9 @@ async fn environments(
         policy
             .environments()
             .filter(|environment| approves_for(&policy, &person.user, environment))
-            .map(|environment| environment_view(&policy, nodes.as_deref(), environment))
+            .map(|environment| {
+                environment_view(&policy, nodes.as_deref(), &environment_names, environment)
+            })
             .collect(),
     ))
 }
@@ -801,6 +810,7 @@ mod tests {
             nodes: None,
             jwt,
             github_logins: Arc::new(crate::github_login::Logins::new(policy.clone(), github)),
+            environment_names: Default::default(),
         });
         (router, policy)
     }

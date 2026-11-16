@@ -157,6 +157,14 @@ env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_APP_TOKEN = "mondenkind-i
 # description = "the staging database"
 # tcp = [{ domain = "db.example.net", ports = [5432] }]
 
+# Other environments, for agents that call one another: the ports a VM opens with the
+# annotation `mondenkind/serve`, for every environment of an owner or for one of them. The
+# VMs reach `<environment>.env.mondenkind.internal` the way they reach the hosts above, and
+# still nothing but ProxyBox; see docs/environments.md.
+# [permission_sets.ask-research]
+# description = "the research group's agents"
+# environments = [{ owner = "group:research", ports = [9900] }]
+
 [users.alice]
 permission_sets = ["web", "claude-code", "github"] # claude-code: this VM runs Claude Code only
 requestable_permission_sets = [
@@ -229,3 +237,4 @@ description = "an Anthropic API key"
 # owner = "user:alice"
 # addresses = ["10.42.2.200/32"]
 # tailnet = { hostname = "dev", forward = [{ port = 22, to = "10.42.2.200:22" }] }
+# serve = [{ port = 9900, to = "10.42.2.200:9900" }] # as `mondenkind/serve: "9900"` on a VM

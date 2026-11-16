@@ -64,6 +64,16 @@ pub enum Permission {
     /// (`docs/jwt.md`). Asked for on its own, the tokens say who the environment is and no
     /// more; what a set adds to them is the set's to say.
     Jwt { audience: String },
+    /// The ports other environments open: every environment of `owner` (`user:<name>` or
+    /// `group:<name>`), or the one named. Permission sets carry this; a request that asks
+    /// for it by itself is refused.
+    Environment {
+        owner: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        environment: Option<String>,
+        /// Each `"9900"` or a range `"9900-9910"`.
+        ports: Vec<String>,
+    },
 }
 
 /// One thing a request asks for.
@@ -419,6 +429,44 @@ pub struct Environment {
     /// The environment's node on the tailnet, when its definition gives it one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet: Option<TailnetNode>,
+    /// What the environment opens to other environments, when it opens anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve: Option<Serve>,
+    /// The other environments this one reaches now, through its permission sets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reaches: Vec<Reached>,
+}
+
+/// What an environment opens to other environments: they connect to `name`, on these ports,
+/// where their permission sets say so.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Serve {
+    /// `<environment>.<the environments' domain>`, which only ProxyBox's DNS answers.
+    pub name: String,
+    pub ports: Vec<ServedPort>,
+}
+
+/// A port of an environment's name and the address inside the environment it leads to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServedPort {
+    pub port: u16,
+    /// `ip:port`.
+    pub to: String,
+}
+
+/// Another environment that an environment reaches.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reached {
+    /// The other environment, by its id.
+    pub environment: String,
+    /// `user:<name>` or `group:<name>`.
+    pub owner: String,
+    /// The name to connect to.
+    pub name: String,
+    /// The ports open to this environment there: the ones the other opens, of those
+    /// granted. Empty when it opens none of them.
+    #[serde(default)]
+    pub ports: Vec<u16>,
 }
 
 /// The CLI ProxyBox distributes: `GET /v1/cli` says which builds it has, and

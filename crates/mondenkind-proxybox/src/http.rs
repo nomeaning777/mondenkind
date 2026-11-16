@@ -11,8 +11,8 @@ use base64::Engine;
 use http::header::{HeaderName, HeaderValue};
 use jiff::Timestamp;
 use mondenkind_core::{
-    DomainName, EnvironmentId, InjectWhen, Injected, Injection, JwtAudience, JwtDenied,
-    JwtIdentity, JwtInjected, Principal, SecretRef,
+    DomainName, EnvironmentDecision, EnvironmentDenied, EnvironmentId, InjectWhen, Injected,
+    Injection, JwtAudience, JwtDenied, JwtIdentity, JwtInjected, Principal, SecretRef,
 };
 use mondenkind_dns::Resolver;
 use mondenkind_http::{
@@ -34,6 +34,7 @@ use crate::github::Minter;
 use mondenkind_dns::ResponseCode;
 
 use crate::env_log::{EnvLog, Event, Subject, What};
+use crate::environment_names::{EnvironmentNames, Named};
 use crate::gcp::{Gcp, Pinning};
 use crate::jwt::Jwt;
 use crate::private_names::PrivateNames;
@@ -109,18 +110,26 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     pinning: Arc<Pinning>,
     /// Signs the tokens `jwt` grants put into requests; none when ProxyBox issues none.
     jwt: Option<Arc<Jwt>>,
+    /// The names environments have for one another: a connection to one is a connection
+    /// into that environment, decided for it and led to where its definition says.
+    environment_names: EnvironmentNames,
 }
 
 /// How ProxyBox reaches origins by name: the safeguarded resolver and the host's network for
 /// public names, its tailnet node for the names that live there. Shared by the connect
 /// handlers and by whatever else talks to an origin on ProxyBox's behalf (the GitHub token
 /// minter), so that all of them take the same roads.
+///
+/// An environment is no origin. Its name is refused here, and a connection into it goes
+/// to an address the policy gave, by [`dial_environment`](Self::dial_environment).
 pub struct Origins<R, D = TcpDial> {
     resolver: R,
     dial: D,
     /// Names that live on the tailnet: connected to from ProxyBox's node, which resolves
     /// them there, rather than from the host's network.
     private: Option<Arc<PrivateNames>>,
+    /// The names environments have for one another, none of which is a host to resolve.
+    environment_names: EnvironmentNames,
 }
 
 impl<R: Resolver> Origins<R> {
@@ -135,12 +144,19 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
             resolver,
             dial,
             private: None,
+            environment_names: EnvironmentNames::default(),
         }
     }
 
     /// Reaches the names that live on the tailnet from its node.
     pub fn with_private(mut self, names: Arc<PrivateNames>) -> Self {
         self.private = Some(names);
+        self
+    }
+
+    /// Names environments under `names` rather than under the default domain.
+    pub fn with_environment_names(mut self, names: EnvironmentNames) -> Self {
+        self.environment_names = names;
         self
     }
 }
@@ -168,14 +184,23 @@ pub enum DialError {
     Unreachable,
     /// The node could not connect over the tailnet, or not in time.
     Tailnet,
+    /// The environment the connection was for did not accept it.
+    Environment,
+    /// The name is another environment's, which is not reached as a host.
+    EnvironmentName,
 }
 
 impl DialError {
-    /// What the client is told: a bad gateway, in a few words.
+    /// What the client is told: a bad gateway, in a few words; for an environment's name
+    /// asked for as a host, that it is not one.
     pub fn rejection(&self) -> Rejection {
         match self {
             DialError::Resolution(_) => bad_gateway("name resolution failed"),
             DialError::Unreachable | DialError::Tailnet => bad_gateway("could not connect"),
+            DialError::Environment => bad_gateway("the environment did not accept the connection"),
+            DialError::EnvironmentName => {
+                forbidden("the name is another environment's, which is not reached as a host")
+            }
         }
     }
 
@@ -206,6 +231,22 @@ impl DialError {
                 Event::failed(what, subject, "could not connect over the tailnet")
                     .advice(NOT_PERMISSION)
             }
+            DialError::Environment => Event::failed(
+                what,
+                subject,
+                "the environment did not accept the connection",
+            )
+            .advice(
+                "not a matter of permission: the program inside it may not be listening on that port, or only on its loopback address; tell the user",
+            ),
+            DialError::EnvironmentName => Event::refused(
+                what,
+                subject,
+                "another environment's name, which is not reached as a host",
+            )
+            .advice(
+                "an environment is reached through a permission set that reaches it, on a port it opens; tell the user",
+            ),
         }
     }
 }
@@ -216,10 +257,23 @@ impl<R: Resolver> PolicyConnectHandler<R> {
     }
 }
 
-/// What the policy decided about a connection: the access, and whether to look inside.
+/// What the policy decided about a connection: the access, whether to look inside, and
+/// which way it goes on.
 struct Authorized {
     access: Access,
     interception: Option<Interception>,
+    road: Road,
+}
+
+/// Which way an allowed connection goes on.
+enum Road {
+    /// To the host of the name: resolved, or reached from the tailnet's node.
+    Host,
+    /// Into another environment, to the address its definition says for the port.
+    Environment {
+        other: EnvironmentId,
+        to: SocketAddr,
+    },
 }
 
 impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
@@ -237,7 +291,15 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
+            environment_names: EnvironmentNames::default(),
         }
+    }
+
+    /// Names environments under `names` rather than under the default domain; the origins
+    /// are told the same ([`Origins::with_environment_names`]).
+    pub fn with_environment_names(mut self, names: EnvironmentNames) -> Self {
+        self.environment_names = names;
+        self
     }
 
     /// Reaches the names that live on the tailnet from its node; for tests, where the
@@ -343,6 +405,17 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         // Whether the client came with an address rather than the name: it then cannot be
         // served certificates for the name, so nothing may be looked into.
         let by_address = *host != target.host;
+        // Another environment's name is decided for that environment and by nothing that
+        // grants hosts, whatever the port and however the connection came.
+        if let Ok(name) = DomainName::parse(host) {
+            match self.environment_names.classify(&name) {
+                Named::Host => {}
+                Named::Environment(other) => {
+                    return self.authorize_environment(target, name, Some(other));
+                }
+                Named::Nothing => return self.authorize_environment(target, name, None),
+            }
+        }
         let subject = |port| {
             DomainName::parse(host)
                 .ok()
@@ -381,6 +454,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 Ok(Authorized {
                     access,
                     interception: None,
+                    road: Road::Host,
                 })
             }
             // Limited grants need the requests to be checked, which takes interception.
@@ -409,6 +483,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                     Ok(Authorized {
                         access,
                         interception: Some(interception.clone()),
+                        road: Road::Host,
                     })
                 }
                 None => {
@@ -465,6 +540,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 Ok(Authorized {
                     access,
                     interception: None,
+                    road: Road::Host,
                 })
             }
             Err(denied @ AccessDenied::UnknownEnvironment) => {
@@ -501,7 +577,146 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     }
 }
 
+impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
+    /// Opens the connection the policy allowed, the way it goes on.
+    async fn dial_on(
+        &self,
+        road: &Road,
+        name: &DomainName,
+        port: u16,
+    ) -> Result<UpstreamStream, DialError> {
+        match road {
+            Road::Host => self.origins.dial_name(name, port).await,
+            Road::Environment { to, .. } => self.origins.dial_environment(name, *to).await,
+        }
+    }
+
+    /// A connection to `name`, which is under the environments' domain: the name of the
+    /// environment `other`, or of nothing. Into that environment when a grant of the asking
+    /// one covers it, as it is now, and the port, and it opens the port: to the address its
+    /// definition says, the bytes passed as they are. Refused otherwise, each way with its
+    /// own reason.
+    fn authorize_environment(
+        &self,
+        target: &Target,
+        name: DomainName,
+        other: Option<EnvironmentId>,
+    ) -> Result<Authorized, Rejection> {
+        let (peer, port) = (target.peer, target.port);
+        let (asking, decision) = {
+            let policy = read(&self.policy);
+            let Some(asking) = policy.identify(peer.ip()).map(|e| e.id.clone()) else {
+                warn!(%peer, %name, port, "rejected: {}", AccessDenied::UnknownEnvironment);
+                return Err(forbidden(AccessDenied::UnknownEnvironment.to_string()));
+            };
+            let decision = other
+                .as_ref()
+                .map(|other| policy.environment_decision(&asking, other, port, Timestamp::now()));
+            (asking, decision)
+        };
+        let (Some(other), Some(decision)) = (other, decision) else {
+            info!(environment = %asking, %peer, %name, port, "rejected: under the environments' domain, and no environment's name");
+            let domain = self.environment_names.domain();
+            self.env_log.record(
+                &asking,
+                Event::refused(
+                    What::Connect,
+                    Subject::host(name.clone(), Some(port)),
+                    "no environment's name",
+                )
+                .advice(format!(
+                    "an environment is <its name>.{domain}, and nothing else is under {domain}; check the name"
+                )),
+            );
+            return Err(refused(format!("{name} is no environment's name")));
+        };
+        let subject = Subject::environment(other.clone(), name.clone(), Some(port));
+        let denied = match decision {
+            EnvironmentDecision::Allow { grant, to } => {
+                // The access log of what goes from one environment into another.
+                info!(
+                    environment = %asking,
+                    %peer,
+                    %other,
+                    port,
+                    %to,
+                    provenance = ?grant.provenance,
+                    "allowed: into another environment"
+                );
+                return Ok(Authorized {
+                    access: Access {
+                        environment: asking,
+                        name,
+                        grant,
+                    },
+                    interception: None,
+                    road: Road::Environment { other, to },
+                });
+            }
+            EnvironmentDecision::Deny(denied) => denied,
+        };
+        info!(environment = %asking, %peer, %other, port, "rejected: {denied}");
+        let (event, rejection) = match denied {
+            EnvironmentDenied::UnknownEnvironment => {
+                return Err(forbidden(AccessDenied::UnknownEnvironment.to_string()));
+            }
+            // Said the same of an environment that is not there: what exists is not told
+            // to an environment that could not get to it.
+            EnvironmentDenied::NoMatchingGrant => (
+                Event::refused(What::Connect, subject, "not granted"),
+                refused(format!(
+                    "{name} is not granted; another environment is reached with a permission set that reaches it"
+                )),
+            ),
+            EnvironmentDenied::PortNotGranted => (
+                Event::refused(What::Connect, subject, "port is not granted"),
+                refused(format!("port {port} of {name} is not granted")),
+            ),
+            EnvironmentDenied::NotThere => (
+                Event::failed(What::Connect, subject, "the environment is not there now").advice(
+                    "not a matter of permission: it is stopped, or its name has passed to another owner; try again later, or tell the user",
+                ),
+                bad_gateway(format!("{name}: the environment is not there now")),
+            ),
+            EnvironmentDenied::NotServed => (
+                Event::refused(
+                    What::Connect,
+                    subject,
+                    "the environment does not open this port",
+                )
+                .advice(
+                    "not a matter of your permission: an environment opens to the others the ports its own definition says (`serve`), and this is not one; tell the user",
+                ),
+                refused(format!(
+                    "{name} does not open port {port} to other environments"
+                )),
+            ),
+        };
+        self.env_log.record(&asking, event);
+        Err(rejection)
+    }
+}
+
 impl<R: Resolver, D: Dial> Origins<R, D> {
+    /// Connects into the environment `name` stands for, to `to`: the address its definition
+    /// says, which the policy gave. Over the host's network, where the environments are.
+    pub async fn dial_environment(
+        &self,
+        name: &DomainName,
+        to: SocketAddr,
+    ) -> Result<UpstreamStream, DialError> {
+        match self.dial.dial(to).await {
+            Ok(stream) => {
+                debug!(%name, %to, "connected into the environment");
+                Ok(upstream_stream(stream))
+            }
+            Err(error) => {
+                warn!(%name, %to, %error, "rejected: the environment did not accept the connection");
+                Err(DialError::Environment)
+            }
+        }
+    }
+
     /// Resolves `name` through the safeguarded resolver and connects to the first address
     /// that answers.
     pub async fn dial_name(
@@ -509,6 +724,12 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
         name: &DomainName,
         port: u16,
     ) -> Result<UpstreamStream, DialError> {
+        // An environment is no host: whoever gets here with one's name got past the policy
+        // by a grant for hosts, and no such grant reaches an environment.
+        if self.environment_names.classify(name) != Named::Host {
+            warn!(%name, port, "rejected: an environment's name asked for as a host");
+            return Err(DialError::EnvironmentName);
+        }
         if let Some(names) = &self.private
             && names.covers(name).await
         {
@@ -592,8 +813,14 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
         let Authorized {
             access,
             interception,
+            road,
         } = self.authorize(&target)?;
-        let subject = Subject::host(access.name.clone(), Some(target.port));
+        let subject = match &road {
+            Road::Host => Subject::host(access.name.clone(), Some(target.port)),
+            Road::Environment { other, .. } => {
+                Subject::environment(other.clone(), access.name.clone(), Some(target.port))
+            }
+        };
         match interception {
             // The proxy connects to intercepted hosts itself, as requests come, from its pool.
             Some(interception) => {
@@ -601,7 +828,7 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
                     .record(&access.environment, Event::allowed(What::Connect, subject));
                 Ok(Connection::Intercept { interception })
             }
-            None => match self.origins.dial_name(&access.name, target.port).await {
+            None => match self.dial_on(&road, &access.name, target.port).await {
                 Ok(stream) => {
                     debug!(environment = %access.environment, name = %access.name, "tunnel connected");
                     self.env_log
@@ -3060,5 +3287,472 @@ additional_groups = ["docs"]
                 "{case:?}"
             );
         }
+    }
+
+    // ---- from one environment into another ----
+
+    use crate::access::tests::{
+        HERMES_IP, LIBRARIAN_IP, RESEARCHER_IP, WIDE_IP, WRITER_IP, agents,
+    };
+    use crate::env_log::Outcome;
+
+    const RESEARCHER: &str = "researcher.env.mondenkind.internal";
+    const LIBRARIAN: &str = "librarian.env.mondenkind.internal";
+
+    /// The handler over the environments of [`agents`], `researcher` being `owner`'s. Every
+    /// connection it opens lands on the fixture's listener, and where each was meant to go
+    /// is kept. Its resolver would answer any name, were it asked.
+    async fn agents_fixture(owner: Option<&str>, fail: Vec<IpAddr>) -> Fixture {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dialed = Arc::new(Mutex::new(Vec::new()));
+        let dial = Redirect {
+            to: listener.local_addr().unwrap(),
+            fail,
+            hang: Vec::new(),
+            seen: dialed.clone(),
+        };
+        let resolver = FakeResolver::new([(
+            RecordType::A,
+            Ok(answer(vec![a("anything.example.", PUBLIC)])),
+        )]);
+        let log = Arc::new(EnvLog::new());
+        Fixture {
+            handler: PolicyConnectHandler::with_dial(agents(owner), resolver, dial)
+                .with_env_log(log.clone()),
+            listener,
+            dialed,
+            log,
+        }
+    }
+
+    fn inside(address: Ipv4Addr, port: u16) -> SocketAddr {
+        SocketAddr::from((address, port))
+    }
+
+    /// What the log has for `environment`: outcome, target and reason, in a fixed order.
+    fn logged(log: &EnvLog, environment: &str) -> Vec<(Outcome, String, String)> {
+        let id = EnvironmentId::new(environment).unwrap();
+        let mut entries: Vec<_> = log
+            .entries(&id, None)
+            .into_iter()
+            .map(|entry| (entry.outcome, entry.target, entry.reason))
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    #[tokio::test]
+    async fn a_connection_to_an_environments_name_goes_into_that_environment() {
+        let f = agents_fixture(Some("group:research"), vec![]).await;
+
+        // To the address the environment's definition says for the port, the bytes as they
+        // are.
+        let connection = f
+            .handler
+            .connect(target(HERMES_IP, RESEARCHER, 9900))
+            .await
+            .unwrap();
+        let mut stream = connection.tunnel().unwrap();
+        let (mut accepted, _) = f.listener.accept().await.unwrap();
+        stream.write_all(b"hello").await.unwrap();
+        let mut buf = [0; 5];
+        accepted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello");
+        assert_eq!(*f.dialed.lock().unwrap(), [inside(RESEARCHER_IP, 9900)]);
+
+        // The name as a client may write it; every environment of the owner's; a port that
+        // leads to another one inside; 443, a tunnel like any other port; and plain HTTP,
+        // forwarded on whatever port the environment opens.
+        for (peer, host, port, kind, to) in [
+            (
+                HERMES_IP,
+                "Researcher.ENV.mondenkind.internal.",
+                9900,
+                TargetKind::Tunnel,
+                inside(RESEARCHER_IP, 9900),
+            ),
+            (
+                HERMES_IP,
+                LIBRARIAN,
+                9900,
+                TargetKind::Tunnel,
+                inside(LIBRARIAN_IP, 9900),
+            ),
+            (
+                WRITER_IP,
+                RESEARCHER,
+                9901,
+                TargetKind::Tunnel,
+                inside(RESEARCHER_IP, 8080),
+            ),
+            (
+                WRITER_IP,
+                RESEARCHER,
+                443,
+                TargetKind::Tunnel,
+                inside(RESEARCHER_IP, 8443),
+            ),
+            (
+                WRITER_IP,
+                RESEARCHER,
+                80,
+                TargetKind::Http,
+                inside(RESEARCHER_IP, 8000),
+            ),
+            (
+                WRITER_IP,
+                RESEARCHER,
+                9900,
+                TargetKind::Http,
+                inside(RESEARCHER_IP, 9900),
+            ),
+        ] {
+            f.dialed.lock().unwrap().clear();
+            let connection = f
+                .handler
+                .connect(Target {
+                    kind,
+                    ..target(peer, host, port)
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(connection, Connection::Tunnel(_)),
+                "{host}:{port}: {connection:?}"
+            );
+            assert_eq!(*f.dialed.lock().unwrap(), [to], "{host}:{port}");
+        }
+        // Where an environment is, its definition says: nothing was resolved.
+        assert!(f.handler.origins.resolver.seen.lock().unwrap().is_empty());
+        assert_eq!(
+            logged(&f.log, "hermes"),
+            [
+                (
+                    Outcome::Allowed,
+                    "librarian.env.mondenkind.internal:9900".to_owned(),
+                    String::new()
+                ),
+                (
+                    Outcome::Allowed,
+                    "researcher.env.mondenkind.internal:9900".to_owned(),
+                    String::new()
+                ),
+            ]
+        );
+
+        // Nothing is looked into, with all it takes to look at hand: 443 stays a tunnel.
+        let tls = Arc::new(mondenkind_tls::Authority::ephemeral().unwrap())
+            .server_config()
+            .unwrap();
+        let handler = f.handler.with_tls(tls, minter());
+        let connection = handler
+            .connect(target(WRITER_IP, RESEARCHER, 443))
+            .await
+            .unwrap();
+        assert!(
+            matches!(connection, Connection::Tunnel(_)),
+            "{connection:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_environments_address_from_the_book_stands_for_it() {
+        let book = Arc::new(Mutex::new(crate::addresses::AddressBook::in_memory(
+            "198.18.0.0/16".parse().unwrap(),
+        )));
+        let address = book
+            .lock()
+            .unwrap()
+            .address_for(&DomainName::parse(RESEARCHER).unwrap())
+            .unwrap()
+            .to_string();
+        let f = agents_fixture(Some("group:research"), vec![]).await;
+        let handler = f.handler.with_tcp_addresses(book);
+
+        // What the relay and the transparent listener ask for: the address, and the port.
+        let connection = handler
+            .connect(target(HERMES_IP, &address, 9900))
+            .await
+            .unwrap();
+        assert!(
+            matches!(connection, Connection::Tunnel(_)),
+            "{connection:?}"
+        );
+        assert_eq!(*f.dialed.lock().unwrap(), [inside(RESEARCHER_IP, 9900)]);
+
+        // The address says what, not who: it is decided for whoever connects to it.
+        for (peer, port) in [(WIDE_IP, 9900), (HERMES_IP, 9901)] {
+            let rejection = handler
+                .connect(target(peer, &address, port))
+                .await
+                .unwrap_err();
+            assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{peer}:{port}");
+            assert!(
+                rejection.reason.contains("is not granted"),
+                "{}",
+                rejection.reason
+            );
+        }
+        // And the environment's own address is no way in: by its name, or not at all.
+        let rejection = handler
+            .connect(target(HERMES_IP, &RESEARCHER_IP.to_string(), 9900))
+            .await
+            .unwrap_err();
+        assert!(
+            rejection.reason.contains("connect by name"),
+            "{}",
+            rejection.reason
+        );
+        assert_eq!(f.dialed.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_environment_is_refused_each_way_with_its_reason() {
+        let f = agents_fixture(Some("group:research"), vec![]).await;
+        for (peer, host, port, kind, says) in [
+            // The grant says which ports, and the environment which of them it opens.
+            (
+                HERMES_IP,
+                RESEARCHER,
+                9901,
+                TargetKind::Tunnel,
+                "port 9901 of researcher.env.mondenkind.internal is not granted",
+            ),
+            (
+                WRITER_IP,
+                RESEARCHER,
+                9902,
+                TargetKind::Tunnel,
+                "does not open port 9902 to other environments",
+            ),
+            // An access for one environment is for that one, and gives nothing back.
+            (
+                WRITER_IP,
+                LIBRARIAN,
+                9900,
+                TargetKind::Tunnel,
+                "is not granted",
+            ),
+            (
+                RESEARCHER_IP,
+                "hermes.env.mondenkind.internal",
+                9900,
+                TargetKind::Tunnel,
+                "is not granted",
+            ),
+            // No grant for hosts reaches an environment: on no port, in no way.
+            (
+                WIDE_IP,
+                RESEARCHER,
+                9900,
+                TargetKind::Tunnel,
+                "is not granted",
+            ),
+            (
+                WIDE_IP,
+                RESEARCHER,
+                443,
+                TargetKind::Tunnel,
+                "is not granted",
+            ),
+            (WIDE_IP, RESEARCHER, 80, TargetKind::Http, "is not granted"),
+            (
+                WIDE_IP,
+                RESEARCHER,
+                9900,
+                TargetKind::Http,
+                "is not granted",
+            ),
+            // What is not there is not told from what is not granted.
+            (
+                HERMES_IP,
+                "nobody.env.mondenkind.internal",
+                9900,
+                TargetKind::Tunnel,
+                "is not granted",
+            ),
+            // Nothing else is under the domain, whatever one holds.
+            (
+                WIDE_IP,
+                "a.b.env.mondenkind.internal",
+                443,
+                TargetKind::Tunnel,
+                "is no environment's name",
+            ),
+            (
+                WIDE_IP,
+                "env.mondenkind.internal",
+                80,
+                TargetKind::Http,
+                "is no environment's name",
+            ),
+            (
+                STRANGER_IP,
+                RESEARCHER,
+                9900,
+                TargetKind::Tunnel,
+                "unknown environment",
+            ),
+        ] {
+            let rejection = f
+                .handler
+                .connect(Target {
+                    kind,
+                    ..target(peer, host, port)
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                rejection.status,
+                StatusCode::FORBIDDEN,
+                "{peer} {host}:{port}"
+            );
+            assert!(
+                rejection.reason.contains(says),
+                "{peer} {host}:{port}: {}",
+                rejection.reason
+            );
+        }
+        assert!(f.dialed.lock().unwrap().is_empty());
+        assert!(f.handler.origins.resolver.seen.lock().unwrap().is_empty());
+        assert_eq!(
+            logged(&f.log, "writer"),
+            [
+                (
+                    Outcome::Refused,
+                    "librarian.env.mondenkind.internal:9900".to_owned(),
+                    "not granted".to_owned()
+                ),
+                (
+                    Outcome::Refused,
+                    "researcher.env.mondenkind.internal:9902".to_owned(),
+                    "the environment does not open this port".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(
+            logged(&f.log, "hermes"),
+            [
+                (
+                    Outcome::Refused,
+                    "nobody.env.mondenkind.internal:9900".to_owned(),
+                    "not granted".to_owned()
+                ),
+                (
+                    Outcome::Refused,
+                    "researcher.env.mondenkind.internal:9901".to_owned(),
+                    "port is not granted".to_owned()
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_environment_that_is_gone_or_someone_elses_is_not_reached() {
+        for owner in [None, Some("group:writers")] {
+            let f = agents_fixture(owner, vec![]).await;
+            // `writer`'s access names it: told that it is not there, which is no refusal.
+            let rejection = f
+                .handler
+                .connect(target(WRITER_IP, RESEARCHER, 9900))
+                .await
+                .unwrap_err();
+            assert_eq!(rejection.status, StatusCode::BAD_GATEWAY, "{owner:?}");
+            assert!(
+                rejection.reason.contains("is not there now"),
+                "{}",
+                rejection.reason
+            );
+            // `hermes`'s is for an owner, whose environment this is not.
+            let rejection = f
+                .handler
+                .connect(target(HERMES_IP, RESEARCHER, 9900))
+                .await
+                .unwrap_err();
+            assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{owner:?}");
+            assert!(
+                rejection.reason.contains("is not granted"),
+                "{}",
+                rejection.reason
+            );
+            assert!(f.dialed.lock().unwrap().is_empty(), "{owner:?}");
+            assert_eq!(
+                logged(&f.log, "writer"),
+                [(
+                    Outcome::Failed,
+                    "researcher.env.mondenkind.internal:9900".to_owned(),
+                    "the environment is not there now".to_owned()
+                )],
+                "{owner:?}"
+            );
+            // The owner's other environment is reached as before.
+            assert!(
+                f.handler
+                    .connect(target(HERMES_IP, LIBRARIAN, 9900))
+                    .await
+                    .is_ok(),
+                "{owner:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_environment_that_does_not_accept_is_a_bad_gateway_and_said_so() {
+        let f = agents_fixture(Some("group:research"), vec![RESEARCHER_IP.into()]).await;
+        let rejection = f
+            .handler
+            .connect(target(HERMES_IP, RESEARCHER, 9900))
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            rejection.reason,
+            "the environment did not accept the connection"
+        );
+        // One attempt, at the one address its definition says.
+        assert_eq!(*f.dialed.lock().unwrap(), [inside(RESEARCHER_IP, 9900)]);
+        let id = EnvironmentId::new("hermes").unwrap();
+        let entries = f.log.entries(&id, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].outcome, Outcome::Failed);
+        assert_eq!(entries[0].target, "researcher.env.mondenkind.internal:9900");
+        assert!(
+            entries[0]
+                .advice
+                .as_deref()
+                .is_some_and(|advice| advice.contains("loopback")),
+            "{:?}",
+            entries[0].advice
+        );
+    }
+
+    #[tokio::test]
+    async fn the_origins_take_no_environments_name_for_a_host() {
+        // Whatever let a caller come this far with such a name, it goes no further: not the
+        // proxy's own connections for a host it looks into, nor anything else that asks the
+        // origins by name.
+        let f = agents_fixture(Some("group:research"), vec![]).await;
+        for host in [
+            RESEARCHER,
+            "nobody.env.mondenkind.internal",
+            "env.mondenkind.internal",
+            "a.b.env.mondenkind.internal",
+        ] {
+            let error = f
+                .handler
+                .origins
+                .dial_name(&DomainName::parse(host).unwrap(), 9900)
+                .await
+                .err()
+                .unwrap();
+            assert!(
+                matches!(error, DialError::EnvironmentName),
+                "{host}: {error:?}"
+            );
+            let rejection = f.handler.dial(host, 443).await.err().unwrap();
+            assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{host}");
+        }
+        assert!(f.dialed.lock().unwrap().is_empty());
+        assert!(f.handler.origins.resolver.seen.lock().unwrap().is_empty());
     }
 }

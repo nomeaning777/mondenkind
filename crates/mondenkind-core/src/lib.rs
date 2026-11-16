@@ -5,6 +5,7 @@
 
 mod domain;
 mod environment;
+mod environment_access;
 mod grant;
 mod http;
 mod id;
@@ -24,6 +25,7 @@ pub use domain::{
     MAX_LABEL_LEN, REGEX_PREFIX, SUFFIX_PREFIX,
 };
 pub use environment::IsolatedEnvironment;
+pub use environment_access::{EnvironmentAccess, EnvironmentAccessError};
 pub use grant::{Grant, Provenance};
 pub use http::{HttpAccess, HttpAccessError, HttpError, HttpMethod, Methods, PathPattern, Paths};
 pub use id::{
@@ -38,8 +40,9 @@ pub use mcp::{MAX_TOOL_LEN, McpAccess, McpError, ToolName, Tools};
 pub use permission::Permission;
 pub use permission_set::{EnvValue, PermissionSet};
 pub use policy::{
-    AccessMode, Attachment, Decision, DenyReason, Injected, JwtDenied, JwtIdentity, JwtInjected,
-    Policy, PolicyError, RequestLimits, SecretLookupError,
+    AccessMode, Attachment, Decision, DenyReason, EnvironmentDecision, EnvironmentDenied, Injected,
+    JwtDenied, JwtIdentity, JwtInjected, Policy, PolicyError, ReachedEnvironment, RequestLimits,
+    SecretLookupError,
 };
 pub use principal::{Principal, PrincipalError};
 pub use request::{PermissionRequest, RequestError, RequestState, RequestedItem};

@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use hickory_proto::rr::rdata::A;
 use hickory_proto::rr::{RData, Record, RecordType};
-use mondenkind_core::DomainName;
+use jiff::Timestamp;
+use mondenkind_core::{DomainName, EnvironmentDenied};
 use mondenkind_dns::{QueryHandler, QueryRequest, QueryResponse, Resolver, ResponseCode};
 use tracing::{debug, info, warn};
 
 use crate::access::{Access, AccessDenied, SharedPolicy, authorize, tcp_covers};
 use crate::addresses::{self, SharedAddressBook};
 use crate::env_log::{EnvLog, Event, Subject, What};
+use crate::environment_names::{EnvironmentNames, Named};
 use crate::private_names::PrivateNames;
 use crate::resolve::find_non_public_address;
 use crate::state::read;
@@ -25,6 +27,10 @@ const TCP_ADDRESS_TTL: u32 = 300;
 /// well-formed, no grant covers the name, or the upstream answer contains an address that is not
 /// public. The last rule keeps an environment from ever learning an address inside the private
 /// network, whichever name points at it.
+///
+/// A name under the environments' domain is another environment's, and is ProxyBox's own to
+/// answer: from the address book, to environments whose grants reach that environment, and
+/// never by asking upstream.
 pub struct PolicyQueryHandler<R> {
     policy: SharedPolicy,
     resolver: R,
@@ -36,6 +42,8 @@ pub struct PolicyQueryHandler<R> {
     private_names: Option<Arc<PrivateNames>>,
     /// Where what became of the environments' lookups is noted, for them to read.
     env_log: Arc<EnvLog>,
+    /// The names environments have for one another.
+    environment_names: EnvironmentNames,
 }
 
 impl<R: Resolver> PolicyQueryHandler<R> {
@@ -46,7 +54,14 @@ impl<R: Resolver> PolicyQueryHandler<R> {
             tcp_addresses: None,
             private_names: None,
             env_log: Arc::new(EnvLog::new()),
+            environment_names: EnvironmentNames::default(),
         }
+    }
+
+    /// Names environments under `names` rather than under the default domain.
+    pub fn with_environment_names(mut self, names: EnvironmentNames) -> Self {
+        self.environment_names = names;
+        self
     }
 
     /// Notes what becomes of lookups in `log`, the environments' own.
@@ -118,6 +133,118 @@ impl<R: Resolver> PolicyQueryHandler<R> {
         })
     }
 
+    /// The answer to a query for a name under the environments' domain; nothing for any
+    /// other name. The environment the name stands for is answered from the address book
+    /// when a grant of the asking environment reaches it as it is now; everything else under
+    /// the domain is refused. Upstream is never asked: nothing there knows these names, and
+    /// a grant for hosts, however wide, does not make one of them a host.
+    fn answer_environment(&self, request: &QueryRequest) -> Option<QueryResponse> {
+        let peer = request.peer;
+        let query = &request.query;
+        let name = DomainName::parse(&query.name.to_ascii()).ok()?;
+        let other = match self.environment_names.classify(&name) {
+            Named::Host => return None,
+            Named::Environment(other) => Some(other),
+            Named::Nothing => None,
+        };
+        // The policy is let go of before the address book is asked for: the connect handler
+        // asks the policy with the book in hand, and the two must not wait for each other.
+        let (asking, covered) = {
+            let policy = read(&self.policy);
+            let Some(asking) = policy.identify(peer.ip()).map(|e| e.id.clone()) else {
+                warn!(%peer, name = %query.name, query_type = %query.query_type, "refused: unknown environment");
+                return Some(refused());
+            };
+            let covered = other
+                .as_ref()
+                .map(|other| policy.environment_covered(&asking, other, Timestamp::now()));
+            (asking, covered)
+        };
+        let (Some(other), Some(covered)) = (other, covered) else {
+            info!(environment = %asking, %peer, %name, "refused: under the environments' domain, and no environment's name");
+            let domain = self.environment_names.domain();
+            self.env_log.record(
+                &asking,
+                Event::refused(What::Dns, Subject::host(name, None), "no environment's name")
+                    .advice(format!(
+                        "an environment is <its name>.{domain}, and nothing else is under {domain}; check the name"
+                    )),
+            );
+            return Some(refused());
+        };
+        let grant = match covered {
+            Ok(grant) => grant,
+            Err(denied) => {
+                info!(environment = %asking, %peer, %other, "refused: {denied}");
+                let subject = Subject::environment(other, name, None);
+                let event = match denied {
+                    // Its access names the environment, so that it is told: no refusal,
+                    // and nothing a permission would change.
+                    EnvironmentDenied::NotThere => Event::failed(
+                        What::Dns,
+                        subject,
+                        "the environment is not there now",
+                    )
+                    .advice(
+                        "not a matter of permission: it is stopped, or its name has passed to another owner; try again later, or tell the user",
+                    ),
+                    _ => Event::refused(What::Dns, subject, "not granted"),
+                };
+                self.env_log.record(&asking, event);
+                return Some(refused());
+            }
+        };
+        let subject = Subject::environment(other.clone(), name.clone(), None);
+        let mut answers = Vec::new();
+        if query.query_type == RecordType::A {
+            let address = match &self.tcp_addresses {
+                Some(book) => addresses::lock(book)
+                    .address_for(&name)
+                    .map_err(|e| e.to_string()),
+                None => Err("no address book".to_owned()),
+            };
+            match address {
+                Ok(address) => answers.push(Record::from_rdata(
+                    query.name.clone(),
+                    TCP_ADDRESS_TTL,
+                    RData::A(A(address)),
+                )),
+                Err(error) => {
+                    warn!(environment = %asking, %other, %error, "no address for an environment's name");
+                    self.env_log.record(
+                        &asking,
+                        Event::failed(What::Dns, subject, "no address left to stand for the name")
+                            .advice(
+                                "ProxyBox has run out of addresses for such names; tell the user",
+                            ),
+                    );
+                    return Some(QueryResponse {
+                        rcode: ResponseCode::ServFail,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        debug!(
+            environment = %asking,
+            %peer,
+            %other,
+            query_type = %query.query_type,
+            provenance = ?grant.provenance,
+            answers = answers.len(),
+            "allowed: an environment's name, answered from the address book"
+        );
+        self.env_log
+            .record(&asking, Event::allowed(What::Dns, subject));
+        // An address for `A`, and for any other type an answer that has nothing: the name is
+        // there, and has no such record.
+        Some(QueryResponse {
+            rcode: ResponseCode::NoError,
+            answers,
+            authority: Vec::new(),
+        })
+    }
+
     fn authorize(&self, request: &QueryRequest) -> Result<Access, AccessDenied> {
         let peer = request.peer;
         let query = &request.query;
@@ -166,6 +293,9 @@ impl<R: Resolver> PolicyQueryHandler<R> {
 
 impl<R: Resolver> QueryHandler for PolicyQueryHandler<R> {
     async fn handle(&self, request: QueryRequest) -> QueryResponse {
+        if let Some(response) = self.answer_environment(&request) {
+            return response;
+        }
         let Ok(access) = self.authorize(&request) else {
             return refused();
         };
@@ -561,5 +691,287 @@ mod tests {
             .await;
 
         assert_eq!(response, upstream);
+    }
+
+    // ---- the names environments have for one another ----
+
+    use crate::access::tests::{HERMES_IP, RESEARCHER_IP, WIDE_IP, WRITER_IP, agents};
+    use crate::env_log::Outcome;
+
+    const RESEARCHER: &str = "researcher.env.mondenkind.internal.";
+    const LIBRARIAN: &str = "librarian.env.mondenkind.internal.";
+
+    struct Agents {
+        handler: PolicyQueryHandler<FakeResolver>,
+        log: Arc<EnvLog>,
+    }
+
+    /// The handler over the environments of [`agents`], `researcher` being `owner`'s. Its
+    /// resolver would answer any name, were it asked.
+    fn agents_handler(owner: Option<&str>) -> Agents {
+        let book = Arc::new(std::sync::Mutex::new(
+            crate::addresses::AddressBook::in_memory("198.18.0.0/16".parse().unwrap()),
+        ));
+        let log = Arc::new(EnvLog::new());
+        let resolver = FakeResolver::new([(
+            RecordType::A,
+            Ok(answer(vec![a("anything.example.", PUBLIC)])),
+        )]);
+        Agents {
+            handler: PolicyQueryHandler::new(agents(owner), resolver)
+                .with_tcp_addresses(book)
+                .with_env_log(log.clone()),
+            log,
+        }
+    }
+
+    impl Agents {
+        async fn ask(&self, peer: Ipv4Addr, name: &str, query_type: RecordType) -> QueryResponse {
+            self.handler.handle(request(peer, name, query_type)).await
+        }
+
+        /// What the log has for `environment`: outcome, target and reason, in a fixed order.
+        fn logged(&self, environment: &str) -> Vec<(Outcome, String, String)> {
+            let id = mondenkind_core::EnvironmentId::new(environment).unwrap();
+            let mut entries: Vec<_> = self
+                .log
+                .entries(&id, None)
+                .into_iter()
+                .map(|entry| (entry.outcome, entry.target, entry.reason))
+                .collect();
+            entries.sort();
+            entries
+        }
+
+        fn upstream_was_asked(&self) -> bool {
+            !self.handler.resolver.seen.lock().unwrap().is_empty()
+        }
+    }
+
+    fn address(response: &QueryResponse) -> Ipv4Addr {
+        assert_eq!(response.rcode, ResponseCode::NoError, "{response:?}");
+        assert_eq!(response.answers.len(), 1, "{response:?}");
+        match &response.answers[0].data {
+            RData::A(A(address)) => *address,
+            other => panic!("not an address: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_environments_name_is_answered_to_those_whose_grants_reach_it() {
+        let agents = agents_handler(Some("group:research"));
+
+        // From the book, under the name as it was asked for; nothing for any other type.
+        let response = agents
+            .ask(
+                HERMES_IP,
+                "Researcher.ENV.Mondenkind.Internal.",
+                RecordType::A,
+            )
+            .await;
+        let researcher = address(&response);
+        assert_eq!(researcher, Ipv4Addr::new(198, 18, 0, 1));
+        assert_eq!(
+            response.answers[0].name.to_ascii(),
+            "Researcher.ENV.Mondenkind.Internal."
+        );
+        assert_eq!(response.answers[0].ttl, TCP_ADDRESS_TTL);
+        for query_type in [RecordType::AAAA, RecordType::TXT, RecordType::SRV] {
+            let response = agents.ask(HERMES_IP, RESEARCHER, query_type).await;
+            assert_eq!(response.rcode, ResponseCode::NoError, "{query_type}");
+            assert!(response.answers.is_empty(), "{query_type}");
+        }
+
+        // An address says what, not who: the same for whoever may ask.
+        assert_eq!(
+            address(&agents.ask(WRITER_IP, RESEARCHER, RecordType::A).await),
+            researcher
+        );
+        // An access for an owner reaches every environment of theirs; one for an
+        // environment, that one.
+        assert_eq!(
+            address(&agents.ask(HERMES_IP, LIBRARIAN, RecordType::A).await),
+            Ipv4Addr::new(198, 18, 0, 2)
+        );
+        assert_eq!(
+            agents.ask(WRITER_IP, LIBRARIAN, RecordType::A).await,
+            refused()
+        );
+        // Being reached lets nothing reach back, and a stranger is nobody.
+        assert_eq!(
+            agents
+                .ask(
+                    RESEARCHER_IP,
+                    "hermes.env.mondenkind.internal.",
+                    RecordType::A
+                )
+                .await,
+            refused()
+        );
+        assert_eq!(
+            agents.ask(STRANGER_IP, RESEARCHER, RecordType::A).await,
+            refused()
+        );
+        // An environment that is not there is not told from one that is not granted.
+        assert_eq!(
+            agents
+                .ask(HERMES_IP, "nobody.env.mondenkind.internal.", RecordType::A)
+                .await,
+            refused()
+        );
+
+        assert!(!agents.upstream_was_asked());
+        assert_eq!(
+            agents.logged("writer"),
+            [
+                (
+                    Outcome::Refused,
+                    "librarian.env.mondenkind.internal".to_owned(),
+                    "not granted".to_owned()
+                ),
+                (
+                    Outcome::Allowed,
+                    "researcher.env.mondenkind.internal".to_owned(),
+                    String::new()
+                ),
+            ]
+        );
+        assert_eq!(
+            agents.logged("hermes"),
+            [
+                (
+                    Outcome::Refused,
+                    "nobody.env.mondenkind.internal".to_owned(),
+                    "not granted".to_owned()
+                ),
+                (
+                    Outcome::Allowed,
+                    "librarian.env.mondenkind.internal".to_owned(),
+                    String::new()
+                ),
+                (
+                    Outcome::Allowed,
+                    "researcher.env.mondenkind.internal".to_owned(),
+                    String::new()
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_grant_for_hosts_makes_an_environments_name_a_host() {
+        let agents = agents_handler(Some("group:research"));
+        // `wide` may resolve every name there is: this one is answered from the book, since
+        // its grant for raw TCP covers it as well.
+        let response = agents
+            .ask(WIDE_IP, "anything.example.", RecordType::A)
+            .await;
+        assert_eq!(address(&response), Ipv4Addr::new(198, 18, 0, 1));
+
+        // Not the environments' names: an environment's, and whatever else is under the
+        // domain, which is nothing.
+        for name in [
+            RESEARCHER,
+            "nobody.env.mondenkind.internal.",
+            "env.mondenkind.internal.",
+            "a.b.env.mondenkind.internal.",
+            "under_score.env.mondenkind.internal.",
+        ] {
+            for query_type in [RecordType::A, RecordType::AAAA, RecordType::TXT] {
+                assert_eq!(
+                    agents.ask(WIDE_IP, name, query_type).await,
+                    refused(),
+                    "{name} {query_type}"
+                );
+            }
+        }
+        assert!(!agents.upstream_was_asked());
+        let logged = agents.logged("wide");
+        assert!(
+            logged.contains(&(
+                Outcome::Refused,
+                "researcher.env.mondenkind.internal".to_owned(),
+                "not granted".to_owned()
+            )),
+            "{logged:?}"
+        );
+        assert!(
+            logged.contains(&(
+                Outcome::Refused,
+                "a.b.env.mondenkind.internal".to_owned(),
+                "no environment's name".to_owned()
+            )),
+            "{logged:?}"
+        );
+        // Nor does an access to environments make a name under the domain anything else.
+        assert_eq!(
+            agents
+                .ask(
+                    HERMES_IP,
+                    "x.researcher.env.mondenkind.internal.",
+                    RecordType::A
+                )
+                .await,
+            refused()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_name_whose_environment_is_gone_or_someone_elses_is_refused_and_said_so() {
+        for owner in [None, Some("group:writers")] {
+            let agents = agents_handler(owner);
+            // `writer`'s access names it: told that it is not there. `hermes`'s is for an
+            // owner, whose environment this is not: told no more than "not granted".
+            for peer in [WRITER_IP, HERMES_IP] {
+                assert_eq!(
+                    agents.ask(peer, RESEARCHER, RecordType::A).await,
+                    refused(),
+                    "{owner:?}"
+                );
+            }
+            assert_eq!(
+                agents.logged("writer"),
+                [(
+                    Outcome::Failed,
+                    "researcher.env.mondenkind.internal".to_owned(),
+                    "the environment is not there now".to_owned()
+                )],
+                "{owner:?}"
+            );
+            assert_eq!(
+                agents.logged("hermes"),
+                [(
+                    Outcome::Refused,
+                    "researcher.env.mondenkind.internal".to_owned(),
+                    "not granted".to_owned()
+                )],
+                "{owner:?}"
+            );
+            assert!(!agents.upstream_was_asked());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_environments_domain_is_the_one_configured() {
+        let Agents { handler, .. } = agents_handler(Some("group:research"));
+        let handler = handler.with_environment_names(
+            crate::environment_names::EnvironmentNames::new("agents.example").unwrap(),
+        );
+        let response = handler
+            .handle(request(
+                HERMES_IP,
+                "researcher.agents.example.",
+                RecordType::A,
+            ))
+            .await;
+        assert_eq!(address(&response), Ipv4Addr::new(198, 18, 0, 1));
+        // The default domain is then names like any other: no grant of `hermes` covers one.
+        assert_eq!(
+            handler
+                .handle(request(HERMES_IP, RESEARCHER, RecordType::A))
+                .await,
+            refused()
+        );
+        assert!(handler.resolver.seen.lock().unwrap().is_empty());
     }
 }

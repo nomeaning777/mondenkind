@@ -1549,6 +1549,15 @@ fn render_items(items: &[api::RequestedItem]) -> Vec<String> {
             api::RequestedItem::Permission(api::Permission::Jwt { audience }) => {
                 format!("jwt {audience}")
             }
+            api::RequestedItem::Permission(api::Permission::Environment {
+                owner,
+                environment,
+                ports,
+            }) => format!(
+                "environment {owner}/{}:{}",
+                environment.as_deref().unwrap_or("*"),
+                ports.join(",")
+            ),
         })
         .collect()
 }
@@ -1640,6 +1649,37 @@ fn render_status(environment: &api::Environment) -> String {
         out.push_str(&format!("tailnet: {} ({state})\n", node.hostname));
         for forward in &node.forwards {
             out.push_str(&format!("  :{} -> {}\n", forward.port, forward.to));
+        }
+    }
+    // What other environments connect to, where their sets reach this one.
+    if let Some(serve) = &environment.serve {
+        out.push_str(&format!("serves: {} (to other environments)\n", serve.name));
+        for served in &serve.ports {
+            out.push_str(&format!("  :{} -> {}\n", served.port, served.to));
+        }
+    }
+    // And what this one connects to: a name, and the ports open to it there.
+    if !environment.reaches.is_empty() {
+        out.push_str("reaches:\n");
+        let width = environment
+            .reaches
+            .iter()
+            .map(|reached| reached.name.len())
+            .max()
+            .unwrap_or(0);
+        for reached in &environment.reaches {
+            let ports = match reached.ports.as_slice() {
+                [] => "opens none of the ports granted".to_owned(),
+                ports => ports
+                    .iter()
+                    .map(|port| format!(":{port}"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            };
+            out.push_str(&format!(
+                "  {:width$}  {ports} ({})\n",
+                reached.name, reached.owner
+            ));
         }
     }
     out.push_str("granted:\n");
@@ -1856,6 +1896,8 @@ mod tests {
             approvers: vec!["alice".into()],
             groups: vec![],
             tailnet: None,
+            serve: None,
+            reaches: vec![],
             granted_sets: vec![api::PermissionSet {
                 id: "web".into(),
                 description: "example.com".into(),
@@ -1896,6 +1938,54 @@ mod tests {
         assert!(
             text.contains("approvers: alice\ngroups: agent-a, notes\ngranted:"),
             "{text}"
+        );
+
+        // What it opens to other environments, and the ones it reaches itself.
+        let agent = api::Environment {
+            groups: vec![],
+            serve: Some(api::Serve {
+                name: "sandbox.env.mondenkind.internal".into(),
+                ports: vec![
+                    api::ServedPort {
+                        port: 80,
+                        to: "10.0.0.5:8080".into(),
+                    },
+                    api::ServedPort {
+                        port: 9900,
+                        to: "10.0.0.5:9900".into(),
+                    },
+                ],
+            }),
+            reaches: vec![
+                api::Reached {
+                    environment: "archive".into(),
+                    owner: "group:research".into(),
+                    name: "archive.env.mondenkind.internal".into(),
+                    ports: vec![],
+                },
+                api::Reached {
+                    environment: "researcher".into(),
+                    owner: "group:research".into(),
+                    name: "researcher.env.mondenkind.internal".into(),
+                    ports: vec![9900, 9901],
+                },
+            ],
+            ..empty
+        };
+        assert_eq!(
+            render_status(&agent),
+            "environment: sandbox (owner user:alice)\n\
+             approvers: alice\n\
+             serves: sandbox.env.mondenkind.internal (to other environments)\n\
+             \x20 :80 -> 10.0.0.5:8080\n\
+             \x20 :9900 -> 10.0.0.5:9900\n\
+             reaches:\n\
+             \x20 archive.env.mondenkind.internal     opens none of the ports granted (group:research)\n\
+             \x20 researcher.env.mondenkind.internal  :9900 :9901 (group:research)\n\
+             granted:\n\
+             \x20 (none)\n\
+             requestable:\n\
+             \x20 (none)\n"
         );
     }
 

@@ -27,6 +27,10 @@ takes an HTTP grant.
 
 A `tcp` grant also lets the DNS answer the name: a connection cannot be made without that.
 
+Another environment is no host and takes no `tcp` grant. It is reached under a name of
+ProxyBox's own, by the same ways as below, where its own definition and the other's sets say
+so: [environments.md](environments.md).
+
 ## Reaching the host
 
 A `tcp` grant is used in one of two ways, and ProxyBox decides both the same way.

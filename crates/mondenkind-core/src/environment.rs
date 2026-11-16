@@ -1,6 +1,7 @@
 //! Isolated environments: where agents run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
 
 use ipnet::IpNet;
 
@@ -27,6 +28,12 @@ pub struct IsolatedEnvironment {
     /// Sets chosen for this environment alone, among those its owner may choose from
     /// (`selectable_permission_sets`); bound to the owner.
     pub permission_sets: Vec<PermissionSetId>,
+    /// The ports the environment opens to other environments, each with the address inside
+    /// it that a connection is led to, which lies within `addresses`. Another environment
+    /// gets there through the proxy, and only with a grant for this environment and the
+    /// port ([`EnvironmentAccess`](crate::EnvironmentAccess)): opening a port says what may
+    /// be reached, the grant says by whom.
+    pub serve: BTreeMap<u16, SocketAddr>,
 }
 
 impl IsolatedEnvironment {
@@ -37,6 +44,7 @@ impl IsolatedEnvironment {
             owner,
             additional_groups: BTreeSet::new(),
             permission_sets: Vec::new(),
+            serve: BTreeMap::new(),
         }
     }
 

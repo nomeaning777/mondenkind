@@ -15,6 +15,7 @@ pub mod dist;
 pub mod dns;
 pub mod duration;
 pub mod env_log;
+pub mod environment_names;
 pub mod gcp;
 pub mod github;
 pub mod github_login;

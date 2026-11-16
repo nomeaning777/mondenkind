@@ -260,6 +260,13 @@ const MIGRATIONS: &[&str] = &[
     // 24: whose the environment was when a request was made; the ones there were do not say
     "ALTER TABLE requests ADD COLUMN owner_kind TEXT CHECK (owner_kind IN ('user', 'group'));
      ALTER TABLE requests ADD COLUMN owner_id TEXT;",
+    // 25: ports an environment opens to other environments, and where inside each leads
+    "CREATE TABLE environment_serves (
+         environment_id TEXT NOT NULL REFERENCES environments(id) ON DELETE CASCADE,
+         port INTEGER NOT NULL,
+         target TEXT NOT NULL,
+         PRIMARY KEY (environment_id, port)
+     );",
 ];
 
 /// The schema version this build writes.

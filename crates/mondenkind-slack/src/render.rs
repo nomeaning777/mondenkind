@@ -224,6 +224,20 @@ fn item(item: &RequestedItem) -> String {
         RequestedItem::Permission(Permission::Jwt { audience }) => {
             format!("• jwt for `{audience}` (a token saying who the environment is)")
         }
+        RequestedItem::Permission(Permission::Environment {
+            owner,
+            environment,
+            ports,
+        }) => match environment {
+            Some(environment) => format!(
+                "• environment `{environment}` of `{owner}` ports `{}`",
+                ports.join("`, `")
+            ),
+            None => format!(
+                "• every environment of `{owner}` ports `{}`",
+                ports.join("`, `")
+            ),
+        },
     }
 }
 

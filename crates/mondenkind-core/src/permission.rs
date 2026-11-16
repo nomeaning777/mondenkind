@@ -3,8 +3,8 @@
 use std::fmt;
 
 use crate::{
-    DomainMatcher, DomainName, GcpRole, HttpAccess, Injection, JwtAccess, McpAccess, Scope,
-    SecretRef, TcpAccess, display_scope,
+    DomainMatcher, DomainName, EnvironmentAccess, GcpRole, HttpAccess, Injection, JwtAccess,
+    McpAccess, Scope, SecretRef, TcpAccess, display_scope,
 };
 
 /// One rule allowing something. mondenkind denies everything that no permission allows.
@@ -46,6 +46,10 @@ pub enum Permission {
     /// inside that checks them (an MCP server with authentication of its own, say). Nothing
     /// is reached through it; the hosts are granted as any other.
     Jwt(JwtAccess),
+    /// Connect to the ports other environments open: every environment of an owner, or one
+    /// of them, by the name the proxy gives it. The bytes pass through unchecked, as for raw
+    /// TCP. Only sets carry this: an environment does not ask for it by itself.
+    Environment(EnvironmentAccess),
 }
 
 impl Permission {
@@ -66,6 +70,9 @@ impl Permission {
             Self::GcpHost(domain) => domain.matches(name),
             Self::Secret { ssh, .. } => ssh.iter().any(|target| target.host() == name),
             Self::Mcp(_) | Self::Gcp(_) | Self::Jwt(_) => false,
+            // An environment's name is the proxy's to give, and is decided for the
+            // environment it stands for (`Policy::environment_decision`), never as a domain.
+            Self::Environment(_) => false,
         }
     }
 
@@ -78,7 +85,8 @@ impl Permission {
             | Self::Tcp(_)
             | Self::Gcp(_)
             | Self::GcpHost(_)
-            | Self::Jwt(_) => &[],
+            | Self::Jwt(_)
+            | Self::Environment(_) => &[],
         }
     }
 
@@ -88,7 +96,12 @@ impl Permission {
         match self {
             Self::Tcp(access) => access.allows(name, port),
             Self::Secret { ssh, .. } => ssh.iter().any(|target| target.is_at(name, port)),
-            Self::Http(_) | Self::Mcp(_) | Self::Gcp(_) | Self::GcpHost(_) | Self::Jwt(_) => false,
+            Self::Http(_)
+            | Self::Mcp(_)
+            | Self::Gcp(_)
+            | Self::GcpHost(_)
+            | Self::Jwt(_)
+            | Self::Environment(_) => false,
         }
     }
 
@@ -97,7 +110,12 @@ impl Permission {
         match self {
             Self::Tcp(access) => access.covers_host(name),
             Self::Secret { ssh, .. } => ssh.iter().any(|target| target.host() == name),
-            Self::Http(_) | Self::Mcp(_) | Self::Gcp(_) | Self::GcpHost(_) | Self::Jwt(_) => false,
+            Self::Http(_)
+            | Self::Mcp(_)
+            | Self::Gcp(_)
+            | Self::GcpHost(_)
+            | Self::Jwt(_)
+            | Self::Environment(_) => false,
         }
     }
 
@@ -110,7 +128,8 @@ impl Permission {
             | Self::Tcp(_)
             | Self::Gcp(_)
             | Self::GcpHost(_)
-            | Self::Jwt(_) => None,
+            | Self::Jwt(_)
+            | Self::Environment(_) => None,
         }
     }
 
@@ -122,7 +141,8 @@ impl Permission {
             | Self::Tcp(_)
             | Self::Gcp(_)
             | Self::GcpHost(_)
-            | Self::Jwt(_) => None,
+            | Self::Jwt(_)
+            | Self::Environment(_) => None,
             Self::Secret { secret, scope, .. } => Some((secret, scope)),
         }
     }
@@ -131,7 +151,12 @@ impl Permission {
     /// or a token for a `jwt` audience; empty for anything else.
     pub fn injections(&self) -> &[Injection] {
         match self {
-            Self::Http(_) | Self::Mcp(_) | Self::Tcp(_) | Self::Gcp(_) | Self::GcpHost(_) => &[],
+            Self::Http(_)
+            | Self::Mcp(_)
+            | Self::Tcp(_)
+            | Self::Gcp(_)
+            | Self::GcpHost(_)
+            | Self::Environment(_) => &[],
             Self::Secret { inject, .. } => inject,
             Self::Jwt(access) => &access.inject,
         }
@@ -146,7 +171,8 @@ impl Permission {
             | Self::Tcp(_)
             | Self::Gcp(_)
             | Self::GcpHost(_)
-            | Self::Jwt(_) => None,
+            | Self::Jwt(_)
+            | Self::Environment(_) => None,
         }
     }
 
@@ -159,7 +185,8 @@ impl Permission {
             | Self::Mcp(_)
             | Self::Gcp(_)
             | Self::GcpHost(_)
-            | Self::Jwt(_) => None,
+            | Self::Jwt(_)
+            | Self::Environment(_) => None,
         }
     }
 
@@ -172,7 +199,8 @@ impl Permission {
             | Self::Mcp(_)
             | Self::Tcp(_)
             | Self::GcpHost(_)
-            | Self::Jwt(_) => None,
+            | Self::Jwt(_)
+            | Self::Environment(_) => None,
         }
     }
 
@@ -185,7 +213,8 @@ impl Permission {
             | Self::Mcp(_)
             | Self::Tcp(_)
             | Self::Gcp(_)
-            | Self::Jwt(_) => None,
+            | Self::Jwt(_)
+            | Self::Environment(_) => None,
         }
     }
 
@@ -198,7 +227,22 @@ impl Permission {
             | Self::Mcp(_)
             | Self::Tcp(_)
             | Self::Gcp(_)
-            | Self::GcpHost(_) => None,
+            | Self::GcpHost(_)
+            | Self::Environment(_) => None,
+        }
+    }
+
+    /// The access to other environments this permission grants, if it is one.
+    pub fn environment(&self) -> Option<&EnvironmentAccess> {
+        match self {
+            Self::Environment(access) => Some(access),
+            Self::Http(_)
+            | Self::Secret { .. }
+            | Self::Mcp(_)
+            | Self::Tcp(_)
+            | Self::Gcp(_)
+            | Self::GcpHost(_)
+            | Self::Jwt(_) => None,
         }
     }
 }
@@ -212,6 +256,7 @@ impl fmt::Display for Permission {
             Self::Gcp(role) => write!(f, "gcp {role}"),
             Self::GcpHost(domain) => write!(f, "gcp host {domain}"),
             Self::Jwt(access) => write!(f, "{access}"),
+            Self::Environment(access) => write!(f, "{access}"),
             Self::Secret {
                 secret,
                 scope,

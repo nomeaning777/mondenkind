@@ -12,7 +12,9 @@ by its addresses on the isolated network (`addresses`), or, with KubeVirt, by it
 belongs to one **owner**, a user or a group, and may draw on **additional groups**: the ones
 it names itself, and the ones its owner and they name in turn. An
 environment holds what its principals' permission sets grant, plus the sets chosen for it
-alone, plus what its requests have been approved for. Its name is an `EnvironmentId`.
+alone, plus what its requests have been approved for. Its name is an `EnvironmentId`. It may
+**open** ports to other environments (`serve`), which reach them under its name where their
+sets say so (`docs/environments.md`).
 
 **Principal** — Whoever a permission set is bound to and a secret belongs to: a **user**
 (`user:alice`, a person, reached over Slack or identified by a tailnet login) or a **group**
@@ -33,7 +35,9 @@ draw on (`docs/secrets.md`).
 some requests to a host (`http`: methods and path patterns, intercepted and checked), reach
 a host on raw TCP ports (`tcp`), call tools of a relayed MCP server (`mcp`), hold a GCP role
 (`gcp`), use Google's hosts with pinned credentials (`gcp_hosts`), be named in tokens for
-an audience (`jwt`), or use a principal's secret (`secrets`).
+an audience (`jwt`), reach the ports other environments open (`environments`: every
+environment of an owner, or one of them; carried by sets alone, never asked for by itself),
+or use a principal's secret (`secrets`).
 
 **Permission set** (`PermissionSet`) — A named template of permissions, secrets, environment
 variables (`env`), git configuration (`gitconfig`) and a request limit
@@ -122,8 +126,14 @@ tokens issued, the frequent ones counted per hour; kept 180 days by default and 
 failed and what went through, coalesced, with what to do about each (`mondenkind env-log`).
 
 **Address book** — The addresses in a reserved range (`198.18.0.0/16`) that ProxyBox answers
-DNS with for hosts granted over raw TCP and for private names, so that the environment's
-connections to them can be led to ProxyBox and decided there.
+DNS with for hosts granted over raw TCP, for private names and for other environments, so
+that the environment's connections to them can be led to ProxyBox and decided there.
+
+**Environments' domain** (`[dns] environment_domain`, `env.mondenkind.internal`) — Where
+environments have names for one another: `<environment>.<domain>`. Only ProxyBox's DNS
+answers there, to environments whose sets reach the one named, and a connection to the name
+is led into that environment, to an address its definition says. A name under the domain is
+never a host: no grant for hosts covers one.
 
 **Private names** — Names under the tailnet's split-DNS suffixes. They resolve to private
 addresses, which environments never get: ProxyBox connects to them from its tailnet node.

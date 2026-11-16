@@ -1,16 +1,16 @@
 //! The policy: every environment, permission set and grant, and the questions asked of them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::{
-    Claims, DomainName, EnvironmentId, GcpRole, Grant, GroupId, Injection, IsolatedEnvironment,
-    JwtAudience, McpServerId, Permission, PermissionRequest, PermissionSet, PermissionSetId,
-    Principal, Provenance, RequestError, RequestId, RequestState, RequestedItem, Scope, SecretName,
-    SecretRef, Tools, UserId, merge_claims,
+    Claims, DomainName, EnvironmentAccess, EnvironmentId, GcpRole, Grant, GroupId, Injection,
+    IsolatedEnvironment, JwtAudience, McpServerId, Permission, PermissionRequest, PermissionSet,
+    PermissionSetId, Principal, Provenance, RequestError, RequestId, RequestState, RequestedItem,
+    Scope, SecretName, SecretRef, Tools, UserId, merge_claims,
 };
 
 /// The permission sets a principal uses.
@@ -146,6 +146,32 @@ pub enum PolicyError {
         other: EnvironmentId,
         other_range: IpNet,
     },
+    #[error("environment {environment}: serve {port} -> {to}: ports must not be 0")]
+    ServePort {
+        environment: EnvironmentId,
+        port: u16,
+        to: SocketAddr,
+    },
+    /// A port an environment opens to the others leads somewhere else than into it.
+    #[error(
+        "environment {environment}: serve {port} -> {to}: the address is outside the environment's addresses"
+    )]
+    ServeTarget {
+        environment: EnvironmentId,
+        port: u16,
+        to: SocketAddr,
+    },
+    #[error(
+        "permission set {permission_set}: {owner}, whose environments it reaches, is not a declared user or group"
+    )]
+    UnknownEnvironmentOwner {
+        permission_set: PermissionSetId,
+        owner: Principal,
+    },
+    #[error(
+        "request {0}: access to other environments comes with a permission set and is not asked for by itself"
+    )]
+    EnvironmentNotRequestable(RequestId),
 }
 
 /// Why a request was denied.
@@ -172,6 +198,59 @@ impl Decision {
     pub fn is_allowed(&self) -> bool {
         matches!(self, Self::Allow(_))
     }
+}
+
+/// Why one environment does not get to another.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum EnvironmentDenied {
+    /// The environment that asks is not declared in the policy.
+    #[error("the environment that asks is not known")]
+    UnknownEnvironment,
+    /// No active grant of the environment that asks covers the other one. Said of an
+    /// environment that is not there as well, unless a grant names it: what exists is not
+    /// told to an environment that has no business with it.
+    #[error("no grant reaches the environment")]
+    NoMatchingGrant,
+    /// A grant covers the other environment, but none covers the port.
+    #[error("no grant for the environment has the port")]
+    PortNotGranted,
+    /// A grant names the other environment, and there is none of that name with the owner
+    /// the grant says: it is stopped, or the name has passed to someone else.
+    #[error("the environment a grant names is not there now")]
+    NotThere,
+    /// A grant covers the other environment and the port, which that environment does not
+    /// open.
+    #[error("the environment does not open the port")]
+    NotServed,
+}
+
+/// Whether one environment may connect to a port of another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+// Lives only as long as the check that produced it, as a [`Decision`] does.
+#[allow(clippy::large_enum_variant)]
+pub enum EnvironmentDecision {
+    /// Allowed because of `grant`; the connection is led to `to`, inside the other
+    /// environment.
+    Allow {
+        grant: Grant,
+        to: SocketAddr,
+    },
+    Deny(EnvironmentDenied),
+}
+
+impl EnvironmentDecision {
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allow { .. })
+    }
+}
+
+/// Another environment that the grants of an environment reach, as things stand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReachedEnvironment<'a> {
+    pub environment: &'a IsolatedEnvironment,
+    /// The ports it can be connected to on: the ones it opens, of those a grant that covers
+    /// it has. Empty when it opens none of them.
+    pub ports: Vec<u16>,
 }
 
 /// Everything mondenkind knows about who may do what.
@@ -242,7 +321,9 @@ impl Policy {
     /// Builds a policy, rejecting duplicate identifiers, attachments to unknown permission
     /// sets, environments of undeclared principals, permission sets that ask a principal for
     /// a secret it does not declare, members that are not declared users of declared
-    /// groups, and additional groups that are not declared or lead back to their group.
+    /// groups, additional groups that are not declared or lead back to their group,
+    /// permission sets that reach the environments of an undeclared principal, and
+    /// environments that open a port leading outside their own addresses.
     ///
     /// `additional_groups` are the groups each principal names as ones it draws on: every
     /// environment the principal is one of then uses them too, and the ones they name in
@@ -311,6 +392,21 @@ impl Policy {
         policy.attachments = attachments;
         policy.secrets = secrets;
         policy.members = members;
+        // A set reaches the environments of an owner there is: a name written wrongly would
+        // otherwise reach nothing, and say so nowhere.
+        for set in policy.permission_sets.values() {
+            let unknown = set
+                .permissions
+                .iter()
+                .filter_map(Permission::environment)
+                .find(|access| !policy.attachments.contains_key(&access.owner));
+            if let Some(access) = unknown {
+                return Err(PolicyError::UnknownEnvironmentOwner {
+                    permission_set: set.id.clone(),
+                    owner: access.owner.clone(),
+                });
+            }
+        }
         for environment in environments {
             if policy.environments.contains_key(&environment.id) {
                 return Err(PolicyError::DuplicateEnvironment(environment.id));
@@ -339,6 +435,29 @@ impl Policy {
                     owner: environment.owner.clone(),
                     environment: environment.id,
                 });
+            }
+            // What an environment opens leads into the environment and nowhere else: the
+            // proxy connects there from its own network, where much else can be reached.
+            for (port, to) in &environment.serve {
+                let (port, to) = (*port, *to);
+                if port == 0 || to.port() == 0 {
+                    return Err(PolicyError::ServePort {
+                        environment: environment.id,
+                        port,
+                        to,
+                    });
+                }
+                if !environment
+                    .addresses
+                    .iter()
+                    .any(|range| range.contains(&to.ip()))
+                {
+                    return Err(PolicyError::ServeTarget {
+                        environment: environment.id,
+                        port,
+                        to,
+                    });
+                }
             }
             policy
                 .environments
@@ -596,6 +715,11 @@ impl Policy {
                             secret: secret.clone(),
                         });
                     }
+                }
+                // Whoever approves answers for the environment that asks, not for the one
+                // it would get into: who reaches whose environments is written in the sets.
+                RequestedItem::Permission(Permission::Environment(_)) => {
+                    return Err(PolicyError::EnvironmentNotRequestable(request.id));
                 }
                 RequestedItem::Permission(
                     Permission::Http(_)
@@ -1244,6 +1368,117 @@ impl Policy {
             .find(|grant| grant.permission.allows_tcp(name, port))
             .map(Decision::Allow)
             .unwrap_or(Decision::Deny(DenyReason::NoMatchingGrant))
+    }
+
+    /// The grant under which `environment` may look the environment `other` up by name now:
+    /// an access that covers `other`, whatever its ports. `other` has to be there, with the
+    /// owner the access says.
+    pub fn environment_covered(
+        &self,
+        environment: &EnvironmentId,
+        other: &EnvironmentId,
+        now: Timestamp,
+    ) -> Result<Grant, EnvironmentDenied> {
+        let Some(environment) = self.environment(environment) else {
+            return Err(EnvironmentDenied::UnknownEnvironment);
+        };
+        let there = self.environment(other);
+        let mut named = false;
+        for grant in self.effective_grants(environment, now) {
+            let Some(access) = grant.permission.environment() else {
+                continue;
+            };
+            if there.is_some_and(|other| access.covers(other)) {
+                return Ok(grant);
+            }
+            named |= access.names(other);
+        }
+        Err(if named {
+            EnvironmentDenied::NotThere
+        } else {
+            EnvironmentDenied::NoMatchingGrant
+        })
+    }
+
+    /// Whether `environment` may connect to `port` of the environment `other` now, and where
+    /// that connection goes. Two things are needed: an access of `environment` that covers
+    /// `other`, as it is now, and the port; and `other` opening the port.
+    pub fn environment_decision(
+        &self,
+        environment: &EnvironmentId,
+        other: &EnvironmentId,
+        port: u16,
+        now: Timestamp,
+    ) -> EnvironmentDecision {
+        let Some(environment) = self.environment(environment) else {
+            return EnvironmentDecision::Deny(EnvironmentDenied::UnknownEnvironment);
+        };
+        let there = self.environment(other);
+        let (mut named, mut covered) = (false, false);
+        let mut allowed = None;
+        for grant in self.effective_grants(environment, now) {
+            let Some(access) = grant.permission.environment() else {
+                continue;
+            };
+            if !there.is_some_and(|other| access.covers(other)) {
+                named |= access.names(other);
+                continue;
+            }
+            covered = true;
+            if access.ports.contains(port) {
+                allowed = Some(grant);
+                break;
+            }
+        }
+        let denied = match (allowed, there) {
+            (Some(grant), Some(other)) => match other.serve.get(&port) {
+                Some(to) => return EnvironmentDecision::Allow { grant, to: *to },
+                None => EnvironmentDenied::NotServed,
+            },
+            _ if covered => EnvironmentDenied::PortNotGranted,
+            _ if named => EnvironmentDenied::NotThere,
+            _ => EnvironmentDenied::NoMatchingGrant,
+        };
+        EnvironmentDecision::Deny(denied)
+    }
+
+    /// The other environments `environment` reaches now, in the order of their names: each
+    /// one an access of it covers, as that one is now, with the ports open to it there.
+    pub fn reached_environments<'a>(
+        &'a self,
+        environment: &IsolatedEnvironment,
+        now: Timestamp,
+    ) -> Vec<ReachedEnvironment<'a>> {
+        let accesses: Vec<EnvironmentAccess> = self
+            .effective_grants(environment, now)
+            .filter_map(|grant| grant.permission.environment().cloned())
+            .collect();
+        if accesses.is_empty() {
+            return Vec::new();
+        }
+        self.environments
+            .values()
+            .filter(|other| other.id != environment.id)
+            .filter_map(|other| {
+                let covering: Vec<&EnvironmentAccess> = accesses
+                    .iter()
+                    .filter(|access| access.covers(other))
+                    .collect();
+                if covering.is_empty() {
+                    return None;
+                }
+                let ports = other
+                    .serve
+                    .keys()
+                    .copied()
+                    .filter(|port| covering.iter().any(|access| access.ports.contains(*port)))
+                    .collect();
+                Some(ReachedEnvironment {
+                    environment: other,
+                    ports,
+                })
+            })
+            .collect()
     }
 
     /// How a connection from `environment` to `name` over HTTP(S) is to be handled: passed
@@ -4129,5 +4364,463 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error, PolicyError::DuplicateEnvironment(env_id("dev")));
+    }
+
+    fn reaching(owner: &str, environment: Option<&str>, ports: &[&str]) -> Permission {
+        let ports: Vec<String> = ports.iter().map(|p| (*p).to_owned()).collect();
+        Permission::Environment(
+            crate::EnvironmentAccess::from_parts(owner, environment, &ports).unwrap(),
+        )
+    }
+
+    /// An environment at `address`, opening `serve` (the port, and where inside it leads).
+    fn serving(
+        id: &str,
+        owner: Principal,
+        address: &str,
+        serve: &[(u16, &str)],
+    ) -> IsolatedEnvironment {
+        let mut env = environment(id, owner, &[]);
+        env.addresses = BTreeSet::from([format!("{address}/32").parse().unwrap()]);
+        env.serve = serve
+            .iter()
+            .map(|(port, to)| (*port, to.parse().unwrap()))
+            .collect();
+        env
+    }
+
+    /// `hermes`, of the group of that name, reaches every environment of group research on
+    /// 9900; alice's `writer` reaches the one called `researcher-agent` on 9900 to 9902.
+    /// `researcher` is who has the name `researcher-agent`, if anyone. `archive`, of group
+    /// research too, opens a port no set has.
+    fn agents(researcher: Option<Principal>) -> Policy {
+        let mut environments = vec![
+            serving("hermes", group("hermes"), "10.0.0.1", &[]),
+            serving("writer", user("alice"), "10.0.0.2", &[]),
+            serving(
+                "researcher-2",
+                group("research"),
+                "10.0.0.12",
+                &[(9900, "10.0.0.12:9900")],
+            ),
+            serving(
+                "stranger",
+                group("writers"),
+                "10.0.0.20",
+                &[(9900, "10.0.0.20:9900")],
+            ),
+            serving(
+                "archive",
+                group("research"),
+                "10.0.0.13",
+                &[(8080, "10.0.0.13:8080")],
+            ),
+        ];
+        if let Some(owner) = researcher {
+            environments.push(serving(
+                "researcher-agent",
+                owner,
+                "10.0.0.11",
+                &[(9900, "10.0.0.11:9900"), (9901, "10.0.0.11:8080")],
+            ));
+        }
+        Policy::new(
+            vec![
+                PermissionSet::new(
+                    set_id("ask-research"),
+                    vec![reaching("group:research", None, &["9900"])],
+                ),
+                PermissionSet::new(
+                    set_id("ask-researcher"),
+                    vec![reaching(
+                        "group:research",
+                        Some("researcher-agent"),
+                        &["9900-9902"],
+                    )],
+                ),
+            ],
+            BTreeMap::from([
+                (group("hermes"), granted(&["ask-research"])),
+                (user("alice"), granted(&["ask-researcher"])),
+                (group("research"), Attachment::default()),
+                (group("writers"), Attachment::default()),
+            ]),
+            environments,
+        )
+        .unwrap()
+    }
+
+    fn reach(policy: &Policy, from: &str, to: &str, port: u16) -> EnvironmentDecision {
+        policy.environment_decision(&env_id(from), &env_id(to), port, now())
+    }
+
+    fn denied(reason: EnvironmentDenied) -> EnvironmentDecision {
+        EnvironmentDecision::Deny(reason)
+    }
+
+    #[test]
+    fn an_environment_reaches_the_ports_others_open_through_its_grants() {
+        let policy = agents(Some(group("research")));
+
+        // The owner's environments, each on the port it opens, led to the address inside.
+        match reach(&policy, "hermes", "researcher-agent", 9900) {
+            EnvironmentDecision::Allow { grant, to } => {
+                assert_eq!(to, "10.0.0.11:9900".parse().unwrap());
+                assert_eq!(
+                    grant.provenance,
+                    Provenance::Static {
+                        permission_set: set_id("ask-research"),
+                        principal: group("hermes"),
+                    }
+                );
+                assert_eq!(
+                    grant.permission.to_string(),
+                    "environment group:research/*:9900"
+                );
+            }
+            other => panic!("expected allow, got {other:?}"),
+        }
+        assert!(matches!(
+            reach(&policy, "hermes", "researcher-2", 9900),
+            EnvironmentDecision::Allow { to, .. } if to == "10.0.0.12:9900".parse().unwrap()
+        ));
+        // A port of the name may lead to another one inside.
+        assert!(matches!(
+            reach(&policy, "writer", "researcher-agent", 9901),
+            EnvironmentDecision::Allow { to, .. } if to == "10.0.0.11:8080".parse().unwrap()
+        ));
+
+        // The grant says which ports, and the environment which of them it opens.
+        assert_eq!(
+            reach(&policy, "hermes", "researcher-agent", 9901),
+            denied(EnvironmentDenied::PortNotGranted)
+        );
+        assert_eq!(
+            reach(&policy, "hermes", "researcher-agent", 22),
+            denied(EnvironmentDenied::PortNotGranted)
+        );
+        assert_eq!(
+            reach(&policy, "writer", "researcher-agent", 9902),
+            denied(EnvironmentDenied::NotServed)
+        );
+
+        // An access for one environment is for that one; one for an owner, for that owner's.
+        assert_eq!(
+            reach(&policy, "writer", "researcher-2", 9900),
+            denied(EnvironmentDenied::NoMatchingGrant)
+        );
+        assert_eq!(
+            reach(&policy, "hermes", "stranger", 9900),
+            denied(EnvironmentDenied::NoMatchingGrant)
+        );
+        // What is not there is not told from what is not granted, to who could not get there.
+        assert_eq!(
+            reach(&policy, "hermes", "nobody", 9900),
+            denied(EnvironmentDenied::NoMatchingGrant)
+        );
+        // Being reached lets nothing reach back.
+        assert_eq!(
+            reach(&policy, "researcher-agent", "hermes", 9900),
+            denied(EnvironmentDenied::NoMatchingGrant)
+        );
+        assert_eq!(
+            reach(&policy, "ghost", "researcher-agent", 9900),
+            denied(EnvironmentDenied::UnknownEnvironment)
+        );
+
+        // Known by name to those with an access that covers it, on whatever port.
+        let covered = |from: &str, to: &str| {
+            policy
+                .environment_covered(&env_id(from), &env_id(to), now())
+                .map(|grant| grant.permission.to_string())
+        };
+        assert_eq!(
+            covered("hermes", "researcher-agent"),
+            Ok("environment group:research/*:9900".to_owned())
+        );
+        assert_eq!(
+            covered("writer", "researcher-agent"),
+            Ok("environment group:research/researcher-agent:9900-9902".to_owned())
+        );
+        assert_eq!(
+            covered("writer", "researcher-2"),
+            Err(EnvironmentDenied::NoMatchingGrant)
+        );
+        assert_eq!(
+            covered("hermes", "stranger"),
+            Err(EnvironmentDenied::NoMatchingGrant)
+        );
+        assert_eq!(
+            covered("ghost", "researcher-agent"),
+            Err(EnvironmentDenied::UnknownEnvironment)
+        );
+
+        // Such an access is no access to a host: no name is resolved or reached through it.
+        let hermes = policy.environment(&env_id("hermes")).unwrap();
+        let grants: Vec<Grant> = policy.effective_grants(hermes, now()).collect();
+        assert_eq!(grants.len(), 1);
+        for host in [
+            "researcher-agent",
+            "researcher-agent.env.mondenkind.internal",
+        ] {
+            assert!(!grants[0].permission.covers_domain(&name(host)), "{host}");
+            assert!(
+                !grants[0].permission.allows_tcp(&name(host), 9900),
+                "{host}"
+            );
+            assert!(
+                !policy
+                    .check_domain(&env_id("hermes"), &name(host), now())
+                    .is_allowed(),
+                "{host}"
+            );
+            assert!(
+                !policy
+                    .tcp_decision(&env_id("hermes"), &name(host), 9900, now())
+                    .is_allowed(),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_an_environment_reaches_now_is_listed_with_the_ports_open_to_it() {
+        let reached = |policy: &Policy, from: &str| -> Vec<(String, Vec<u16>)> {
+            let environment = policy.environment(&env_id(from)).unwrap();
+            policy
+                .reached_environments(environment, now())
+                .into_iter()
+                .map(|reached| (reached.environment.id.to_string(), reached.ports))
+                .collect()
+        };
+        let named = |entries: &[(&str, &[u16])]| -> Vec<(String, Vec<u16>)> {
+            entries
+                .iter()
+                .map(|(name, ports)| ((*name).to_owned(), ports.to_vec()))
+                .collect()
+        };
+        let policy = agents(Some(group("research")));
+        // Every environment of the owner's, by name: with the ports it opens that the grant
+        // has, which may be none of them.
+        assert_eq!(
+            reached(&policy, "hermes"),
+            named(&[
+                ("archive", &[]),
+                ("researcher-2", &[9900]),
+                ("researcher-agent", &[9900]),
+            ])
+        );
+        // The one environment named, on the ports of the grant that it opens.
+        assert_eq!(
+            reached(&policy, "writer"),
+            named(&[("researcher-agent", &[9900, 9901])])
+        );
+        // Being reached is reaching nothing, and neither is being of the same owner.
+        for from in ["researcher-agent", "researcher-2", "stranger"] {
+            assert_eq!(reached(&policy, from), named(&[]), "{from}");
+        }
+
+        // The name with another owner is not among what the grants reach.
+        let taken = agents(Some(group("writers")));
+        assert_eq!(
+            reached(&taken, "hermes"),
+            named(&[("archive", &[]), ("researcher-2", &[9900])])
+        );
+        assert_eq!(reached(&taken, "writer"), named(&[]));
+    }
+
+    #[test]
+    fn a_name_that_passes_to_another_owner_is_not_what_was_granted() {
+        // The name with another owner, who opens the same port.
+        let taken = agents(Some(group("writers")));
+        assert_eq!(
+            reach(&taken, "writer", "researcher-agent", 9900),
+            denied(EnvironmentDenied::NotThere)
+        );
+        assert_eq!(
+            reach(&taken, "hermes", "researcher-agent", 9900),
+            denied(EnvironmentDenied::NoMatchingGrant)
+        );
+        assert_eq!(
+            taken.environment_covered(&env_id("writer"), &env_id("researcher-agent"), now()),
+            Err(EnvironmentDenied::NotThere)
+        );
+        assert_eq!(
+            taken.environment_covered(&env_id("hermes"), &env_id("researcher-agent"), now()),
+            Err(EnvironmentDenied::NoMatchingGrant)
+        );
+        // The owner's other environments are reached as before.
+        assert!(reach(&taken, "hermes", "researcher-2", 9900).is_allowed());
+
+        // The name with nobody: said to the one whose access names it, and to nobody else.
+        let gone = agents(None);
+        assert_eq!(
+            reach(&gone, "writer", "researcher-agent", 9900),
+            denied(EnvironmentDenied::NotThere)
+        );
+        assert_eq!(
+            reach(&gone, "hermes", "researcher-agent", 9900),
+            denied(EnvironmentDenied::NoMatchingGrant)
+        );
+
+        // Back with its owner, it is reached again.
+        let back = agents(Some(group("research")));
+        assert!(reach(&back, "writer", "researcher-agent", 9900).is_allowed());
+    }
+
+    #[test]
+    fn an_approved_set_reaches_other_environments_until_it_ends() {
+        let mut policy = Policy::new(
+            vec![PermissionSet::new(
+                set_id("ask-research"),
+                vec![reaching("group:research", None, &["9900"])],
+            )],
+            BTreeMap::from([
+                (
+                    user("alice"),
+                    Attachment {
+                        granted: Vec::new(),
+                        requestable: vec![set_id("ask-research")],
+                        selectable: Vec::new(),
+                    },
+                ),
+                (group("research"), Attachment::default()),
+            ]),
+            vec![
+                serving("writer", user("alice"), "10.0.0.2", &[]),
+                serving(
+                    "researcher-agent",
+                    group("research"),
+                    "10.0.0.11",
+                    &[(9900, "10.0.0.11:9900")],
+                ),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            reach(&policy, "writer", "researcher-agent", 9900),
+            denied(EnvironmentDenied::NoMatchingGrant)
+        );
+        policy
+            .submit_request(request(
+                "r1",
+                "writer",
+                vec![RequestedItem::Set(set_id("ask-research"))],
+            ))
+            .unwrap();
+        assert!(!reach(&policy, "writer", "researcher-agent", 9900).is_allowed());
+        let until = at("2026-11-05T13:00:00Z");
+        policy
+            .approve_request(&request_id("r1"), &alice(), now(), Some(until))
+            .unwrap();
+        assert!(matches!(
+            reach(&policy, "writer", "researcher-agent", 9900),
+            EnvironmentDecision::Allow { grant, .. }
+                if matches!(&grant.provenance, Provenance::Approved { permission_set: Some(set), .. } if *set == set_id("ask-research"))
+        ));
+        assert_eq!(
+            policy.environment_decision(
+                &env_id("writer"),
+                &env_id("researcher-agent"),
+                9900,
+                until
+            ),
+            denied(EnvironmentDenied::NoMatchingGrant)
+        );
+    }
+
+    #[test]
+    fn access_to_other_environments_is_not_asked_for_by_itself() {
+        let mut policy = agents(Some(group("research")));
+        // alice approves for `writer`, and would be the one to approve this for herself.
+        let error = policy
+            .submit_request(request(
+                "r1",
+                "writer",
+                vec![RequestedItem::Permission(reaching(
+                    "group:writers",
+                    None,
+                    &["9900"],
+                ))],
+            ))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            PolicyError::EnvironmentNotRequestable(request_id("r1"))
+        );
+        assert!(policy.request(&request_id("r1")).is_none());
+        assert_eq!(
+            reach(&policy, "writer", "stranger", 9900),
+            denied(EnvironmentDenied::NoMatchingGrant)
+        );
+    }
+
+    #[test]
+    fn what_an_environment_opens_leads_into_it_and_sets_reach_owners_there_are() {
+        let build = |serve: &[(u16, &str)]| {
+            Policy::new(
+                Vec::new(),
+                declared(),
+                vec![serving("dev", user("alice"), "10.0.0.5", serve)],
+            )
+        };
+        assert!(build(&[(9900, "10.0.0.5:9900"), (80, "10.0.0.5:8080")]).is_ok());
+        // The proxy's own loopback, another environment's address, anything else: refused.
+        for outside in ["127.0.0.1:9090", "10.0.0.6:9900", "[::1]:9900"] {
+            assert_eq!(
+                build(&[(9900, outside)]).unwrap_err(),
+                PolicyError::ServeTarget {
+                    environment: env_id("dev"),
+                    port: 9900,
+                    to: outside.parse().unwrap(),
+                },
+                "{outside}"
+            );
+        }
+        assert_eq!(
+            build(&[(0, "10.0.0.5:9900")]).unwrap_err(),
+            PolicyError::ServePort {
+                environment: env_id("dev"),
+                port: 0,
+                to: "10.0.0.5:9900".parse().unwrap(),
+            }
+        );
+        assert_eq!(
+            build(&[(9900, "10.0.0.5:0")]).unwrap_err(),
+            PolicyError::ServePort {
+                environment: env_id("dev"),
+                port: 9900,
+                to: "10.0.0.5:0".parse().unwrap(),
+            }
+        );
+        // An environment without addresses has nowhere inside to lead to.
+        let mut nowhere = environment("dev", user("alice"), &[]);
+        nowhere.serve.insert(9900, "10.0.0.5:9900".parse().unwrap());
+        assert!(matches!(
+            Policy::new(Vec::new(), declared(), vec![nowhere]).unwrap_err(),
+            PolicyError::ServeTarget { .. }
+        ));
+
+        // A set reaches the environments of a declared principal.
+        let error = Policy::new(
+            vec![PermissionSet::new(
+                set_id("ask-research"),
+                vec![reaching("group:reserach", None, &["9900"])],
+            )],
+            declared(),
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            PolicyError::UnknownEnvironmentOwner {
+                permission_set: set_id("ask-research"),
+                owner: group("reserach"),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "permission set ask-research: group:reserach, whose environments it reaches, is not a declared user or group"
+        );
     }
 }
