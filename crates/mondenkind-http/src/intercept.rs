@@ -34,21 +34,81 @@ const POOL_IDLE: Duration = Duration::from_secs(90);
 /// How many idle connections to one origin are kept.
 const POOL_MAX_IDLE_PER_HOST: usize = 8;
 
-/// The proxy's pooled client for intercepted hosts (HTTP/2 where the origin agrees, HTTP/1.1
-/// otherwise): connections are opened through
-/// the handler and kept for later requests, from any client.
-pub(crate) type UpstreamClient<H> = Client<OriginConnector<HandlerDialer<H>>, Body>;
+/// A pooled client: connections are opened through the handler and kept for later requests,
+/// from any client of the proxy's.
+type PooledClient<H> = Client<OriginConnector<HandlerDialer<H>>, Body>;
 
+/// The proxy's pooled clients for intercepted hosts.
+///
+/// Requests go to origins over HTTP/1.1. Only those that cannot do without HTTP/2, gRPC's
+/// ([`needs_http2`]), go over it, where the origin agrees. A proxy has to read whatever an
+/// origin sends, and the HTTP/2 library ends a connection whose peer it finds wasteful, by
+/// rules made to guard an endpoint and not to be set from here. One of them is a hundred
+/// DATA frames without data over a connection's life, which Google's frontends exceed in the
+/// ordinary course: they pad a compressed answer with such frames, about fifty in one of two
+/// megabytes, so that a kept connection was cut in its second or third large answer.
+pub(crate) struct UpstreamClient<H> {
+    http1: PooledClient<H>,
+    http2: PooledClient<H>,
+}
+
+impl<H> Clone for UpstreamClient<H> {
+    fn clone(&self) -> Self {
+        Self {
+            http1: self.http1.clone(),
+            http2: self.http2.clone(),
+        }
+    }
+}
+
+impl<H: ConnectHandler> UpstreamClient<H> {
+    /// The client a request with `headers` goes on through.
+    fn for_request(&self, headers: &http::HeaderMap) -> &PooledClient<H> {
+        if needs_http2(headers) {
+            &self.http2
+        } else {
+            &self.http1
+        }
+    }
+}
+
+/// Whether a request cannot do without HTTP/2 towards the origin. A gRPC call cannot: it
+/// ends in trailers and may stream both ways, and its servers speak HTTP/2 alone. gRPC-Web
+/// (`application/grpc-web`) is made for HTTP/1.1 and is not one of these.
+fn needs_http2(headers: &http::HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            let media_type = value.split(';').next().unwrap_or(value).trim();
+            media_type.eq_ignore_ascii_case("application/grpc")
+                || media_type
+                    .get(.."application/grpc+".len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case("application/grpc+"))
+        })
+}
+
+/// The clients for intercepted hosts. `tls` is how the proxy speaks TLS to origins, HTTP/2
+/// offered where it is meant to be spoken at all; the client for HTTP/1.1 offers that alone,
+/// whatever an origin would also speak.
 pub(crate) fn upstream_client<H: ConnectHandler>(
     handler: Arc<H>,
     tls: Arc<rustls::ClientConfig>,
 ) -> UpstreamClient<H> {
-    Client::builder(TokioExecutor::new())
-        .http1_preserve_header_case(true)
-        .http1_title_case_headers(true)
-        .pool_idle_timeout(POOL_IDLE)
-        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
-        .build(OriginConnector::new(HandlerDialer(handler), tls))
+    let mut http1_tls = (*tls).clone();
+    http1_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let pooled = |tls: Arc<rustls::ClientConfig>| {
+        Client::builder(TokioExecutor::new())
+            .http1_preserve_header_case(true)
+            .http1_title_case_headers(true)
+            .pool_idle_timeout(POOL_IDLE)
+            .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
+            .build(OriginConnector::new(HandlerDialer(handler.clone()), tls))
+    };
+    UpstreamClient {
+        http1: pooled(Arc::new(http1_tls)),
+        http2: pooled(tls),
+    }
 }
 
 /// A connection to an origin, on its way.
@@ -256,7 +316,8 @@ impl hyper::rt::Write for OriginConnection {
 
 impl ClientConnection for OriginConnection {
     fn connected(&self) -> Connected {
-        // The pool speaks HTTP/2 to origins that agreed to it in ALPN, HTTP/1.1 otherwise.
+        // A pool speaks HTTP/2 over the connections whose origin agreed to it in ALPN, where
+        // it was offered, and HTTP/1.1 over the others.
         let h2 = match self.0.inner() {
             OriginIo::Tls(stream) => stream.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()),
             OriginIo::Plain(_) => false,
@@ -286,7 +347,8 @@ fn client_failure(error: hyper_util::client::legacy::Error, host: &str) -> Upstr
 }
 
 /// A client configuration for the proxy's own connections to origins: the system's root
-/// certificates, HTTP/2 where the origin agrees and HTTP/1.1 otherwise.
+/// certificates, and HTTP/2 offered before HTTP/1.1, for the requests the proxy sends over
+/// HTTP/2 (the others go over connections that offer HTTP/1.1 alone).
 pub fn upstream_tls_config() -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
     let mut roots = rustls::RootCertStore::empty();
     let loaded = rustls_native_certs::load_native_certs();
@@ -444,11 +506,12 @@ impl<H: ConnectHandler> Session<H> {
             .map_err(|_| bad_request("the request path cannot be sent on"))?;
         strip_hop_by_hop(&mut parts.headers);
         parts.headers.remove(header::HOST);
-        // The pool decides the version by what the origin agreed to; a request that came in
-        // over HTTP/2 must not insist on it towards an origin that speaks HTTP/1.1.
+        // The client it goes through decides the version, by what its connection to the
+        // origin agreed to; a request that came in over HTTP/2 must not insist on it.
         parts.version = http::Version::HTTP_11;
+        let upstream = self.upstream.for_request(&parts.headers);
         let request = Request::from_parts(parts, body);
-        let response = match self.upstream.request(request).await {
+        let response = match upstream.request(request).await {
             Ok(response) => response,
             Err(error) => {
                 let failure = client_failure(error, &self.host);
@@ -671,6 +734,40 @@ mod tests {
         let mut text = String::new();
         stream.read_to_string(&mut text).await.unwrap();
         assert_eq!(text, "hello world");
+    }
+
+    #[test]
+    fn only_grpc_calls_need_http2() {
+        let needs = |content_type: Option<&str>| {
+            let mut headers = header::HeaderMap::new();
+            if let Some(value) = content_type {
+                headers.insert(header::CONTENT_TYPE, value.parse().unwrap());
+            }
+            needs_http2(&headers)
+        };
+        for content_type in [
+            "application/grpc",
+            "application/grpc+proto",
+            "application/grpc+json",
+            "Application/GRPC",
+            "application/grpc; charset=utf-8",
+            " application/grpc+proto ;x=1",
+        ] {
+            assert!(needs(Some(content_type)), "{content_type}");
+        }
+        for content_type in [
+            "application/grpc-web",
+            "application/grpc-web+proto",
+            "application/grpc-web-text",
+            "application/grpcx",
+            "application/json",
+            "application/connect+proto",
+            "text/plain; note=application/grpc",
+            "",
+        ] {
+            assert!(!needs(Some(content_type)), "{content_type}");
+        }
+        assert!(!needs(None));
     }
 
     #[test]

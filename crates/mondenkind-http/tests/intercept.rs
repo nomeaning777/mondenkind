@@ -23,6 +23,9 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const ORIGIN_HOST: &str = "origin.test";
+/// How many DATA frames without data the origin puts into its padded answer: more than the
+/// HTTP/2 library lets a connection have before it ends it (100, over the connection's life).
+const PADDING_FRAMES: usize = 150;
 
 /// Refuses DELETE, adds a header to everything else, asks for the bodies of PUTs, and
 /// records what it saw.
@@ -185,6 +188,31 @@ async fn start_origin(authority: &Arc<Authority>) -> SocketAddr {
                         .unwrap_or_default();
                     // An origin that codes its answer whatever it is asked.
                     let coded = uri.starts_with("/coded");
+                    if uri == "/padded" {
+                        // An answer as Google's frontends send a compressed one: DATA frames
+                        // without data among those with it. Over HTTP/1.1 there is no frame
+                        // to leave empty, and only the data goes out.
+                        let mut frames: Vec<
+                            Result<hyper::body::Frame<bytes::Bytes>, std::convert::Infallible>,
+                        > = Vec::new();
+                        for _ in 0..PADDING_FRAMES {
+                            frames.push(Ok(hyper::body::Frame::data(bytes::Bytes::new())));
+                            frames.push(Ok(hyper::body::Frame::data(bytes::Bytes::from_static(
+                                b"data ",
+                            ))));
+                        }
+                        return Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .header("x-version", format!("{version:?}"))
+                                .body(
+                                    http_body_util::StreamBody::new(futures_util::stream::iter(
+                                        frames,
+                                    ))
+                                    .boxed(),
+                                )
+                                .unwrap(),
+                        );
+                    }
                     if uri == "/trailers" {
                         // A gRPC-like answer: data, then trailers, which only HTTP/2 carries.
                         let frames: Vec<
@@ -202,6 +230,7 @@ async fn start_origin(authority: &Arc<Authority>) -> SocketAddr {
                         return Ok::<_, std::convert::Infallible>(
                             hyper::Response::builder()
                                 .header("content-type", "application/grpc")
+                                .header("x-version", format!("{version:?}"))
                                 .body(
                                     http_body_util::StreamBody::new(futures_util::stream::iter(
                                         frames,
@@ -326,8 +355,102 @@ fn h2_client_config(authority: &Authority) -> Arc<rustls::ClientConfig> {
     Arc::new(config)
 }
 
+/// A `CONNECT` tunnel to the origin through the proxy at `proxy`, with TLS inside it that
+/// trusts `proxy_ca` and offers what `config` says.
+async fn tunnel(
+    proxy: SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+) -> tokio_rustls::client::TlsStream<TcpStream> {
+    let mut stream = TcpStream::connect(proxy).await.unwrap();
+    stream
+        .write_all(b"CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        timeout(IO_TIMEOUT, stream.read_exact(&mut byte))
+            .await
+            .expect("no CONNECT response")
+            .unwrap();
+        head.push(byte[0]);
+    }
+    TlsConnector::from(config)
+        .connect(ServerName::try_from(ORIGIN_HOST).unwrap(), stream)
+        .await
+        .unwrap()
+}
+
+/// The status, the origin's `x-version` and the body of a `GET` for `path`.
+async fn fetched(
+    response: Result<hyper::Response<hyper::body::Incoming>, hyper::Error>,
+) -> (StatusCode, String, Result<bytes::Bytes, String>) {
+    let response = response.unwrap();
+    let status = response.status();
+    let version = response
+        .headers()
+        .get("x-version")
+        .map(|v| v.to_str().unwrap().to_owned())
+        .unwrap_or_default();
+    let body = timeout(IO_TIMEOUT, response.into_body().collect())
+        .await
+        .expect("the body did not end")
+        .map(|collected| collected.to_bytes())
+        .map_err(|error| format!("{error:?}"));
+    (status, version, body)
+}
+
 #[tokio::test]
-async fn http2_clients_are_intercepted_and_reach_the_origin_over_http2() {
+async fn an_origin_that_pads_its_answers_is_read_to_the_end() {
+    let setup = setup().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy_address = listener.local_addr().unwrap();
+    let proxy = HttpProxy::new(setup.handler(), setup.upstream_tls.clone());
+    tokio::spawn(async move { proxy.serve(listener).await.unwrap() });
+    let whole = bytes::Bytes::from("data ".repeat(PADDING_FRAMES));
+    let get = || {
+        hyper::Request::builder()
+            .uri("https://origin.test/padded")
+            .body(Full::new(bytes::Bytes::new()))
+            .unwrap()
+    };
+
+    // A client that speaks HTTP/2 to the proxy, asking several times over one connection.
+    let tls = tunnel(proxy_address, h2_client_config(&setup.proxy_ca)).await;
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    for round in 0..3 {
+        let (status, version, body) = fetched(sender.send_request(get()).await).await;
+        assert_eq!(status, 200, "round {round}");
+        assert_eq!(body.as_ref(), Ok(&whole), "round {round}");
+        // The origin offers HTTP/2, and would have padded the answer over it.
+        assert_eq!(version, "HTTP/1.1", "round {round}");
+    }
+
+    // And one that speaks HTTP/1.1.
+    let tls = tunnel(proxy_address, client_config(&setup.proxy_ca)).await;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        .await
+        .unwrap();
+    tokio::spawn(connection);
+    for round in 0..3 {
+        let mut request = get();
+        *request.uri_mut() = "/padded".parse().unwrap();
+        request
+            .headers_mut()
+            .insert("host", "origin.test".parse().unwrap());
+        let (status, version, body) = fetched(sender.send_request(request).await).await;
+        assert_eq!(status, 200, "round {round}");
+        assert_eq!(body.as_ref(), Ok(&whole), "round {round}");
+        assert_eq!(version, "HTTP/1.1", "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn http2_clients_are_intercepted_and_their_requests_go_on_over_http1() {
     let setup = setup().await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let proxy_address = listener.local_addr().unwrap();
@@ -380,9 +503,10 @@ async fn http2_clients_are_intercepted_and_reach_the_origin_over_http2() {
         text.contains("POST /h2?x=1 host=origin.test auth=Bearer injected body=over h2"),
         "{text}"
     );
+    // The origin offers HTTP/2 too; an ordinary request has no need of it.
     assert!(
-        text.contains("version=HTTP/2.0"),
-        "the origin was spoken to over HTTP/2: {text}"
+        text.contains("version=HTTP/1.1 host_header=true"),
+        "the origin was spoken to over HTTP/1.1: {text}"
     );
     let seen = setup.checker.seen.lock().unwrap();
     assert_eq!(
@@ -396,7 +520,7 @@ async fn http2_clients_are_intercepted_and_reach_the_origin_over_http2() {
 }
 
 #[tokio::test]
-async fn trailers_pass_through_over_http2() {
+async fn grpc_calls_reach_the_origin_over_http2_with_their_trailers() {
     let setup = setup().await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let proxy_address = listener.local_addr().unwrap();
@@ -438,6 +562,11 @@ async fn trailers_pass_through_over_http2() {
         .expect("no response")
         .unwrap();
     assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers().get("x-version").unwrap(),
+        "HTTP/2.0",
+        "the origin was spoken to over HTTP/2"
+    );
     let collected = response.into_body().collect().await.unwrap();
     let trailers = collected.trailers().cloned();
     assert_eq!(collected.to_bytes(), bytes::Bytes::from_static(b"payload"));
@@ -446,6 +575,36 @@ async fn trailers_pass_through_over_http2() {
         Some("0".parse().unwrap()),
         "the trailers came through"
     );
+
+    // What is no gRPC call goes over HTTP/1.1, from the same client to the same origin, and
+    // the next call finds the HTTP/2 connection again: two connections to the origin in all.
+    let request = hyper::Request::builder()
+        .uri("https://origin.test/plain")
+        .body(Full::new(bytes::Bytes::new()))
+        .unwrap();
+    let response = timeout(IO_TIMEOUT, sender.send_request(request))
+        .await
+        .expect("no response")
+        .unwrap();
+    let text = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(text.to_vec()).unwrap();
+    assert!(
+        text.contains("GET /plain") && text.contains("version=HTTP/1.1"),
+        "{text}"
+    );
+    let request = hyper::Request::builder()
+        .method("POST")
+        .uri("https://origin.test/trailers")
+        .header("content-type", "application/grpc+proto")
+        .body(Full::new(bytes::Bytes::from_static(b"call")))
+        .unwrap();
+    let response = timeout(IO_TIMEOUT, sender.send_request(request))
+        .await
+        .expect("no response")
+        .unwrap();
+    assert_eq!(response.headers().get("x-version").unwrap(), "HTTP/2.0");
+    response.into_body().collect().await.unwrap();
+    assert_eq!(setup.dials.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -581,7 +740,7 @@ async fn connect_tunnels_are_intercepted_checked_and_forwarded_over_tls() {
     );
     assert!(
         responses[0].ends_with(
-            "POST /items?x=1 host=origin.test auth=Bearer injected body=hi version=HTTP/2.0 host_header=false accept_encoding="
+            "POST /items?x=1 host=origin.test auth=Bearer injected body=hi version=HTTP/1.1 host_header=true accept_encoding="
         ),
         "{}",
         responses[0]
@@ -595,7 +754,7 @@ async fn connect_tunnels_are_intercepted_checked_and_forwarded_over_tls() {
     // The connection survived the rejection: a later request still goes through.
     assert!(
         responses[2]
-            .ends_with("GET /again host=origin.test auth=Bearer injected body= version=HTTP/2.0 host_header=false accept_encoding="),
+            .ends_with("GET /again host=origin.test auth=Bearer injected body= version=HTTP/1.1 host_header=true accept_encoding="),
         "{}",
         responses[2]
     );

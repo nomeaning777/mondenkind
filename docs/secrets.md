@@ -637,8 +637,12 @@ appear in logs; the type that carries them prints as `Secret(redacted)`.
 - A value handed out stays with the environment after the grant expires; expiry stops
   further reads, not use. Short-lived derived tokens are the answer to that, and the reason
   the design keeps value resolution inside ProxyBox.
-- Intercepted connections speak HTTP/2 or HTTP/1.1, as the client prefers, and the origin is
-  spoken to over HTTP/2 where it agrees in ALPN, so gRPC and its trailers pass; plain HTTP on
-  port 80 stays HTTP/1.1.
+- Intercepted connections speak HTTP/2 or HTTP/1.1, as the client prefers. The origin is
+  spoken to over HTTP/1.1, whatever the client speaks; only gRPC calls (`content-type:
+  application/grpc`) go on over HTTP/2, where the origin agrees in ALPN, so that their
+  trailers pass. Plain HTTP on port 80 stays HTTP/1.1. HTTP/2 towards every origin that
+  offers it was tried and taken back: the HTTP/2 library ends a connection whose peer sends
+  what it takes for waste, such as the DATA frames without data that Google's frontends pad
+  compressed answers with, and downloads were cut.
 - The environment API is plain HTTP on the isolated network; anything with the
   environment's address can read its secrets, as it can use its network grants.
