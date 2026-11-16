@@ -117,7 +117,9 @@ prints one for a tool that must be handed it. Ask for an audience you lack with 
 request --jwt <audience>` or for the set `env-log` names.
 
 A secret that ProxyBox puts into your requests itself is exported as the placeholder
-`mondenkind-injected`; keep it, tools work with it. Such a credential may be for some methods
+`mondenkind-injected`; keep it, tools work with it. Send it as a token is sent
+(`Authorization: Bearer $TOKEN`): inside HTTP Basic (`curl -u "x:$TOKEN"`) ProxyBox does not
+read it, and `env-log` says so. Such a credential may be for some methods
 or paths only, which `mondenkind secret list` shows (`-> api.example.com Authorization
 GET,HEAD`): a request it is not for is refused when it sends the placeholder, and `env-log`
 says for which requests there is one. That is no reason to send a token of your own; tell the

@@ -41,47 +41,26 @@ pub enum Asked {
 
 impl Asked {
     /// Every placeholder a header value carries, each once, in the order they first stand:
-    /// in the clear (`Bearer mondenkind-injected`, `token mondenkind-injected:acme`, or with
-    /// nothing before it), or inside HTTP Basic. Empty when the value carries none.
+    /// `Bearer mondenkind-injected`, `token mondenkind-injected:acme`, or with nothing before
+    /// it. Empty when the value carries none.
     ///
     /// Found loosely, wherever in the value they are: what else the value holds is of no
     /// consequence, since a header that asks is replaced whole or the request refused. And
     /// all of them are given, not the first alone: a value that asked for one thing and said
-    /// another beside it would otherwise be read as the first and no more.
+    /// another beside it would otherwise be read as the first and no more. A name is read as
+    /// far as it goes, and the value on from behind it: a name may well hold the
+    /// placeholder's own word, which is then a part of the name and not a second
+    /// placeholder.
     ///
-    /// HTTP Basic is decoded and read by the same rule, user name and password as the one
-    /// text they are sent as. A token is the password there
-    /// (`x-access-token:mondenkind-injected:bot` asks for `bot`), or the user name, as a key
-    /// goes that has no password (`mondenkind-injected:bot:` asks for `bot` too). The second
-    /// is why the two are not read apart: a token with a name, sent as the user name, has
-    /// its name where a password would stand behind the plain placeholder
-    /// (`mondenkind-injected:x-oauth-basic`), and nothing tells the two from each other. It
-    /// is read as a name. Asked for by name, a credential is that one or none; read as a
-    /// password, a request that asked by name would be given another credential.
+    /// In the clear only: HTTP Basic is not decoded. Its credential is a user name and a
+    /// password, of which a placeholder would be one and say nothing of the other; and the
+    /// colon between the two is the colon before a name, so that `mondenkind-injected:x`
+    /// in one is the plain placeholder as the user name with a password behind it, or a
+    /// token with a name sent as the user name, and nothing tells which. A Basic credential
+    /// is the client's own, whatever is in it, and whoever holds the injections treats it so.
     pub fn all_in(value: &str) -> Vec<Self> {
-        let found = Self::within(value);
-        if !found.is_empty() {
-            return found;
-        }
-        // The scheme is written in any case.
-        let Some((scheme, encoded)) = value.split_once([' ', '\t']) else {
-            return found;
-        };
-        if !scheme.eq_ignore_ascii_case("basic") {
-            return found;
-        }
-        match base64::engine::general_purpose::STANDARD.decode(encoded.trim()) {
-            Ok(decoded) => Self::within(&String::from_utf8_lossy(&decoded)),
-            Err(_) => found,
-        }
-    }
-
-    /// Every placeholder in `text`, each once. A name is read as far as it goes, and the
-    /// text on from behind it: a name may well hold the placeholder's own word, which is
-    /// then a part of the name and not a second placeholder.
-    fn within(text: &str) -> Vec<Self> {
         let mut found = Vec::new();
-        let mut rest = text;
+        let mut rest = value;
         while let Some(at) = rest.find(PLACEHOLDER) {
             rest = &rest[at + PLACEHOLDER.len()..];
             let name = rest.strip_prefix(':').map_or("", |after| {
@@ -232,7 +211,7 @@ pub struct InjectionParts<'a> {
 /// Which requests an injection applies to.
 ///
 /// `Placeholder` follows the client's intent: only a header that carries the placeholder
-/// (`mondenkind-injected`, in the clear or inside HTTP Basic) is replaced, by the injection
+/// (`mondenkind-injected`, in the clear; HTTP Basic is not looked into) is replaced, by the injection
 /// that answers what it asks ([`Asked`]); a request with no such header gets nothing.
 /// `Always` is ambient: the header is added or replaced on every request, for clients that
 /// cannot carry a header of their own, such as git.
@@ -931,63 +910,26 @@ mod tests {
         ] {
             assert_eq!(Asked::all_in(value), asked, "{value:?}");
         }
-        // HTTP Basic is decoded and read by the same rule, as the one text it is. As the
-        // password, which is how git and pip send a token ...
-        assert_eq!(
-            Asked::all_in(&basic("x-access-token:mondenkind-injected")),
-            [Asked::Plain]
-        );
-        assert_eq!(
-            Asked::all_in(&basic("token:mondenkind-injected:bot")),
-            [named("bot")]
-        );
-        // ... and as the user name, which is how a key goes that has no password. A token
-        // with a name is then followed by the colon and the password, and asks by its name
-        // as it does anywhere. Nothing tells that from the plain placeholder with a password
-        // behind it, so that is a name too: read as a password, a request that asked by name
-        // would be given another credential.
-        for (text, asked) in [
-            ("mondenkind-injected:", vec![Asked::Plain]),
-            ("mondenkind-injected", vec![Asked::Plain]),
-            ("mondenkind-injected:bot:", vec![named("bot")]),
-            ("mondenkind-injected:bot:x-oauth-basic", vec![named("bot")]),
-            ("mondenkind-injected:bot", vec![named("bot")]),
-            (
-                "mondenkind-injected:x-oauth-basic",
-                vec![named("x-oauth-basic")],
-            ),
-            ("mondenkind-injected:X", vec![named("X")]),
-            (
-                "mondenkind-injected:mondenkind-injected",
-                vec![named("mondenkind-injected")],
-            ),
-            ("x:y:mondenkind-injected", vec![Asked::Plain]),
-            (
-                "x:mondenkind-injected:a mondenkind-injected:b",
-                vec![named("a"), named("b")],
-            ),
-            // The user name asks for one thing and the password for another.
-            (
-                "mondenkind-injected:bot:mondenkind-injected",
-                vec![named("bot"), Asked::Plain],
-            ),
+        // In the clear only: HTTP Basic is not decoded, whatever is in it. A token as the
+        // password or as the user name, with a name or without, in any spelling of the
+        // scheme: none of it is read.
+        for text in [
+            "x-access-token:mondenkind-injected",
+            "token:mondenkind-injected:bot",
+            "mondenkind-injected:",
+            "mondenkind-injected:bot:",
+            "mondenkind-injected:x-oauth-basic",
+            "alice:hunter2",
         ] {
-            assert_eq!(Asked::all_in(&basic(text)), asked, "Basic of {text:?}");
-        }
-        // The scheme is written in any case, and may stand apart from what follows by more
-        // than one space.
-        let encoded = base64::engine::general_purpose::STANDARD.encode("x:mondenkind-injected:bot");
-        for scheme in ["BASIC ", "basic ", "bAsIc ", "Basic   ", "Basic\t"] {
+            assert_eq!(Asked::all_in(&basic(text)), [], "Basic of {text:?}");
             assert_eq!(
-                Asked::all_in(&format!("{scheme}{encoded}")),
-                [named("bot")],
-                "{scheme:?}"
+                Asked::all_in(&basic(text).replacen("Basic", "BASIC", 1)),
+                [],
+                "BASIC of {text:?}"
             );
         }
-        // Another scheme's value is not decoded, nor is what is not Base64.
-        assert_eq!(Asked::all_in(&format!("Bearer {encoded}")), []);
-        assert_eq!(Asked::all_in(&basic("alice:hunter2")), []);
-        assert_eq!(Asked::all_in("Basic not base64"), []);
+        // What stands in the clear is read as anywhere, the word `Basic` before it or not.
+        assert_eq!(Asked::all_in("Basic mondenkind-injected"), [Asked::Plain]);
         assert_eq!(Asked::Plain.to_string(), "mondenkind-injected");
         assert_eq!(named("user").to_string(), "mondenkind-injected:user");
     }

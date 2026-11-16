@@ -484,9 +484,9 @@ inject = [
   it is, or `{basic:<user>}` for the Base64 of `<user>:<value>` that HTTP Basic
   authentication takes. The GitHub lines above cover the REST API and git over HTTPS.
 - `when` says which requests get it. `placeholder`, the default, follows the client: only a
-  request whose header carries `mondenkind-injected` (in the clear, or inside HTTP Basic, as
-  the password or as the user name) is given the secret; a request without the header goes on
-  without one.
+  request whose header carries `mondenkind-injected` in the clear (`Bearer
+  mondenkind-injected`, `token mondenkind-injected`, or by itself) is given the secret; a
+  request without the header goes on without one.
   `always` adds or replaces the header on every request, for clients that cannot send one,
   such as git. The default keeps a credential from becoming ambient: a request made for
   other reasons does not acquire one. That matters most for credentials whose use is
@@ -500,6 +500,14 @@ inject = [
   say. Otherwise the environment could use the host under another account, which the grant
   was not given for, and carry data out that way. Credentials in query strings or request
   bodies are not looked for.
+- HTTP Basic is not looked into. Its credential is a user name and a password, of which a
+  placeholder would be one and say nothing of the other, and the colon between them is the
+  colon before a name. So a Basic credential is the client's own, whatever is in it, the
+  placeholder included: replaced where an `always` injection fills that header, and refused
+  where the secret waits to be asked for (`a credential in HTTP Basic`). A tool that can
+  only send Basic (git, pip, `curl -u`) is served by an injection with `when = "always"`, as
+  in the GitHub lines above; one that can send anything sends `Authorization: Bearer
+  mondenkind-injected`.
 - A request that asks with the placeholder where ProxyBox has nothing to put is refused as
   well (`403`), so that the placeholder does not go on to the origin as a credential. The
   env-log says which it was: `no credential for this method or path`, with the requests the
@@ -514,9 +522,9 @@ inject = [
   would be refused into one that is given something else.
 - The same holds on a host ProxyBox looks into without holding any credential for it: a
   placeholder in one of the credential headers above is refused there too (`placeholder
-  where ProxyBox holds no credential`). Only on a connection ProxyBox does not look into,
-  a host allowed whole that nothing is injected into, does a placeholder pass unseen; it
-  is no secret, and the origin will refuse it.
+  where ProxyBox holds no credential`). A placeholder passes unseen only where ProxyBox
+  does not look: on a connection to a host allowed whole that nothing is injected into, and
+  inside HTTP Basic. It is no secret, and the origin will refuse it.
 - `paths` limits an injection to requests for those paths (`*` one segment, `**` any
   number, text around one `*` such as `*.git`), and on those paths it wins over an injection
   of the same header without paths.
@@ -589,20 +597,10 @@ inject = [
   `when = "always"`; limits to `methods` and `paths` hold for it as for any. With a secret
   of GitHub's and no name of its own, an injection still reads a name that nothing answers
   to as the account ([above](#github-apps)). The MCP relay, whose requests are
-  ProxyBox's own, says no name and gets none of these.
-
-  HTTP Basic is decoded and read by the same rule, user name and password as the one text
-  they are sent as. The token is the password there (`x-access-token:mondenkind-injected:user`
-  asks for `user`), or the user name, as a key goes that has no password
-  (`mondenkind-injected:user:` asks for `user` too). So what stands behind the plain
-  placeholder and a colon is a name there as well, a password included
-  (`mondenkind-injected:X`, as `curl -u "$TOKEN:X"` sends it): nothing tells the two apart,
-  and read as a password, a request that asked by name would be given another credential.
-  Such a request is refused and told what is answered. Send the token as the password, or as
-  the user name with no password; for a tool that cannot, give the injection the name the
-  tool sends (`placeholder = "mondenkind-injected:X"`). With a secret of GitHub's nothing
-  changes: a name that is nobody's is the account, and an account the App is not installed
-  in is passed over, so `mondenkind-injected:x-oauth-basic` goes on as it did.
+  ProxyBox's own, says no name and gets none of these. A name is asked for in the clear, as
+  the placeholder is: a tool that can only send HTTP Basic cannot ask by name, and where an
+  `always` injection fills the header it is given that one, whatever its Basic credential
+  holds.
 
 Injection never widens access: a request gets the header only when some grant allows it.
 And it takes looking inside the connection: a host that some grant injects into is

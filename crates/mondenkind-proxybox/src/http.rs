@@ -1292,24 +1292,44 @@ impl PolicyRequestHandler {
                         }
                         Carried::Own | Carried::Nothing => {}
                     }
-                    warn!(%environment, %peer, %name, header, "rejected: the request brings a credential of its own to a host ProxyBox holds credentials for");
+                    // HTTP Basic is not looked into, so a placeholder a client put inside it
+                    // was not read. Said apart: "send the placeholder" is no help to a client
+                    // that did, as far as it knows.
+                    let basic = request
+                        .headers
+                        .get_all(header.as_str())
+                        .iter()
+                        .any(is_basic);
+                    warn!(%environment, %peer, %name, header, basic, "rejected: the request brings a credential of its own to a host ProxyBox holds credentials for");
+                    let placeholder = mondenkind_api::INJECTED_PLACEHOLDER;
+                    let (reason, advice, told) = if basic {
+                        (
+                            "a credential in HTTP Basic",
+                            format!(
+                                "ProxyBox adds the credential for this host and does not look into HTTP Basic, so a placeholder in it is not read; send `Bearer {placeholder}` in {header}, and tell the user if the tool can only send Basic"
+                            ),
+                            format!(
+                                "the request brings a credential of its own in {header}: HTTP Basic is not looked into, so a placeholder in it is not read; this host is used with the credential ProxyBox adds, send the placeholder in the clear, `Bearer {placeholder}`"
+                            ),
+                        )
+                    } else {
+                        (
+                            "brings a credential of its own",
+                            format!(
+                                "ProxyBox adds the credential for this host; send `{placeholder}` in {header} instead of one of your own"
+                            ),
+                            format!(
+                                "the request brings a credential of its own in {header}; this host is used with the credential ProxyBox adds, send the placeholder {placeholder}"
+                            ),
+                        )
+                    };
                     self.env_log.record(
                         environment,
-                        Event::refused(
-                            What::Http,
-                            Subject::host(name.clone(), None),
-                            "brings a credential of its own",
-                        )
-                        .example(format!("{} {} with {header}", request.method, path))
-                        .advice(format!(
-                            "ProxyBox adds the credential for this host; send `{}` in {header} instead of one of your own",
-                            mondenkind_api::INJECTED_PLACEHOLDER
-                        )),
+                        Event::refused(What::Http, Subject::host(name.clone(), None), reason)
+                            .example(format!("{} {} with {header}", request.method, path))
+                            .advice(advice),
                     );
-                    return Err(refused(format!(
-                        "the request brings a credential of its own in {header}; this host is used with the credential ProxyBox adds, send the placeholder {}",
-                        mondenkind_api::INJECTED_PLACEHOLDER
-                    )));
+                    return Err(refused(told));
                 }
             }
             // Injections limited to paths or to methods apply only there.
@@ -1669,13 +1689,24 @@ enum Carried {
     /// given something else where it was to be refused.
     Mixed,
     /// No placeholder at all: a credential of the environment's own, as far as can be told.
+    /// HTTP Basic is always this, whatever is in it: it is not looked into.
     Own,
 }
 
+/// Whether a header value is an HTTP Basic credential, by its scheme alone: what is in it
+/// is not looked at.
+fn is_basic(value: &HeaderValue) -> bool {
+    value
+        .as_bytes()
+        .split(|byte| matches!(byte, b' ' | b'\t'))
+        .next()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"basic"))
+}
+
 /// What `request` carries in `header`: over every value of it, and every placeholder in
-/// each. Whatever is done about the header afterwards goes by this one reading. A value
-/// with bytes in it that are no text is read all the same, for the placeholder it may hold
-/// beside them.
+/// each, in the clear. Whatever is done about the header afterwards goes by this one
+/// reading. A value with bytes in it that are no text is read all the same, for the
+/// placeholder it may hold beside them.
 fn carried(request: &http::request::Parts, header: &str) -> Carried {
     let mut asked: Option<Asked> = None;
     let mut without = false;
@@ -3009,28 +3040,11 @@ addresses = ["{DEV_IP}/32"]
             }
             request
         };
-        let basic =
-            base64::engine::general_purpose::STANDARD.encode("x:mondenkind-injected:person");
-        let basic = format!("Basic {basic}");
         let plain = "Bearer mondenkind-injected";
         let person = "Bearer mondenkind-injected:person";
         // What the origin sees in Authorization, or a part of why the request is refused.
         type Outcome<'a> = Result<Option<&'a str>, &'a str>;
         type Case<'a> = (&'a str, &'a str, Option<&'a str>, Outcome<'a>);
-        // A token that is the user name of HTTP Basic, as a key goes that has no password.
-        let as_basic = |text: &str| {
-            format!(
-                "Basic {}",
-                base64::engine::general_purpose::STANDARD.encode(text)
-            )
-        };
-        let user_plain = as_basic("mondenkind-injected:");
-        let user_person = as_basic("mondenkind-injected:person:");
-        let user_person_password = as_basic("mondenkind-injected:person:x-oauth-basic");
-        let user_person_alone = as_basic("mondenkind-injected:person");
-        let user_nobody = as_basic("mondenkind-injected:nobody:");
-        let user_password = as_basic("mondenkind-injected:x-oauth-basic");
-        let user_and_password = as_basic("mondenkind-injected:person:mondenkind-injected");
         let cases: &[Case] = &[
             // The placeholder by itself is the bot's; a name is that name's and no other's.
             (
@@ -3051,13 +3065,7 @@ addresses = ["{DEV_IP}/32"]
                 Some("Bearer mondenkind-injected:admin"),
                 Ok(Some("Admin person-value")),
             ),
-            // As the password of HTTP Basic, and beside something else: replaced whole.
-            (
-                "chat.example.org",
-                "GET",
-                Some(&basic),
-                Ok(Some("Bearer person-value")),
-            ),
+            // Beside something else: replaced whole.
             (
                 "chat.example.org",
                 "GET",
@@ -3159,70 +3167,6 @@ addresses = ["{DEV_IP}/32"]
                 Some("Bearer mondenkind-injected:via-mondenkind-injected"),
                 Ok(Some("Bearer person-value")),
             ),
-            // As the user name of HTTP Basic, the way a key goes that has no password: the
-            // user name and the password are read as the one text they are sent as. The
-            // placeholder by itself is the bot's, and with a name it asks by that name,
-            // whatever password follows.
-            (
-                "chat.example.org",
-                "GET",
-                Some(&user_plain),
-                Ok(Some("Bearer bot-value")),
-            ),
-            (
-                "chat.example.org",
-                "GET",
-                Some(&user_person),
-                Ok(Some("Bearer person-value")),
-            ),
-            (
-                "chat.example.org",
-                "GET",
-                Some(&user_person_password),
-                Ok(Some("Bearer person-value")),
-            ),
-            (
-                "chat.example.org",
-                "GET",
-                Some(&user_person_alone),
-                Ok(Some("Bearer person-value")),
-            ),
-            // A name that is nobody's is refused there as anywhere: not given the bot's
-            // token, nor the one for every request.
-            (
-                "chat.example.org",
-                "GET",
-                Some(&user_nobody),
-                Err(
-                    "asks for `mondenkind-injected:nobody` in Authorization; nothing ProxyBox holds for this host answers to it",
-                ),
-            ),
-            (
-                "ambient.example.org",
-                "GET",
-                Some(&user_nobody),
-                Err(
-                    "asks for `mondenkind-injected:nobody` in Authorization; nothing ProxyBox holds for this host answers to it",
-                ),
-            ),
-            // A password behind the plain placeholder cannot be told from a name, and is read
-            // as one: the request is refused and told what is answered, and is not given a
-            // credential it may not have asked for.
-            (
-                "chat.example.org",
-                "GET",
-                Some(&user_password),
-                Err(
-                    "asks for `mondenkind-injected:x-oauth-basic` in Authorization; nothing ProxyBox holds for this host answers to it, only `mondenkind-injected`, `mondenkind-injected:admin`, `mondenkind-injected:person`",
-                ),
-            ),
-            // The user name asks for one thing and the password for another.
-            (
-                "chat.example.org",
-                "GET",
-                Some(&user_and_password),
-                Err("does not ask for one thing"),
-            ),
         ];
         for (host, method, credential, expected) in cases.iter().copied() {
             let got = sent(&handler, host, with(method, credential)).await;
@@ -3240,17 +3184,13 @@ addresses = ["{DEV_IP}/32"]
             }
         }
 
-        // What a header asks is read whatever else is about it: bytes that are no text,
-        // the scheme in another case. A name nobody answers to is refused so too, and is
-        // not taken for a credential of the environment's own, which the token for every
-        // request would replace.
-        let nobody_in_basic =
-            base64::engine::general_purpose::STANDARD.encode("x:mondenkind-injected:nobody");
+        // What a header asks is read whatever else is in the value, bytes that are no text
+        // included: a name nobody answers to is refused so too, and is not taken for a
+        // credential of the environment's own, which the token for every request would
+        // replace.
         for value in [
             b"Bearer mondenkind-injected:nobody\xff".to_vec(),
             b"\xffBearer mondenkind-injected:nobody".to_vec(),
-            format!("BASIC {nobody_in_basic}").into_bytes(),
-            format!("basic  {nobody_in_basic}").into_bytes(),
         ] {
             let mut request = with("GET", None);
             request
@@ -3265,6 +3205,56 @@ addresses = ["{DEV_IP}/32"]
                 String::from_utf8_lossy(&value)
             );
         }
+
+        // HTTP Basic is not looked into. A credential in it is the environment's own
+        // whatever it holds, the placeholder included, as the password or as the user name,
+        // with a name or without: nothing in it asks. Where the host's credentials wait to
+        // be asked for it is refused, and told that Basic is not read; where one goes into
+        // every request it is replaced by that one, as any credential is.
+        for text in [
+            "x:mondenkind-injected",
+            "x:mondenkind-injected:person",
+            "mondenkind-injected:",
+            "mondenkind-injected:person:",
+            "mondenkind-injected:x-oauth-basic",
+            "alice:hunter2",
+        ] {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(text);
+            for scheme in ["Basic", "BASIC", "basic"] {
+                let credential = format!("{scheme} {encoded}");
+                let refused = sent(&handler, "chat.example.org", with("GET", Some(&credential)))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    refused.contains(
+                        "credential of its own in authorization: HTTP Basic is not looked into"
+                    ),
+                    "{scheme} of {text}: {refused}"
+                );
+                assert_eq!(
+                    sent(
+                        &handler,
+                        "ambient.example.org",
+                        with("GET", Some(&credential))
+                    )
+                    .await,
+                    Ok(Some("Bearer bot-value".to_owned())),
+                    "{scheme} of {text}"
+                );
+            }
+        }
+        let entry = env_log
+            .entries(&EnvironmentId::new("dev").unwrap(), None)
+            .into_iter()
+            .find(|entry| entry.reason == "a credential in HTTP Basic")
+            .unwrap();
+        assert_eq!(entry.outcome, crate::env_log::Outcome::Refused);
+        assert_eq!(
+            entry.advice.as_deref(),
+            Some(
+                "ProxyBox adds the credential for this host and does not look into HTTP Basic, so a placeholder in it is not read; send `Bearer mondenkind-injected` in authorization, and tell the user if the tool can only send Basic"
+            )
+        );
 
         // By the name `jwt`, the token ProxyBox signs.
         let got = sent(
@@ -3438,6 +3428,16 @@ addresses = ["{DEV_IP}/32"]
             .await,
             Ok(None)
         );
+        // Nor is HTTP Basic, which is not looked into: what is in it goes on as it is, a
+        // placeholder included, for the origin to refuse.
+        let basic = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("x:mondenkind-injected")
+        );
+        assert_eq!(
+            sent(&handler, "bare.example.org", with("authorization", &basic)).await,
+            Ok(Some(basic.clone()))
+        );
         // The relay's own requests are not the environment's to fill with placeholders.
         let peer = SocketAddr::from((DEV_IP, 40000));
         let dev = EnvironmentId::new("dev").unwrap();
@@ -3552,34 +3552,49 @@ addresses = ["{DEV_IP}/32"]
             Ok(Some("Bearer bot-token".to_owned()))
         );
         // `acme` is nobody's name, so it is the account, as it was: read from the same
-        // reading of the header that decided the App is asked, so also where the
-        // placeholder is the password of HTTP Basic.
-        let basic = base64::engine::general_purpose::STANDARD
-            .encode("x-access-token:mondenkind-injected:acme");
-        for credential in [
-            "Bearer mondenkind-injected:acme".to_owned(),
-            format!("Basic {basic}"),
+        // reading of the header that decided the App is asked.
+        assert_eq!(
+            sent(
+                &handler,
+                "api.github.com",
+                graphql("Bearer mondenkind-injected:acme")
+            )
+            .await,
+            Ok(Some("Bearer ghs_test_1".to_owned()))
+        );
+        // HTTP Basic is not looked into, so nothing in it is a placeholder or an account:
+        // what git sends there is a credential of its own, which the App's token, being for
+        // every request, replaces. The account is the one the path names ...
+        let in_basic = |text: &str| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(text)
+            )
+        };
+        for text in [
+            "x-access-token:mondenkind-injected",
+            "mondenkind-injected:x-oauth-basic",
         ] {
+            let mut request = parts("GET", "/repos/acme/x/issues");
+            request
+                .headers
+                .insert("authorization", in_basic(text).parse().unwrap());
             assert_eq!(
-                sent(&handler, "api.github.com", graphql(&credential)).await,
+                sent(&handler, "api.github.com", request).await,
                 Ok(Some("Bearer ghs_test_1".to_owned())),
-                "{credential}"
+                "{text}"
             );
         }
-        // A password behind the placeholder as the user name reads as a name as well
-        // (`x-oauth-basic`, the way a token goes as the user). To a secret of GitHub's a name
-        // that is nobody's is the account, and an account the App is not installed in falls
-        // through to the one the request names: such a request goes on as it did.
-        let password =
-            base64::engine::general_purpose::STANDARD.encode("mondenkind-injected:x-oauth-basic");
-        let mut request = parts("GET", "/repos/acme/x/issues");
-        request.headers.insert(
-            "authorization",
-            format!("Basic {password}").parse().unwrap(),
-        );
+        // ... and where the path names none and the App has no default there is no token:
+        // the header is taken out, and `acme` inside it steered nothing.
         assert_eq!(
-            sent(&handler, "api.github.com", request).await,
-            Ok(Some("Bearer ghs_test_1".to_owned()))
+            sent(
+                &handler,
+                "api.github.com",
+                graphql(&in_basic("x-access-token:mondenkind-injected:acme"))
+            )
+            .await,
+            Ok(None)
         );
         // The name beside something else is not the account either: such a header asks for
         // no one thing, and no token of the App's is had under an account called `bot`.
@@ -3900,20 +3915,23 @@ additional_groups = ["docs"]
         assert_eq!(request.headers.get("x-shared").unwrap(), "s3cret");
         assert_eq!(request.headers.len(), 2);
 
-        // The placeholder inside HTTP Basic asks too.
+        // The placeholder inside HTTP Basic does not ask: Basic is not looked into, and such
+        // a credential is the client's own, refused where the secret waits to be asked for.
         let mut request = parts("GET", "/v1/items");
         let basic =
             base64::engine::general_purpose::STANDARD.encode("x-access-token:mondenkind-injected");
         request
             .headers
             .insert("authorization", format!("Basic {basic}").parse().unwrap());
-        handler
+        let rejection = handler
             .inspect(peer, "api.example.org", &mut request)
             .await
-            .unwrap();
-        assert_eq!(
-            request.headers.get("authorization").unwrap(),
-            "Bearer ghp_alice"
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        assert!(
+            rejection.reason.contains("HTTP Basic is not looked into"),
+            "{}",
+            rejection.reason
         );
 
         // No header at all: the placeholder-only injection does not apply, the always one
