@@ -1056,7 +1056,9 @@ fn injection_target(injection: &mondenkind_core::Injection) -> api::InjectionTar
         domain: injection.domain.to_string(),
         header: injection.header().to_owned(),
         paths: injection.paths(),
+        methods: injection.methods(),
         always: injection.when() == mondenkind_core::InjectWhen::Always,
+        placeholder: injection.placeholder(),
     }
 }
 

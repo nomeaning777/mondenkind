@@ -53,20 +53,6 @@ pub enum GithubError {
     Answer(String),
 }
 
-/// The account named by a placeholder header value (`Bearer mondenkind-injected:acme`, or
-/// the bare placeholder), if any.
-pub fn placeholder_account(value: &str) -> Option<&str> {
-    let value = value.trim();
-    // `Bearer` as documented, `token` as `gh` sends it.
-    let value = ["Bearer ", "bearer ", "token ", "Token "]
-        .iter()
-        .find_map(|scheme| value.strip_prefix(scheme))
-        .unwrap_or(value)
-        .trim();
-    let rest = value.strip_prefix(mondenkind_api::INJECTED_PLACEHOLDER)?;
-    rest.strip_prefix(':').filter(|account| !account.is_empty())
-}
-
 /// A token GitHub issued, and what it is good for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IssuedToken {
@@ -735,26 +721,6 @@ pub(crate) mod tests {
             "replaced: minted anew"
         );
         std::fs::remove_file(path_of(&key)).unwrap();
-    }
-
-    #[test]
-    fn placeholders_name_an_account() {
-        assert_eq!(
-            placeholder_account("Bearer mondenkind-injected:acme"),
-            Some("acme")
-        );
-        assert_eq!(
-            placeholder_account("mondenkind-injected:acme"),
-            Some("acme")
-        );
-        assert_eq!(
-            placeholder_account("token mondenkind-injected:acme"),
-            Some("acme")
-        );
-        assert_eq!(placeholder_account("Bearer mondenkind-injected"), None);
-        assert_eq!(placeholder_account("token mondenkind-injected"), None);
-        assert_eq!(placeholder_account("Bearer mondenkind-injected:"), None);
-        assert_eq!(placeholder_account("Bearer ghp_real"), None);
     }
 
     #[tokio::test]

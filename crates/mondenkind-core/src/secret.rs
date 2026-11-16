@@ -11,9 +11,108 @@ use std::str::FromStr;
 use base64::Engine;
 
 use crate::{
-    DomainMatcher, DomainMatcherError, DomainName, IdError, PathPattern, Paths, Principal,
-    PrincipalError, SecretName,
+    DomainMatcher, DomainMatcherError, DomainName, HttpMethod, IdError, Methods, PathPattern,
+    Paths, Principal, PrincipalError, SecretName,
 };
+
+/// What a credential header carries where a request asks ProxyBox for the credential.
+/// Tools that insist on a token are given it, and ProxyBox puts the real one in its place.
+/// `mondenkind-injected:<name>` asks for the injection that answers to that name.
+pub const PLACEHOLDER: &str = "mondenkind-injected";
+
+/// The longest name a placeholder carries.
+pub const MAX_PLACEHOLDER_NAME_LEN: usize = 64;
+
+/// What a name after the placeholder is made of.
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')
+}
+
+/// What a header value asks ProxyBox for, by the placeholder it carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// The placeholder by itself: `mondenkind-injected`.
+    Plain,
+    /// The placeholder with a name after it: `mondenkind-injected:user` says `user`. Which
+    /// injection answers to the name, if any, is for whoever holds the injections to say;
+    /// a secret of GitHub's reads a name that is nobody's as the account.
+    Named(String),
+}
+
+impl Asked {
+    /// Every placeholder a header value carries, each once, in the order they first stand:
+    /// in the clear (`Bearer mondenkind-injected`, `token mondenkind-injected:acme`, or with
+    /// nothing before it), or inside HTTP Basic. Empty when the value carries none.
+    ///
+    /// Found loosely, wherever in the value they are: what else the value holds is of no
+    /// consequence, since a header that asks is replaced whole or the request refused. And
+    /// all of them are given, not the first alone: a value that asked for one thing and said
+    /// another beside it would otherwise be read as the first and no more.
+    ///
+    /// HTTP Basic is decoded and read by the same rule, user name and password as the one
+    /// text they are sent as. A token is the password there
+    /// (`x-access-token:mondenkind-injected:bot` asks for `bot`), or the user name, as a key
+    /// goes that has no password (`mondenkind-injected:bot:` asks for `bot` too). The second
+    /// is why the two are not read apart: a token with a name, sent as the user name, has
+    /// its name where a password would stand behind the plain placeholder
+    /// (`mondenkind-injected:x-oauth-basic`), and nothing tells the two from each other. It
+    /// is read as a name. Asked for by name, a credential is that one or none; read as a
+    /// password, a request that asked by name would be given another credential.
+    pub fn all_in(value: &str) -> Vec<Self> {
+        let found = Self::within(value);
+        if !found.is_empty() {
+            return found;
+        }
+        // The scheme is written in any case.
+        let Some((scheme, encoded)) = value.split_once([' ', '\t']) else {
+            return found;
+        };
+        if !scheme.eq_ignore_ascii_case("basic") {
+            return found;
+        }
+        match base64::engine::general_purpose::STANDARD.decode(encoded.trim()) {
+            Ok(decoded) => Self::within(&String::from_utf8_lossy(&decoded)),
+            Err(_) => found,
+        }
+    }
+
+    /// Every placeholder in `text`, each once. A name is read as far as it goes, and the
+    /// text on from behind it: a name may well hold the placeholder's own word, which is
+    /// then a part of the name and not a second placeholder.
+    fn within(text: &str) -> Vec<Self> {
+        let mut found = Vec::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(PLACEHOLDER) {
+            rest = &rest[at + PLACEHOLDER.len()..];
+            let name = rest.strip_prefix(':').map_or("", |after| {
+                let end = after
+                    .find(|c: char| !is_name_char(c))
+                    .unwrap_or(after.len());
+                &after[..end]
+            });
+            let asked = if name.is_empty() {
+                Asked::Plain
+            } else {
+                rest = &rest[1 + name.len()..];
+                Asked::Named(name.to_owned())
+            };
+            if !found.contains(&asked) {
+                found.push(asked);
+            }
+        }
+        found
+    }
+}
+
+/// As a request sends it.
+impl fmt::Display for Asked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Asked::Plain => f.write_str(PLACEHOLDER),
+            Asked::Named(name) => write!(f, "{PLACEHOLDER}:{name}"),
+        }
+    }
+}
 
 /// Identifies one secret: its owner's `name`. Displays as `user:alice/github-token`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -100,16 +199,41 @@ pub struct Injection {
     /// name the same header of the same host, the one limited to paths wins on those paths:
     /// Slack's app token goes to `apps.connections.open`, its bot token everywhere else.
     paths: Paths,
+    /// The methods the injection is for; every method unless limited. A token that only
+    /// reads goes into `GET` and `HEAD`, one that writes into `POST`: where two injections
+    /// alike in their paths name the same header of the same host, the one limited to
+    /// methods wins on those methods.
+    methods: Methods,
     /// Which requests get it: the ones that ask, by carrying the placeholder in the header
     /// (the default), or every request.
     when: InjectWhen,
+    /// The name the injection answers to, when it has one: then only a request whose
+    /// placeholder says the name (`mondenkind-injected:<name>`) gets it, and a request that
+    /// says a name gets nothing but what answers to it. That is how a request chooses among
+    /// credentials that methods and paths do not tell apart, a bot's token and a person's.
+    name: Option<String>,
+}
+
+/// An injection as definitions write it and the store keeps it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InjectionParts<'a> {
+    pub domain: &'a str,
+    pub header: &'a str,
+    /// The value itself when left out.
+    pub format: Option<&'a str>,
+    pub paths: Option<&'a [String]>,
+    pub methods: Option<&'a [String]>,
+    /// `placeholder` (the default) or `always`.
+    pub when: Option<&'a str>,
+    /// `mondenkind-injected:<name>`, for an injection that answers to a name.
+    pub placeholder: Option<&'a str>,
 }
 
 /// Which requests an injection applies to.
 ///
 /// `Placeholder` follows the client's intent: only a header that carries the placeholder
-/// (`mondenkind-injected`, with or without a suffix, in the clear or inside HTTP Basic) is
-/// replaced; a request with no such header, or with a credential of its own, goes as it is.
+/// (`mondenkind-injected`, in the clear or inside HTTP Basic) is replaced, by the injection
+/// that answers what it asks ([`Asked`]); a request with no such header gets nothing.
 /// `Always` is ambient: the header is added or replaced on every request, for clients that
 /// cannot carry a header of their own, such as git.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -140,6 +264,16 @@ impl std::str::FromStr for InjectWhen {
     }
 }
 
+/// How narrowly an injection is limited. Where several injections would fill one header
+/// of one request, the narrowest is used: one limited to paths before one for every path,
+/// and of two alike in that, one limited to methods before one for every method. Greater is
+/// narrower.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Narrowness {
+    paths: bool,
+    methods: bool,
+}
+
 /// Why written parts do not make an injection.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum InjectionError {
@@ -151,8 +285,21 @@ pub enum InjectionError {
     Format(String, FormatError),
     #[error("path {0:?}: {1}")]
     Path(String, Box<<PathPattern as std::str::FromStr>::Err>),
+    #[error("method {0:?} is not an HTTP method name")]
+    Method(String),
+    #[error("methods: none is named; leave `methods` out for every method")]
+    NoMethods,
     #[error("when {0:?}: must be placeholder or always")]
     When(String),
+    #[error(
+        "placeholder {0:?}: write `mondenkind-injected:<name>`, the name of letters, digits, `.`, `_` and `-` ({max} at most); leave `placeholder` out for the plain one",
+        max = MAX_PLACEHOLDER_NAME_LEN
+    )]
+    Placeholder(String),
+    #[error(
+        "placeholder with when = \"always\": an injection for every request does not wait to be asked, by any name"
+    )]
+    NamedAlways,
 }
 
 /// Why text is not an injection format.
@@ -180,7 +327,9 @@ impl Injection {
             header: header.to_owned(),
             format,
             paths: Paths::Any,
+            methods: Methods::Any,
             when: InjectWhen::Placeholder,
+            name: None,
         })
     }
 
@@ -215,6 +364,60 @@ impl Injection {
         Ok(self)
     }
 
+    /// Limits the injection to requests of the methods named (`GET`, `POST`; case does not
+    /// matter, and `GET` does not take `HEAD` with it). At least one is named: an injection
+    /// for no method would never apply.
+    pub fn on_methods(mut self, names: &[String]) -> Result<Self, InjectionError> {
+        if names.is_empty() {
+            return Err(InjectionError::NoMethods);
+        }
+        let methods = names
+            .iter()
+            .map(|name| HttpMethod::new(name).map_err(|_| InjectionError::Method(name.clone())))
+            .collect::<Result<_, _>>()?;
+        self.methods = Methods::Only(methods);
+        Ok(self)
+    }
+
+    /// Has the injection answer to a name. `placeholder` is written whole, as the request
+    /// sends it: `mondenkind-injected:<name>`. An injection for every request (`always`)
+    /// takes none: it does not wait to be asked.
+    pub fn on_placeholder(mut self, placeholder: &str) -> Result<Self, InjectionError> {
+        let name = placeholder
+            .strip_prefix(PLACEHOLDER)
+            .and_then(|rest| rest.strip_prefix(':'))
+            .filter(|name| {
+                !name.is_empty()
+                    && name.len() <= MAX_PLACEHOLDER_NAME_LEN
+                    && name.chars().all(is_name_char)
+            })
+            .ok_or_else(|| InjectionError::Placeholder(placeholder.to_owned()))?;
+        if self.when == InjectWhen::Always {
+            return Err(InjectionError::NamedAlways);
+        }
+        self.name = Some(name.to_owned());
+        Ok(self)
+    }
+
+    /// From every part as written: the limits, when it applies, and the name it answers to.
+    pub fn from_written(parts: &InjectionParts) -> Result<Self, InjectionError> {
+        let injection = Self::from_parts_on(
+            parts.domain,
+            parts.header,
+            parts.format,
+            parts.paths,
+            parts.methods,
+        )?;
+        let injection = match parts.when {
+            Some(when) => injection.with_when(when.parse()?),
+            None => injection,
+        };
+        match parts.placeholder {
+            Some(placeholder) => injection.on_placeholder(placeholder),
+            None => Ok(injection),
+        }
+    }
+
     /// From the parts as written in definitions; `format` defaults to the value itself.
     pub fn from_parts(
         domain: &str,
@@ -228,16 +431,21 @@ impl Injection {
         )
     }
 
-    /// From the parts as written, limited to `paths` when given.
+    /// From the parts as written, limited to `paths` and to `methods` when given.
     pub fn from_parts_on(
         domain: &str,
         header: &str,
         format: Option<&str>,
         paths: Option<&[String]>,
+        methods: Option<&[String]>,
     ) -> Result<Self, InjectionError> {
         let injection = Self::from_parts(domain, header, format)?;
-        match paths {
-            Some(patterns) => injection.on_paths(patterns),
+        let injection = match paths {
+            Some(patterns) => injection.on_paths(patterns)?,
+            None => injection,
+        };
+        match methods {
+            Some(names) => injection.on_methods(names),
             None => Ok(injection),
         }
     }
@@ -255,9 +463,68 @@ impl Injection {
         !matches!(self.paths, Paths::Any)
     }
 
-    /// Whether a request for `path` gets this injection.
-    pub fn covers_path(&self, path: &str) -> bool {
-        self.paths.allows(path)
+    /// The methods as kept (upper case, in order), when limited.
+    pub fn methods(&self) -> Option<Vec<String>> {
+        match &self.methods {
+            Methods::Any => None,
+            Methods::Only(set) => Some(set.iter().map(|m| m.as_str().to_owned()).collect()),
+        }
+    }
+
+    /// Whether the injection is limited to methods.
+    pub fn is_method_scoped(&self) -> bool {
+        !matches!(self.methods, Methods::Any)
+    }
+
+    /// How narrowly the injection is limited, for choosing among several that would fill
+    /// one header of one request.
+    pub fn narrowness(&self) -> Narrowness {
+        Narrowness {
+            paths: self.is_path_scoped(),
+            methods: self.is_method_scoped(),
+        }
+    }
+
+    /// The limits as people read them: `GET,HEAD`, `/admin/**`, `POST /admin/**`. Nothing
+    /// when the injection is for every request.
+    pub fn limits(&self) -> Option<String> {
+        let parts: Vec<String> = [self.methods(), self.paths()]
+            .into_iter()
+            .flatten()
+            .map(|names| names.join(","))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" "))
+    }
+
+    /// The name the injection answers to, when it has one.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    /// The placeholder a request sends to get it, as written, when the injection answers
+    /// to a name.
+    pub fn placeholder(&self) -> Option<String> {
+        self.name
+            .as_ref()
+            .map(|name| Asked::Named(name.clone()).to_string())
+    }
+
+    /// Whether the injection answers what a header asks: one with a name answers its name
+    /// and nothing else, one without answers the placeholder by itself. A name that is
+    /// nobody's is no business of this type: see [`Asked::Named`].
+    pub fn answers(&self, asked: &Asked) -> bool {
+        match (&self.name, asked) {
+            (None, Asked::Plain) => true,
+            (Some(name), Asked::Named(asked)) => name == asked,
+            _ => false,
+        }
+    }
+
+    /// Whether a `method` request for `path` gets this injection. The two limits are asked
+    /// together, here alone: one asked without the other would put a secret where its
+    /// definition does not.
+    pub fn covers(&self, method: &str, path: &str) -> bool {
+        self.methods.allows(method) && self.paths.allows(path)
     }
 
     pub fn header(&self) -> &str {
@@ -283,11 +550,14 @@ impl Injection {
 impl fmt::Display for Injection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.domain, self.header)?;
-        if let Some(paths) = self.paths() {
-            write!(f, " {}", paths.join(","))?;
+        if let Some(limits) = self.limits() {
+            write!(f, " {limits}")?;
         }
         if self.when == InjectWhen::Always {
             write!(f, " always")?;
+        }
+        if let Some(placeholder) = self.placeholder() {
+            write!(f, " as {placeholder}")?;
         }
         Ok(())
     }
@@ -506,13 +776,14 @@ mod tests {
             "Authorization",
             Some("Bearer {value}"),
             Some(&["/api/apps.connections.open".to_owned()]),
+            None,
         )
         .unwrap();
         assert!(!any.is_path_scoped());
-        assert!(any.covers_path("/api/chat.postMessage"));
+        assert!(any.covers("POST", "/api/chat.postMessage"));
         assert!(open.is_path_scoped());
-        assert!(open.covers_path("/api/apps.connections.open"));
-        assert!(!open.covers_path("/api/chat.postMessage"));
+        assert!(open.covers("POST", "/api/apps.connections.open"));
+        assert!(!open.covers("POST", "/api/chat.postMessage"));
         assert_eq!(
             open.paths(),
             Some(vec!["/api/apps.connections.open".to_owned()])
@@ -535,9 +806,277 @@ mod tests {
                 "slack.com",
                 "Authorization",
                 None,
-                Some(&["bad".to_owned()])
+                Some(&["bad".to_owned()]),
+                None
             ),
             Err(InjectionError::Path(..))
+        ));
+    }
+
+    #[test]
+    fn injections_may_be_limited_to_methods() {
+        let limited = |paths: Option<&[String]>, methods: Option<&[String]>| {
+            Injection::from_parts_on(
+                "api.example.org",
+                "Authorization",
+                Some("Bearer {value}"),
+                paths,
+                methods,
+            )
+        };
+        let any = limited(None, None).unwrap();
+        // As written in any case; kept in upper case and in order.
+        let reads = limited(None, Some(&["get".to_owned(), "HEAD".to_owned()])).unwrap();
+        let writes = limited(None, Some(&["POST".to_owned()])).unwrap();
+        assert!(!any.is_method_scoped());
+        assert_eq!(any.methods(), None);
+        assert!(reads.is_method_scoped());
+        assert_eq!(
+            reads.methods(),
+            Some(vec!["GET".to_owned(), "HEAD".to_owned()])
+        );
+        for (method, any_gets, reads_gets, writes_gets) in [
+            ("GET", true, true, false),
+            ("HEAD", true, true, false),
+            ("get", true, true, false),
+            ("POST", true, false, true),
+            ("DELETE", true, false, false),
+        ] {
+            assert_eq!(any.covers(method, "/v1/items"), any_gets, "{method}");
+            assert_eq!(reads.covers(method, "/v1/items"), reads_gets, "{method}");
+            assert_eq!(writes.covers(method, "/v1/items"), writes_gets, "{method}");
+        }
+        assert_eq!(reads.to_string(), "api.example.org Authorization GET,HEAD");
+
+        // Both limits hold together: the method on the path.
+        let admin: [String; 1] = ["/admin/**".to_owned()];
+        let post: [String; 1] = ["POST".to_owned()];
+        let both = limited(Some(&admin), Some(&post)).unwrap();
+        assert!(both.covers("POST", "/admin/users"));
+        assert_eq!(both.limits().as_deref(), Some("POST /admin/**"));
+        assert_eq!(reads.limits().as_deref(), Some("GET,HEAD"));
+        assert_eq!(any.limits(), None);
+        assert!(!both.covers("GET", "/admin/users"));
+        assert!(!both.covers("POST", "/v1/items"));
+        assert_eq!(
+            both.clone().always().to_string(),
+            "api.example.org Authorization POST /admin/** always"
+        );
+
+        // The narrowest wins: paths before methods, and both before either.
+        let paths_only = limited(Some(&admin), None).unwrap();
+        assert!(both.narrowness() > paths_only.narrowness());
+        assert!(paths_only.narrowness() > writes.narrowness());
+        assert!(writes.narrowness() > any.narrowness());
+        assert_eq!(writes.narrowness(), reads.narrowness());
+
+        assert_eq!(limited(None, Some(&[])), Err(InjectionError::NoMethods));
+        assert_eq!(
+            limited(None, Some(&["GET POST".to_owned()])),
+            Err(InjectionError::Method("GET POST".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_header_says_what_it_asks_for() {
+        let basic = |text: &str| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(text)
+            )
+        };
+        let named = |name: &str| Asked::Named(name.to_owned());
+        for (value, asked) in [
+            ("Bearer mondenkind-injected", vec![Asked::Plain]),
+            ("mondenkind-injected", vec![Asked::Plain]),
+            ("token mondenkind-injected:acme", vec![named("acme")]),
+            ("mondenkind-injected:user", vec![named("user")]),
+            ("Bearer mondenkind-injected:a.b_c-d", vec![named("a.b_c-d")]),
+            // The name ends where its characters do; a colon with none after it names nothing.
+            ("Bearer mondenkind-injected:user, more", vec![named("user")]),
+            ("Bearer mondenkind-injected:", vec![Asked::Plain]),
+            ("Bearer mondenkind-injected:\u{e9}", vec![Asked::Plain]),
+            // Found wherever it is: such a header is replaced whole or the request refused.
+            ("sk-mine mondenkind-injected:user", vec![named("user")]),
+            // Every one of them, each once: what a value says beside its first placeholder
+            // is not passed over.
+            (
+                "Bearer mondenkind-injected, Bearer mondenkind-injected:user",
+                vec![Asked::Plain, named("user")],
+            ),
+            (
+                "mondenkind-injected:user mondenkind-injected:bot mondenkind-injected:user",
+                vec![named("user"), named("bot")],
+            ),
+            (
+                "mondenkind-injected mondenkind-injected",
+                vec![Asked::Plain],
+            ),
+            // A name may hold the placeholder's own word: it is read as far as the name
+            // goes, and the value on from behind it.
+            (
+                "Bearer mondenkind-injected:via-mondenkind-injected",
+                vec![named("via-mondenkind-injected")],
+            ),
+            (
+                "mondenkind-injected:mondenkind-injected",
+                vec![named("mondenkind-injected")],
+            ),
+            (
+                "mondenkind-injected:a-mondenkind-injected mondenkind-injected:b",
+                vec![named("a-mondenkind-injected"), named("b")],
+            ),
+            ("Bearer ghp_real", vec![]),
+            ("", vec![]),
+        ] {
+            assert_eq!(Asked::all_in(value), asked, "{value:?}");
+        }
+        // HTTP Basic is decoded and read by the same rule, as the one text it is. As the
+        // password, which is how git and pip send a token ...
+        assert_eq!(
+            Asked::all_in(&basic("x-access-token:mondenkind-injected")),
+            [Asked::Plain]
+        );
+        assert_eq!(
+            Asked::all_in(&basic("token:mondenkind-injected:bot")),
+            [named("bot")]
+        );
+        // ... and as the user name, which is how a key goes that has no password. A token
+        // with a name is then followed by the colon and the password, and asks by its name
+        // as it does anywhere. Nothing tells that from the plain placeholder with a password
+        // behind it, so that is a name too: read as a password, a request that asked by name
+        // would be given another credential.
+        for (text, asked) in [
+            ("mondenkind-injected:", vec![Asked::Plain]),
+            ("mondenkind-injected", vec![Asked::Plain]),
+            ("mondenkind-injected:bot:", vec![named("bot")]),
+            ("mondenkind-injected:bot:x-oauth-basic", vec![named("bot")]),
+            ("mondenkind-injected:bot", vec![named("bot")]),
+            (
+                "mondenkind-injected:x-oauth-basic",
+                vec![named("x-oauth-basic")],
+            ),
+            ("mondenkind-injected:X", vec![named("X")]),
+            (
+                "mondenkind-injected:mondenkind-injected",
+                vec![named("mondenkind-injected")],
+            ),
+            ("x:y:mondenkind-injected", vec![Asked::Plain]),
+            (
+                "x:mondenkind-injected:a mondenkind-injected:b",
+                vec![named("a"), named("b")],
+            ),
+            // The user name asks for one thing and the password for another.
+            (
+                "mondenkind-injected:bot:mondenkind-injected",
+                vec![named("bot"), Asked::Plain],
+            ),
+        ] {
+            assert_eq!(Asked::all_in(&basic(text)), asked, "Basic of {text:?}");
+        }
+        // The scheme is written in any case, and may stand apart from what follows by more
+        // than one space.
+        let encoded = base64::engine::general_purpose::STANDARD.encode("x:mondenkind-injected:bot");
+        for scheme in ["BASIC ", "basic ", "bAsIc ", "Basic   ", "Basic\t"] {
+            assert_eq!(
+                Asked::all_in(&format!("{scheme}{encoded}")),
+                [named("bot")],
+                "{scheme:?}"
+            );
+        }
+        // Another scheme's value is not decoded, nor is what is not Base64.
+        assert_eq!(Asked::all_in(&format!("Bearer {encoded}")), []);
+        assert_eq!(Asked::all_in(&basic("alice:hunter2")), []);
+        assert_eq!(Asked::all_in("Basic not base64"), []);
+        assert_eq!(Asked::Plain.to_string(), "mondenkind-injected");
+        assert_eq!(named("user").to_string(), "mondenkind-injected:user");
+    }
+
+    #[test]
+    fn injections_may_answer_to_a_name() {
+        let plain =
+            Injection::from_parts("slack.com", "Authorization", Some("Bearer {value}")).unwrap();
+        let user = plain
+            .clone()
+            .on_placeholder("mondenkind-injected:user")
+            .unwrap();
+        assert_eq!(plain.name(), None);
+        assert_eq!(plain.placeholder(), None);
+        assert_eq!(user.name(), Some("user"));
+        assert_eq!(
+            user.placeholder().as_deref(),
+            Some("mondenkind-injected:user")
+        );
+        assert_eq!(
+            user.to_string(),
+            "slack.com Authorization as mondenkind-injected:user"
+        );
+
+        // One with a name answers its name and nothing else; one without, the placeholder
+        // by itself and no name.
+        let named = |name: &str| Asked::Named(name.to_owned());
+        assert!(user.answers(&named("user")));
+        assert!(!user.answers(&named("User")));
+        assert!(!user.answers(&named("bot")));
+        assert!(!user.answers(&Asked::Plain));
+        assert!(plain.answers(&Asked::Plain));
+        assert!(!plain.answers(&named("user")));
+
+        // Written whole, as the request sends it.
+        let long = format!("mondenkind-injected:{}", "n".repeat(65));
+        for written in [
+            "user",
+            "mondenkind-injected",
+            "mondenkind-injected:",
+            "mondenkind-injected:two words",
+            "mondenkind-injected:a:b",
+            "other-marker:user",
+            long.as_str(),
+        ] {
+            assert_eq!(
+                plain.clone().on_placeholder(written),
+                Err(InjectionError::Placeholder(written.to_owned())),
+                "{written}"
+            );
+        }
+        assert!(
+            plain
+                .clone()
+                .on_placeholder(&format!("mondenkind-injected:{}", "n".repeat(64)))
+                .is_ok()
+        );
+
+        // An injection for every request waits for no name, however it is put together.
+        assert_eq!(
+            plain
+                .clone()
+                .always()
+                .on_placeholder("mondenkind-injected:user"),
+            Err(InjectionError::NamedAlways)
+        );
+        let written = |when: Option<&'static str>, placeholder: Option<&'static str>| {
+            Injection::from_written(&InjectionParts {
+                domain: "slack.com",
+                header: "Authorization",
+                format: Some("Bearer {value}"),
+                when,
+                placeholder,
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            written(Some("always"), Some("mondenkind-injected:user")),
+            Err(InjectionError::NamedAlways)
+        );
+        assert_eq!(
+            written(Some("placeholder"), Some("mondenkind-injected:user")),
+            Ok(user)
+        );
+        assert_eq!(written(None, None), Ok(plain.clone()));
+        assert_eq!(written(Some("always"), None), Ok(plain.always()));
+        assert!(matches!(
+            written(Some("sometimes"), None),
+            Err(InjectionError::When(..))
         ));
     }
 }

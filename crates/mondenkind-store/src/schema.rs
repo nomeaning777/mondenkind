@@ -267,6 +267,11 @@ const MIGRATIONS: &[&str] = &[
          target TEXT NOT NULL,
          PRIMARY KEY (environment_id, port)
      );",
+    // 26: an injection may be limited to methods, and may answer to a named placeholder.
+    // Nothing changes in the tables (both are in the JSON of `inject`); the version rises so
+    // that a build from before, which would read past them and put the secret into requests
+    // of every method and for every placeholder, does not open the store.
+    "",
 ];
 
 /// The schema version this build writes.

@@ -1205,11 +1205,17 @@ fn render_secret_grants(grants: &[api::SecretGrant]) -> String {
                     .iter()
                     .map(|i| {
                         let mut text = format!("{} {}", i.domain, i.header);
+                        if let Some(methods) = &i.methods {
+                            text.push_str(&format!(" {}", methods.join(",")));
+                        }
                         if let Some(paths) = &i.paths {
                             text.push_str(&format!(" {}", paths.join(",")));
                         }
                         if i.always {
                             text.push_str(" always");
+                        }
+                        if let Some(placeholder) = &i.placeholder {
+                            text.push_str(&format!(" as {placeholder}"));
                         }
                         text
                     })
@@ -1583,11 +1589,17 @@ fn render_jwt(jwt: &api::Jwt) -> String {
         }
         for target in &audience.inject {
             let mut text = format!("{} {}", target.domain, target.header);
+            if let Some(methods) = &target.methods {
+                text.push_str(&format!(" for {}", methods.join(", ")));
+            }
             if let Some(paths) = &target.paths {
                 text.push_str(&format!(" on {}", paths.join(", ")));
             }
             if target.always {
                 text.push_str(" always");
+            }
+            if let Some(placeholder) = &target.placeholder {
+                text.push_str(&format!(" as {placeholder}"));
             }
             out.push_str(&format!("  inject  {text}\n"));
         }
@@ -2066,12 +2078,24 @@ mod tests {
                 scope: std::collections::BTreeMap::new(),
                 source: "set:github".into(),
                 expires_at: None,
-                inject: vec![api::InjectionTarget {
-                    domain: "api.github.com".into(),
-                    header: "Authorization".into(),
-                    paths: None,
-                    always: false,
-                }],
+                inject: vec![
+                    api::InjectionTarget {
+                        domain: "api.github.com".into(),
+                        header: "Authorization".into(),
+                        paths: None,
+                        methods: None,
+                        always: false,
+                        placeholder: Some("mondenkind-injected:bot".into()),
+                    },
+                    api::InjectionTarget {
+                        domain: "uploads.github.com".into(),
+                        header: "Authorization".into(),
+                        paths: Some(vec!["/repos/**".into()]),
+                        methods: Some(vec!["POST".into(), "PUT".into()]),
+                        always: true,
+                        placeholder: None,
+                    },
+                ],
                 readable: false,
             },
             api::SecretGrant {
@@ -2090,7 +2114,7 @@ mod tests {
         ];
         assert_eq!(
             render_secret_grants(&grants),
-            "user:alice/github-token  github-token  not handed out  from set:github  -> api.github.com Authorization  PAT\n\
+            "user:alice/github-token  github-token  not handed out  from set:github  -> api.github.com Authorization as mondenkind-injected:bot, uploads.github.com Authorization POST,PUT /repos/** always  PAT\n\
              group:infra/app          opaque  readable  from request:r1 until 2026-11-06T05:00:00Z  {repositories=x/*}\n"
         );
     }
@@ -2145,13 +2169,17 @@ mod tests {
                         domain: "notes.example.org".into(),
                         header: "Authorization".into(),
                         paths: None,
+                        methods: None,
                         always: false,
+                        placeholder: Some("mondenkind-injected:notes".into()),
                     },
                     api::InjectionTarget {
                         domain: "notes.example.org".into(),
                         header: "X-Identity".into(),
                         paths: Some(vec!["/hook/**".into()]),
+                        methods: Some(vec!["POST".into()]),
                         always: true,
+                        placeholder: None,
                     },
                 ],
                 problem: None,
@@ -2171,8 +2199,8 @@ mod tests {
             \x20 from    notes, notes-writer\n\
             \x20 claim   roles = [reader, writer]\n\
             \x20 claim   team = docs\n\
-            \x20 inject  notes.example.org Authorization\n\
-            \x20 inject  notes.example.org X-Identity on /hook/** always\n\
+            \x20 inject  notes.example.org Authorization as mondenkind-injected:notes\n\
+            \x20 inject  notes.example.org X-Identity for POST on /hook/** always\n\
              wiki\n\
             \x20 problem the sets disagree on the claim \"team\"\n"
         );

@@ -43,7 +43,8 @@ requestable_permission_sets = ["notes-writer"]
   between sets an environment came to hold together, no token is made, and `mondenkind jwt`
   and the env-log say which claim. The names every token carries (below) cannot be set.
 - `inject` is where ProxyBox puts a fresh token into requests: one table or a list of them,
-  with `domain`, `header`, `format`, `paths` and `when` as for secrets (`docs/secrets.md`).
+  with `domain`, `header`, `format`, `paths`, `methods`, `when` and `placeholder` as for
+  secrets (`docs/secrets.md`).
   Such hosts are intercepted. Omit it for a program the environment hands the token to
   itself.
 - A `jwt` entry reaches nothing by itself: the host still needs `http`, `domains` or `mcp`.
@@ -78,11 +79,15 @@ A token is injected like a secret (`docs/secrets.md`, "Placeholders"):
   token in its place. `when = "always"` gives every request one.
 - A request that brings a credential of its own to such a host is refused, as for secrets:
   the host is spoken to as the environment and as nobody else.
-- When a secret and a token want the same header, the one limited to the request's path
-  (`paths`) wins; otherwise the secret.
+- With `placeholder = "mondenkind-injected:<name>"` the token is for requests that ask by
+  that name, and for no others: so a request chooses between a token and a secret, or
+  between two audiences, on one header.
+- When a secret and a token want the same header, the narrower of the two wins: the one
+  limited to the request's path (`paths`), then the one limited to its method (`methods`).
+  Where they are alike, the secret.
 - Through the MCP relay (`docs/mcp.md`) ProxyBox makes the requests itself and always adds
   the token: declare the server in `mcp_servers`, grant its tools with `mcp`, and inject on
-  the server's host.
+  the server's host, without a `placeholder`: the relay says no name.
 
 Each request gets a token of its own, made when the request passes. Nothing is cached, so a
 grant that ends stops the tokens at once.

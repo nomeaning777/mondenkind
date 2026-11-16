@@ -628,8 +628,9 @@ pub struct SshSignature {
 
 /// The value a permission set's `env` conventionally gives a variable that stands for a
 /// secret ProxyBox injects: tools that insist on a token get this, and ProxyBox puts the real
-/// one into the request, or drops it when none applies. `mondenkind-injected:<account>` also
-/// names the GitHub account to use when the request itself does not (GraphQL, for one).
+/// one into the request. `mondenkind-injected:<name>` asks for the injection that answers to
+/// that name, where a set has one; with a secret of GitHub's, a name that is nobody's is the
+/// account to use when the request itself names none (GraphQL, for one).
 pub const INJECTED_PLACEHOLDER: &str = "mondenkind-injected";
 
 /// One environment variable the environment should have, from `GET /v1/env`: what the
@@ -666,9 +667,16 @@ pub struct InjectionTarget {
     /// The paths the injection is limited to, when it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paths: Option<Vec<String>>,
+    /// The methods the injection is limited to, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub methods: Option<Vec<String>>,
     /// Whether every request gets it; otherwise only requests carrying the placeholder do.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always: bool,
+    /// The placeholder to send for it, when it answers to a name
+    /// (`mondenkind-injected:user`); the plain one otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<String>,
 }
 
 /// Body of `PUT /v1/secrets/{owner}/{name}` on the user API: a secret its owner stores.

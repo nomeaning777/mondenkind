@@ -1058,6 +1058,22 @@ mod tests {
                     Some("Basic {basic:x-access-token}"),
                 )
                 .unwrap(),
+                mondenkind_core::Injection::from_parts_on(
+                    "api.github.com",
+                    "Authorization",
+                    Some("Bearer {value}"),
+                    None,
+                    Some(&["POST".to_owned(), "put".to_owned()]),
+                )
+                .unwrap(),
+                mondenkind_core::Injection::from_parts(
+                    "api.github.com",
+                    "Authorization",
+                    Some("Bearer {value}"),
+                )
+                .unwrap()
+                .on_placeholder("mondenkind-injected:bot")
+                .unwrap(),
             ],
             ssh: Vec::new(),
         });
@@ -1141,6 +1157,7 @@ mod tests {
                         "Authorization",
                         Some("Bearer {value}"),
                         Some(&["/mcp/**".to_owned()]),
+                        Some(&["POST".to_owned()]),
                     )
                     .unwrap()
                     .with_when(mondenkind_core::InjectWhen::Always),
@@ -1334,6 +1351,65 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["user:alice", "group:infra", "group:shared"]
         );
+    }
+
+    #[test]
+    fn an_injection_kept_before_there_were_methods_is_for_every_method() {
+        let read = |json: &str| injections_from_value("permission_set_secrets", json);
+        let old = read(
+            r#"[{"domain":"api.example.org","header":"Authorization","format":"Bearer {value}"}]"#,
+        )
+        .unwrap();
+        assert_eq!(old[0].methods(), None);
+        assert!(old[0].covers("DELETE", "/anything"));
+        // Kept without a word about methods, as before.
+        assert!(!injections_value(&old).contains("methods"));
+
+        // A limit is kept in upper case and in order, whatever was written, and read back.
+        let limited = mondenkind_core::Injection::from_parts_on(
+            "api.example.org",
+            "Authorization",
+            Some("Bearer {value}"),
+            None,
+            Some(&["post".to_owned(), "GET".to_owned()]),
+        )
+        .unwrap();
+        let kept = injections_value(std::slice::from_ref(&limited));
+        assert!(kept.contains(r#""methods":["GET","POST"]"#), "{kept}");
+        assert_eq!(read(&kept).unwrap(), [limited]);
+
+        // The name an injection answers to is kept as it is written, and read back; an
+        // injection without one is kept without a word about it.
+        let named = mondenkind_core::Injection::from_parts(
+            "slack.com",
+            "Authorization",
+            Some("Bearer {value}"),
+        )
+        .unwrap()
+        .on_placeholder("mondenkind-injected:user")
+        .unwrap();
+        let kept = injections_value(std::slice::from_ref(&named));
+        assert!(
+            kept.contains(r#""placeholder":"mondenkind-injected:user""#),
+            "{kept}"
+        );
+        assert_eq!(read(&kept).unwrap(), [named]);
+        assert!(!injections_value(&old).contains("placeholder"));
+        // What could not have been written is not read: a name on an injection for every
+        // request, or something that is no placeholder.
+        for row in [
+            r#"[{"domain":"slack.com","header":"Authorization","format":"{value}","when":"always","placeholder":"mondenkind-injected:user"}]"#,
+            r#"[{"domain":"slack.com","header":"Authorization","format":"{value}","placeholder":"user"}]"#,
+        ] {
+            let read = read(row);
+            assert!(matches!(read, Err(StoreError::Corrupt { .. })), "{read:?}");
+        }
+
+        // A row that names no method is no injection.
+        let none = read(
+            r#"[{"domain":"api.example.org","header":"Authorization","format":"{value}","methods":[]}]"#,
+        );
+        assert!(matches!(none, Err(StoreError::Corrupt { .. })), "{none:?}");
     }
 
     #[test]

@@ -294,8 +294,11 @@ client sent it as `Bearer` or as `token`, the way `gh` does. To steer an App's r
 that name no account, when its scope names no repositories, append the account:
 `GH_TOKEN = "mondenkind-injected:acme"`. When no token
 applies, the placeholder is removed and the request goes on without credentials, rather
-than carrying `mondenkind-injected` to GitHub as a bad one; any other placeholder would be
-sent as it is and refused there.
+than carrying `mondenkind-injected` to GitHub as a bad one; a credential of the client's own
+that the token was to replace (`when = "always"`) is removed the same way, and does not go
+on in the token's place. What follows the colon is the account only where no
+injection of that header answers to it as a name ([below](#injecting-them-into-requests)):
+a name comes first.
 
 ## GitHub as a person: signing in
 
@@ -481,8 +484,9 @@ inject = [
   it is, or `{basic:<user>}` for the Base64 of `<user>:<value>` that HTTP Basic
   authentication takes. The GitHub lines above cover the REST API and git over HTTPS.
 - `when` says which requests get it. `placeholder`, the default, follows the client: only a
-  request whose header carries `mondenkind-injected` (in the clear, or as the password inside
-  HTTP Basic) is given the secret; a request without the header goes on without one.
+  request whose header carries `mondenkind-injected` (in the clear, or inside HTTP Basic, as
+  the password or as the user name) is given the secret; a request without the header goes on
+  without one.
   `always` adds or replaces the header on every request, for clients that cannot send one,
   such as git. The default keeps a credential from becoming ambient: a request made for
   other reasons does not acquire one. That matters most for credentials whose use is
@@ -496,6 +500,23 @@ inject = [
   say. Otherwise the environment could use the host under another account, which the grant
   was not given for, and carry data out that way. Credentials in query strings or request
   bodies are not looked for.
+- A request that asks with the placeholder where ProxyBox has nothing to put is refused as
+  well (`403`), so that the placeholder does not go on to the origin as a credential. The
+  env-log says which it was: `no credential for this method or path`, with the requests the
+  header is filled for on that host; `no credential answers this placeholder`, with the
+  ones that are answered; or that the placeholder is in a header ProxyBox does not fill
+  there, with the ones it does. Where a set the environment may ask for has the credential,
+  the env-log names the set. A request without the header goes on as it is.
+- A header asks for one thing. What it carries is read over every value of it and every
+  placeholder in each: placeholders that differ, or the placeholder beside a value without
+  one, are answered by nothing, an `always` injection included (`a header that does not ask
+  for one thing`). So a second value, or a second placeholder, does not turn a request that
+  would be refused into one that is given something else.
+- The same holds on a host ProxyBox looks into without holding any credential for it: a
+  placeholder in one of the credential headers above is refused there too (`placeholder
+  where ProxyBox holds no credential`). Only on a connection ProxyBox does not look into,
+  a host allowed whole that nothing is injected into, does a placeholder pass unseen; it
+  is no secret, and the origin will refuse it.
 - `paths` limits an injection to requests for those paths (`*` one segment, `**` any
   number, text around one `*` such as `*.git`), and on those paths it wins over an injection
   of the same header without paths.
@@ -511,19 +532,95 @@ inject = [
   ]
   ```
 
+- `methods` limits an injection to requests of those methods, written as in `http` rules: in
+  any case, and `GET` does not take `HEAD` with it. That is how a token that only reads and
+  one that writes share a host and a header:
+
+  ```toml
+  inject = [
+    { secret = "tracker-read", domain = "api.tracker.example", header = "Authorization", format = "Bearer {value}", methods = [
+      "GET",
+      "HEAD",
+    ] },
+    { secret = "tracker-write", domain = "api.tracker.example", header = "Authorization", format = "Bearer {value}", methods = [
+      "POST",
+      "PATCH",
+    ] },
+  ]
+  ```
+
+  A request of a method neither is for gets nothing: it goes on without credentials when it
+  brings none, and is refused when it asks for one. The two may as well sit in sets of their
+  own, the one that writes in a set that is asked for and approved.
+- Where several injections would fill one header of one request, the narrowest is used: one
+  limited to paths before one for every path, and of two alike in that, one limited to
+  methods before one for every method. So a token for everything can stand beside one for
+  `POST`, and one for `POST` under `/admin/**` beside both. Where one is limited to paths
+  alone and another to methods alone, the paths decide; write both limits on one of them
+  rather than lean on that.
+- `placeholder` has an injection answer to a name: `mondenkind-injected:<name>`, the name of
+  letters, digits, `.`, `_` and `-`. That is how a request chooses among credentials that
+  neither methods nor paths tell apart, a bot's token and a person's:
+
+  ```toml
+  [permission_sets.slack]
+  secrets = ["slack-bot", "slack-user"]
+  inject = [
+    { secret = "slack-bot", domain = "slack.com", header = "Authorization", format = "Bearer {value}" },
+    { secret = "slack-user", domain = "slack.com", header = "Authorization", format = "Bearer {value}", placeholder = "mondenkind-injected:user" },
+  ]
+  env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_USER_TOKEN = "mondenkind-injected:user" }
+  ```
+
+  Asked for by name, a credential is that one or none:
+
+  | The header carries           | What goes to the origin                                        |
+  | ---------------------------- | -------------------------------------------------------------- |
+  | nothing                      | what an `always` injection puts in, else nothing               |
+  | `mondenkind-injected`        | the secret of an injection without a name; refused without one |
+  | `mondenkind-injected:<name>` | the secret of the injection of that name; refused without one  |
+  | anything else                | what an `always` injection puts in its place; refused without  |
+
+  So an injection without a name does not answer to a name, and neither does one for every
+  request: a request that asks for the person's token is not sent on with the bot's because
+  the environment does not hold the other, or misspelt it. The header is replaced whole,
+  whatever else it holds beside the placeholder, and only injections the environment holds
+  can be asked for. An injection with a name applies when asked and so takes no
+  `when = "always"`; limits to `methods` and `paths` hold for it as for any. With a secret
+  of GitHub's and no name of its own, an injection still reads a name that nothing answers
+  to as the account ([above](#github-apps)). The MCP relay, whose requests are
+  ProxyBox's own, says no name and gets none of these.
+
+  HTTP Basic is decoded and read by the same rule, user name and password as the one text
+  they are sent as. The token is the password there (`x-access-token:mondenkind-injected:user`
+  asks for `user`), or the user name, as a key goes that has no password
+  (`mondenkind-injected:user:` asks for `user` too). So what stands behind the plain
+  placeholder and a colon is a name there as well, a password included
+  (`mondenkind-injected:X`, as `curl -u "$TOKEN:X"` sends it): nothing tells the two apart,
+  and read as a password, a request that asked by name would be given another credential.
+  Such a request is refused and told what is answered. Send the token as the password, or as
+  the user name with no password; for a tool that cannot, give the injection the name the
+  tool sends (`placeholder = "mondenkind-injected:X"`). With a secret of GitHub's nothing
+  changes: a name that is nobody's is the account, and an account the App is not installed
+  in is passed over, so `mondenkind-injected:x-oauth-basic` goes on as it did.
+
 Injection never widens access: a request gets the header only when some grant allows it.
 And it takes looking inside the connection: a host that some grant injects into is
 intercepted, even when another grant allows it whole, so tools in the environment must
 trust ProxyBox's CA for those hosts: `mondenkind ca install`, then
 `eval "$(mondenkind ca env)"` ([sandbox.md](sandbox.md) shows how the compose sandbox does
-it at start). When two grants put different secrets into the same header of the same host,
-the environment owner's secret wins, then the first by name, and ProxyBox warns.
+it at start). When two grants put different secrets into the same header of the same
+request and neither is the narrower, the environment owner's secret wins, then the first by
+name, and ProxyBox warns.
 
 Injection also serves relayed MCP servers: the requests ProxyBox makes to a server's host
 get the same headers ([mcp.md](mcp.md)).
 
 `mondenkind secret list` shows where each secret is injected, as `-> api.github.com
-Authorization`, and whether it is handed out at all (`readable` or `not handed out`). A
+Authorization`, with the methods and paths an injection is limited to (`-> api.tracker.example
+Authorization GET,HEAD`) and the placeholder to send for one that answers to a name (`->
+slack.com Authorization as mondenkind-injected:user`), and whether it is handed out at all
+(`readable` or `not handed out`). A
 secret that is not readable is only injected: `secret get` refuses it, and what tools
 should be told instead is the placeholder in the set's `env`, below.
 

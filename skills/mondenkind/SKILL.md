@@ -117,7 +117,15 @@ prints one for a tool that must be handed it. Ask for an audience you lack with 
 request --jwt <audience>` or for the set `env-log` names.
 
 A secret that ProxyBox puts into your requests itself is exported as the placeholder
-`mondenkind-injected`; keep it, tools work with it. If a GitHub request that names no
+`mondenkind-injected`; keep it, tools work with it. Such a credential may be for some methods
+or paths only, which `mondenkind secret list` shows (`-> api.example.com Authorization
+GET,HEAD`): a request it is not for is refused when it sends the placeholder, and `env-log`
+says for which requests there is one. That is no reason to send a token of your own; tell the
+user if the request needs a credential. A variable may hold the placeholder with a name after
+it (`mondenkind-injected:user`): it asks for one particular credential, so pass it on as it is
+and do not swap it for the plain one. Where nothing answers a placeholder the request is
+refused, and `env-log` says what is answered there, or which permission set to ask for. If a
+GitHub request that names no
 repository (GraphQL) must go to a particular account, set
 `GH_TOKEN=mondenkind-injected:<account>` for that command.
 

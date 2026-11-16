@@ -736,10 +736,20 @@ pub struct InjectConfig {
     /// header without paths.
     #[serde(default)]
     pub paths: Option<Vec<String>>,
+    /// Only requests of these methods (`GET`, `POST`; case does not matter, and `GET` does
+    /// not take `HEAD` with it); every method when omitted. On those methods it wins over
+    /// an injection of the same header that is alike in its paths and names no methods.
+    #[serde(default)]
+    pub methods: Option<Vec<String>>,
     /// `placeholder` (the default): only requests whose header carries `mondenkind-injected`
     /// get the secret; `always`: every request, for clients that cannot send a header.
     #[serde(default)]
     pub when: Option<String>,
+    /// `mondenkind-injected:<name>`: only requests whose header carries the placeholder with
+    /// this name get the secret, and a request that says a name gets nothing else. Not with
+    /// `when = "always"`.
+    #[serde(default)]
+    pub placeholder: Option<String>,
 }
 
 /// Tokens for one audience: what the set adds to what they say, and the requests the proxy
@@ -791,10 +801,16 @@ pub struct JwtInjectConfig {
     /// Only requests for these paths; every path when omitted.
     #[serde(default)]
     pub paths: Option<Vec<String>>,
+    /// Only requests of these methods; every method when omitted.
+    #[serde(default)]
+    pub methods: Option<Vec<String>>,
     /// `placeholder` (the default): only requests whose header carries `mondenkind-injected`
     /// get the token; `always`: every request.
     #[serde(default)]
     pub when: Option<String>,
+    /// `mondenkind-injected:<name>`: only requests that ask by this name get the token.
+    #[serde(default)]
+    pub placeholder: Option<String>,
 }
 
 /// Limited HTTP access: the domain, and the methods and path patterns allowed (omitted:
@@ -1693,17 +1709,14 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
         let inject = entries
             .iter()
             .map(|entry| {
-                mondenkind_core::Injection::from_parts_on(
-                    &entry.domain,
-                    &entry.header,
-                    entry.format.as_deref(),
-                    entry.paths.as_deref(),
-                )
-                .and_then(|injection| {
-                    Ok(match &entry.when {
-                        Some(when) => injection.with_when(when.parse()?),
-                        None => injection,
-                    })
+                mondenkind_core::Injection::from_written(&mondenkind_core::InjectionParts {
+                    domain: &entry.domain,
+                    header: &entry.header,
+                    format: entry.format.as_deref(),
+                    paths: entry.paths.as_deref(),
+                    methods: entry.methods.as_deref(),
+                    when: entry.when.as_deref(),
+                    placeholder: entry.placeholder.as_deref(),
                 })
                 .map_err(|source| DefinitionsError::JwtInject {
                     set: name.to_owned(),
@@ -1751,24 +1764,22 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
                 set: name.to_owned(),
                 secret: inject.secret.clone(),
             })?;
-        let injection = mondenkind_core::Injection::from_parts_on(
-            &inject.domain,
-            &inject.header,
-            inject.format.as_deref(),
-            inject.paths.as_deref(),
-        )
-        .and_then(|injection| {
-            Ok(match &inject.when {
-                Some(when) => injection.with_when(when.parse()?),
-                None => injection,
+        let injection =
+            mondenkind_core::Injection::from_written(&mondenkind_core::InjectionParts {
+                domain: &inject.domain,
+                header: &inject.header,
+                format: inject.format.as_deref(),
+                paths: inject.paths.as_deref(),
+                methods: inject.methods.as_deref(),
+                when: inject.when.as_deref(),
+                placeholder: inject.placeholder.as_deref(),
             })
-        })
-        .map_err(|source| DefinitionsError::Inject {
-            set: name.to_owned(),
-            secret: inject.secret.clone(),
-            domain: inject.domain.clone(),
-            source,
-        })?;
+            .map_err(|source| DefinitionsError::Inject {
+                set: name.to_owned(),
+                secret: inject.secret.clone(),
+                domain: inject.domain.clone(),
+                source,
+            })?;
         parameter.inject.push(injection);
     }
     for rule in set.ssh {
@@ -2561,6 +2572,141 @@ permission_sets = ["web"]
     }
 
     #[test]
+    fn injections_can_be_limited_to_methods() {
+        let definitions = DefinitionsFile::parse(
+            r#"
+[permission_sets.tracker]
+domains = ["tracker.example.org", "hooks.example.org"]
+secrets = ["read", "write"]
+inject = [
+  { secret = "read", domain = "tracker.example.org", header = "Authorization", format = "Bearer {value}", methods = ["get", "HEAD"] },
+  { secret = "write", domain = "tracker.example.org", header = "Authorization", format = "Bearer {value}", methods = ["POST"], paths = ["/v1/**"], when = "always" },
+]
+jwt = [{ audience = "tracker", inject = { domain = "hooks.example.org", header = "Authorization", methods = ["POST"] } }]
+"#,
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let set = &definitions.permission_sets[0];
+        let shown: Vec<String> = set
+            .secrets
+            .iter()
+            .flat_map(|s| s.inject.iter().map(ToString::to_string))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "tracker.example.org Authorization GET,HEAD",
+                "tracker.example.org Authorization POST /v1/** always"
+            ]
+        );
+        let read = &set.secrets[0].inject[0];
+        assert!(read.covers("GET", "/v1/items"));
+        assert!(!read.covers("POST", "/v1/items"));
+        let token = set.permissions.iter().find_map(Permission::jwt).unwrap();
+        assert_eq!(token.inject[0].methods(), Some(vec!["POST".to_owned()]));
+
+        // Written wrong: no method named, or something that is no method's name.
+        for (methods, problem) in [
+            ("[]", "none is named"),
+            ("[\"GET POST\"]", "is not an HTTP method name"),
+        ] {
+            let error = DefinitionsFile::parse(&format!(
+                "[permission_sets.t]\nsecrets = [\"s\"]\ninject = [{{ secret = \"s\", domain = \"t.example.org\", header = \"Authorization\", methods = {methods} }}]\n"
+            ))
+            .unwrap()
+            .into_definitions()
+            .unwrap_err();
+            assert!(matches!(error, DefinitionsError::Inject { .. }), "{error}");
+            assert!(error.to_string().contains(problem), "{error}");
+            let error = DefinitionsFile::parse(&format!(
+                "[permission_sets.t]\njwt = [{{ audience = \"x\", inject = {{ domain = \"t.example.org\", header = \"Authorization\", methods = {methods} }} }}]\n"
+            ))
+            .unwrap()
+            .into_definitions()
+            .unwrap_err();
+            assert!(
+                matches!(error, DefinitionsError::JwtInject { .. }),
+                "{error}"
+            );
+            assert!(error.to_string().contains(problem), "{error}");
+        }
+    }
+
+    #[test]
+    fn injections_can_answer_to_a_named_placeholder() {
+        let definitions = DefinitionsFile::parse(
+            r#"
+[permission_sets.slack]
+domains = ["slack.com", "hooks.example.org"]
+secrets = ["slack-bot", "slack-user"]
+inject = [
+  { secret = "slack-bot", domain = "slack.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "slack-user", domain = "slack.com", header = "Authorization", format = "Bearer {value}", placeholder = "mondenkind-injected:user", methods = ["POST"] },
+]
+jwt = [{ audience = "hooks", inject = { domain = "hooks.example.org", header = "Authorization", placeholder = "mondenkind-injected:hooks" } }]
+env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_USER_TOKEN = "mondenkind-injected:user" }
+"#,
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let set = &definitions.permission_sets[0];
+        let shown: Vec<String> = set
+            .secrets
+            .iter()
+            .flat_map(|s| s.inject.iter().map(ToString::to_string))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "slack.com Authorization",
+                "slack.com Authorization POST as mondenkind-injected:user"
+            ]
+        );
+        let token = set.permissions.iter().find_map(Permission::jwt).unwrap();
+        assert_eq!(token.inject[0].name(), Some("hooks"));
+
+        // Written wrong: not the placeholder with a name, or on an injection that does not
+        // wait to be asked.
+        for (rest, problem) in [
+            (
+                "placeholder = \"user\"",
+                "write `mondenkind-injected:<name>`",
+            ),
+            (
+                "placeholder = \"mondenkind-injected\"",
+                "write `mondenkind-injected:<name>`",
+            ),
+            (
+                "placeholder = \"mondenkind-injected:user\", when = \"always\"",
+                "does not wait to be asked",
+            ),
+        ] {
+            let error = DefinitionsFile::parse(&format!(
+                "[permission_sets.t]\nsecrets = [\"s\"]\ninject = [{{ secret = \"s\", domain = \"t.example.org\", header = \"Authorization\", {rest} }}]\n"
+            ))
+            .unwrap()
+            .into_definitions()
+            .unwrap_err();
+            assert!(matches!(error, DefinitionsError::Inject { .. }), "{error}");
+            assert!(error.to_string().contains(problem), "{error}");
+            let error = DefinitionsFile::parse(&format!(
+                "[permission_sets.t]\njwt = [{{ audience = \"x\", inject = {{ domain = \"t.example.org\", header = \"Authorization\", {rest} }} }}]\n"
+            ))
+            .unwrap()
+            .into_definitions()
+            .unwrap_err();
+            assert!(
+                matches!(error, DefinitionsError::JwtInject { .. }),
+                "{error}"
+            );
+            assert!(error.to_string().contains(problem), "{error}");
+        }
+    }
+
+    #[test]
     fn injections_can_be_limited_to_paths() {
         let definitions = DefinitionsFile::parse(
             "[permission_sets.slack]\ndomains = [\"slack.com\"]\nsecrets = [\"slack-bot\", \"slack-app\"]\ninject = [\n  { secret = \"slack-bot\", domain = \"slack.com\", header = \"Authorization\", format = \"Bearer {value}\" },\n  { secret = \"slack-app\", domain = \"slack.com\", header = \"Authorization\", format = \"Bearer {value}\", paths = [\"/api/apps.connections.open\"] },\n]\n",
@@ -2582,8 +2728,8 @@ permission_sets = ["web"]
             ]
         );
         let app = &set.secrets[1].inject[0];
-        assert!(app.covers_path("/api/apps.connections.open"));
-        assert!(!app.covers_path("/api/chat.postMessage"));
+        assert!(app.covers("POST", "/api/apps.connections.open"));
+        assert!(!app.covers("POST", "/api/chat.postMessage"));
         let error = DefinitionsFile::parse(
             "[permission_sets.slack]\nsecrets = [\"s\"]\ninject = [{ secret = \"s\", domain = \"slack.com\", header = \"Authorization\", paths = [\"no-slash\"] }]\n",
         )

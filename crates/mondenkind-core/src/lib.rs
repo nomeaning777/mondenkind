@@ -50,7 +50,8 @@ pub use policy::{
 pub use principal::{Principal, PrincipalError};
 pub use request::{PermissionRequest, RequestError, RequestState, RequestedItem};
 pub use secret::{
-    FormatError, InjectWhen, Injection, InjectionError, Scope, SecretParameter, SecretRef,
+    Asked, FormatError, InjectWhen, Injection, InjectionError, InjectionParts,
+    MAX_PLACEHOLDER_NAME_LEN, Narrowness, PLACEHOLDER, Scope, SecretParameter, SecretRef,
     SecretRefError, display_scope,
 };
 pub use ssh::{

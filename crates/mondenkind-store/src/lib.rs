@@ -351,7 +351,8 @@ pub(crate) fn secret_value(
 }
 
 /// One injection as stored: `{"domain": "api.github.com", "header": "Authorization",
-/// "format": "Bearer {value}"}`.
+/// "format": "Bearer {value}"}`, with `"paths"`, `"methods"`, `"when"` and `"placeholder"`
+/// where it is limited or answers to a name.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct InjectionValue {
     pub(crate) domain: String,
@@ -359,9 +360,19 @@ pub(crate) struct InjectionValue {
     pub(crate) format: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) paths: Option<Vec<String>>,
+    /// The methods the injection is limited to; absent for every method. A build from
+    /// before there were any would read past this and inject on every method, which is why
+    /// the schema's version rose with it (26).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) methods: Option<Vec<String>>,
     /// `"always"` when the injection applies to every request; absent for the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) when: Option<String>,
+    /// The placeholder the injection answers to, written whole (`mondenkind-injected:user`);
+    /// absent for the plain one. Came with the same version as `methods`, and for the same
+    /// reason: a build from before would let it answer every request that asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) placeholder: Option<String>,
 }
 
 /// One SSH target as stored: `{"host": "bastion.example.com", "port": 2222, "host_keys":
@@ -493,8 +504,10 @@ fn injection_values(injections: &[mondenkind_core::Injection]) -> Vec<InjectionV
             header: injection.header().to_owned(),
             format: injection.format(),
             paths: injection.paths(),
+            methods: injection.methods(),
             when: (injection.when() == mondenkind_core::InjectWhen::Always)
                 .then(|| injection.when().as_str().to_owned()),
+            placeholder: injection.placeholder(),
         })
         .collect()
 }
@@ -516,19 +529,15 @@ fn injections_from_values(
     parsed
         .iter()
         .map(|injection| {
-            let when = match &injection.when {
-                Some(when) => when
-                    .parse()
-                    .map_err(|e| corrupt(table, format!("inject {value:?}: {e}")))?,
-                None => mondenkind_core::InjectWhen::Placeholder,
-            };
-            mondenkind_core::Injection::from_parts_on(
-                &injection.domain,
-                &injection.header,
-                Some(&injection.format),
-                injection.paths.as_deref(),
-            )
-            .map(|injection| injection.with_when(when))
+            mondenkind_core::Injection::from_written(&mondenkind_core::InjectionParts {
+                domain: &injection.domain,
+                header: &injection.header,
+                format: Some(&injection.format),
+                paths: injection.paths.as_deref(),
+                methods: injection.methods.as_deref(),
+                when: injection.when.as_deref(),
+                placeholder: injection.placeholder.as_deref(),
+            })
             .map_err(|e| corrupt(table, format!("inject {value:?}: {e}")))
         })
         .collect()
