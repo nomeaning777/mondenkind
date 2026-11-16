@@ -27,7 +27,10 @@ pub use domain::{
 pub use environment::IsolatedEnvironment;
 pub use environment_access::{EnvironmentAccess, EnvironmentAccessError};
 pub use grant::{Grant, Provenance};
-pub use http::{HttpAccess, HttpAccessError, HttpError, HttpMethod, Methods, PathPattern, Paths};
+pub use http::{
+    HttpAccess, HttpAccessError, HttpError, HttpMethod, Methods, PathPattern, Paths,
+    has_dot_segment,
+};
 pub use id::{
     BUILTIN_PREFIX, EnvironmentId, GcpRole, GroupId, IdError, MAX_ID_LEN, McpServerId,
     PermissionSetId, RequestId, SecretName, UserId,

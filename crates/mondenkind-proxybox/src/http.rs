@@ -1476,6 +1476,34 @@ impl RequestHandler for PolicyRequestHandler {
     ) -> Result<Inspection, Rejection> {
         let method = request.method.to_string();
         let path = request.uri.path().to_owned();
+        // A path with `.` or `..` segments is not the path the origin serves once it has
+        // resolved them, so nothing decided about it here (the paths a grant allows, the
+        // secret a path selects) would hold there. Clients resolve them before sending.
+        if mondenkind_core::has_dot_segment(&path) {
+            info!(%peer, %host, method, path, "rejected: the path has a dot segment");
+            if let Some(environment) = read(&self.policy).identify(peer.ip())
+                && let Ok(name) = DomainName::parse(host)
+            {
+                self.env_log.record(
+                    &environment.id,
+                    Event::refused(
+                        What::Http,
+                        Subject::host(name, None),
+                        "the path has a `.` or `..` segment",
+                    )
+                    .example(format!("{method} {path}"))
+                    .advice(
+                        "not a matter of permission: ProxyBox forwards no path with `.` or `..` segments, encoded ones included; send the path they resolve to",
+                    ),
+                );
+            }
+            return Err(Rejection::new(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "{method} {path} on {host}: the path has a `.` or `..` segment, which ProxyBox does not forward (the origin would resolve it into another path than the one checked); send the resolved path"
+                ),
+            ));
+        }
         match authorize_request(&self.policy, peer.ip(), host, &method, &path) {
             Ok(access) => {
                 let now = Timestamp::now();
@@ -1953,6 +1981,58 @@ mod tests {
 
     fn minter() -> Arc<Minter> {
         Arc::new(crate::github::tests::test_minter())
+    }
+
+    #[tokio::test]
+    async fn a_path_with_dot_segments_is_not_forwarded() {
+        let (policy, _dir) = injecting_policy();
+        let env_log = Arc::new(EnvLog::new());
+        let handler =
+            PolicyRequestHandler::new(policy.clone(), minter()).with_env_log(env_log.clone());
+        let peer = SocketAddr::from((DEV_IP, 40000));
+
+        // Each is under `/v1/`, which the grant allows, as it is written; an origin that
+        // resolves the segments would serve something outside it, with the secret put in.
+        for path in [
+            "/v1/../admin",
+            "/v1/%2e%2e/admin",
+            "/v1/..%2fadmin",
+            "/v1/./items",
+            "/v1/connections/../../admin",
+        ] {
+            let mut request = parts("GET", path);
+            let rejection = handler
+                .inspect(peer, "api.example.org", &mut request)
+                .await
+                .unwrap_err();
+            assert_eq!(rejection.status, StatusCode::BAD_REQUEST, "{path}");
+            assert!(rejection.reason.contains("segment"), "{}", rejection.reason);
+            assert!(request.headers.get("authorization").is_none(), "{path}");
+            assert!(request.headers.get("x-shared").is_none(), "{path}");
+        }
+        // Dots that are no segment of their own are a name like any other.
+        let mut request = parts("GET", "/v1/..items/a.b");
+        handler
+            .inspect(peer, "api.example.org", &mut request)
+            .await
+            .unwrap();
+
+        // The environment reads that no permission would help.
+        let refused: Vec<_> = env_log
+            .entries(&EnvironmentId::new("dev").unwrap(), None)
+            .into_iter()
+            .filter(|entry| entry.outcome == crate::env_log::Outcome::Refused)
+            .collect();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].count, 5);
+        assert_eq!(refused[0].reason, "the path has a `.` or `..` segment");
+        assert!(
+            refused[0]
+                .advice
+                .as_deref()
+                .is_some_and(|advice| advice.starts_with("not a matter of permission")),
+            "{refused:?}"
+        );
     }
 
     #[tokio::test]

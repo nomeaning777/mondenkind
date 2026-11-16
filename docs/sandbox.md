@@ -86,7 +86,13 @@ curl -s -X POST https://api.github.com/zen   # 403: POST /zen on api.github.com 
 curl -s https://api.github.com/user          # 403: GET /user ...
 ```
 
-For that the sandbox trusts ProxyBox's CA. It runs `mondenkind ca install --system` when it
+Paths are compared as the client sent them. One with a `.` or `..` segment, percent-encoded
+or not (`/repos/nomeaning777/../other`, `%2e%2e`, `..%2f`), is answered `400` and not
+forwarded, whatever the grants: an origin resolves such segments, so what it would serve is
+not the path that was checked. Clients resolve them before sending, so none comes from a
+tool used as it is meant to be.
+
+For connections to be intercepted, the sandbox trusts ProxyBox's CA. It runs `mondenkind ca install --system` when it
 starts (see `compose.yaml`): the CA goes into the system store, and `/etc/mondenkind/ca.crt`
 and `ca-bundle.crt` (the system roots plus the CA) are written for tools that keep their
 own roots, which `compose.yaml` points at them with `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`

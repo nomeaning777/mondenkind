@@ -108,6 +108,61 @@ fn matches(pattern: &[Segment], path: &[&str]) -> bool {
     }
 }
 
+/// Whether `path` has a dot segment, `.` or `..`: written plainly, percent-encoded
+/// (`%2e%2e`), behind an encoded separator (`..%2f`, `..%5c`) or with path parameters
+/// (`..;x`). Origins resolve such segments, each in its own way, so the path one of them
+/// serves need not be the path that was checked; a client resolves them itself before it
+/// sends a request (RFC 3986, 5.2.4), so none arrives from a client that means well. The
+/// query is not looked at.
+pub fn has_dot_segment(path: &str) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    // An origin behind another server may decode twice; a few rounds cover that.
+    let mut decoded = path.as_bytes().to_vec();
+    for _ in 0..3 {
+        if dot_segment_in(&decoded) {
+            return true;
+        }
+        let next = percent_decoded(&decoded);
+        if next == decoded {
+            return false;
+        }
+        decoded = next;
+    }
+    dot_segment_in(&decoded)
+}
+
+fn dot_segment_in(path: &[u8]) -> bool {
+    path.split(|byte| matches!(byte, b'/' | b'\\'))
+        .any(|segment| {
+            // `;` starts a segment's parameters, which some servers drop before resolving.
+            let name = segment
+                .split(|byte| *byte == b';')
+                .next()
+                .unwrap_or(segment);
+            name == b"." || name == b".."
+        })
+}
+
+/// `text` with each `%XX` turned into its byte, once; what is not an escape stays.
+fn percent_decoded(text: &[u8]) -> Vec<u8> {
+    let hex = |byte: Option<&u8>| byte.and_then(|byte| (*byte as char).to_digit(16));
+    let mut decoded = Vec::with_capacity(text.len());
+    let mut at = 0;
+    while at < text.len() {
+        match (text[at], hex(text.get(at + 1)), hex(text.get(at + 2))) {
+            (b'%', Some(high), Some(low)) => {
+                decoded.push((high * 16 + low) as u8);
+                at += 3;
+            }
+            (byte, ..) => {
+                decoded.push(byte);
+                at += 1;
+            }
+        }
+    }
+    decoded
+}
+
 impl FromStr for PathPattern {
     type Err = HttpError;
 
@@ -318,6 +373,58 @@ mod tests {
             "/re*po".parse::<PathPattern>(),
             Err(HttpError::PathSegment(..))
         ));
+    }
+
+    #[test]
+    fn dot_segments_are_told_however_they_are_written() {
+        // A pattern takes such a path as it is written, and the origin would serve another:
+        // that is why the proxy asks this before it asks the patterns.
+        assert!(pattern("/dist/**").matches("/dist/../en/about"));
+        assert!(has_dot_segment("/dist/../en/about"));
+
+        for path in [
+            "/dist/../en/about",
+            "/dist/..",
+            "/../x",
+            "/a/./b",
+            "/a/.",
+            "/dist/%2e%2e/en",
+            "/dist/%2E%2e/en",
+            "/dist/.%2e/en",
+            "/a/%2e/b",
+            "/a/..%2f..%2fb",
+            "/a/..%2Fb",
+            "/a/b%2f..",
+            "/a/..%5cb",
+            "/a\\..\\b",
+            "/a/..;x=1/b",
+            "/a/.;/b",
+            "/a/%252e%252e/b",
+            "/a/%25252e%25252e/b",
+            "/a/..?x=1",
+        ] {
+            assert!(has_dot_segment(path), "{path}");
+        }
+        for path in [
+            "/",
+            "/a/b",
+            "/.well-known/x",
+            "/a/..b",
+            "/a/b../c",
+            "/a/.../b",
+            "/a/.hidden",
+            "/@types%2fnode",
+            "/a/b.tar.gz",
+            "/a/%2e%2eb",
+            "/a/x;v=..",
+            "/a/100%25/b",
+            "/a/%zz/b",
+            "/a/b%",
+            "/a?x=../y",
+            "/a?x=%2e%2e",
+        ] {
+            assert!(!has_dot_segment(path), "{path}");
+        }
     }
 
     #[test]
