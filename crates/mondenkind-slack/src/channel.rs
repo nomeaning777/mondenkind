@@ -22,7 +22,7 @@ use crate::interaction::{
     ButtonValue, INPUT_EXPIRY, INPUT_REASON, Interaction, MODAL_APPROVE, MODAL_DENY, ModalContext,
     approve_modal, deny_modal, modal_error,
 };
-use crate::render::{ACTION_APPROVE, ACTION_APPROVE_WITH, ACTION_DENY, Message, render};
+use crate::render::{ACTION_APPROVE, ACTION_APPROVE_WITH, ACTION_DENY, Message, escape, render};
 use crate::socket::{Envelope, EnvelopeHandler};
 use crate::web::{WebApi, WebApiError};
 
@@ -115,12 +115,12 @@ impl<H: DecisionHandler> SlackChannel<H> {
         Ok(())
     }
 
-    /// A message only `user` sees, in `channel`.
+    /// A message only `user` sees, in `channel`: `text` as it is, none of it Slack's syntax.
     async fn whisper(&self, channel: &str, user: &str, text: &str) -> Result<(), WebApiError> {
         self.bot
             .call::<Value>(
                 "chat.postEphemeral",
-                &json!({ "channel": channel, "user": user, "text": text }),
+                &json!({ "channel": channel, "user": user, "text": escape(text) }),
             )
             .await?;
         Ok(())
@@ -570,6 +570,31 @@ mod tests {
         assert_eq!(
             seen[0].body,
             json!({"channel": "D0ALICE", "user": "U0ALICE", "text": "approval may last at most 2h"})
+        );
+    }
+
+    #[tokio::test]
+    async fn what_is_whispered_is_text_and_not_slack_syntax() {
+        let refused = DecisionError::Refused(api::Error {
+            code: api::ErrorCode::InvalidRequest,
+            message: "expiry <!channel> is no duration & <1h is".into(),
+        });
+        let (channel, seen) = channel(Err(refused)).await;
+        let value = ButtonValue {
+            request: "r1".into(),
+            expires_in: None,
+            max_duration: None,
+        };
+
+        channel
+            .handle(envelope(click(ACTION_APPROVE, &value)))
+            .await;
+
+        let seen = calls(&seen, 1).await;
+        assert_eq!(seen[0].path, "/api/chat.postEphemeral");
+        assert_eq!(
+            seen[0].body["text"],
+            "expiry &lt;!channel&gt; is no duration &amp; &lt;1h is"
         );
     }
 
