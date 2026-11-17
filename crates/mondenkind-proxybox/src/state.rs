@@ -13,7 +13,9 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use jiff::Timestamp;
 use mondenkind_core::SecretRef;
-use mondenkind_core::{PermissionRequest, Policy, PolicyError, RequestId, RequestLimits, UserId};
+use mondenkind_core::{
+    GroupId, PermissionRequest, Policy, PolicyError, RequestId, RequestLimits, UserId,
+};
 use mondenkind_store::{AuditEvent, Definitions, OwnedSecret, Store, StoreError, Via};
 use tracing::{error, info, warn};
 
@@ -302,6 +304,17 @@ impl PersistentPolicy {
         self.definitions
             .contacts
             .get(user)?
+            .get(channel)
+            .map(String::as_str)
+    }
+
+    /// Where requests from `group`'s environments are posted on `channel`, as in `slack` →
+    /// `C0…`, if the definitions name a place. A place is nobody: [`Self::user_by_contact`]
+    /// does not look here.
+    pub fn group_contact(&self, group: &GroupId, channel: &str) -> Option<&str> {
+        self.definitions
+            .group_contacts
+            .get(group)?
             .get(channel)
             .map(String::as_str)
     }
@@ -659,6 +672,7 @@ mod tests {
                 Principal::User(alice()),
             )],
             contacts: BTreeMap::new(),
+            group_contacts: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
             additional_groups: BTreeMap::new(),
@@ -785,6 +799,30 @@ mod tests {
     }
 
     #[test]
+    fn a_groups_place_is_looked_up_and_is_nobody() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let infra = GroupId::new("infra").unwrap();
+        let mut definitions = definitions();
+        definitions.group_contacts.insert(
+            infra.clone(),
+            BTreeMap::from([("slack".to_owned(), "C0INFRA".to_owned())]),
+        );
+        let persistent = PersistentPolicy::new(policy(), definitions, store);
+        assert_eq!(persistent.group_contact(&infra, "slack"), Some("C0INFRA"));
+        assert_eq!(persistent.group_contact(&infra, "matrix"), None);
+        assert_eq!(
+            persistent.group_contact(&GroupId::new("ops").unwrap(), "slack"),
+            None
+        );
+        // Nobody clicks as the channel, and alice is who she was.
+        assert_eq!(persistent.user_by_contact("slack", "C0INFRA"), None);
+        assert_eq!(
+            persistent.user_by_contact("slack", "U0ALICE"),
+            Some(&alice())
+        );
+    }
+
+    #[test]
     fn replacing_definitions_rebuilds_the_policy_and_keeps_requests() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let mut persistent = PersistentPolicy::new(policy(), definitions(), store.clone());
@@ -815,9 +853,19 @@ mod tests {
             EnvironmentId::new("dev2").unwrap(),
             Principal::User(alice()),
         ));
+        // And the group infra appears, naming where its requests go.
+        let infra = GroupId::new("infra").unwrap();
+        next.attachments
+            .insert(Principal::Group(infra.clone()), Attachment::default());
+        next.group_contacts.insert(
+            infra.clone(),
+            BTreeMap::from([("slack".to_owned(), "C0INFRA".to_owned())]),
+        );
+        assert_eq!(persistent.group_contact(&infra, "slack"), None);
         persistent
             .replace_definitions(next, Via::AdminApi, None)
             .unwrap();
+        assert_eq!(persistent.group_contact(&infra, "slack"), Some("C0INFRA"));
 
         assert_eq!(persistent.contact(&alice(), "slack"), None);
         assert_eq!(
@@ -841,6 +889,7 @@ mod tests {
             loaded.contact(&alice(), "matrix"),
             Some("@alice:example.org")
         );
+        assert_eq!(loaded.group_contact(&infra, "slack"), Some("C0INFRA"));
     }
 
     #[test]

@@ -20,7 +20,8 @@ use crate::{
     ssh_targets_value, tcp_from_value, tcp_value,
 };
 
-/// Where a user can be reached, per channel: `slack` → `U0…`.
+/// Where a user can be reached, per channel: `slack` → `U0…`. For a group, where its
+/// requests are posted: `slack` → `C0…`.
 pub type Contacts = BTreeMap<String, String>;
 
 /// The secrets one principal declares, by name.
@@ -54,6 +55,10 @@ pub struct Definitions {
     pub attachments: BTreeMap<Principal, Attachment>,
     pub environments: Vec<IsolatedEnvironment>,
     pub contacts: BTreeMap<UserId, Contacts>,
+    /// Where requests from each group's environments are posted, for the groups that name
+    /// a place. A place and not a person: who a member is, is said by the member's own
+    /// contact, and several groups may name the same place.
+    pub group_contacts: BTreeMap<GroupId, Contacts>,
     pub secrets: BTreeMap<Principal, Secrets>,
     /// The users in each group; any of them approves requests from the group's environments.
     pub members: BTreeMap<GroupId, BTreeSet<UserId>>,
@@ -358,6 +363,7 @@ pub(crate) fn replace(
          DELETE FROM attachments;
          DELETE FROM secrets;
          DELETE FROM user_contacts;
+         DELETE FROM group_contacts;
          DELETE FROM users;
          DELETE FROM groups;
          DELETE FROM permissions;
@@ -463,6 +469,20 @@ pub(crate) fn replace(
             transaction.execute(
                 "INSERT INTO user_contacts (user_id, channel, external_id) VALUES (?1, ?2, ?3)",
                 params![user.as_str(), channel, external_id],
+            )?;
+        }
+    }
+
+    for (group, contacts) in &definitions.group_contacts {
+        // As for a user: a group not listed as a principal is listed, so the row has one.
+        transaction.execute(
+            "INSERT OR IGNORE INTO groups (id) VALUES (?1)",
+            params![group.as_str()],
+        )?;
+        for (channel, external_id) in contacts {
+            transaction.execute(
+                "INSERT INTO group_contacts (group_id, channel, external_id) VALUES (?1, ?2, ?3)",
+                params![group.as_str(), channel, external_id],
             )?;
         }
     }
@@ -747,6 +767,25 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
             definitions
                 .contacts
                 .entry(user)
+                .or_default()
+                .insert(channel, external_id);
+        }
+        let mut statement = transaction.prepare(
+            "SELECT group_id, channel, external_id FROM group_contacts ORDER BY group_id, channel",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (group_id, channel, external_id) = row?;
+            let group = id::<GroupId>("group_contacts", &group_id)?;
+            definitions
+                .group_contacts
+                .entry(group)
                 .or_default()
                 .insert(channel, external_id);
         }
@@ -1226,6 +1265,17 @@ mod tests {
                 user("alice"),
                 Contacts::from([("slack".to_owned(), "U0ALICE".to_owned())]),
             )]),
+            // Two groups, one place.
+            group_contacts: BTreeMap::from([
+                (
+                    GroupId::new("infra").unwrap(),
+                    Contacts::from([("slack".to_owned(), "C0OPS".to_owned())]),
+                ),
+                (
+                    GroupId::new("shared").unwrap(),
+                    Contacts::from([("slack".to_owned(), "C0OPS".to_owned())]),
+                ),
+            ]),
             members: BTreeMap::from([(
                 GroupId::new("infra").unwrap(),
                 BTreeSet::from([user("alice"), user("bob")]),
@@ -1282,6 +1332,8 @@ mod tests {
         assert_eq!(read.attachments, written.attachments);
         assert_eq!(read.environments, written.environments);
         assert_eq!(read.contacts, written.contacts);
+        assert_eq!(read.group_contacts, written.group_contacts);
+        assert_eq!(read.group_contacts.len(), 2);
         assert_eq!(read.secrets, written.secrets);
         assert_eq!(read.members, written.members);
         assert_eq!(read.additional_groups, written.additional_groups);
@@ -1447,6 +1499,7 @@ mod tests {
         assert!(definitions.attachments.is_empty());
         assert!(definitions.environments.is_empty());
         assert!(definitions.contacts.is_empty());
+        assert!(definitions.group_contacts.is_empty());
     }
 
     #[test]
@@ -1461,6 +1514,7 @@ mod tests {
         assert!(read.permission_sets.is_empty());
         assert!(read.environments.is_empty());
         assert!(read.contacts.is_empty());
+        assert!(read.group_contacts.is_empty());
         assert!(read.secrets.is_empty());
         assert_eq!(
             read.attachments.keys().collect::<Vec<_>>(),
@@ -1484,6 +1538,25 @@ mod tests {
             read.attachments
                 .contains_key(&Principal::User(user("dave")))
         );
+    }
+
+    #[test]
+    fn a_place_for_an_unlisted_group_lists_the_group() {
+        let store = Store::open_in_memory().unwrap();
+        let infra = GroupId::new("infra").unwrap();
+        let definitions = Definitions {
+            group_contacts: BTreeMap::from([(
+                infra.clone(),
+                Contacts::from([("slack".to_owned(), "C0INFRA".to_owned())]),
+            )]),
+            ..Default::default()
+        };
+        store.replace_definitions(&definitions).unwrap();
+        let read = store.definitions().unwrap();
+        assert!(read.attachments.contains_key(&Principal::Group(infra)));
+        assert_eq!(read.group_contacts, definitions.group_contacts);
+        // A place is not a person: it is among no user's contacts.
+        assert!(read.contacts.is_empty());
     }
 
     #[test]

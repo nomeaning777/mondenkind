@@ -272,6 +272,14 @@ const MIGRATIONS: &[&str] = &[
     // that a build from before, which would read past them and put the secret into requests
     // of every method and for every placeholder, does not open the store.
     "",
+    // 27: where a group's requests are posted, per channel. A place and not a person: several
+    // groups may name the same one, which no two users do
+    "CREATE TABLE group_contacts (
+         group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+         channel TEXT NOT NULL,
+         external_id TEXT NOT NULL,
+         PRIMARY KEY (group_id, channel)
+     );",
 ];
 
 /// The schema version this build writes.
@@ -425,6 +433,68 @@ mod tests {
         connection
             .execute_batch("UPDATE requests SET owner_kind = 'group', owner_id = 'infra'")
             .unwrap();
+    }
+
+    #[test]
+    fn a_store_from_before_groups_named_a_place_is_brought_up() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .unwrap();
+        for (index, migration) in MIGRATIONS[..26].iter().enumerate() {
+            let version = index + 1;
+            connection
+                .execute_batch(&format!(
+                    "BEGIN; {migration} PRAGMA user_version = {version}; COMMIT;"
+                ))
+                .unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO users (id) VALUES ('alice');
+                 INSERT INTO user_contacts (user_id, channel, external_id)
+                     VALUES ('alice', 'slack', 'U0ALICE');
+                 INSERT INTO groups (id) VALUES ('infra'), ('ops');",
+            )
+            .unwrap();
+        migrate(&connection).unwrap();
+        // What was there stays, and no group has a place yet.
+        let contacts: i64 = connection
+            .query_row("SELECT count(*) FROM user_contacts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(contacts, 1);
+        let places = |connection: &Connection| -> i64 {
+            connection
+                .query_row("SELECT count(*) FROM group_contacts", [], |row| row.get(0))
+                .unwrap()
+        };
+        assert_eq!(places(&connection), 0);
+        // Two groups may name one place, which two users may not.
+        connection
+            .execute_batch(
+                "INSERT INTO group_contacts (group_id, channel, external_id)
+                     VALUES ('infra', 'slack', 'C0OPS'), ('ops', 'slack', 'C0OPS');",
+            )
+            .unwrap();
+        // A group has one place per channel, and only a group there is has one.
+        for row in [
+            "('infra', 'slack', 'C0OTHER')",
+            "('ghosts', 'slack', 'C0OPS')",
+        ] {
+            assert!(
+                connection
+                    .execute_batch(&format!(
+                        "INSERT INTO group_contacts (group_id, channel, external_id) VALUES {row};"
+                    ))
+                    .is_err(),
+                "{row}"
+            );
+        }
+        // A group that goes takes its place with it.
+        connection
+            .execute_batch("DELETE FROM groups WHERE id = 'ops'")
+            .unwrap();
+        assert_eq!(places(&connection), 1);
     }
 
     #[test]

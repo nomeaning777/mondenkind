@@ -653,6 +653,7 @@ pub(crate) mod tests {
             ]),
             environments: vec![dev, other],
             contacts: BTreeMap::new(),
+            group_contacts: BTreeMap::new(),
             mcp_servers: BTreeMap::from([(
                 McpServerId::new("docs").unwrap(),
                 McpServerSpec {

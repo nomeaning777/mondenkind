@@ -258,6 +258,20 @@ impl<H: DecisionHandler> SlackChannel<H> {
 /// The channel's name in records of where requests were posted.
 pub const CHANNEL_NAME: &str = "slack";
 
+/// Whether `id` is the id of a Slack channel, a place messages are posted in for whoever is
+/// there: `C` or `G`, then capital letters and digits (`C0123ABCDE`). A channel's name
+/// (`#infra`) is not one, nor is a person's id (`U…`) or that of a direct message (`D…`),
+/// which lead to one person.
+pub fn is_channel_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix(['C', 'G']) else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+}
+
 #[async_trait]
 impl<H: DecisionHandler> ApprovalChannel for SlackChannel<H> {
     fn name(&self) -> &str {
@@ -571,6 +585,34 @@ mod tests {
             seen[0].body,
             json!({"channel": "D0ALICE", "user": "U0ALICE", "text": "approval may last at most 2h"})
         );
+    }
+
+    #[test]
+    fn a_channel_id_is_told_from_a_name_and_from_a_person() {
+        for id in ["C0123ABCDE", "C024BE91L", "G0123ABCDE", "C1"] {
+            assert!(is_channel_id(id), "{id}");
+        }
+        for id in [
+            "",
+            "C",
+            "#infra",
+            "infra",
+            "general",
+            "c0123abcde",
+            "C0123abcde",
+            "U0ALICE",
+            "W0ALICE",
+            "D0123ABCDE",
+            "C0123-ABCDE",
+            " C0123ABCDE",
+            "C0123ABCDE ",
+            "C0123ABCDE\n",
+            "<#C0123ABCDE>",
+            "https://example.slack.com/archives/C0123ABCDE",
+            "C０１２３",
+        ] {
+            assert!(!is_channel_id(id), "{id:?}");
+        }
     }
 
     #[tokio::test]

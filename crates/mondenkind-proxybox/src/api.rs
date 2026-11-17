@@ -2122,6 +2122,7 @@ mod tests {
             ]),
             environments: vec![dev],
             contacts: BTreeMap::new(),
+            group_contacts: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             members: BTreeMap::new(),
             additional_groups: BTreeMap::new(),

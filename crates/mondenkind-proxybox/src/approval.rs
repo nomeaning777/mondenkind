@@ -166,6 +166,76 @@ mod tests {
         )
     }
 
+    /// Group `infra` (members alice and bob) owns `shared`, which has one pending request,
+    /// `r1`, and the group names a place for its requests. carol is a user as well, known
+    /// on Slack as the others are, and no member.
+    fn group_handler() -> PolicyDecisionHandler {
+        use mondenkind_core::GroupId;
+        let user = |name: &str| UserId::new(name).unwrap();
+        let infra = GroupId::new("infra").unwrap();
+        let prod = PermissionSetId::new("prod").unwrap();
+        let mut policy = Policy::build(
+            vec![PermissionSet::new(
+                prod.clone(),
+                vec![Permission::domain(DomainMatcher::Suffix(
+                    DomainName::parse("prod.example.net").unwrap(),
+                ))],
+            )],
+            BTreeMap::from([
+                (Principal::User(user("alice")), Attachment::default()),
+                (Principal::User(user("bob")), Attachment::default()),
+                (Principal::User(user("carol")), Attachment::default()),
+                (
+                    Principal::Group(infra.clone()),
+                    Attachment {
+                        granted: Vec::new(),
+                        requestable: vec![prod.clone()],
+                        selectable: Vec::new(),
+                    },
+                ),
+            ]),
+            vec![IsolatedEnvironment::new(
+                EnvironmentId::new("shared").unwrap(),
+                Principal::Group(infra.clone()),
+            )],
+            BTreeMap::new(),
+            BTreeMap::from([(
+                infra.clone(),
+                [user("alice"), user("bob")].into_iter().collect(),
+            )]),
+            BTreeMap::new(),
+        )
+        .unwrap();
+        policy
+            .submit_request(
+                PermissionRequest::new(
+                    RequestId::new("r1").unwrap(),
+                    EnvironmentId::new("shared").unwrap(),
+                    vec![RequestedItem::Set(prod)],
+                    "deploy",
+                    None,
+                    Timestamp::now(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mut definitions = mondenkind_store::Definitions::default();
+        for (name, contact) in [("alice", "U0ALICE"), ("bob", "U0BOB"), ("carol", "U0CAROL")] {
+            definitions.contacts.insert(
+                user(name),
+                BTreeMap::from([("slack".to_owned(), contact.to_owned())]),
+            );
+        }
+        definitions.group_contacts.insert(
+            infra,
+            BTreeMap::from([("slack".to_owned(), "C0INFRA".to_owned())]),
+        );
+        PolicyDecisionHandler::new(
+            crate::state::shared_in_memory_with(policy, definitions),
+            "slack",
+        )
+    }
+
     fn decision(actor: &str, request: &str, action: Action) -> Decision {
         Decision {
             request: request.into(),
@@ -228,6 +298,70 @@ mod tests {
                 .request(&RequestId::new("r1").unwrap())
                 .unwrap()
                 .is_pending()
+        );
+    }
+
+    #[tokio::test]
+    async fn whoever_sees_a_groups_request_decides_it_only_as_a_member() {
+        // A request posted in a place is seen, buttons and all, by whoever is there: users
+        // who are not of the group, and people the definitions do not know.
+        let handler = group_handler();
+        let pending = || {
+            crate::state::read(&handler.policy)
+                .request(&RequestId::new("r1").unwrap())
+                .unwrap()
+                .is_pending()
+        };
+        for action in [
+            Action::Approve { expires_in: None },
+            Action::Deny {
+                reason: Some("no".into()),
+            },
+        ] {
+            let error = handler
+                .decide(decision("U0CAROL", "r1", action))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    DecisionError::Refused(api::Error {
+                        code: api::ErrorCode::NotAnApprover,
+                        ..
+                    })
+                ),
+                "{error:?}"
+            );
+            // What carol is shown, and she alone.
+            assert_eq!(
+                error.to_string(),
+                "request r1: carol is not one of its approvers"
+            );
+            assert!(pending());
+        }
+        // Nobody is the place, and nobody is a stranger.
+        for actor in ["C0INFRA", "U0MALLORY"] {
+            let error = handler
+                .decide(decision(actor, "r1", Action::Approve { expires_in: None }))
+                .await
+                .unwrap_err();
+            assert_eq!(error, DecisionError::UnknownActor(Actor::new(actor)));
+            assert_eq!(error.to_string(), format!("{actor} is not a known user"));
+            assert!(pending());
+        }
+        // A member decides, as the member.
+        let request = handler
+            .decide(decision(
+                "U0BOB",
+                "r1",
+                Action::Approve { expires_in: None },
+            ))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&request.state, api::RequestState::Approved { by, .. } if by == "bob"),
+            "{:?}",
+            request.state
         );
     }
 

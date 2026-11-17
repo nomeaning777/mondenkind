@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use mondenkind_approval::{ApprovalChannel, MessageRef, Recipient};
-use mondenkind_core::RequestId;
+use mondenkind_core::{Principal, RequestId};
 use mondenkind_store::ChannelPost;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -64,6 +64,12 @@ pub fn channel() -> (Notifications, mpsc::UnboundedReceiver<RequestEvent>) {
 /// they stand at posting time; one decision updates every post. A request made when the
 /// environment's name was another owner's is posted to nobody: it is not the present
 /// approvers' to see or decide.
+///
+/// A group may name a place for the requests of the environments it owns. Such a request
+/// is posted there once and to no member; who may decide it does not change by that, the
+/// place only says where it is read. When the place cannot be posted to, the members are
+/// told one by one as if the group named none: a request nobody hears of would wait until
+/// it expires.
 pub struct Notifier {
     policy: SharedPolicy,
     channel: Box<dyn ApprovalChannel>,
@@ -131,41 +137,71 @@ impl Notifier {
                 warn!(request = %id, environment = %request.environment, "nobody can approve this request; not posting it");
                 return;
             }
-            let mut recipients = Vec::new();
+            // The place is the owning group's. A group the environment only draws on
+            // decides nothing for it, and its place is not where these requests go.
+            let place = match &environment.owner {
+                Principal::Group(group) => policy
+                    .group_contact(group, self.channel.name())
+                    .map(|contact| (Recipient::new(contact), group.clone())),
+                Principal::User(_) => None,
+            };
+            let mut members = Vec::new();
             for approver in approvers {
                 match policy.contact(approver, self.channel.name()) {
-                    Some(contact) => recipients.push((Recipient::new(contact), approver.clone())),
+                    Some(contact) => members.push((Recipient::new(contact), approver.clone())),
                     None => {
                         debug!(request = %id, %approver, channel = self.channel.name(), "approver has no contact on the channel")
                     }
                 }
             }
-            if recipients.is_empty() {
+            if place.is_none() && members.is_empty() {
                 warn!(request = %id, environment = %request.environment, channel = self.channel.name(), "none of the approvers has a contact on the channel; not posting");
                 return;
             }
-            (recipients, request_view(&policy, request))
+            (place, members, request_view(&policy, request))
         };
-        let (recipients, view) = prepared;
-        for (recipient, approver) in recipients {
+        let (place, members, view) = prepared;
+        if let Some((recipient, group)) = place {
+            match self.channel.post(&recipient, &view).await {
+                Ok(message) => {
+                    info!(request = %id, %group, %recipient, %message, "request posted where the group's requests go");
+                    self.remember(&id, &recipient, message);
+                    return;
+                }
+                Err(error) if members.is_empty() => {
+                    warn!(request = %id, %group, %recipient, %error, channel = self.channel.name(), "could not post the request where the group's requests go, and none of its members has a contact on the channel; nobody is told of it");
+                    return;
+                }
+                Err(error) => {
+                    warn!(request = %id, %group, %recipient, %error, members = members.len(), "could not post the request where the group's requests go; posting to its members instead")
+                }
+            }
+        }
+        for (recipient, approver) in members {
             match self.channel.post(&recipient, &view).await {
                 Ok(message) => {
                     info!(request = %id, %approver, %recipient, %message, "request posted to an approver");
-                    let record = ChannelPost {
-                        channel: self.channel.name().to_owned(),
-                        recipient: recipient.to_string(),
-                        message: message.to_string(),
-                    };
-                    if let Err(error) = read(&self.policy).store().add_channel_post(&id, &record) {
-                        warn!(request = %id, %error, "could not save where the request was posted; it cannot be updated after a restart");
-                    }
-                    self.posted.entry(id.clone()).or_default().push(message);
+                    self.remember(&id, &recipient, message);
                 }
                 Err(error) => {
                     warn!(request = %id, %recipient, %error, "could not post the request")
                 }
             }
         }
+    }
+
+    /// Keeps where `id` was posted, here and in the store, so that the post is updated when
+    /// the request changes, after a restart too.
+    fn remember(&mut self, id: &RequestId, recipient: &Recipient, message: MessageRef) {
+        let record = ChannelPost {
+            channel: self.channel.name().to_owned(),
+            recipient: recipient.to_string(),
+            message: message.to_string(),
+        };
+        if let Err(error) = read(&self.policy).store().add_channel_post(id, &record) {
+            warn!(request = %id, %error, "could not save where the request was posted; it cannot be updated after a restart");
+        }
+        self.posted.entry(id.clone()).or_default().push(message);
     }
 
     async fn update(&mut self, id: RequestId) {
@@ -221,11 +257,12 @@ pub(crate) mod tests {
         },
     }
 
-    /// Records calls; fails every call when `broken`.
+    /// Records calls; fails every call when `broken`, and a post to any of `refuses`.
     #[derive(Clone, Default)]
     pub(crate) struct FakeChannel {
         pub(crate) calls: Arc<Mutex<Vec<Call>>>,
         pub(crate) broken: bool,
+        pub(crate) refuses: Vec<String>,
     }
 
     fn state_name(state: &api::RequestState) -> String {
@@ -248,6 +285,9 @@ pub(crate) mod tests {
         ) -> Result<MessageRef, ChannelError> {
             if self.broken {
                 return Err("slack is down".into());
+            }
+            if self.refuses.iter().any(|refused| refused == to.as_str()) {
+                return Err("not_in_channel".into());
             }
             self.calls.lock().unwrap().push(Call::Post {
                 to: to.to_string(),
@@ -319,6 +359,17 @@ pub(crate) mod tests {
 
     /// Group `infra` (members alice, bob and carol) owns `shared`; alice and bob have contacts.
     fn group_notifier(channel: FakeChannel) -> (Notifications, Notifier, SharedPolicy) {
+        group_notifier_at(channel, None, &[("alice", "D0ALICE"), ("bob", "D0BOB")])
+    }
+
+    /// As [`group_notifier`], with the place `infra` names for its requests, if it names
+    /// one, and the contacts given. alice has an environment of her own besides, `mine`,
+    /// which draws on `infra`.
+    fn group_notifier_at(
+        channel: FakeChannel,
+        place: Option<&str>,
+        contacts: &[(&str, &str)],
+    ) -> (Notifications, Notifier, SharedPolicy) {
         use mondenkind_core::GroupId;
         let prod = PermissionSet::new(
             PermissionSetId::new("prod").unwrap(),
@@ -342,10 +393,19 @@ pub(crate) mod tests {
                     },
                 ),
             ]),
-            vec![IsolatedEnvironment::new(
-                EnvironmentId::new("shared").unwrap(),
-                Principal::Group(GroupId::new("infra").unwrap()),
-            )],
+            vec![
+                IsolatedEnvironment::new(
+                    EnvironmentId::new("shared").unwrap(),
+                    Principal::Group(GroupId::new("infra").unwrap()),
+                ),
+                IsolatedEnvironment {
+                    additional_groups: [GroupId::new("infra").unwrap()].into(),
+                    ..IsolatedEnvironment::new(
+                        EnvironmentId::new("mine").unwrap(),
+                        Principal::User(user("alice")),
+                    )
+                },
+            ],
             BTreeMap::new(),
             BTreeMap::from([(
                 GroupId::new("infra").unwrap(),
@@ -357,16 +417,193 @@ pub(crate) mod tests {
         )
         .unwrap();
         let mut definitions = mondenkind_store::Definitions::default();
-        for (name, contact) in [("alice", "D0ALICE"), ("bob", "D0BOB")] {
+        for (name, contact) in contacts {
             definitions.contacts.insert(
                 user(name),
-                BTreeMap::from([("fake".to_owned(), contact.to_owned())]),
+                BTreeMap::from([("fake".to_owned(), (*contact).to_owned())]),
+            );
+        }
+        if let Some(place) = place {
+            definitions.group_contacts.insert(
+                GroupId::new("infra").unwrap(),
+                BTreeMap::from([("fake".to_owned(), place.to_owned())]),
             );
         }
         let policy = crate::state::shared_in_memory_with(policy, definitions);
         let (notifications, events) = super::channel();
         let notifier = Notifier::new(policy.clone(), Box::new(channel), events);
         (notifications, notifier, policy)
+    }
+
+    fn posted(to: &str, request: &str) -> Call {
+        Call::Post {
+            to: to.into(),
+            request: request.into(),
+            state: "pending".into(),
+        }
+    }
+
+    /// Where the store says `id` was posted.
+    fn recipients(policy: &SharedPolicy, id: &RequestId) -> Vec<String> {
+        read(policy)
+            .store()
+            .channel_posts()
+            .unwrap()
+            .get(id)
+            .map(|posts| posts.iter().map(|post| post.recipient.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn a_groups_request_is_posted_once_where_the_group_says() {
+        let channel = FakeChannel::default();
+        let (notifications, mut notifier, policy) = group_notifier_at(
+            channel.clone(),
+            Some("C0INFRA"),
+            &[("alice", "D0ALICE"), ("bob", "D0BOB")],
+        );
+        let id = submit(&policy, "r6", "shared");
+
+        notifications.submitted(&id);
+        let event = notifier.events.recv().await.unwrap();
+        notifier.handle(event).await;
+        // One post, in the place; alice and bob are reached on the channel and get none.
+        assert_eq!(
+            *channel.calls.lock().unwrap(),
+            vec![posted("C0INFRA", "r6")]
+        );
+        assert_eq!(recipients(&policy, &id), ["C0INFRA"]);
+
+        // A member decides, as a member does where there is no place; the one post says so.
+        crate::state::write(&policy)
+            .approve_request(
+                &id,
+                &user("bob"),
+                Timestamp::now(),
+                None,
+                mondenkind_store::Via::Slack,
+            )
+            .unwrap();
+        notifications.changed(&id);
+        drop(notifications);
+        notifier.run().await;
+        assert_eq!(
+            *channel.calls.lock().unwrap(),
+            vec![
+                posted("C0INFRA", "r6"),
+                Call::Update {
+                    message: "C0INFRA:r6".into(),
+                    request: "r6".into(),
+                    state: "approved".into(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_members_are_told_when_the_groups_place_cannot_be_posted_to() {
+        let channel = FakeChannel {
+            refuses: vec!["C0INFRA".into()],
+            ..Default::default()
+        };
+        let (notifications, mut notifier, policy) = group_notifier_at(
+            channel.clone(),
+            Some("C0INFRA"),
+            &[("alice", "D0ALICE"), ("bob", "D0BOB")],
+        );
+        let id = submit(&policy, "r7", "shared");
+
+        notifications.submitted(&id);
+        let event = notifier.events.recv().await.unwrap();
+        notifier.handle(event).await;
+        // As if the group named no place: the request is not left for nobody to hear of.
+        assert_eq!(
+            *channel.calls.lock().unwrap(),
+            vec![posted("D0ALICE", "r7"), posted("D0BOB", "r7")]
+        );
+        assert_eq!(recipients(&policy, &id), ["D0ALICE", "D0BOB"]);
+
+        // What was posted is what is updated; nothing is kept of the place.
+        crate::state::write(&policy)
+            .deny_request(
+                &id,
+                &user("alice"),
+                Timestamp::now(),
+                None,
+                mondenkind_store::Via::Slack,
+            )
+            .unwrap();
+        notifications.changed(&id);
+        drop(notifications);
+        notifier.run().await;
+        let updated: Vec<String> = channel
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|call| match call {
+                Call::Update { message, .. } => Some(message.clone()),
+                Call::Post { .. } => None,
+            })
+            .collect();
+        assert_eq!(updated, ["D0ALICE:r7", "D0BOB:r7"]);
+    }
+
+    #[tokio::test]
+    async fn a_groups_place_is_posted_to_though_no_member_is_reached_on_the_channel() {
+        // Nobody has a contact: without a place there is nowhere to post ...
+        let channel = FakeChannel::default();
+        let (_notifications, mut notifier, policy) = group_notifier_at(channel.clone(), None, &[]);
+        let id = submit(&policy, "r8", "shared");
+        notifier.handle(RequestEvent::Submitted(id.clone())).await;
+        assert!(channel.calls.lock().unwrap().is_empty());
+        assert!(recipients(&policy, &id).is_empty());
+
+        // ... and with one the request is read there, and decided some other way.
+        let channel = FakeChannel::default();
+        let (_notifications, mut notifier, policy) =
+            group_notifier_at(channel.clone(), Some("C0INFRA"), &[]);
+        let id = submit(&policy, "r8", "shared");
+        notifier.handle(RequestEvent::Submitted(id.clone())).await;
+        assert_eq!(
+            *channel.calls.lock().unwrap(),
+            vec![posted("C0INFRA", "r8")]
+        );
+        assert_eq!(recipients(&policy, &id), ["C0INFRA"]);
+
+        // A place that cannot be posted to, and no member to tell: nothing is posted, and
+        // nothing is remembered as posted.
+        let channel = FakeChannel {
+            refuses: vec!["C0INFRA".into()],
+            ..Default::default()
+        };
+        let (_notifications, mut notifier, policy) =
+            group_notifier_at(channel.clone(), Some("C0INFRA"), &[]);
+        let id = submit(&policy, "r8", "shared");
+        notifier.handle(RequestEvent::Submitted(id.clone())).await;
+        notifier.handle(RequestEvent::Changed(id.clone())).await;
+        assert!(channel.calls.lock().unwrap().is_empty());
+        assert!(notifier.posted.is_empty());
+        assert!(recipients(&policy, &id).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_users_request_goes_to_the_user_whatever_group_the_environment_draws_on() {
+        let channel = FakeChannel::default();
+        let (_notifications, mut notifier, policy) = group_notifier_at(
+            channel.clone(),
+            Some("C0INFRA"),
+            &[("alice", "D0ALICE"), ("bob", "D0BOB")],
+        );
+        // `mine` is alice's and draws on infra, which lends it the set it asks for. The
+        // group decides nothing for it: alice does, and she alone hears of it.
+        let id = submit(&policy, "r9", "mine");
+        notifier.handle(RequestEvent::Submitted(id.clone())).await;
+        assert_eq!(
+            *channel.calls.lock().unwrap(),
+            vec![posted("D0ALICE", "r9")]
+        );
+        assert_eq!(recipients(&policy, &id), ["D0ALICE"]);
     }
 
     #[tokio::test]

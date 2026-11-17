@@ -1095,6 +1095,12 @@ fn start_slack(
         .values()
         .filter(|contacts| contacts.contains_key(CHANNEL_NAME))
         .count();
+    let group_channels = state::read(&policy)
+        .definitions()
+        .group_contacts
+        .values()
+        .filter(|contacts| contacts.contains_key(CHANNEL_NAME))
+        .count();
     let (notifications, events) = mondenkind_proxybox::notify::channel();
     let channel = SlackChannel::new(
         bot,
@@ -1103,7 +1109,7 @@ fn start_slack(
     );
     let notifier = Notifier::new(policy, Box::new(channel.clone()), events).with_posted(posted);
     let socket = SocketMode::new(app).with_debug_reconnects(slack.debug_reconnects);
-    info!(users, "approvals over Slack");
+    info!(users, group_channels, "approvals over Slack");
     Ok((notifications, notifier.run(), socket.run(Arc::new(channel))))
 }
 

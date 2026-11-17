@@ -97,6 +97,8 @@
 //! [groups.infra]
 //! permission_sets = ["cloud"]
 //! members = ["alice", "bob"]       # any member approves requests from the group's environments
+//! slack_channel = "C0123ABCDE"     # those requests are posted in this Slack channel, once,
+//!                                  # and not to each member; the channel's ID, not its name
 //! kubernetes_namespaces = ["infra-env"]
 //! additional_groups = ["notes"]    # so does every environment infra is a principal of; a
 //!                                  # group so drawn on may draw on others; circles are refused
@@ -270,6 +272,10 @@ pub enum DefinitionsError {
         first: String,
         second: String,
     },
+    #[error(
+        "group {group}: slack_channel {channel:?} is not a Slack channel id: C or G, then capital letters and digits, as in \"C0123ABCDE\"; a channel's name and a person's id are not taken"
+    )]
+    SlackChannel { group: String, channel: String },
     #[error("{owner}: secret name {name:?}: {source}")]
     SecretName {
         owner: String,
@@ -879,6 +885,12 @@ pub struct GroupConfig {
     /// Declared users; any of them approves requests from the group's environments.
     #[serde(default)]
     pub members: Vec<String>,
+    /// The id of the Slack channel (`C…`) that requests from the group's environments are
+    /// posted in, once, for its members. A place and no more: who a member is, and so who
+    /// may decide there, is said by the member's own `slack`. Several groups may name the
+    /// same channel.
+    #[serde(default)]
+    pub slack_channel: Option<String>,
     /// Kubernetes namespaces whose workloads labelled `mondenkind/environment` are the
     /// group's environments, kept in step by the `kubernetes` subcommand.
     #[serde(default)]
@@ -1085,6 +1097,7 @@ impl DefinitionsFile {
             );
         }
         let mut members = BTreeMap::new();
+        let mut group_contacts: BTreeMap<GroupId, Contacts> = BTreeMap::new();
         for (name, group) in self.groups {
             let id = GroupId::new(&name).map_err(|e| DefinitionsError::GroupId(name.clone(), e))?;
             let users = group
@@ -1100,6 +1113,20 @@ impl DefinitionsFile {
                 .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
             if !users.is_empty() {
                 members.insert(id.clone(), users);
+            }
+            if let Some(channel) = group.slack_channel {
+                // An id and nothing else. A name does not say which channel, and a person's
+                // id would lead a group's requests to that one person.
+                if !mondenkind_slack::is_channel_id(&channel) {
+                    return Err(DefinitionsError::SlackChannel {
+                        group: name,
+                        channel,
+                    });
+                }
+                group_contacts.insert(
+                    id.clone(),
+                    Contacts::from([(SLACK_CHANNEL.to_owned(), channel)]),
+                );
             }
             let owner = Principal::Group(id);
             let drawn_on = group_ids(group.additional_groups)?;
@@ -1168,6 +1195,7 @@ impl DefinitionsFile {
             attachments,
             environments,
             contacts,
+            group_contacts,
             secrets,
             members,
             additional_groups,
@@ -3677,6 +3705,83 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
         );
         let error = DefinitionsFile::parse("[groups.infra]\nslack = \"U1\"\n").unwrap_err();
         assert!(error.to_string().contains("slack"), "{error}");
+    }
+
+    #[test]
+    fn a_group_names_the_slack_channel_its_requests_go_to() {
+        // No group of the example names one.
+        assert!(definitions(EXAMPLE).unwrap().group_contacts.is_empty());
+
+        let text = |channel: &str| {
+            format!(
+                "[users.alice]\nslack = \"U0ALICE\"\n[groups.infra]\nmembers = [\"alice\"]\nslack_channel = \"{channel}\"\n"
+            )
+        };
+        let infra = GroupId::new("infra").unwrap();
+        let slack = |id: &str| Contacts::from([("slack".to_owned(), id.to_owned())]);
+        let defs = definitions(&text("C0123ABCDE")).unwrap();
+        assert_eq!(
+            defs.group_contacts,
+            BTreeMap::from([(infra.clone(), slack("C0123ABCDE"))])
+        );
+        // The place is the group's and no person's: alice is who she was, and she alone is
+        // somebody.
+        assert_eq!(
+            defs.contacts,
+            BTreeMap::from([(UserId::new("alice").unwrap(), slack("U0ALICE"))])
+        );
+        // An older private channel's id.
+        assert_eq!(
+            definitions(&text("G0123ABCDE")).unwrap().group_contacts[&infra],
+            slack("G0123ABCDE")
+        );
+
+        // Two groups may name the same place, which two users may not; a group that names
+        // none has none.
+        let defs = definitions(
+            "[groups.infra]\nslack_channel = \"C0OPS\"\n[groups.ops]\nslack_channel = \"C0OPS\"\n[groups.quiet]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            defs.group_contacts,
+            BTreeMap::from([
+                (infra.clone(), slack("C0OPS")),
+                (GroupId::new("ops").unwrap(), slack("C0OPS")),
+            ])
+        );
+
+        // An id and nothing else: a name does not say which channel, a person's id or a
+        // direct message's leads to one person, and what is written is taken as it is.
+        for channel in [
+            "#infra",
+            "infra",
+            "U0ALICE",
+            "W0ALICE",
+            "D0123ABCDE",
+            "c0123abcde",
+            "C0123ABCDE ",
+            "",
+        ] {
+            let error = definitions(&text(channel)).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    DefinitionsError::SlackChannel { ref group, channel: ref found }
+                        if group == "infra" && found == channel
+                ),
+                "{channel:?}: {error}"
+            );
+        }
+        assert_eq!(
+            definitions(&text("#infra")).unwrap_err().to_string(),
+            "group infra: slack_channel \"#infra\" is not a Slack channel id: C or G, then capital letters and digits, as in \"C0123ABCDE\"; a channel's name and a person's id are not taken"
+        );
+
+        // The key is a group's: a user's `slack` says who the user is, and nothing says
+        // where a user's requests go but that.
+        let error =
+            DefinitionsFile::parse("[users.alice]\nslack_channel = \"C0123ABCDE\"\n").unwrap_err();
+        assert!(error.to_string().contains("slack_channel"), "{error}");
     }
 
     #[test]
