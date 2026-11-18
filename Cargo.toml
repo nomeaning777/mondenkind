@@ -11,6 +11,7 @@ members = [
   "crates/mondenkind-store",
   "crates/mondenkind-tailnet",
   "crates/mondenkind-tls",
+  "crates/mondenkind-warpgate",
 ]
 resolver = "3"
 

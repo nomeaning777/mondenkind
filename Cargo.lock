@@ -1742,6 +1742,7 @@ dependencies = [
  "mondenkind-store",
  "mondenkind-tailnet",
  "mondenkind-tls",
+ "mondenkind-warpgate",
  "regex",
  "ring",
  "rustls",
@@ -1830,6 +1831,24 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "x509-parser",
+]
+
+[[package]]
+name = "mondenkind-warpgate"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper-rustls",
+ "hyper-util",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

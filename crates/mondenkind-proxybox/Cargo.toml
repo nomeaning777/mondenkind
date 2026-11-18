@@ -45,5 +45,6 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid = { workspace = true }
 
 [dev-dependencies]
+mondenkind-warpgate = { path = "../mondenkind-warpgate" }
 ring = { workspace = true }
 tower = { workspace = true, features = ["util"] }
