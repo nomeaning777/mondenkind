@@ -19,6 +19,7 @@ mod request;
 mod secret;
 mod ssh;
 mod tcp;
+mod warpgate;
 
 pub use domain::{
     DomainError, DomainMatcher, DomainMatcherError, DomainName, DomainRegex, MAX_DOMAIN_LEN,
@@ -58,3 +59,4 @@ pub use ssh::{
     HOST_KEY_ALGORITHMS, HostKey, SshTarget, SshTargetError, SshTargetParts, UserPattern,
 };
 pub use tcp::{Ports, TcpAccess, TcpError};
+pub use warpgate::{BastionAddress, MAX_WARPGATE_ROLE_LEN, WarpgateRole, WarpgateRoleError};

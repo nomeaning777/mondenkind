@@ -52,6 +52,7 @@
 //! tcp = [{ domain = "db.example.com", ports = [5432, "6000-6010"] }]
 //! gcp = ["deploy"] # roles towards GCP, for the tokens of workload identity federation
 //! gcp_hosts = ["*.googleapis.com", "*.pkg.dev"] # Google's hosts, credentials pinned to those tokens
+//! warpgate = ["staging", "DB Admins"] # roles at the Warpgate bastion, by their names there
 //! # tokens ProxyBox signs that say who the environment is, for a program that checks them:
 //! # the audience it expects, what the set adds (a text, or a list that adds up with other
 //! # sets'), and where the proxy puts a fresh token into requests (one table, or a list)
@@ -204,6 +205,12 @@ pub enum DefinitionsError {
         role: String,
         #[source]
         source: mondenkind_core::IdError,
+    },
+    #[error("permission set {set}: warpgate: {source}")]
+    WarpgateRole {
+        set: String,
+        #[source]
+        source: mondenkind_core::WarpgateRoleError,
     },
     #[error("{field}: {source}")]
     Duration {
@@ -606,6 +613,10 @@ pub struct PermissionSetConfig {
     /// is looked at, and credentials brought in from elsewhere are refused.
     #[serde(default)]
     pub gcp_hosts: Vec<String>,
+    /// Roles at the Warpgate bastion, by their names there, letter for letter. Which targets
+    /// a role reaches is said at Warpgate; the set says who is to hold the role.
+    #[serde(default)]
+    pub warpgate: Vec<String>,
     /// Tokens ProxyBox signs that say who the environment is, each for an audience.
     #[serde(default)]
     pub jwt: Vec<JwtRuleConfig>,
@@ -1709,6 +1720,15 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
     for entry in &set.gcp_hosts {
         permissions.push(Permission::GcpHost(domain_matcher(name, entry)?));
     }
+    for role in &set.warpgate {
+        let role = mondenkind_core::WarpgateRole::new(role.as_str()).map_err(|source| {
+            DefinitionsError::WarpgateRole {
+                set: name.to_owned(),
+                source,
+            }
+        })?;
+        permissions.push(Permission::Warpgate(role));
+    }
     for rule in &set.jwt {
         let jwt_error = |source| DefinitionsError::Jwt {
             set: name.to_owned(),
@@ -2795,6 +2815,71 @@ env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_USER_TOKEN = "mondenkind-
             .into_definitions()
             .unwrap_err();
         assert!(matches!(error, DefinitionsError::GcpRole { .. }), "{error}");
+    }
+
+    #[test]
+    fn warpgate_roles_are_named_as_warpgate_has_them_and_held_through_sets() {
+        let text = r#"
+            [permission_sets.staging]
+            warpgate = ["staging", "DB Admins"]
+
+            [permission_sets.prod]
+            includes = ["staging"]
+            warpgate = ["prod-db"]
+
+            [users.alice]
+            permission_sets = ["staging"]
+            requestable_permission_sets = ["prod"]
+
+            [environments.dev]
+            owner = "user:alice"
+            addresses = ["10.0.0.5/32"]
+        "#;
+        let read = definitions(text).unwrap();
+        let shown = |set: &str| -> Vec<String> {
+            let found = read.permission_sets.iter().find(|s| s.id.as_str() == set);
+            let permissions = &found.unwrap().permissions;
+            permissions.iter().map(ToString::to_string).collect()
+        };
+        // Kept as written, capitals and spaces included; a set has the roles of the sets it
+        // includes, after its own.
+        assert_eq!(
+            shown("staging"),
+            ["warpgate role \"staging\"", "warpgate role \"DB Admins\""]
+        );
+        assert_eq!(
+            shown("prod"),
+            [
+                "warpgate role \"prod-db\"",
+                "warpgate role \"staging\"",
+                "warpgate role \"DB Admins\""
+            ]
+        );
+
+        // What the environment holds: the roles of the set its owner holds, with no end.
+        // The set to be asked for gives nothing until it is.
+        let policy = policy(text).unwrap();
+        let dev = policy.environment(&"dev".parse().unwrap()).unwrap();
+        let held = policy.warpgate_roles(dev, Timestamp::now());
+        let names: Vec<(&str, bool)> = held
+            .iter()
+            .map(|(role, end)| (role.as_str(), end.is_none()))
+            .collect();
+        assert_eq!(names, [("DB Admins", true), ("staging", true)]);
+
+        // What nobody means as a name is refused where the definitions are read.
+        for bad in ["\"\"", "\" staging\"", "\"db\\nread\""] {
+            let error = definitions(&format!("[permission_sets.x]\nwarpgate = [{bad}]\n"));
+            assert!(
+                matches!(error, Err(DefinitionsError::WarpgateRole { .. })),
+                "{bad}: {error:?}"
+            );
+        }
+        let error = definitions("[permission_sets.x]\nwarpgate = [\" staging\"]\n").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "permission set x: warpgate: Warpgate role \" staging\" begins or ends with a space; write the name without it"
+        );
     }
 
     #[test]

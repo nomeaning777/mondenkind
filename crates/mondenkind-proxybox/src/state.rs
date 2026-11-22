@@ -14,9 +14,11 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use jiff::Timestamp;
 use mondenkind_core::SecretRef;
 use mondenkind_core::{
-    GroupId, PermissionRequest, Policy, PolicyError, RequestId, RequestLimits, UserId,
+    BastionAddress, GroupId, PermissionRequest, Policy, PolicyError, RequestId, RequestLimits,
+    UserId,
 };
 use mondenkind_store::{AuditEvent, Definitions, OwnedSecret, Store, StoreError, Via};
+use tokio::sync::watch;
 use tracing::{error, info, warn};
 
 /// Shared, updatable policy. Approvals change it while the components keep reading it.
@@ -110,6 +112,9 @@ pub struct PersistentPolicy {
     store: Arc<Store>,
     /// The audit trail's counts, which the proxies and the API add to.
     audit: Arc<crate::audit::Audit>,
+    /// Tells whoever waits for it that what the policy gives changed
+    /// ([`PersistentPolicy::changes`]).
+    changes: watch::Sender<()>,
 }
 
 impl Deref for PersistentPolicy {
@@ -128,6 +133,7 @@ impl PersistentPolicy {
             definitions,
             audit: Arc::new(crate::audit::Audit::new(store.clone())),
             store,
+            changes: watch::Sender::new(()),
         }
     }
 
@@ -136,13 +142,36 @@ impl PersistentPolicy {
         &self.audit
     }
 
+    /// For whoever keeps something outside ProxyBox as the policy says, to know when to
+    /// look at the policy again: it is told whenever what the environments hold may have
+    /// changed otherwise than by time passing. That is when the definitions are replaced,
+    /// when a request is approved, and when an approval is revoked.
+    ///
+    /// Nothing is told when a request is made, is denied, or runs out unanswered: none of
+    /// that gives or takes anything. An approval that runs out is no change here at all:
+    /// what it gave was given with its end. And an owner who stores a secret or removes
+    /// one changes what a permission can hand out, not which permissions an environment
+    /// holds.
+    ///
+    /// What is told carries nothing, and is there to be waited for
+    /// ([`watch::Receiver::changed`]). Changes that come while nobody waits are one change
+    /// to whoever waits next.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    /// Tells that what the policy gives may have changed.
+    fn changed(&self) {
+        self.changes.send_replace(());
+    }
+
     /// The policy as the store describes it, with every recorded request put back.
     pub fn load(store: Arc<Store>, limits: RequestLimits) -> Result<Self, LoadError> {
         let applied = store.definitions()?;
         let owned = store.owned_secrets()?;
         let definitions = with_owned(&applied, &owned);
         let requests = store.requests()?;
-        let policy = build(&definitions, limits, requests);
+        let policy = build(&definitions, limits, None, requests);
         info!(
             permission_sets = definitions.permission_sets.len(),
             environments = definitions.environments.len(),
@@ -153,6 +182,14 @@ impl PersistentPolicy {
         let mut loaded = Self::new(policy, definitions, store);
         loaded.applied = applied;
         Ok(loaded)
+    }
+
+    /// Tells the policy where the Warpgate bastion takes logins, as ProxyBox's
+    /// configuration has it, or that there is none ([`Policy::set_bastion`]): an
+    /// environment that holds a role there then reaches it. Told when ProxyBox starts, it
+    /// stays told however the definitions change, as the limits on requests do.
+    pub fn set_bastion(&mut self, bastion: Option<BastionAddress>) {
+        self.policy.set_bastion(bastion);
     }
 
     /// Whether the definitions declare `owner`'s secret `name`, which no owner may then store.
@@ -284,10 +321,12 @@ impl PersistentPolicy {
     }
 
     /// The policy from `definitions` (the applied ones with the owners' secrets), the
-    /// requests carried over.
+    /// requests carried over, and with them what no definition says: the limits on
+    /// requests, and where the bastion is.
     fn rebuild(&mut self, definitions: Definitions) {
         let requests = self.policy.requests().cloned().collect();
-        self.policy = build(&definitions, self.policy.request_limits(), requests);
+        let (limits, bastion) = (self.policy.request_limits(), self.policy.bastion().cloned());
+        self.policy = build(&definitions, limits, bastion, requests);
         self.definitions = definitions;
     }
 
@@ -357,6 +396,7 @@ impl PersistentPolicy {
         );
         self.applied = definitions;
         self.rebuild(merged);
+        self.changed();
         info!(
             permission_sets = self.definitions.permission_sets.len(),
             environments = self.definitions.environments.len(),
@@ -396,6 +436,8 @@ impl PersistentPolicy {
         via: Via,
     ) -> Result<(), WriteError> {
         self.policy.approve_request(id, by, at, expires_at)?;
+        // Before it is recorded: the approval stands in memory whatever becomes of that.
+        self.changed();
         self.record(id, at, via)
     }
 
@@ -419,6 +461,7 @@ impl PersistentPolicy {
         via: Via,
     ) -> Result<(), WriteError> {
         self.policy.revoke_request(id, by, at)?;
+        self.changed();
         self.record(id, at, via)
     }
 
@@ -492,17 +535,20 @@ pub fn record_definitions(
     }
 }
 
-/// A policy from `definitions` with `requests` put back. `definitions` must have been
+/// A policy from `definitions` with `requests` put back, and told what the configuration
+/// says: the limits on requests, and where the bastion is. `definitions` must have been
 /// validated with [`Definitions::policy`]; requests that no longer fit are kept as history.
 fn build(
     definitions: &Definitions,
     limits: RequestLimits,
+    bastion: Option<BastionAddress>,
     requests: Vec<PermissionRequest>,
 ) -> Policy {
     let mut policy = definitions
         .policy()
         .expect("definitions were validated before they were stored");
     policy.set_request_limits(limits);
+    policy.set_bastion(bastion);
     for request in requests {
         if policy.environment(&request.environment).is_none() {
             warn!(request = %request.id, environment = %request.environment, "request refers to an environment that no longer exists");
@@ -893,6 +939,50 @@ mod tests {
     }
 
     #[test]
+    fn where_the_bastion_is_stays_told_however_the_definitions_change() {
+        use mondenkind_core::WarpgateRole;
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let mut persistent = PersistentPolicy::new(policy(), definitions(), store.clone());
+        let dev = EnvironmentId::new("dev").unwrap();
+        let host = DomainName::parse("warpgate.example.com").unwrap();
+        let now = at("2026-11-06T10:00:00Z");
+        assert_eq!(persistent.bastion(), None);
+        let bastion = BastionAddress::new(host.clone(), 2222);
+        persistent.set_bastion(Some(bastion.clone()));
+        assert_eq!(persistent.bastion(), Some(&bastion));
+        // Nothing holds a role yet, so nothing reaches it.
+        assert!(!persistent.tcp_decision(&dev, &host, 2222, now).is_allowed());
+
+        // The definitions are replaced, and give alice's environment a role: the policy
+        // built from them is told where the bastion is as the one before was, and the
+        // environment reaches it.
+        let mut next = definitions();
+        let hosts = PermissionSetId::new("hosts").unwrap();
+        let role = Permission::Warpgate(WarpgateRole::new("staging").unwrap());
+        next.permission_sets
+            .push(PermissionSet::new(hosts.clone(), vec![role]));
+        let alices = next.attachments.get_mut(&Principal::User(alice())).unwrap();
+        alices.granted.push(hosts);
+        persistent
+            .replace_definitions(next, Via::AdminApi, None)
+            .unwrap();
+        assert_eq!(persistent.bastion(), Some(&bastion));
+        assert!(persistent.tcp_decision(&dev, &host, 2222, now).is_allowed());
+        assert!(persistent.check_domain(&dev, &host, now).is_allowed());
+
+        // What comes from the store has not been told: no definition says where the
+        // bastion is, and the configuration says it at every start.
+        let loaded = PersistentPolicy::load(store, policy().request_limits()).unwrap();
+        assert_eq!(loaded.bastion(), None);
+        assert!(!loaded.tcp_decision(&dev, &host, 2222, now).is_allowed());
+
+        // Told that there is none, the way is shut again.
+        persistent.set_bastion(None);
+        assert!(!persistent.tcp_decision(&dev, &host, 2222, now).is_allowed());
+    }
+
+    #[test]
     fn reads_see_the_policy() {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let shared = share(PersistentPolicy::new(
@@ -909,5 +999,136 @@ mod tests {
             .submit_request(request("r1", at("2026-11-06T10:00:00Z")))
             .unwrap();
         assert_eq!(read(&shared).requests().count(), 1);
+    }
+
+    #[test]
+    fn what_changes_what_the_environments_hold_is_told_to_whoever_waits_for_it() {
+        use mondenkind_store::{SecretKind, SecretSource, SecretSpec};
+
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.replace_definitions(&definitions()).unwrap();
+        let mut persistent = PersistentPolicy::load(store, policy().request_limits()).unwrap();
+        let mut changes = persistent.changes();
+        // Whether something was told since this was last asked.
+        let mut told = move || {
+            let told = changes.has_changed().unwrap();
+            changes.mark_unchanged();
+            told
+        };
+        let id = |id: &str| RequestId::new(id).unwrap();
+        assert!(!told());
+
+        // A request that is made gives nothing yet. Approved, it does; and revoked, it
+        // gives nothing again.
+        persistent
+            .submit_request(request("r1", at("2026-11-06T10:00:00Z")))
+            .unwrap();
+        assert!(!told());
+        let until = Some(at("2026-11-06T11:00:00Z"));
+        persistent
+            .approve_request(
+                &id("r1"),
+                &alice(),
+                at("2026-11-06T10:01:00Z"),
+                until,
+                Via::Slack,
+            )
+            .unwrap();
+        assert!(told());
+        assert!(!told());
+        persistent
+            .revoke_request(&id("r1"), &alice(), at("2026-11-06T10:02:00Z"), Via::Slack)
+            .unwrap();
+        assert!(told());
+
+        // One that is denied never gave anything, and neither did one that ran out
+        // unanswered.
+        persistent
+            .submit_request(request("r2", at("2026-11-06T10:03:00Z")))
+            .unwrap();
+        persistent
+            .deny_request(
+                &id("r2"),
+                &alice(),
+                at("2026-11-06T10:04:00Z"),
+                None,
+                Via::Slack,
+            )
+            .unwrap();
+        persistent
+            .submit_request(request("r3", at("2026-11-06T10:05:00Z")))
+            .unwrap();
+        let (expired, outcome) = persistent.expire_overdue_requests(at("2026-11-06T10:30:00Z"));
+        outcome.unwrap();
+        assert_eq!(expired, [id("r3")]);
+        assert!(!told());
+
+        // What the policy refuses changes nothing: the approval of no request, and the
+        // revocation of what was never approved.
+        let later = at("2026-11-06T10:31:00Z");
+        assert!(
+            persistent
+                .approve_request(&id("nope"), &alice(), later, None, Via::Slack)
+                .is_err()
+        );
+        assert!(
+            persistent
+                .revoke_request(&id("r2"), &alice(), later, Via::Slack)
+                .is_err()
+        );
+        assert!(!told());
+
+        // A secret its owner stores or removes changes what a permission hands out, and
+        // not what an environment holds.
+        let mine = mondenkind_core::SecretName::new("mine").unwrap();
+        persistent
+            .put_owned_secret(OwnedSecret {
+                owner: Principal::User(alice()),
+                name: mine.clone(),
+                spec: SecretSpec {
+                    kind: SecretKind::GithubToken,
+                    source: SecretSource::Stored {
+                        nonce: vec![0; 12],
+                        sealed: b"sealed".to_vec(),
+                    },
+                    description: String::new(),
+                    readable: false,
+                },
+                updated_at: later,
+                updated_by: alice(),
+            })
+            .unwrap();
+        assert!(
+            persistent
+                .delete_owned_secret(&Principal::User(alice()), &mine, &alice(), later)
+                .unwrap()
+        );
+        assert!(!told());
+
+        // The definitions replaced: every set may give something else now. Ones that do
+        // not fit together replace nothing.
+        persistent
+            .replace_definitions(definitions(), Via::AdminApi, None)
+            .unwrap();
+        assert!(told());
+        let mut broken = definitions();
+        let nowhere = PermissionSetId::new("nowhere").unwrap();
+        let of_alice = broken.attachments.get_mut(&Principal::User(alice()));
+        of_alice.unwrap().granted.push(nowhere);
+        assert!(
+            persistent
+                .replace_definitions(broken, Via::AdminApi, None)
+                .is_err()
+        );
+        assert!(!told());
+
+        // Whoever begins to wait later is told of what changes from then on.
+        let late = persistent.changes();
+        assert!(!late.has_changed().unwrap());
+        persistent
+            .replace_definitions(definitions(), Via::AdminApi, None)
+            .unwrap();
+        assert!(late.has_changed().unwrap());
+        assert!(told());
     }
 }

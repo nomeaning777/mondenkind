@@ -20,6 +20,7 @@ mod owned;
 mod requests;
 mod schema;
 mod secrets;
+mod warpgate;
 
 pub use audit::{AuditEvent, CountKey, Via};
 pub use definitions::{
@@ -32,6 +33,7 @@ pub use secrets::{
     KIND_NAMES, KindError, SecretKind, SecretSource, SecretSpec, SshKey, SshKeyError,
     UnknownSecretKind,
 };
+pub use warpgate::{WarpgateMark, WarpgateUser};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -217,6 +219,44 @@ impl Store {
         name: &mondenkind_core::SecretName,
     ) -> Result<bool, StoreError> {
         self.with(|connection| owned::delete(connection, owner, name))
+    }
+
+    /// The users at Warpgate that are ProxyBox's own, by name: the ones it made, and the
+    /// ones it has set out to make, which have no id yet.
+    pub fn warpgate_users(&self) -> Result<Vec<WarpgateUser>, StoreError> {
+        self.with(|connection| warpgate::all(connection))
+    }
+
+    /// Notes that ProxyBox sets out to make a user of that name at Warpgate, for that
+    /// environment of that owner. To be called before Warpgate is asked, so that a user
+    /// made there is never one nothing here remembers. The name is one in small letters,
+    /// as Warpgate takes names: any other is an error, and so is none.
+    ///
+    /// What comes back is the mark the user is noted with, made here for it alone: what
+    /// Warpgate is to be told with the user, so that the user is known again should its id
+    /// never be noted. None when the name is noted already: the row there stays as it is,
+    /// with the mark it has, which [`warpgate_users`](Self::warpgate_users) says.
+    pub fn begin_warpgate_user(
+        &self,
+        username: &str,
+        environment: &mondenkind_core::EnvironmentId,
+        owner: &mondenkind_core::Principal,
+        at: jiff::Timestamp,
+    ) -> Result<Option<WarpgateMark>, StoreError> {
+        self.with(|connection| warpgate::begin(connection, username, environment, owner, at))
+    }
+
+    /// Notes what Warpgate knows the user of that name by, once it has made it. False when
+    /// the name is not noted or has an id already: an id is noted once. An id that another
+    /// name has is an error: one user at Warpgate is one row here.
+    pub fn finish_warpgate_user(&self, username: &str, id: uuid::Uuid) -> Result<bool, StoreError> {
+        self.with(|connection| warpgate::finish(connection, username, id))
+    }
+
+    /// Forgets the user of that name; whether it was noted. For a user that is gone at
+    /// Warpgate, and for a name under which ProxyBox made no user and is to have none.
+    pub fn forget_warpgate_user(&self, username: &str) -> Result<bool, StoreError> {
+        self.with(|connection| warpgate::forget(connection, username))
     }
 
     /// Adds an event to the audit trail.

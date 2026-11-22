@@ -114,9 +114,9 @@ mod tests {
                 "{name}"
             );
         }
-        // Tried by hand: 0.29.1 and 0.30.3 let a token that may edit users give the
-        // administrator a password, and 0.30.3 let it delete the administrator; 0.30.4
-        // answered 403 to each.
+        // Tried there too: 0.29.1 and 0.30.3 let a token that may edit users give the
+        // administrator a password, and 0.30.4 answers 403. By hand, 0.30.3 also let it
+        // delete the administrator.
         for (name, guards) in [
             ("v0.29.1", false),
             ("v0.30.2", false),

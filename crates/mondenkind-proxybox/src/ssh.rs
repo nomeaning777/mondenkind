@@ -20,6 +20,11 @@
 //! logged in to, and such requests are refused; that is the agent's word, good against
 //! that server, not against the environment.
 //!
+//! The keys ProxyBox holds for its users at Warpgate are made here as well, and held in
+//! memory instead of as anybody's secret. Where such a key logs in, and under which names,
+//! no permission set says: [`crate::warpgate_login`] does, on the same footing
+//! ([`server_of`]).
+//!
 //! [RFC 4252, section 7]: https://www.rfc-editor.org/rfc/rfc4252#section-7
 
 use base64::Engine as _;
@@ -277,6 +282,28 @@ pub enum Refusal {
         host: String,
         allowed: String,
     },
+    /// With the key of an environment's user at Warpgate
+    /// ([`crate::warpgate_login`]): the server is another.
+    #[error(
+        "the server is not the Warpgate this key logs in to; its host key is not among those ProxyBox's configuration lists"
+    )]
+    NotWarpgate,
+    /// With such a key: nothing says which server, and the configuration asks for it.
+    #[error(
+        "the SSH client did not say which server it talks to (OpenSSH 8.9 and later do), and ProxyBox's configuration does not let the key for Warpgate be used without (`any_client`)"
+    )]
+    UnprovenAtWarpgate,
+    /// With such a key: the login is not one of the user the key is for.
+    #[error(
+        "the key does not log in as {login:?}; it is the key of {user} at Warpgate, whose logins are `{user}:<target>`"
+    )]
+    NotItsUser { login: String, user: String },
+    /// With such a key: the login is one it signs, and the key is none to log in with at
+    /// this moment ([`crate::warpgate_sync::Keys::usable`]).
+    #[error(
+        "the key of {user} at Warpgate signs no login at the moment: ProxyBox has yet to see to it that the user holds there what the permission sets give this environment now, and signs again once it has"
+    )]
+    Unsettled { user: String },
 }
 
 /// A login that is signed for.
@@ -285,6 +312,35 @@ pub struct Allowed<'a> {
     pub target: &'a mondenkind_core::SshTarget,
     /// Whether the client proved which server it talks to.
     pub proved: bool,
+}
+
+/// The server `login` is with, as far as the client proved it: that server's host key, or
+/// none where the client's SSH passed nothing along about the session. `forwarded` is the
+/// agent's report that the request reached it over a forwarded connection.
+///
+/// What is refused here is refused whichever key is asked for and whatever the login
+/// says: a login asked for through a forwarded connection, with or without a proof of the
+/// server ([`Refusal::Forwarded`]), and one whose proof does not hold
+/// ([`Refusal::BadBinding`]): it is for another session, or the server's signature is not
+/// that host key's, or the login itself signs another host key.
+pub fn server_of<'a>(
+    login: &Login<'_>,
+    binding: Option<&'a Binding>,
+    forwarded: bool,
+) -> Result<Option<&'a [u8]>, Refusal> {
+    if forwarded {
+        return Err(Refusal::Forwarded);
+    }
+    let Some(binding) = binding else {
+        return Ok(None);
+    };
+    // The host key the login itself signs, when it does, is the one the proof is about.
+    if login.host_key.is_some_and(|key| key != binding.host_key)
+        || !host_signed(&binding.host_key, login.session_id, &binding.signature)
+    {
+        return Err(Refusal::BadBinding);
+    }
+    Ok(Some(&binding.host_key))
 }
 
 /// Whether `login`, with what the client passed along about the session, is one `targets`
@@ -297,9 +353,7 @@ pub fn decide<'a>(
     binding: Option<&Binding>,
     forwarded: bool,
 ) -> Result<Allowed<'a>, Refusal> {
-    if forwarded {
-        return Err(Refusal::Forwarded);
-    }
+    let proved = server_of(login, binding, forwarded)?;
     let users = |targets: &[&mondenkind_core::SshTarget]| {
         let mut all: Vec<&str> = targets
             .iter()
@@ -309,7 +363,7 @@ pub fn decide<'a>(
         all.dedup();
         all.join(", ")
     };
-    let Some(binding) = binding else {
+    let Some(host_key) = proved else {
         // Nothing says which server: only a rule that asks for no proof serves.
         let open: Vec<&mondenkind_core::SshTarget> = targets
             .iter()
@@ -333,16 +387,10 @@ pub fn decide<'a>(
                 allowed: users(&open),
             });
     };
-    // The host key the login itself signs, when it does, is the one the proof is about.
-    if login.host_key.is_some_and(|key| key != binding.host_key)
-        || !host_signed(&binding.host_key, login.session_id, &binding.signature)
-    {
-        return Err(Refusal::BadBinding);
-    }
     let there: Vec<&mondenkind_core::SshTarget> = targets
         .iter()
         .copied()
-        .filter(|target| target.has_host_key(&binding.host_key))
+        .filter(|target| target.has_host_key(host_key))
         .collect();
     if there.is_empty() {
         return Err(Refusal::UnknownServer);
@@ -378,7 +426,7 @@ pub fn blob_of_line(line: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -418,24 +466,24 @@ mod tests {
     }
 
     /// A server: its host key as SSH carries it, and its signature over a session.
-    struct Server(Ed25519KeyPair);
+    pub(crate) struct Server(Ed25519KeyPair);
 
     impl Server {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let random = ring::rand::SystemRandom::new();
             let document = Ed25519KeyPair::generate_pkcs8(&random).unwrap();
             Self(Ed25519KeyPair::from_pkcs8(document.as_ref()).unwrap())
         }
 
-        fn host_key(&self) -> Vec<u8> {
+        pub(crate) fn host_key(&self) -> Vec<u8> {
             public_blob(self.0.public_key().as_ref())
         }
 
-        fn line(&self) -> String {
+        pub(crate) fn line(&self) -> String {
             format!("{ED25519} {}", STANDARD.encode(self.host_key()))
         }
 
-        fn binding(&self, session_id: &[u8]) -> Binding {
+        pub(crate) fn binding(&self, session_id: &[u8]) -> Binding {
             let mut signature = Vec::new();
             put_string(&mut signature, ED25519.as_bytes());
             put_string(&mut signature, self.0.sign(session_id).as_ref());
@@ -446,10 +494,10 @@ mod tests {
         }
     }
 
-    const SESSION: &[u8] = &[7; 32];
+    pub(crate) const SESSION: &[u8] = &[7; 32];
 
     /// What a client asks to have signed to log in as `user` with `key`.
-    fn login_data(user: &str, key: &[u8], host_key: Option<&[u8]>) -> Vec<u8> {
+    pub(crate) fn login_data(user: &str, key: &[u8], host_key: Option<&[u8]>) -> Vec<u8> {
         let mut data = Vec::new();
         put_string(&mut data, SESSION);
         data.push(SSH_MSG_USERAUTH_REQUEST);

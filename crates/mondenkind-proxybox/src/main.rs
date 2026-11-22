@@ -223,6 +223,15 @@ enum Error {
     Github(#[from] mondenkind_proxybox::github::GithubError),
     #[error("MCP relay: {0}")]
     Mcp(#[from] mondenkind_proxybox::mcp::RelayError),
+    #[error("cannot set up the Warpgate client: {0}")]
+    Warpgate(#[source] mondenkind_warpgate::ApiError),
+    /// What a file of the `[warpgate]` section holds is not what the client can be made of.
+    #[error("{path}: {source}")]
+    WarpgateFile {
+        path: PathBuf,
+        #[source]
+        source: mondenkind_warpgate::ApiError,
+    },
 }
 
 /// What `load` reads from the configuration file.
@@ -238,11 +247,50 @@ struct Servers {
     slack: Option<Slack>,
     tailscale: Option<Tailscale>,
     issuer: Option<IssuerSettings>,
+    warpgate: Option<Warpgate>,
     state: PathBuf,
     admin_token_file: PathBuf,
     ca_dir: PathBuf,
     limits: mondenkind_core::RequestLimits,
     audit_retention: jiff::SignedDuration,
+}
+
+/// The Warpgate section, with the token and the certificates already read. Not `Debug`: the
+/// token must not end up in logs.
+struct Warpgate {
+    url: String,
+    token_file: PathBuf,
+    token: String,
+    /// The certificates to know it by, and the file they are from.
+    certificates: Option<(PathBuf, Vec<u8>)>,
+    /// What the names of the users kept there begin with.
+    prefix: mondenkind_proxybox::warpgate_names::UserPrefix,
+    /// Where the environments log in to it over SSH.
+    bastion: mondenkind_proxybox::warpgate_login::Bastion,
+}
+
+impl Warpgate {
+    /// The client. Made by the commands that speak to Warpgate or vouch for the whole
+    /// configuration (`run`, `check`) and not by the others: `apply` on a machine without
+    /// certificates of its own has no call to fail over them.
+    fn api(&self) -> Result<mondenkind_warpgate::Api, Error> {
+        use mondenkind_warpgate::{Api, ApiError};
+        let made = match &self.certificates {
+            Some((_, pem)) => Api::trusting(&self.url, &self.token, pem),
+            None => Api::new(&self.url, &self.token),
+        };
+        made.map_err(|source| match (&source, &self.certificates) {
+            (ApiError::Token, _) => Error::WarpgateFile {
+                path: self.token_file.clone(),
+                source,
+            },
+            (ApiError::Certificates(_), Some((file, _))) => Error::WarpgateFile {
+                path: file.clone(),
+                source,
+            },
+            _ => Error::Warpgate(source),
+        })
+    }
 }
 
 /// The Slack section, with the tokens already read.
@@ -326,6 +374,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
     let config = Config::parse(&text).map_err(config_error)?;
     config.check_tailscale().map_err(config_error)?;
     config.check_tcp().map_err(config_error)?;
+    let warpgate_checked = config.check_warpgate().map_err(config_error)?;
     let environment_names = config.environment_names().map_err(config_error)?;
     let issuer = config.check_issuer().map_err(config_error)?;
     let limits = config.request_limits().map_err(config_error)?;
@@ -351,6 +400,33 @@ fn load(path: &Path) -> Result<Servers, Error> {
             })
         })
         .transpose()?;
+    // The section and what its check gives are there together, or neither is.
+    let warpgate = config
+        .warpgate
+        .as_ref()
+        .zip(warpgate_checked)
+        .map(|(warpgate, (prefix, bastion))| {
+            let certificates = warpgate
+                .ca_file
+                .as_ref()
+                .map(|file| {
+                    let pem = std::fs::read(file).map_err(|source| Error::Read {
+                        path: file.clone(),
+                        source,
+                    })?;
+                    Ok::<_, Error>((file.clone(), pem))
+                })
+                .transpose()?;
+            Ok::<_, Error>(Warpgate {
+                url: warpgate.url.clone(),
+                token_file: warpgate.token_file.clone(),
+                token: read_secret(&warpgate.token_file)?,
+                certificates,
+                prefix,
+                bastion,
+            })
+        })
+        .transpose()?;
     let admin_token_file = config.admin_token_file();
     Ok(Servers {
         dns: config.dns,
@@ -363,6 +439,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
         slack,
         tailscale,
         issuer,
+        warpgate,
         admin_token_file,
         state: config.state.path,
         ca_dir: config.tls.ca_dir,
@@ -545,6 +622,11 @@ fn check(path: &Path) -> Result<(), Error> {
     if servers.dns.upstream.is_empty() {
         return Err(Error::NoUpstream);
     }
+    // The client for Warpgate is made as `run` makes it, so that certificates that are
+    // none, or a token Warpgate could not read, are said here. Warpgate itself is not asked.
+    if let Some(warpgate) = &servers.warpgate {
+        warpgate.api()?;
+    }
     info!(path = %path.display(), "configuration is valid");
     Ok(())
 }
@@ -591,6 +673,16 @@ async fn run(
     if servers.dns.upstream.is_empty() {
         return Err(Error::NoUpstream);
     }
+    // The client for Warpgate, when configured: what is wrong with the files it is made of
+    // is said now, before anything is served. Warpgate itself is asked later.
+    let warpgate = servers
+        .warpgate
+        .as_ref()
+        .map(|warpgate| {
+            let (url, prefix) = (warpgate.url.clone(), warpgate.prefix.clone());
+            Ok::<_, Error>((url, prefix, warpgate.bastion.clone(), warpgate.api()?))
+        })
+        .transpose()?;
     let store = Arc::new(Store::open(&servers.state)?);
     info!(path = %servers.state.display(), "store opened");
     if let Some(file) = apply {
@@ -613,7 +705,16 @@ async fn run(
         store.clone(),
         servers.tcp.addresses,
     )?));
-    let policy: SharedPolicy = state::share(PersistentPolicy::load(store, servers.limits)?);
+    let mut loaded = PersistentPolicy::load(store, servers.limits)?;
+    // Where the bastion is, the configuration says and no definition does: told to the
+    // policy before anything asks it, an environment that holds a role at Warpgate may
+    // look the bastion's name up and connect to it there, to log in.
+    loaded.set_bastion(
+        warpgate
+            .as_ref()
+            .map(|(_, _, bastion, _)| bastion.address()),
+    );
+    let policy: SharedPolicy = state::share(loaded);
     let authority = Arc::new(mondenkind_tls::Authority::load_or_create(&servers.ca_dir)?);
     // The tailnet first: names under its split DNS suffixes live there and are reached from
     // its node.
@@ -770,6 +871,17 @@ async fn run(
         }
     }
 
+    // Warpgate, when configured: what keeps the environments' users there, and what the
+    // API asks about logging in as them, which holds the keeper's own keys. A login is
+    // signed with the key a round gave the user, and only while the rounds say that the
+    // user is what it is to be.
+    let warpgate = warpgate.map(|(url, prefix, bastion, api)| {
+        use mondenkind_proxybox::warpgate_login::Logins;
+        use mondenkind_proxybox::warpgate_sync::Keeper;
+        let keeper = Keeper::new(url, api, policy.clone(), prefix.clone());
+        let logins = Arc::new(Logins::new(bastion, prefix, keeper.keys()));
+        (keeper, logins)
+    });
     let api_state = api::ApiState {
         policy: policy.clone(),
         notifications: notifications.clone(),
@@ -809,6 +921,7 @@ async fn run(
             tcp_addresses: servers.tcp.addresses.to_string(),
         },
         environment_names: environment_names.clone(),
+        warpgate: warpgate.as_ref().map(|(_, logins)| logins.clone()),
     };
     // The key that seals owners' secrets, when they may store them.
     if let Some(key_file) = &servers.secrets_key {
@@ -850,6 +963,33 @@ async fn run(
             .clone()
             .run(Some(servers.audit_retention)),
     );
+    // Warpgate, when configured: the users of the environments are kept there, round after
+    // round, each round asking first which release it is and what the token may do there.
+    // Nothing waits for that, and nothing stops over it. Without the section, the roles
+    // that permission sets name are given to nobody, which is worth a word.
+    match warpgate {
+        Some((keeper, _)) => {
+            tokio::spawn(keeper.run());
+        }
+        None => {
+            let sets = state::read(&policy)
+                .definitions()
+                .permission_sets
+                .iter()
+                .filter(|set| {
+                    set.permissions
+                        .iter()
+                        .any(|permission| permission.warpgate().is_some())
+                })
+                .count();
+            if sets > 0 {
+                warn!(
+                    permission_sets = sets,
+                    "permission sets name roles at Warpgate, but there is no [warpgate] section; nobody is given them"
+                );
+            }
+        }
+    }
     // The admin API's tokens: the operator's, made on the first start (`apply` and
     // `kubernetes` read it), and people's own, which the operator gives them.
     let admin_tokens = if servers.api.admin_listen.is_empty() {

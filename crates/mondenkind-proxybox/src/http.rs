@@ -4782,6 +4782,108 @@ additional_groups = ["docs"]
     }
 
     #[tokio::test]
+    async fn a_role_at_the_bastion_tunnels_to_where_it_takes_logins_and_to_nothing_else() {
+        use crate::access::tests::{BASTION, BASTION_PORT, HOLDER_IP, IDLE_IP, with_bastion};
+
+        // A handler over the policy that has a bastion, told of it or not; upstream answers
+        // for the bastion's name.
+        let fixture = |told: bool| async move {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            let dialed = Arc::new(Mutex::new(Vec::new()));
+            let dial = Redirect {
+                to: listener.local_addr().unwrap(),
+                fail: Vec::new(),
+                hang: Vec::new(),
+                seen: dialed.clone(),
+            };
+            let upstream = answer(vec![a(&format!("{BASTION}."), PUBLIC)]);
+            let resolver = FakeResolver::new([(RecordType::A, Ok(upstream))]);
+            let log = Arc::new(EnvLog::new());
+            Fixture {
+                handler: PolicyConnectHandler::with_dial(with_bastion(told), resolver, dial)
+                    .with_env_log(log.clone()),
+                listener,
+                dialed,
+                log,
+            }
+        };
+        let f = fixture(true).await;
+
+        // The environment that holds a role: a plain tunnel to the port the bastion takes
+        // logins on, with nothing looked into.
+        let connection = f
+            .handler
+            .connect(target(HOLDER_IP, BASTION, BASTION_PORT))
+            .await
+            .unwrap();
+        assert!(
+            matches!(connection, Connection::Tunnel(_)),
+            "{connection:?}"
+        );
+        assert_eq!(
+            *f.dialed.lock().unwrap(),
+            vec![SocketAddr::from((PUBLIC, BASTION_PORT))]
+        );
+        // No other port of it: a role names the bastion, not its host.
+        for port in [22, 443] {
+            let rejection = f
+                .handler
+                .connect(target(HOLDER_IP, BASTION, port))
+                .await
+                .unwrap_err();
+            assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{port}");
+            assert!(
+                rejection.reason.contains("not granted"),
+                "{port}: {}",
+                rejection.reason
+            );
+        }
+        // The environment that holds no role is not let through to that port, though its
+        // own grant reaches the host over HTTPS.
+        let rejection = f
+            .handler
+            .connect(target(IDLE_IP, BASTION, BASTION_PORT))
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        assert_eq!(f.dialed.lock().unwrap().len(), 1);
+        f.handler
+            .connect(target(IDLE_IP, BASTION, 443))
+            .await
+            .unwrap();
+        assert_eq!(f.dialed.lock().unwrap().len(), 2);
+        // Each has in its log what became of its attempts.
+        let refused = |port: u16, reason: &str| {
+            (
+                Outcome::Refused,
+                format!("{BASTION}:{port}"),
+                reason.to_owned(),
+            )
+        };
+        let allowed = |port: u16| (Outcome::Allowed, format!("{BASTION}:{port}"), String::new());
+        let mut holders = vec![
+            allowed(BASTION_PORT),
+            refused(22, "port is not granted"),
+            refused(443, "not granted"),
+        ];
+        holders.sort();
+        assert_eq!(logged(&f.log, "holder"), holders);
+        let mut idles = vec![allowed(443), refused(BASTION_PORT, "port is not granted")];
+        idles.sort();
+        assert_eq!(logged(&f.log, "idle"), idles);
+
+        // Where the policy was not told where the bastion is, a role opens no way there.
+        let f = fixture(false).await;
+        let rejection = f
+            .handler
+            .connect(target(HOLDER_IP, BASTION, BASTION_PORT))
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        assert!(f.dialed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn addresses_from_the_book_stand_for_their_names() {
         let book = Arc::new(Mutex::new(crate::addresses::AddressBook::in_memory(
             "198.18.0.0/16".parse().unwrap(),

@@ -701,6 +701,7 @@ pub(crate) mod tests {
             jwt: None,
             listeners: Default::default(),
             environment_names: Default::default(),
+            warpgate: None,
         }
     }
 

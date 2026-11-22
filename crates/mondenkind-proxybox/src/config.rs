@@ -64,6 +64,18 @@
 //! [jwt]                              # optional, with [issuer]: tokens for programs inside (`jwt` in a set)
 //! token_lifetime = "10m"
 //!
+//! [warpgate]                         # optional: a Warpgate bastion (`warpgate` in a set)
+//! url = "https://warpgate.example.com:8888"       # its web address, where its API is
+//! token_file = "/etc/mondenkind/warpgate-token"   # an API token of a user of few admin rights
+//! ca_file = "/etc/mondenkind/warpgate.pem"        # optional: its own certificate, or its authority's
+//! user_prefix = "mk"                 # what ProxyBox's users there are named after: mk.user.alice.dev
+//!
+//! [warpgate.ssh]                     # with [warpgate]: where environments log in to it over SSH
+//! host = "warpgate.example.com"
+//! port = 2222                        # the default, which is Warpgate's own
+//! host_keys = ["ssh-ed25519 AAAA..."]  # as `ssh-keyscan -p 2222 warpgate.example.com` prints them after the name
+//! any_client = false                 # optional: sign for SSH clients that do not prove which server they talk to
+//!
 //! [state]
 //! path = "/var/lib/mondenkind/proxybox.db"
 //!
@@ -83,6 +95,8 @@ use mondenkind_core::RequestLimits;
 use serde::Deserialize;
 
 use crate::duration::{DurationError, span_to_duration};
+use crate::warpgate_login::{Bastion, DEFAULT_PORT};
+use crate::warpgate_names::{DEFAULT_USER_PREFIX, UserPrefix};
 
 /// Sections that belong in a definitions file, not here.
 const DEFINITION_SECTIONS: [&str; 4] = ["permission_sets", "users", "groups", "environments"];
@@ -103,6 +117,8 @@ pub enum ConfigError {
     Gcp(String),
     #[error("[jwt]: {0}")]
     Jwt(String),
+    #[error("[warpgate]: {0}")]
+    Warpgate(String),
     #[error(
         "[{section}] is a definition; definitions live in the store, apply them with `mondenkind-proxybox apply <file>`"
     )]
@@ -149,6 +165,10 @@ pub struct Config {
     /// Tokens for programs inside that check them, as permission sets grant them (`jwt`).
     #[serde(default)]
     pub jwt: Option<JwtConfig>,
+    /// A Warpgate bastion, where the roles of permission sets (`warpgate`) are held; omit
+    /// to run without.
+    #[serde(default)]
+    pub warpgate: Option<WarpgateConfig>,
     /// The audit trail (`docs/audit.md`).
     #[serde(default)]
     pub audit: AuditConfig,
@@ -544,6 +564,76 @@ pub struct GcpConfig {
     pub key_file: Option<PathBuf>,
 }
 
+/// A Warpgate bastion (`warpgate` in permission sets): ProxyBox is to keep a user there for
+/// each environment that holds one of its roles.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WarpgateConfig {
+    /// Where its web interface is, `https://warpgate.example.com:8888`: its API is called
+    /// there, with the token. An https address and nothing after it.
+    pub url: String,
+    /// File holding an API token of a Warpgate user kept for ProxyBox, whose admin role
+    /// holds `users_create`, `users_edit`, `users_delete` and `access_roles_assign` and
+    /// nothing else. That user makes the token itself, signed in to Warpgate, and every
+    /// such token has an end: a new one goes into the file before then, and is read when
+    /// ProxyBox starts.
+    pub token_file: PathBuf,
+    /// File of certificates (PEM) to know Warpgate by, in place of the public authorities:
+    /// the certificate it made for itself (`tls.certificate.pem` in its data directory), or
+    /// that of the authority that signed its own. Omitted: the authorities the system
+    /// knows. Either way the name in `url` has to be one the certificate is for, and the
+    /// one Warpgate makes for itself is for `localhost` and `warpgate.local`.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// What the names of the users ProxyBox makes there begin with: alice's environment
+    /// `dev` is `mk.user.alice.dev`, the group infra's `builder-1` is
+    /// `mk.group.infra.builder-1`. Lowercase ASCII letters, digits and `-`, as an
+    /// identifier. Two ProxyBoxes that share a Warpgate need a prefix each, or their
+    /// users' names would be the same.
+    #[serde(default = "default_user_prefix")]
+    pub user_prefix: String,
+    /// Where environments log in to it over SSH (`[warpgate.ssh]`). The section has to be
+    /// there with `[warpgate]`: a user ProxyBox keeps at Warpgate is one for an
+    /// environment to log in as, which takes knowing where, and by which host keys.
+    #[serde(default)]
+    pub ssh: Option<WarpgateSshConfig>,
+}
+
+fn default_user_prefix() -> String {
+    DEFAULT_USER_PREFIX.to_owned()
+}
+
+/// Where environments log in to Warpgate over SSH, and what they know the server by. A
+/// login is signed with the key ProxyBox holds for an environment's user only when it is
+/// to this server.
+///
+/// It is also what an environment that holds a role at Warpgate may reach for that: the
+/// name is looked up and the port connected to, over raw TCP, by whoever holds a role and
+/// by nobody else on the strength of this section. The host is reached as any host is.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WarpgateSshConfig {
+    /// The server's exact name, as the environments are to reach it. Not taken from `url`:
+    /// that is where ProxyBox finds Warpgate's web interface, which may be elsewhere.
+    pub host: String,
+    /// Its port; 2222 where omitted, which is what Warpgate listens on for SSH unless it is
+    /// set up otherwise. A role opens the way to this port of the host and to no other.
+    #[serde(default = "default_warpgate_ssh_port")]
+    pub port: u16,
+    /// Its public host keys, `ssh-ed25519 AAAA...`, as `ssh-keyscan` prints them after the
+    /// name: what the environments trust it by, and what a login is tied to. Warpgate's API
+    /// does not tell them.
+    pub host_keys: Vec<String>,
+    /// Sign for clients that do not prove which server they talk to (anything but
+    /// OpenSSH 8.9 and later): only the login name is checked then.
+    #[serde(default)]
+    pub any_client: bool,
+}
+
+fn default_warpgate_ssh_port() -> u16 {
+    DEFAULT_PORT
+}
+
 /// Secrets their owners store through the user API, sealed with a key of ProxyBox's.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -842,6 +932,56 @@ impl Config {
             )));
         }
         Ok(())
+    }
+
+    /// The `[warpgate]` section's own consistency, and what it comes to: what the names of
+    /// ProxyBox's users there begin with, and where environments log in to it over SSH;
+    /// none without the section. `url` is an https address and nothing after it: the token
+    /// goes there, so it is not sent in the clear, and not to an address somebody else's
+    /// name and password are part of.
+    pub fn check_warpgate(&self) -> Result<Option<(UserPrefix, Bastion)>, ConfigError> {
+        let Some(warpgate) = &self.warpgate else {
+            return Ok(None);
+        };
+        let prefix = UserPrefix::new(&warpgate.user_prefix).map_err(|error| {
+            ConfigError::Warpgate(format!("user_prefix {:?}: {error}", warpgate.user_prefix))
+        })?;
+        let url = &warpgate.url;
+        let wrong = |why: &str| ConfigError::Warpgate(format!("url {url:?} {why}"));
+        let parsed: http::Uri = url.parse().map_err(|_| wrong("is no URL"))?;
+        if parsed.scheme_str() != Some("https") {
+            return Err(wrong("must be an https URL: the token goes there"));
+        }
+        let authority = parsed
+            .authority()
+            .map_or("", |authority| authority.as_str());
+        if authority.contains('@') {
+            return Err(wrong("must not carry a user or a password"));
+        }
+        let host = parsed.host().unwrap_or_default();
+        if host.is_empty() {
+            return Err(wrong("names no host"));
+        }
+        // What follows the host is a port, and one a connection can be made to: `:99999` is
+        // read as it is written, and found to be no port only when a connection is made.
+        if authority != host && parsed.port_u16().is_none_or(|port| port == 0) {
+            return Err(wrong("names no port a connection can be made to"));
+        }
+        // Warpgate's API is at paths of its own under the address, which the client adds.
+        if !matches!(parsed.path(), "" | "/") || url.contains(['?', '#']) {
+            return Err(wrong(
+                "must be Warpgate's address alone, such as https://warpgate.example.com:8888",
+            ));
+        }
+        let ssh = warpgate.ssh.as_ref().ok_or_else(|| {
+            ConfigError::Warpgate(
+                "ssh: where environments log in to it over SSH is not said; add [warpgate.ssh] with `host` and `host_keys`"
+                    .to_owned(),
+            )
+        })?;
+        let bastion = Bastion::new(&ssh.host, ssh.port, &ssh.host_keys, ssh.any_client)
+            .map_err(|error| ConfigError::Warpgate(format!("ssh: {error}")))?;
+        Ok(Some((prefix, bastion)))
     }
 
     /// How long the audit trail is kept.
@@ -1220,6 +1360,249 @@ ca_dir = "/tmp/ca"
             ),
         ] {
             assert!(matches!(wrong(text), ConfigError::Jwt(_)), "{what}");
+        }
+    }
+
+    /// A host key as the configuration lists one, of a server whose key is `fill` all
+    /// over.
+    fn host_key_line(fill: u8) -> String {
+        use base64::Engine as _;
+        let blob = crate::ssh::public_blob(&[fill; 32]);
+        let blob = base64::engine::general_purpose::STANDARD.encode(blob);
+        format!("ssh-ed25519 {blob}")
+    }
+
+    /// The lines of a `[warpgate.ssh]` that names the server and one host key of it.
+    fn ssh_lines() -> String {
+        format!(
+            "host = \"warpgate.example.com\"\nhost_keys = [\"{}\"]\n",
+            host_key_line(1)
+        )
+    }
+
+    /// A `[warpgate]` section for the Warpgate at `url` with `more` lines in it, and after
+    /// it `[warpgate.ssh]` with the lines `ssh`.
+    fn warpgate_sections(url: &str, more: &str, ssh: &str) -> String {
+        format!(
+            "[warpgate]\nurl = \"{url}\"\ntoken_file = \"/etc/mondenkind/warpgate-token\"\n{more}\n[warpgate.ssh]\n{ssh}"
+        )
+    }
+
+    #[test]
+    fn the_warpgate_section_names_an_https_address_and_a_token() {
+        // Without the section there is no Warpgate, and nothing to check.
+        let config = Config::parse("").unwrap();
+        assert_eq!(config.warpgate, None);
+        assert_eq!(config.check_warpgate().unwrap(), None);
+
+        let section = |url: &str| warpgate_sections(url, "", &ssh_lines());
+        let config = Config::parse(&section("https://warpgate.example.com:8888")).unwrap();
+        // The users there are named under `mk` unless the section says otherwise.
+        let (prefix, _) = config.check_warpgate().unwrap().unwrap();
+        assert_eq!(prefix, UserPrefix::default());
+        assert_eq!(
+            config.warpgate,
+            Some(WarpgateConfig {
+                url: "https://warpgate.example.com:8888".to_owned(),
+                token_file: PathBuf::from("/etc/mondenkind/warpgate-token"),
+                ca_file: None,
+                user_prefix: "mk".to_owned(),
+                ssh: Some(WarpgateSshConfig {
+                    host: "warpgate.example.com".to_owned(),
+                    port: 2222,
+                    host_keys: vec![host_key_line(1)],
+                    any_client: false,
+                }),
+            })
+        );
+        // The certificates to know it by, and addresses written other ways.
+        let with_ca = warpgate_sections(
+            "https://warpgate.local/",
+            "ca_file = \"/etc/mondenkind/warpgate.pem\"\n",
+            &ssh_lines(),
+        );
+        let config = Config::parse(&with_ca).unwrap();
+        config.check_warpgate().unwrap();
+        assert_eq!(
+            config.warpgate.unwrap().ca_file,
+            Some(PathBuf::from("/etc/mondenkind/warpgate.pem"))
+        );
+        for url in ["https://[::1]:8888", "https://10.0.0.9:8888/"] {
+            let config = Config::parse(&section(url)).unwrap();
+            assert!(config.check_warpgate().is_ok(), "{url}");
+        }
+
+        // Where the token goes: over TLS, to an address and nothing after it.
+        for (url, why) in [
+            ("http://warpgate.example.com:8888", "must be an https URL"),
+            ("warpgate.example.com:8888", "must be an https URL"),
+            (
+                "https://admin:secret@warpgate.example.com",
+                "must not carry a user",
+            ),
+            (
+                "https://warpgate.example.com/@warpgate/admin/api",
+                "address alone",
+            ),
+            ("https://warpgate.example.com/?a=b", "address alone"),
+            ("https://warpgate.example.com/#top", "address alone"),
+            ("https://warpgate.example.com:99999", "names no port"),
+            ("https://warpgate.example.com:0", "names no port"),
+            ("https://[::1]:99999", "names no port"),
+            ("https://", "is no URL"),
+            ("", "is no URL"),
+            ("https://warp gate", "is no URL"),
+        ] {
+            let error = Config::parse(&section(url))
+                .unwrap()
+                .check_warpgate()
+                .unwrap_err();
+            assert!(
+                matches!(&error, ConfigError::Warpgate(message) if message.contains(why)),
+                "{url}: {error}"
+            );
+        }
+        let error = Config::parse(&section("http://warpgate.example.com:8888"))
+            .unwrap()
+            .check_warpgate()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "[warpgate]: url \"http://warpgate.example.com:8888\" must be an https URL: the token goes there"
+        );
+
+        // What the users' names begin with: as written, when it is what a name can begin
+        // with.
+        let with_prefix = |prefix: &str| {
+            let more = format!("user_prefix = \"{prefix}\"\n");
+            let text = warpgate_sections("https://warpgate.example.com", &more, &ssh_lines());
+            Config::parse(&text).unwrap().check_warpgate()
+        };
+        let (prefix, _) = with_prefix("proxybox-2").unwrap().unwrap();
+        assert_eq!(prefix.as_str(), "proxybox-2");
+        for prefix in ["", "MK", "m.k", "mk-", "ticket-office"] {
+            let error = with_prefix(prefix).unwrap_err();
+            assert!(
+                matches!(&error, ConfigError::Warpgate(message) if message.starts_with(&format!("user_prefix {prefix:?}: "))),
+                "{prefix:?}: {error}"
+            );
+        }
+        assert_eq!(
+            with_prefix("m.k").unwrap_err().to_string(),
+            "[warpgate]: user_prefix \"m.k\": it contains '.' at position 1; only lowercase ASCII letters, digits and '-' are allowed"
+        );
+
+        // The token's file has to be named, and a key the section does not have is a
+        // mistake rather than something to pass over.
+        let without_token = format!(
+            "[warpgate]\nurl = \"https://warpgate.example.com\"\n\n[warpgate.ssh]\n{}",
+            ssh_lines()
+        );
+        let with_more = warpgate_sections(
+            "https://warpgate.example.com",
+            "ssh_port = 2222\n",
+            &ssh_lines(),
+        );
+        for text in [without_token, with_more] {
+            assert!(
+                matches!(Config::parse(&text), Err(ConfigError::Toml(_))),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_warpgate_section_says_where_environments_log_in_to_it_over_ssh() {
+        let url = "https://warpgate.example.com:8888";
+        let checked = |ssh: &str| {
+            Config::parse(&warpgate_sections(url, "", ssh))
+                .unwrap()
+                .check_warpgate()
+        };
+        let kept = |bastion: &Bastion| -> Vec<String> {
+            let line = |key: &mondenkind_core::HostKey| key.to_string();
+            bastion.host_keys().iter().map(line).collect()
+        };
+        // The port is Warpgate's own unless the section names another, and a client is to
+        // prove which server it talks to unless the section lets it off.
+        let (_, bastion) = checked(&ssh_lines()).unwrap().unwrap();
+        assert_eq!(bastion.host().as_str(), "warpgate.example.com");
+        assert_eq!(bastion.port(), 2222);
+        assert!(!bastion.any_client());
+        assert_eq!(kept(&bastion), [host_key_line(1)]);
+
+        // All of it said: another name than the web interface's, a port, a key for each
+        // algorithm, as `ssh-keyscan` prints them, and any client.
+        let full = format!(
+            "host = \"bastion.example.net\"\nport = 22\nhost_keys = [\"{} warpgate\", \"{}\"]\nany_client = true\n",
+            host_key_line(1),
+            host_key_line(2)
+        );
+        let (_, bastion) = checked(&full).unwrap().unwrap();
+        assert_eq!(bastion.host().as_str(), "bastion.example.net");
+        assert_eq!(bastion.port(), 22);
+        assert!(bastion.any_client());
+        assert_eq!(kept(&bastion), [host_key_line(1), host_key_line(2)]);
+
+        // Without it nothing could log in as the users kept there. That is said, and
+        // Warpgate is not used half.
+        let without = format!(
+            "[warpgate]\nurl = \"{url}\"\ntoken_file = \"/etc/mondenkind/warpgate-token\"\n"
+        );
+        let error = Config::parse(&without)
+            .unwrap()
+            .check_warpgate()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "[warpgate]: ssh: where environments log in to it over SSH is not said; add [warpgate.ssh] with `host` and `host_keys`"
+        );
+
+        // What is no name, no port, or no host key.
+        let key = host_key_line(1);
+        let named = "host = \"warpgate.example.com\"\n";
+        for (ssh, why) in [
+            (
+                format!("host = \"*.example.com\"\nhost_keys = [\"{key}\"]\n"),
+                "ssh: host: ",
+            ),
+            (
+                format!("{named}port = 0\nhost_keys = [\"{key}\"]\n"),
+                "ssh: port 0 is no port",
+            ),
+            (
+                format!("{named}host_keys = []\n"),
+                "ssh: host_keys: none given",
+            ),
+            (
+                format!("{named}host_keys = [\"{key}\", \"ssh-ed25519\"]\n"),
+                "ssh: host key \"ssh-ed25519\" is not",
+            ),
+            (
+                format!("{named}host_keys = [\"ssh-dss AAAA\"]\n"),
+                "ssh: host key algorithm \"ssh-dss\"",
+            ),
+        ] {
+            let error = checked(&ssh).unwrap_err();
+            assert!(
+                matches!(&error, ConfigError::Warpgate(message) if message.starts_with(why)),
+                "{ssh}: {error}"
+            );
+        }
+
+        // What the section has to say, what a port can be, and what the section does not
+        // know: where a key logs in under which names is not for it to say.
+        for ssh in [
+            format!("host_keys = [\"{key}\"]\n"),
+            named.to_owned(),
+            format!("{named}port = 99999\nhost_keys = [\"{key}\"]\n"),
+            format!("{}users = [\"alice:*\"]\n", ssh_lines()),
+        ] {
+            let text = warpgate_sections(url, "", &ssh);
+            assert!(
+                matches!(Config::parse(&text), Err(ConfigError::Toml(_))),
+                "{ssh}"
+            );
         }
     }
 }

@@ -37,7 +37,8 @@ a host on raw TCP ports (`tcp`), call tools of a relayed MCP server (`mcp`), hol
 (`gcp`), use Google's hosts with pinned credentials (`gcp_hosts`), be named in tokens for
 an audience (`jwt`), reach the ports other environments open (`environments`: every
 environment of an owner, or one of them; carried by sets alone, never asked for by itself),
-or use a principal's secret (`secrets`).
+hold a role at a Warpgate bastion (`warpgate`, carried by sets alone too), or use a
+principal's secret (`secrets`).
 
 **Permission set** (`PermissionSet`) — A named template of permissions, secrets, environment
 variables (`env`), git configuration (`gitconfig`) and a request limit
@@ -113,7 +114,7 @@ ProxyBox's tailnet node; the **admin API** stays on the pod's loopback and takes
 ProxyBox keeps in its state (`admin.token`).
 
 **CLI** (`mondenkind`) — What environments run: `status`, `env-log`, `request`, `env`,
-`gitconfig`, `secret`, `mcp`, `gcp`, `jwt`, `skill`, `ca`, `relay`, `watch`, `setup`. `mondenkind setup`
+`gitconfig`, `secret`, `mcp`, `gcp`, `jwt`, `ssh`, `skill`, `ca`, `relay`, `watch`, `setup`. `mondenkind setup`
 makes a machine an environment from one bootstrap line. People run `mondenkind user` from
 their own devices, on the user API: the secrets they keep, and signing in to GitHub.
 
@@ -161,3 +162,9 @@ the tokens of GCP roles and for those of audiences.
 for it name it (`aud`). A set holding an audience lets an environment have tokens that say
 who it is (`sub`, `owner`, `groups`) and what the sets add (`claims`); ProxyBox puts them
 into requests like secrets, and the program checks them with the issuer's public key.
+
+**Bastion** (`[warpgate]`) — A Warpgate server that takes the environments' SSH logins,
+decides by its **roles** which **targets** each reaches, and records the sessions. ProxyBox
+keeps a user there for every environment that holds one of its roles (`warpgate` in a set),
+with exactly those roles and a key that is in ProxyBox's memory alone, and the environment
+logs in as that user (`mondenkind ssh warpgate`, `docs/warpgate.md`).

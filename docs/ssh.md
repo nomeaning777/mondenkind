@@ -8,6 +8,10 @@ permission set allows: to that server, under one of those login names.
 Meant for a bastion such as Warpgate, where the login name also picks the target
 (`alice:db-1`). ProxyBox does not relay or record the session; that is the bastion's work.
 
+At a Warpgate, ProxyBox can do more than hold a key that somebody registered: keep a user
+there for every environment, with the roles its permission sets give, and make the key
+itself ([warpgate.md](warpgate.md)). This page is the way that works with any SSH server.
+
 ## Making a key
 
 A person makes it, from their own device on the tailnet:
@@ -58,13 +62,20 @@ files in `~/.config/mondenkind`:
 So `ssh alice:db-1@warpgate.example.com` just works, and so do `scp`, `rsync`, git over SSH
 and Ansible's default connection. `mondenkind ssh` lists the keys and where each logs in.
 
+An SSH client offers a server every key its agent tells it of, and to the server a key that
+is not for it is a login that failed. So the agent tells a client that says which server it
+is with, as OpenSSH 8.9 and later do, of the keys that log in to that server and of no
+others. A client that does not say is told of every key.
+
 The shells' hook sets `SSH_AUTH_SOCK` to the agent where nothing else set it, and the
 variables file for systemd services has it too: for clients that read only that variable.
 Where `mondenkind watch` does not run, `mondenkind ssh agent --socket PATH` serves the agent
 alone.
 
 When ProxyBox does not sign, the SSH client only says `agent refused operation`. Why is in
-`mondenkind env-log`, with what to ask for.
+`mondenkind env-log`, with what to ask for. A server that no key of the environment logs in
+to is offered none by OpenSSH, so nothing is asked of ProxyBox and nothing is in the log:
+`mondenkind ssh` says where the keys log in.
 
 ## What is checked
 

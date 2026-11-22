@@ -90,7 +90,8 @@ enum Command {
         command: Option<JwtCommand>,
     },
     /// SSH with keys ProxyBox holds and never hands out: lists them, and the servers and
-    /// login names the permission sets let each log in to, without a subcommand.
+    /// login names the permission sets let each log in to, without a subcommand; and,
+    /// where ProxyBox keeps users at a Warpgate bastion, what this environment has there.
     /// `mondenkind watch` answers SSH clients as their agent, so `ssh` just works for
     /// those servers; when ssh says the agent refused, `mondenkind env-log` says why.
     Ssh {
@@ -246,6 +247,13 @@ enum SshCommand {
         #[arg(long, value_name = "PATH")]
         socket: Option<PathBuf>,
     },
+    /// What this environment has at the Warpgate bastion: the user ProxyBox keeps there
+    /// for it, the roles it holds by its permission sets, how it logs in
+    /// (`ssh '<user>:<target>'@<bastion>`), the targets its roles reach, each with the
+    /// command that logs in to it (`ssh <target>.warpgate` once `mondenkind watch` has
+    /// that name in `ssh_config`, where `scp` and `git` take it too), and the key its
+    /// logins are signed with, or why none is signed at the moment.
+    Warpgate,
 }
 
 #[derive(Debug, Subcommand)]
@@ -553,9 +561,30 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         Command::Ssh { command: None } => {
             let keys = client.ssh_keys().await?;
             if cli.json {
+                // The keys alone, as ever: what there is at the bastion is its own
+                // answer (`mondenkind ssh warpgate`).
                 println!("{}", serde_json::to_string_pretty(&keys)?);
             } else {
-                print!("{}", ssh::render(&keys));
+                let warpgate = client.warpgate().await?;
+                let written = watch::written_ssh_config();
+                print!("{}", ssh::render_with(&keys, warpgate.as_ref(), &written));
+            }
+        }
+        Command::Ssh {
+            command: Some(SshCommand::Warpgate),
+        } => {
+            let warpgate = client.warpgate().await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&warpgate)?);
+            } else {
+                match &warpgate {
+                    Some(warpgate) => {
+                        // A target is said by the name the watcher's file has for it.
+                        let written = watch::written_ssh_config();
+                        print!("{}", ssh::render_warpgate(warpgate, &written));
+                    }
+                    None => println!("ProxyBox keeps no users at a Warpgate bastion"),
+                }
             }
         }
         Command::Ssh {
@@ -1564,6 +1593,9 @@ fn render_items(items: &[api::RequestedItem]) -> Vec<String> {
                 environment.as_deref().unwrap_or("*"),
                 ports.join(",")
             ),
+            api::RequestedItem::Permission(api::Permission::Warpgate { role }) => {
+                format!("warpgate role {role:?}")
+            }
         })
         .collect()
 }

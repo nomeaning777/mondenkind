@@ -260,6 +260,9 @@ fn item(item: &RequestedItem) -> String {
                 codes(ports)
             ),
         },
+        RequestedItem::Permission(Permission::Warpgate { role }) => {
+            format!("• warpgate role {}", code(role))
+        }
     }
 }
 

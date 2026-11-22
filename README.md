@@ -16,6 +16,8 @@ mondenkind provides:
     We recommend auth secret injection whenever possible.
 - Centralized MCP authorization proxy
 - SSH logins signed with keys the agents never hold ([docs/ssh.md](docs/ssh.md))
+- A user at a Warpgate bastion for each environment, with the roles its permission sets
+  give and a key of ProxyBox's own ([docs/warpgate.md](docs/warpgate.md))
 - Inbound access to isolated environments (SSH or other methods)
 - Connections from one environment to another, such as agents calling agents, where the
   one opens a port and the other's permission sets reach it ([docs/environments.md](docs/environments.md))

@@ -7,10 +7,10 @@ use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::{
-    Claims, DomainName, EnvironmentAccess, EnvironmentId, GcpRole, Grant, GroupId, Injection,
-    IsolatedEnvironment, JwtAudience, McpServerId, Permission, PermissionRequest, PermissionSet,
-    PermissionSetId, Principal, Provenance, RequestError, RequestId, RequestState, RequestedItem,
-    Scope, SecretName, SecretRef, Tools, UserId, merge_claims,
+    BastionAddress, Claims, DomainName, EnvironmentAccess, EnvironmentId, GcpRole, Grant, GroupId,
+    Injection, IsolatedEnvironment, JwtAudience, McpServerId, Permission, PermissionRequest,
+    PermissionSet, PermissionSetId, Principal, Provenance, RequestError, RequestId, RequestState,
+    RequestedItem, Scope, SecretName, SecretRef, Tools, UserId, WarpgateRole, merge_claims,
 };
 
 /// The permission sets a principal uses.
@@ -172,6 +172,10 @@ pub enum PolicyError {
         "request {0}: access to other environments comes with a permission set and is not asked for by itself"
     )]
     EnvironmentNotRequestable(RequestId),
+    #[error(
+        "request {0}: a role at Warpgate comes with a permission set and is not asked for by itself"
+    )]
+    WarpgateRoleNotRequestable(RequestId),
 }
 
 /// Why a request was denied.
@@ -274,6 +278,10 @@ pub struct Policy {
     additional_groups: BTreeMap<Principal, BTreeSet<GroupId>>,
     requests: BTreeMap<RequestId, PermissionRequest>,
     limits: RequestLimits,
+    /// Where the Warpgate bastion is, once the policy has been told
+    /// ([`Policy::set_bastion`]). Like the limits it is no definition's to say, and comes
+    /// from the configuration of whatever uses the policy.
+    bastion: Option<BastionAddress>,
 }
 
 /// Why a secret could not be picked by its bare name.
@@ -595,6 +603,60 @@ impl Policy {
         self.limits = limits;
     }
 
+    /// Where the Warpgate bastion is, if the policy has been told.
+    pub fn bastion(&self) -> Option<&BastionAddress> {
+        self.bastion.as_ref()
+    }
+
+    /// Tells the policy where the Warpgate bastion takes logins, or that there is none.
+    ///
+    /// From then on a role held there ([`Permission::Warpgate`]) lets its environment look
+    /// the bastion's name up and connect to it on that port, over raw TCP, for as long as
+    /// the role is held. Nothing else of that host is reached by it: another port, or
+    /// HTTP(S), takes a permission that names the host. A policy that has not been told
+    /// gives a role no way anywhere.
+    pub fn set_bastion(&mut self, bastion: Option<BastionAddress>) {
+        self.bastion = bastion;
+    }
+
+    /// The bastion, where `permission` is a role there: what holding it opens the way to.
+    fn bastion_of(&self, permission: &Permission) -> Option<&BastionAddress> {
+        permission.warpgate().and(self.bastion.as_ref())
+    }
+
+    /// Whether `permission`, held, lets `name` be resolved and reached: where the
+    /// permission says so by itself ([`Permission::covers_domain`]), and, for a role at
+    /// the bastion, where `name` is the bastion's.
+    ///
+    /// What a permission says by itself is all there is to most of them. A role says
+    /// nothing of where it is held, and reaches what the policy was told of the bastion:
+    /// whoever asks what a permission reaches here asks this, and not the permission.
+    pub fn covers_domain(&self, permission: &Permission, name: &DomainName) -> bool {
+        permission.covers_domain(name)
+            || self
+                .bastion_of(permission)
+                .is_some_and(|bastion| bastion.is_called(name))
+    }
+
+    /// Whether `permission`, held, names `name` for raw TCP, on whatever port
+    /// ([`Permission::covers_tcp_host`]): for a role at the bastion, the bastion's name.
+    pub fn covers_tcp_host(&self, permission: &Permission, name: &DomainName) -> bool {
+        permission.covers_tcp_host(name)
+            || self
+                .bastion_of(permission)
+                .is_some_and(|bastion| bastion.is_called(name))
+    }
+
+    /// Whether `permission`, held, lets a raw TCP connection to `name` on `port` through
+    /// ([`Permission::allows_tcp`]): for a role at the bastion, to where the bastion takes
+    /// logins, and to no other port of it.
+    pub fn allows_tcp(&self, permission: &Permission, name: &DomainName, port: u16) -> bool {
+        permission.allows_tcp(name, port)
+            || self
+                .bastion_of(permission)
+                .is_some_and(|bastion| bastion.is_at(name, port))
+    }
+
     pub fn request(&self, id: &RequestId) -> Option<&PermissionRequest> {
         self.requests.get(id)
     }
@@ -720,6 +782,13 @@ impl Policy {
                 // it would get into: who reaches whose environments is written in the sets.
                 RequestedItem::Permission(Permission::Environment(_)) => {
                     return Err(PolicyError::EnvironmentNotRequestable(request.id));
+                }
+                // Whoever approves answers for the environment, and is not thereby the one
+                // to say which of the bastion's roles it may hold: a role names no target,
+                // and what it reaches is decided elsewhere. Which environments may hold or
+                // ask for which roles is written in the sets.
+                RequestedItem::Permission(Permission::Warpgate(_)) => {
+                    return Err(PolicyError::WarpgateRoleNotRequestable(request.id));
                 }
                 RequestedItem::Permission(
                     Permission::Http(_)
@@ -1162,7 +1231,7 @@ impl Policy {
             return Decision::Deny(DenyReason::UnknownEnvironment);
         };
         self.effective_grants(environment, now)
-            .find(|grant| grant.permission.covers_domain(name))
+            .find(|grant| self.covers_domain(&grant.permission, name))
             .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
     }
 
@@ -1197,6 +1266,38 @@ impl Policy {
         self.effective_grants(environment, now)
             .filter_map(|grant| grant.permission.gcp().cloned())
             .collect()
+    }
+
+    /// The roles at Warpgate that `environment` holds at `now`, each with when it ends by
+    /// itself. A role ends when the last grant that gives it does: never, where a set of
+    /// the environment's principals or one chosen for it gives the role, or an approval
+    /// that does not run out; otherwise at the latest end among the approvals that give it.
+    pub fn warpgate_roles(
+        &self,
+        environment: &IsolatedEnvironment,
+        now: Timestamp,
+    ) -> BTreeMap<WarpgateRole, Option<Timestamp>> {
+        let mut roles: BTreeMap<WarpgateRole, Option<Timestamp>> = BTreeMap::new();
+        for grant in self.effective_grants(environment, now) {
+            let Some(role) = grant.permission.warpgate() else {
+                continue;
+            };
+            let end = match &grant.provenance {
+                Provenance::Static { .. } => None,
+                Provenance::Approved { expires_at, .. } => *expires_at,
+            };
+            roles
+                .entry(role.clone())
+                .and_modify(|held| {
+                    // No end outlasts every end.
+                    *held = match (*held, end) {
+                        (Some(one), Some(other)) => Some(one.max(other)),
+                        _ => None,
+                    }
+                })
+                .or_insert(end);
+        }
+        roles
     }
 
     /// Whether `environment` holds the GCP role `role` now.
@@ -1339,6 +1440,8 @@ impl Policy {
 
     /// Whether some `tcp` grant of `environment` names `name` now, on any port: such names
     /// are resolved to addresses that lead back to the proxy, since raw TCP carries no name.
+    /// The server of an SSH key is such a name, and so is the bastion to an environment
+    /// that holds a role there.
     pub fn tcp_covers(
         &self,
         environment: &EnvironmentId,
@@ -1347,13 +1450,15 @@ impl Policy {
     ) -> bool {
         self.environment(environment).is_some_and(|environment| {
             self.effective_grants(environment, now)
-                .any(|grant| grant.permission.covers_tcp_host(name))
+                .any(|grant| self.covers_tcp_host(&grant.permission, name))
         })
     }
 
     /// The grant that lets `environment` open a raw TCP connection to `name` on `port` now.
     /// HTTP(S) grants do not answer here: ports 80 and 443 are decided by
     /// [`Self::access_mode`] first, and a TCP grant stands in only where that finds nothing.
+    /// A role at the bastion is such a grant for where the bastion takes logins, once the
+    /// policy has been told where that is.
     pub fn tcp_decision(
         &self,
         environment: &EnvironmentId,
@@ -1365,7 +1470,7 @@ impl Policy {
             return Decision::Deny(DenyReason::UnknownEnvironment);
         };
         self.effective_grants(environment, now)
-            .find(|grant| grant.permission.allows_tcp(name, port))
+            .find(|grant| self.allows_tcp(&grant.permission, name, port))
             .map(Decision::Allow)
             .unwrap_or(Decision::Deny(DenyReason::NoMatchingGrant))
     }
@@ -3697,6 +3802,295 @@ mod tests {
                 .check_gcp_role(&dev.id, &role("deploy"), now())
                 .is_allowed()
         );
+    }
+
+    /// `dev`, alice's: the set `staging` held, and `prod-db` (which gives `staging` too) and
+    /// `prod-web` to be asked for.
+    fn with_warpgate_roles() -> (Policy, IsolatedEnvironment) {
+        let gives = |id: &str, roles: &[&str]| {
+            PermissionSet::new(
+                set_id(id),
+                roles
+                    .iter()
+                    .map(|name| Permission::Warpgate(WarpgateRole::new(*name).unwrap()))
+                    .collect(),
+            )
+        };
+        let mut dev = IsolatedEnvironment::new(env_id("dev"), user("alice"));
+        dev.addresses.insert("10.0.0.5/32".parse().unwrap());
+        let policy = Policy::new(
+            vec![
+                gives("staging", &["staging"]),
+                gives("prod-db", &["prod-db", "staging"]),
+                gives("prod-web", &["prod-web"]),
+            ],
+            BTreeMap::from([(
+                user("alice"),
+                Attachment {
+                    granted: vec![set_id("staging")],
+                    requestable: vec![set_id("prod-db"), set_id("prod-web")],
+                    selectable: Vec::new(),
+                },
+            )]),
+            vec![dev.clone()],
+        )
+        .unwrap();
+        (policy, dev)
+    }
+
+    #[test]
+    fn a_warpgate_role_is_held_until_the_last_grant_that_gives_it_ends() {
+        let role = |name: &str| WarpgateRole::new(name).unwrap();
+        let (mut policy, dev) = with_warpgate_roles();
+        let approve = |policy: &mut Policy, id: &str, set: &str, until: Option<Timestamp>| {
+            policy
+                .submit_request(request(id, "dev", vec![RequestedItem::Set(set_id(set))]))
+                .unwrap();
+            policy
+                .approve_request(&request_id(id), &alice(), now(), until)
+                .unwrap();
+        };
+
+        // What a set held gives is held without an end.
+        assert_eq!(
+            policy.warpgate_roles(&dev, now()),
+            BTreeMap::from([(role("staging"), None)])
+        );
+
+        // An approval for a time gives its roles until then. `staging` comes both ways, and
+        // what has no end outlasts what has one.
+        let one = at("2026-11-05T13:00:00Z");
+        approve(&mut policy, "r1", "prod-db", Some(one));
+        assert_eq!(
+            policy.warpgate_roles(&dev, now()),
+            BTreeMap::from([(role("prod-db"), Some(one)), (role("staging"), None)])
+        );
+
+        // Two approvals that give one role: it is held until the later of them ends.
+        let two = at("2026-11-05T14:00:00Z");
+        approve(&mut policy, "r2", "prod-db", Some(two));
+        assert_eq!(
+            policy.warpgate_roles(&dev, now())[&role("prod-db")],
+            Some(two)
+        );
+        assert_eq!(
+            policy.warpgate_roles(&dev, one)[&role("prod-db")],
+            Some(two)
+        );
+        // And an approval that does not run out gives its role without an end.
+        approve(&mut policy, "r3", "prod-web", None);
+        assert_eq!(policy.warpgate_roles(&dev, now())[&role("prod-web")], None);
+
+        // When the last grant that gave a role has ended, the role is no longer held.
+        assert_eq!(
+            policy.warpgate_roles(&dev, two),
+            BTreeMap::from([(role("prod-web"), None), (role("staging"), None)])
+        );
+        // Taken back, an approval gives nothing from then on, whatever its end was.
+        policy
+            .revoke_request(&request_id("r3"), &alice(), now())
+            .unwrap();
+        assert_eq!(
+            policy
+                .warpgate_roles(&dev, now())
+                .keys()
+                .collect::<Vec<_>>(),
+            [&role("prod-db"), &role("staging")]
+        );
+
+        // A role opens no way to any host by itself: where the bastion is, no set says,
+        // and this policy has not been told.
+        let bastion = name("warpgate.example.com");
+        assert!(!policy.check_domain(&dev.id, &bastion, now()).is_allowed());
+        assert_eq!(
+            Permission::Warpgate(role("DB Admins")).to_string(),
+            "warpgate role \"DB Admins\""
+        );
+    }
+
+    #[test]
+    fn a_role_opens_the_way_to_the_bastion_where_the_policy_was_told_it_is() {
+        let role = |name: &str| Permission::Warpgate(WarpgateRole::new(name).unwrap());
+        let bastion = name("warpgate.example.com");
+        // alice's `dev` holds a role by a set. bob's `web` holds none: it reaches the host
+        // of the bastion over HTTP(S), and a database over raw TCP. carol's `idle` holds
+        // nothing, and may ask for a set that gives a role.
+        let environment = |id: &str, owner: &str| IsolatedEnvironment::new(env_id(id), user(owner));
+        let database =
+            crate::TcpAccess::from_parts("db.example.net", &["5432".to_owned()]).unwrap();
+        let mut policy = Policy::new(
+            vec![
+                PermissionSet::new(set_id("staging"), vec![role("staging")]),
+                PermissionSet::new(set_id("prod-db"), vec![role("prod-db")]),
+                PermissionSet::new(set_id("console"), vec![exact("warpgate.example.com")]),
+                PermissionSet::new(set_id("db"), vec![Permission::Tcp(database)]),
+            ],
+            BTreeMap::from([
+                (user("alice"), granted(&["staging"])),
+                (user("bob"), granted(&["console", "db"])),
+                (
+                    user("carol"),
+                    Attachment {
+                        requestable: vec![set_id("prod-db")],
+                        ..Attachment::default()
+                    },
+                ),
+            ]),
+            vec![
+                environment("dev", "alice"),
+                environment("web", "bob"),
+                environment("idle", "carol"),
+            ],
+        )
+        .unwrap();
+        // What the policy lets an environment do with a host: look its name up, have the
+        // name answered as one reached over raw TCP, and connect to the port.
+        let ways = |policy: &Policy, environment: &str, host: &DomainName, port: u16, at| {
+            let id = env_id(environment);
+            (
+                policy.check_domain(&id, host, at).is_allowed(),
+                policy.tcp_covers(&id, host, at),
+                policy.tcp_decision(&id, host, port, at).is_allowed(),
+            )
+        };
+        let (open, shut) = ((true, true, true), (false, false, false));
+
+        // Not told where the bastion is, a role opens no way anywhere.
+        assert_eq!(policy.bastion(), None);
+        assert_eq!(ways(&policy, "dev", &bastion, 2222, now()), shut);
+
+        policy.set_bastion(Some(BastionAddress::new(bastion.clone(), 2222)));
+        assert_eq!(policy.bastion().map(BastionAddress::port), Some(2222));
+        // Told, the environment that holds a role has all of it, and the grant that says
+        // so is the one that gives the role.
+        assert_eq!(ways(&policy, "dev", &bastion, 2222, now()), open);
+        for decision in [
+            policy.check_domain(&env_id("dev"), &bastion, now()),
+            policy.tcp_decision(&env_id("dev"), &bastion, 2222, now()),
+        ] {
+            let Decision::Allow(grant) = decision else {
+                panic!("{decision:?}");
+            };
+            assert_eq!(grant.permission, role("staging"));
+            assert!(matches!(
+                grant.provenance,
+                Provenance::Static { ref permission_set, .. } if *permission_set == set_id("staging")
+            ));
+        }
+        // The port the bastion takes logins on and no other; and the bastion, not what
+        // is called alike or is another host's same port.
+        for port in [22, 443, 2223] {
+            assert_eq!(
+                ways(&policy, "dev", &bastion, port, now()),
+                (true, true, false),
+                "{port}"
+            );
+        }
+        for other in [
+            "example.com",
+            "db.warpgate.example.com",
+            "warpgate.example.org",
+        ] {
+            assert_eq!(
+                ways(&policy, "dev", &name(other), 2222, now()),
+                shut,
+                "{other}"
+            );
+        }
+        // Nothing of it goes over HTTP(S): that takes a permission that names the host.
+        assert_eq!(
+            policy.access_mode(&env_id("dev"), &bastion, now()),
+            AccessMode::Deny(DenyReason::NoMatchingGrant)
+        );
+
+        // An environment that holds no role has no way there. One that reaches the host
+        // over HTTP(S) has that, and not the port the bastion takes logins on.
+        assert_eq!(ways(&policy, "idle", &bastion, 2222, now()), shut);
+        assert_eq!(
+            ways(&policy, "web", &bastion, 2222, now()),
+            (true, false, false)
+        );
+        assert!(matches!(
+            policy.access_mode(&env_id("web"), &bastion, now()),
+            AccessMode::Tunnel(_)
+        ));
+
+        // A role held on an approval opens the way until the approval ends, or is taken
+        // back.
+        let until = at("2026-11-05T13:00:00Z");
+        policy
+            .submit_request(request(
+                "r1",
+                "idle",
+                vec![RequestedItem::Set(set_id("prod-db"))],
+            ))
+            .unwrap();
+        let carol = UserId::new("carol").unwrap();
+        policy
+            .approve_request(&request_id("r1"), &carol, now(), Some(until))
+            .unwrap();
+        assert_eq!(ways(&policy, "idle", &bastion, 2222, now()), open);
+        assert_eq!(ways(&policy, "idle", &bastion, 2222, until), shut);
+        policy
+            .revoke_request(&request_id("r1"), &carol, now())
+            .unwrap();
+        assert_eq!(ways(&policy, "idle", &bastion, 2222, now()), shut);
+
+        // What a permission reaches here is asked of the policy: a role says nothing of
+        // it by itself, and any other permission says the same either way.
+        let staging = role("staging");
+        assert!(!staging.covers_domain(&bastion) && !staging.allows_tcp(&bastion, 2222));
+        assert!(policy.covers_domain(&staging, &bastion));
+        assert!(policy.covers_tcp_host(&staging, &bastion));
+        assert!(policy.allows_tcp(&staging, &bastion, 2222));
+        assert!(!policy.allows_tcp(&staging, &bastion, 22));
+        let console = exact("warpgate.example.com");
+        assert!(policy.covers_domain(&console, &bastion));
+        assert!(!policy.covers_tcp_host(&console, &bastion));
+        assert!(!policy.allows_tcp(&console, &bastion, 2222));
+        // A permission for raw TCP reaches what it names, with a bastion told or without,
+        // and the environment that holds it has that way as before.
+        let database = name("db.example.net");
+        let tcp = Permission::Tcp(
+            crate::TcpAccess::from_parts("db.example.net", &["5432".to_owned()]).unwrap(),
+        );
+        assert!(policy.covers_domain(&tcp, &database));
+        assert!(policy.covers_tcp_host(&tcp, &database));
+        assert!(policy.allows_tcp(&tcp, &database, 5432));
+        assert!(!policy.allows_tcp(&tcp, &database, 2222));
+        assert!(!policy.covers_tcp_host(&tcp, &bastion));
+        assert_eq!(ways(&policy, "web", &database, 5432, now()), open);
+        assert_eq!(
+            ways(&policy, "web", &database, 2222, now()),
+            (true, true, false)
+        );
+        assert_eq!(ways(&policy, "dev", &database, 5432, now()), shut);
+
+        // Told that there is no bastion any more, a role opens no way again.
+        policy.set_bastion(None);
+        assert_eq!(ways(&policy, "dev", &bastion, 2222, now()), shut);
+    }
+
+    #[test]
+    fn a_warpgate_role_is_not_asked_for_by_itself() {
+        let role = WarpgateRole::new("prod-db").unwrap();
+        let (mut policy, dev) = with_warpgate_roles();
+        // alice approves for `dev`, and would be the one to approve this for herself.
+        let error = policy
+            .submit_request(request(
+                "r1",
+                "dev",
+                vec![RequestedItem::Permission(Permission::Warpgate(
+                    role.clone(),
+                ))],
+            ))
+            .unwrap_err();
+        assert_eq!(
+            error,
+            PolicyError::WarpgateRoleNotRequestable(request_id("r1"))
+        );
+        assert!(policy.request(&request_id("r1")).is_none());
+        assert!(!policy.warpgate_roles(&dev, now()).contains_key(&role));
     }
 
     #[test]

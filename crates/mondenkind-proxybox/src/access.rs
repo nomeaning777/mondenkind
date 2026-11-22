@@ -316,6 +316,118 @@ pub(crate) mod tests {
         shared_in_memory(policy)
     }
 
+    pub(crate) const HOLDER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 1);
+    pub(crate) const IDLE_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 2, 2);
+    pub(crate) const BASTION: &str = "warpgate.example.com";
+    pub(crate) const BASTION_PORT: u16 = 2222;
+
+    /// Two environments and a Warpgate bastion at `warpgate.example.com:2222`.
+    ///
+    /// - `holder` (alice's) holds a role there, by the set `hosts`.
+    /// - `idle` (bob's) holds none, and reaches the bastion's host over HTTP(S), by the set
+    ///   `console`.
+    ///
+    /// The policy is told where the bastion is, or, where `told` is not so, is not.
+    pub(crate) fn with_bastion(told: bool) -> SharedPolicy {
+        let principal = |text: &str| text.parse::<Principal>().unwrap();
+        let set = |name: &str, permission| {
+            PermissionSet::new(PermissionSetId::new(name).unwrap(), vec![permission])
+        };
+        let environment = |name: &str, owner: &str, address: Ipv4Addr| {
+            let mut environment =
+                IsolatedEnvironment::new(EnvironmentId::new(name).unwrap(), principal(owner));
+            environment
+                .addresses
+                .insert(format!("{address}/32").parse().unwrap());
+            environment
+        };
+        let granted = |name: &str| Attachment {
+            granted: vec![PermissionSetId::new(name).unwrap()],
+            requestable: Vec::new(),
+            selectable: Vec::new(),
+        };
+        let role = mondenkind_core::WarpgateRole::new("staging").unwrap();
+        let host = DomainName::parse(BASTION).unwrap();
+        let mut policy = Policy::new(
+            vec![
+                set("hosts", Permission::Warpgate(role)),
+                set(
+                    "console",
+                    Permission::domain(DomainMatcher::Exact(host.clone())),
+                ),
+            ],
+            BTreeMap::from([
+                (principal("user:alice"), granted("hosts")),
+                (principal("user:bob"), granted("console")),
+            ]),
+            vec![
+                environment("holder", "user:alice", HOLDER_IP),
+                environment("idle", "user:bob", IDLE_IP),
+            ],
+        )
+        .unwrap();
+        if told {
+            let bastion = mondenkind_core::BastionAddress::new(host, BASTION_PORT);
+            policy.set_bastion(Some(bastion));
+        }
+        shared_in_memory(policy)
+    }
+
+    #[test]
+    fn a_role_at_the_bastion_reaches_it_where_the_policy_was_told_it_is() {
+        let policy = with_bastion(true);
+        // The environment that holds a role: its name is looked up, as one reached over
+        // raw TCP, and the port it takes logins on is connected to. The grant that says
+        // so is the one that gives the role.
+        let looked_up = authorize(&policy, HOLDER_IP.into(), "Warpgate.Example.com").unwrap();
+        assert_eq!(looked_up.environment.as_str(), "holder");
+        assert_eq!(looked_up.name.as_str(), BASTION);
+        let holder = looked_up.environment;
+        assert!(tcp_covers(&policy, &holder, &looked_up.name));
+        let connected = authorize_tcp(&policy, HOLDER_IP.into(), BASTION, BASTION_PORT).unwrap();
+        assert!(matches!(
+            connected.grant.provenance,
+            Provenance::Static { ref permission_set, .. } if permission_set.as_str() == "hosts"
+        ));
+        // Another port of it takes a grant for the host, and so does HTTP(S) to it.
+        for port in [22, 443] {
+            assert_eq!(
+                authorize_tcp(&policy, HOLDER_IP.into(), BASTION, port).err(),
+                Some(AccessDenied::NoMatchingGrant),
+                "{port}"
+            );
+        }
+        assert_eq!(
+            authorize_connection(&policy, HOLDER_IP.into(), BASTION).err(),
+            Some(AccessDenied::NoMatchingGrant)
+        );
+
+        // The environment that holds none reaches what its own grant says, the host over
+        // HTTP(S), and not the port the bastion takes logins on.
+        let idle = authorize(&policy, IDLE_IP.into(), BASTION).unwrap();
+        assert!(!tcp_covers(&policy, &idle.environment, &idle.name));
+        assert_eq!(
+            authorize_tcp(&policy, IDLE_IP.into(), BASTION, BASTION_PORT).err(),
+            Some(AccessDenied::NoMatchingGrant)
+        );
+        assert!(matches!(
+            authorize_connection(&policy, IDLE_IP.into(), BASTION),
+            Ok(ConnectionMode::Tunnel(_))
+        ));
+
+        // Where the policy was not told where the bastion is, a role reaches nothing.
+        let untold = with_bastion(false);
+        assert_eq!(
+            authorize(&untold, HOLDER_IP.into(), BASTION).err(),
+            Some(AccessDenied::NoMatchingGrant)
+        );
+        assert!(!tcp_covers(&untold, &holder, &idle.name));
+        assert_eq!(
+            authorize_tcp(&untold, HOLDER_IP.into(), BASTION, BASTION_PORT).err(),
+            Some(AccessDenied::NoMatchingGrant)
+        );
+    }
+
     #[test]
     fn these_checks_know_nothing_of_the_environments_names() {
         // What `wide` holds lets it resolve and reach any name as a host, an environment's

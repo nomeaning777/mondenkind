@@ -13,6 +13,7 @@ use mondenkind_core::{
     DomainName, EnvironmentId, GcpRole, IsolatedEnvironment, JwtAudience, McpServerId, Permission,
     PermissionSetId, Policy, RequestId, RequestState, RequestedItem, SecretRef,
 };
+use mondenkind_warpgate::Username;
 
 /// How an attempt ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -59,6 +60,10 @@ pub enum What {
     Gcp,
     /// A token ProxyBox signs for a program inside, for an audience.
     Jwt,
+    /// A login over SSH that ProxyBox was asked to sign with the key it holds for the
+    /// environment's own user at the Warpgate bastion. A login with a secret's key is
+    /// that secret's use, and a [`What::Secret`].
+    Ssh,
 }
 
 impl What {
@@ -71,6 +76,7 @@ impl What {
             What::Secret => "secret",
             What::Gcp => "gcp",
             What::Jwt => "jwt",
+            What::Ssh => "ssh",
         }
     }
 }
@@ -107,6 +113,10 @@ pub enum Subject {
     Gcp(GcpRole),
     /// An audience ProxyBox signs tokens for.
     Jwt(JwtAudience),
+    /// The environment's own user at the Warpgate bastion, whose logins there ProxyBox
+    /// signs with the key it holds for it. Named as that key is where keys are listed:
+    /// `warpgate:mk.user.alice.dev`.
+    Warpgate(Username),
 }
 
 impl Subject {
@@ -173,6 +183,7 @@ impl std::fmt::Display for Subject {
             Subject::Secret(secret) => write!(f, "{secret}"),
             Subject::Gcp(role) => write!(f, "{role}"),
             Subject::Jwt(audience) => write!(f, "{audience}"),
+            Subject::Warpgate(user) => write!(f, "warpgate:{user}"),
         }
     }
 }
@@ -324,8 +335,9 @@ impl EnvLog {
 
     pub fn record_at(&self, environment: &EnvironmentId, event: Event, now: Timestamp) {
         if let Some(audit) = self.audit.get() {
+            // A login that was signed is the trail's `ssh.signed`, as a secret's is.
             let counted_elsewhere = event.outcome == Outcome::Allowed
-                && matches!(event.what, What::Secret | What::Gcp | What::Jwt);
+                && matches!(event.what, What::Secret | What::Gcp | What::Jwt | What::Ssh);
             if !counted_elsewhere {
                 audit.count(
                     &format!("access.{}", event.outcome.as_str()),
@@ -500,7 +512,13 @@ pub fn judge(
         return Now::Granted;
     }
     let request = refused_request(entry);
-    let covers = |permission: &Permission| covers(policy, permission, &entry.subject, request);
+    // What was refused as HTTP is a request to a host. A role at the bastion lets none
+    // through: it reaches the bastion to log in, over raw TCP, be the host the same.
+    let over_http = entry.what == What::Http;
+    let covers = |permission: &Permission| {
+        !(over_http && permission.warpgate().is_some())
+            && covers(policy, permission, &entry.subject, request)
+    };
     let item_covers = |item: &RequestedItem| match item {
         RequestedItem::Set(id) => policy.permission_set(id).is_some_and(|set| {
             set.permissions.iter().any(covers) || ssh_covers(set, &entry.subject)
@@ -523,6 +541,12 @@ pub fn judge(
         return Now::Requestable(sets.into_iter().collect());
     }
     match &entry.subject {
+        // The bastion is reached by holding a role there, and sets alone give roles: its
+        // name or the port it takes logins on, asked for by itself, would lead to no login.
+        // A request over HTTP to its host is one to a host like any other.
+        Subject::Host { name, port } if !over_http && is_the_bastion(policy, name, *port) => Now::Advice(
+            "this is the bastion: an environment that holds a role there reaches it, to log in; no permission set you may ask for gives a role, and a role is not asked for by itself; tell the user".to_owned(),
+        ),
         // Reading is the easier thing to approve, so it is what a lookup or a read asks
         // for; the host whole only once a request that changes something was refused.
         Subject::Host { name, port } if Subject::is_http_port(*port) => match request {
@@ -553,7 +577,22 @@ pub fn judge(
             Now::Ask(format!("--secret {}", secret.name))
         }
         Subject::Secret(secret) => Now::Ask(format!("--secret {secret}")),
+        // A login that was not signed is no matter of permission, and whoever reports one
+        // says what to do about it. This is for one that came without.
+        Subject::Warpgate(_) => Now::Advice(
+            "ProxyBox signs this environment's own logins at the bastion, and nothing else; `mondenkind ssh warpgate` says how to log in there, and whether it can be done now".to_owned(),
+        ),
     }
+}
+
+/// Whether an attempt at `name` was one at the bastion, where the policy was told it is: a
+/// lookup of its name, or a connection to the port it takes logins on. Another port of the
+/// same host is a host's like any other.
+fn is_the_bastion(policy: &Policy, name: &DomainName, port: Option<u16>) -> bool {
+    policy.bastion().is_some_and(|bastion| match port {
+        Some(port) => bastion.is_at(name, port),
+        None => bastion.is_called(name),
+    })
 }
 
 /// The method and path of the request `entry` last refused, when it is about one.
@@ -595,17 +634,17 @@ fn granted_now(
                             None => access.covers_host(name),
                         })
                 }),
+                // What a permission reaches is asked of the policy: a role at the bastion
+                // reaches it where the policy was told it is.
                 _ if Subject::is_http_port(*port) => grants.any(|grant| {
-                    grant.permission.covers_domain(name)
+                    policy.covers_domain(&grant.permission, name)
                         && port.is_none_or(|port| {
                             grant.permission.http().is_some()
-                                || grant.permission.allows_tcp(name, port)
+                                || policy.allows_tcp(&grant.permission, name, port)
                         })
                 }),
                 _ => grants.any(|grant| {
-                    grant
-                        .permission
-                        .allows_tcp(name, port.expect("a raw TCP port"))
+                    policy.allows_tcp(&grant.permission, name, port.expect("a raw TCP port"))
                 }),
             }
         }
@@ -635,6 +674,10 @@ fn granted_now(
         Subject::Secret(secret) => policy
             .secret_grants(environment, now)
             .any(|grant| grant.permission.secret().is_some_and(|(s, _)| s == secret)),
+        // What kept a login from being signed is not what the policy gives: the login
+        // was not the user's own, or not to the bastion, or the key was none to log in
+        // with then, which the policy does not know.
+        Subject::Warpgate(_) => false,
     }
 }
 
@@ -683,6 +726,12 @@ fn covers(
             Permission::Mcp(_) | Permission::Gcp(_) | Permission::Jwt(_) => false,
             // An environment is not a host: its name is not decided as one.
             Permission::Environment(_) => false,
+            // A role names no host by itself: it reaches the bastion, where the policy was
+            // told that is. Its name for a lookup, and the port it takes logins on.
+            Permission::Warpgate(_) => match port {
+                Some(port) => policy.allows_tcp(permission, name, *port),
+                None => policy.covers_domain(permission, name),
+            },
         },
         Subject::Address { .. } => false,
         Subject::Environment {
@@ -707,6 +756,9 @@ fn covers(
         Subject::Secret(secret) => permission
             .secret()
             .is_some_and(|(granted, _)| granted == secret),
+        // No permission, held besides, would have had the login signed: where ProxyBox is
+        // asked to sign with that key, the environment has its user at the bastion already.
+        Subject::Warpgate(_) => false,
     }
 }
 
@@ -1551,6 +1603,285 @@ mod tests {
                 Now::Advice("not a matter of your permission".to_owned())
             );
         }
+
+        #[test]
+        fn the_bastion_is_reached_by_holding_a_role_and_is_not_asked_for_by_itself() {
+            use mondenkind_core::{BastionAddress, WarpgateRole};
+
+            const BASTION: &str = "warpgate.example.com";
+            // bob's `kept` holds a role at the bastion. alice's `dev` holds none, and may
+            // ask for the set that gives one. carol's `lone` holds none and may ask for
+            // none.
+            let role = Permission::Warpgate(WarpgateRole::new("staging").unwrap());
+            let holding = |granted: &[&str], requestable: &[&str]| Attachment {
+                granted: ids(granted),
+                requestable: ids(requestable),
+                selectable: Vec::new(),
+            };
+            let user = |name: &str| Principal::User(UserId::new(name).unwrap());
+            let environment =
+                |name: &str, owner: &str| IsolatedEnvironment::new(env(name), user(owner));
+            let (kept, dev, lone) = (
+                environment("kept", "bob"),
+                environment("dev", "alice"),
+                environment("lone", "carol"),
+            );
+            let mut policy = Policy::new(
+                vec![set("hosts", vec![role])],
+                BTreeMap::from([
+                    (user("bob"), holding(&["hosts"], &[])),
+                    (user("alice"), holding(&[], &["hosts"])),
+                    (user("carol"), holding(&[], &[])),
+                ]),
+                vec![kept.clone(), dev.clone(), lone.clone()],
+            )
+            .unwrap();
+            // An attempt at the bastion that was refused: a lookup of its name, or a
+            // connection to a port of it.
+            let refused = |port: Option<u16>| match port {
+                None => Event::refused(What::Dns, host(BASTION, None), "not granted"),
+                Some(port) => Event::refused(
+                    What::Connect,
+                    host(BASTION, Some(port)),
+                    "port is not granted",
+                ),
+            };
+            let ask_for_the_port = |port: u16| Now::Ask(format!("--tcp {BASTION}:{port}"));
+
+            // Where the policy has not been told of a bastion, the name is a host's like
+            // any other, whoever holds a role.
+            for environment in [&kept, &dev, &lone] {
+                assert_eq!(
+                    judged_with(&policy, environment, refused(Some(2222))),
+                    ask_for_the_port(2222)
+                );
+            }
+
+            let name = DomainName::parse(BASTION).unwrap();
+            policy.set_bastion(Some(BastionAddress::new(name, 2222)));
+            // Told where it is: whoever holds a role reaches it by now, its name and the
+            // port it takes logins on, and no other port of it.
+            assert_eq!(judged_with(&policy, &kept, refused(None)), Now::Granted);
+            assert_eq!(
+                judged_with(&policy, &kept, refused(Some(2222))),
+                Now::Granted
+            );
+            assert_eq!(
+                judged_with(&policy, &kept, refused(Some(22))),
+                ask_for_the_port(22)
+            );
+            // Whoever may ask for a set that gives a role is told of the set, for the
+            // name and for that port; and of a request for it that waits.
+            let hosts = Now::Requestable(ids(&["hosts"]));
+            assert_eq!(judged_with(&policy, &dev, refused(None)), hosts);
+            assert_eq!(judged_with(&policy, &dev, refused(Some(2222))), hosts);
+            assert_eq!(
+                judged_with(&policy, &dev, refused(Some(22))),
+                ask_for_the_port(22)
+            );
+            let request = RequestId::new("req-hosts").unwrap();
+            let items = vec![RequestedItem::Set(PermissionSetId::new("hosts").unwrap())];
+            policy
+                .restore_request(
+                    PermissionRequest::new(request.clone(), env("dev"), items, "ssh", None, at(0))
+                        .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                judged_with(&policy, &dev, refused(Some(2222))),
+                Now::Pending(request)
+            );
+            // Whoever may ask for no such set is not told to ask for the port by itself:
+            // without a role there is nothing to log in as. Another port of the host is a
+            // host's port like any other.
+            let advice = Now::Advice(
+                "this is the bastion: an environment that holds a role there reaches it, to log in; no permission set you may ask for gives a role, and a role is not asked for by itself; tell the user".to_owned(),
+            );
+            assert_eq!(judged_with(&policy, &lone, refused(None)), advice);
+            assert_eq!(judged_with(&policy, &lone, refused(Some(2222))), advice);
+            assert_eq!(
+                judged_with(&policy, &lone, refused(Some(22))),
+                ask_for_the_port(22)
+            );
+            assert_eq!(
+                judged_with(&policy, &lone, refused(Some(443))),
+                Now::Ask(format!("--read {BASTION}"))
+            );
+            // And another host is a host like any other: its name, and the same port of it.
+            assert_eq!(
+                judged_with(
+                    &policy,
+                    &lone,
+                    Event::refused(What::Dns, host("db.example.net", None), "not granted")
+                ),
+                Now::Ask("--read db.example.net".to_owned())
+            );
+            assert_eq!(
+                judged_with(
+                    &policy,
+                    &lone,
+                    Event::refused(
+                        What::Connect,
+                        host("db.example.net", Some(2222)),
+                        "port is not granted"
+                    )
+                ),
+                Now::Ask("--tcp db.example.net:2222".to_owned())
+            );
+            // A request over HTTP to the bastion's host is one to a host like any other,
+            // whoever holds a role, has asked for one, or may ask for none: a role lets no
+            // request through, and a set that gives one is not what to ask for.
+            for environment in [&kept, &dev, &lone] {
+                let over_http = Event::refused(What::Http, host(BASTION, None), "not granted");
+                assert_eq!(
+                    judged_with(&policy, environment, over_http),
+                    Now::Ask(format!("--read {BASTION}")),
+                    "{}",
+                    environment.id
+                );
+            }
+
+            // A bastion that takes logins on the port HTTPS has elsewhere: that port of it
+            // is the bastion's all the same, to whoever holds a role and to whoever does
+            // not, and the port it took logins on before is a host's like any other.
+            let name = DomainName::parse(BASTION).unwrap();
+            policy.set_bastion(Some(BastionAddress::new(name, 443)));
+            assert_eq!(
+                judged_with(&policy, &kept, refused(Some(443))),
+                Now::Granted
+            );
+            assert_eq!(judged_with(&policy, &lone, refused(Some(443))), advice);
+            assert_eq!(
+                judged_with(&policy, &kept, refused(Some(2222))),
+                ask_for_the_port(2222)
+            );
+        }
+
+        #[test]
+        fn a_login_at_the_bastion_that_was_not_signed_is_no_matter_of_permission() {
+            use mondenkind_core::{BastionAddress, WarpgateRole};
+
+            // bob's `kept` holds a role at the bastion, and may ask for a set that gives
+            // another: what the policy gives could not be more, and a login of its that
+            // was not signed is not put right by asking for anything.
+            let role = |name: &str| Permission::Warpgate(WarpgateRole::new(name).unwrap());
+            let bob = Principal::User(UserId::new("bob").unwrap());
+            let kept = IsolatedEnvironment::new(env("kept"), bob.clone());
+            let mut policy = Policy::new(
+                vec![
+                    set("hosts", vec![role("staging")]),
+                    set("more", vec![role("db")]),
+                ],
+                BTreeMap::from([(
+                    bob,
+                    Attachment {
+                        granted: ids(&["hosts"]),
+                        requestable: ids(&["more"]),
+                        selectable: Vec::new(),
+                    },
+                )]),
+                vec![kept.clone()],
+            )
+            .unwrap();
+            let name = DomainName::parse("warpgate.example.com").unwrap();
+            policy.set_bastion(Some(BastionAddress::new(name, 2222)));
+            let its_user = || Subject::Warpgate("mk.user.bob.kept".parse().unwrap());
+            assert_eq!(its_user().to_string(), "warpgate:mk.user.bob.kept");
+
+            // Whoever reports it says what to do about it, and that is what is said.
+            let refused = Event::refused(What::Ssh, its_user(), "SSH login not signed")
+                .example("the key does not log in as \"root\"")
+                .advice("log in as this environment's own user");
+            assert_eq!(
+                judged_with(&policy, &kept, refused),
+                Now::Advice("log in as this environment's own user".to_owned())
+            );
+            // One that came without: neither granted by now, though the environment holds
+            // a role, nor something a set would give, though one that gives a role may be
+            // asked for. How to log in is what there is to say.
+            let bare = Event::refused(What::Ssh, its_user(), "SSH login not signed");
+            assert_eq!(
+                judged_with(&policy, &kept, bare),
+                Now::Advice(
+                    "ProxyBox signs this environment's own logins at the bastion, and nothing else; `mondenkind ssh warpgate` says how to log in there, and whether it can be done now".to_owned()
+                )
+            );
+            // A key that could not sign, and a login that was signed.
+            let failed = Event::failed(What::Ssh, its_user(), "SSH key is unavailable")
+                .advice("tell the user");
+            assert_eq!(
+                judged_with(&policy, &kept, failed),
+                Now::Advice("tell the user".to_owned())
+            );
+            let signed = Event::allowed(What::Ssh, its_user());
+            assert_eq!(judged_with(&policy, &kept, signed), Now::Nothing);
+        }
+    }
+
+    #[test]
+    fn logins_at_the_bastion_are_counted_on_the_audit_trail_when_they_were_not_signed() {
+        let store = std::sync::Arc::new(mondenkind_store::Store::open_in_memory().unwrap());
+        let audit = std::sync::Arc::new(crate::audit::Audit::new(store.clone()));
+        let log = EnvLog::new();
+        log.count_on(audit.clone());
+        let dev = env("dev");
+        let its_user = || Subject::Warpgate("mk.user.alice.dev".parse().unwrap());
+        // Two that were not signed, one that could not be, and one that was: the last is
+        // the trail's own `ssh.signed`, which whoever signs writes, and is not counted
+        // here a second time.
+        for _ in 0..2 {
+            log.record_at(
+                &dev,
+                Event::refused(What::Ssh, its_user(), "SSH login not signed")
+                    .example("the key does not log in as \"root\""),
+                at(10),
+            );
+        }
+        log.record_at(
+            &dev,
+            Event::failed(What::Ssh, its_user(), "SSH key is unavailable"),
+            at(11),
+        );
+        log.record_at(&dev, Event::allowed(What::Ssh, its_user()), at(12));
+        audit.flush().unwrap();
+        let trail = store.audit_since(at(-60), None).unwrap();
+        let seen: Vec<(String, String, u64, String, String)> = trail
+            .iter()
+            .map(|event| {
+                (
+                    event.kind.clone(),
+                    event.subject.clone().unwrap(),
+                    event.count,
+                    event.detail["what"].as_str().unwrap().to_owned(),
+                    event.detail["reason"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        let counted = |kind: &str, count: u64, reason: &str| {
+            (
+                kind.to_owned(),
+                "warpgate:mk.user.alice.dev".to_owned(),
+                count,
+                "ssh".to_owned(),
+                reason.to_owned(),
+            )
+        };
+        assert_eq!(
+            seen,
+            [
+                counted("access.refused", 2, "SSH login not signed"),
+                counted("access.failed", 1, "SSH key is unavailable"),
+            ]
+        );
+        // In the environment's own log all of them are there, the one that was signed
+        // too, under the name of the key.
+        let entries = log.entries_at(&dev, None, at(13));
+        assert_eq!(entries.len(), 3);
+        assert!(
+            entries.iter().all(
+                |entry| entry.what == What::Ssh && entry.target == "warpgate:mk.user.alice.dev"
+            )
+        );
     }
 
     #[test]

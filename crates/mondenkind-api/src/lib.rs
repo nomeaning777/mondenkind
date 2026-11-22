@@ -74,6 +74,9 @@ pub enum Permission {
         /// Each `"9900"` or a range `"9900-9910"`.
         ports: Vec<String>,
     },
+    /// A role at the Warpgate bastion, by its name there. Permission sets carry this; a
+    /// request that asks for it by itself is refused.
+    Warpgate { role: String },
 }
 
 /// One thing a request asks for.
@@ -194,6 +197,10 @@ pub enum LogWhat {
     Gcp,
     /// A token ProxyBox signs for a program inside, for an audience.
     Jwt,
+    /// A login over SSH at the Warpgate bastion, which ProxyBox was asked to sign with the
+    /// key it holds for the environment's own user there. The target of such an entry is
+    /// that key, as `GET /v1/ssh` calls it: `warpgate:mk.user.alice.dev`.
+    Ssh,
 }
 
 impl LogWhat {
@@ -206,6 +213,7 @@ impl LogWhat {
             Self::Secret => "secret",
             Self::Gcp => "gcp",
             Self::Jwt => "jwt",
+            Self::Ssh => "ssh",
         }
     }
 }
@@ -560,15 +568,23 @@ pub struct SecretGrant {
 }
 
 /// One SSH key ProxyBox holds that an environment may log in with, from `GET /v1/ssh`.
+///
+/// The keys are those of secrets that permission sets name, and, where ProxyBox keeps a
+/// user for the environment at Warpgate, the key it holds for that user. That one comes
+/// first, and is listed only while it is one to log in with: while the user holds at
+/// Warpgate what the sets give the environment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshKey {
-    /// `user:alice/bastion`.
+    /// `user:alice/bastion`: the secret the key is. The key for Warpgate is nobody's
+    /// secret, and is called `warpgate:<user>` after the user it is for there
+    /// (`warpgate:mk.user.alice.dev`).
     pub secret: String,
     /// `ssh-ed25519 AAAA... user:alice/bastion`: the public half. Absent while a set names
     /// the key and its owner has not had ProxyBox make it yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
-    /// The servers it logs in to, from every set the environment holds that names it.
+    /// The servers it logs in to, from every set the environment holds that names it. For
+    /// the key for Warpgate: Warpgate, where ProxyBox's configuration says it is.
     pub targets: Vec<SshTarget>,
 }
 
@@ -579,13 +595,18 @@ pub struct SshTarget {
     pub port: u16,
     /// The server's public host keys, `ssh-ed25519 AAAA...`: what to trust it by.
     pub host_keys: Vec<String>,
-    /// The login names allowed; `*` stands for any run of characters.
+    /// The login names allowed; `*` stands for any run of characters. At Warpgate:
+    /// `<user>:*`, the environment's user there and the target the login asks for. A
+    /// target with a `#` in its name is asked for as `<user>#<target>`.
     pub users: Vec<String>,
     /// Whether clients that do not prove which server they talk to are signed for too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub any_client: bool,
-    /// `set:<id>` or `request:<id>`.
+    /// `set:<id>` or `request:<id>`. `warpgate` for Warpgate, where the key logs in by
+    /// the roles the environment holds, whichever sets give them.
     pub source: String,
+    /// At Warpgate: when the last of the environment's roles runs out, where each of them
+    /// has an end; to the second, as Warpgate keeps an end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
 }
@@ -624,6 +645,80 @@ pub struct SshBinding {
 pub struct SshSignature {
     /// The signature as SSH carries it (`string algorithm`, `string signature`), in base64.
     pub signature: String,
+}
+
+/// What an environment has at the Warpgate bastion, from `GET /v1/warpgate`: where the
+/// bastion is, the user ProxyBox keeps there for the environment, the roles the
+/// environment holds now, and whether it can log in at this moment.
+///
+/// The key it logs in with is among the keys of `GET /v1/ssh` for as long as logins are
+/// signed with it, and not otherwise. This says what there is when it is not there too.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Warpgate {
+    /// Where the bastion takes logins over SSH.
+    pub host: String,
+    pub port: u16,
+    /// Its public host keys, `ssh-ed25519 AAAA...`: what to trust it by.
+    pub host_keys: Vec<String>,
+    /// Whether clients that do not prove which server they talk to are signed for too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub any_client: bool,
+    /// The user ProxyBox keeps there for the environment while it holds a role
+    /// (`mk.user.alice.dev`). A login names it and the target: `<user>:<target>`, or
+    /// `<user>#<target>` for a target with a `#` in its name.
+    pub user: String,
+    /// The roles the permission sets give the environment now, in name order, each with
+    /// the targets it reaches as far as ProxyBox was told at Warpgate. Without a role
+    /// there is nothing to log in for, and no way to the bastion.
+    pub roles: Vec<WarpgateRole>,
+    /// The key logins are signed with, `ssh-ed25519 AAAA... mk.user.alice.dev`: there
+    /// while they are signed, which takes a role and the user holding at Warpgate what
+    /// the sets give.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
+    /// Why no login is signed now, where a role is held and none is: what is in the way,
+    /// as far as ProxyBox knows, and whether to wait or to tell the user. Something that
+    /// takes whoever runs ProxyBox or Warpgate to put right is said by its kind; the
+    /// particulars are in ProxyBox's log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+/// One role an environment holds at Warpgate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpgateRole {
+    /// Its name there, letter for letter.
+    pub role: String,
+    /// When it ends by itself, where it does: to the second, as Warpgate keeps an end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    /// Whether Warpgate has no role of this name. The permission sets give the role, and
+    /// it lets the environment in to nothing until Warpgate has one called so, or the set
+    /// names one it has: for the user to be told. Found so when ProxyBox last saw to the
+    /// environment's user there, and said while logins are signed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+    /// The targets the role reaches over SSH, in the order of their names, as ProxyBox
+    /// was last told at Warpgate: where the environment logs in to. Absent where
+    /// ProxyBox does not know: it has yet to ask, which it does within moments of the
+    /// role being given, or Warpgate has no such role, or did not say. A role that
+    /// reaches none has an empty list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets: Option<Vec<WarpgateTarget>>,
+}
+
+/// A target at Warpgate that a role reaches: a server to log in to through the bastion.
+/// Where it is, and how Warpgate logs in there, is Warpgate's to know.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpgateTarget {
+    /// What it is called there.
+    pub name: String,
+    /// What Warpgate's administrators say of it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// The name to log in under at the bastion to reach it, as the environment's user:
+    /// `mk.user.alice.dev:db-1`.
+    pub login: String,
 }
 
 /// The value a permission set's `env` conventionally gives a variable that stands for a

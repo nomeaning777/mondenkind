@@ -280,6 +280,23 @@ const MIGRATIONS: &[&str] = &[
          external_id TEXT NOT NULL,
          PRIMARY KEY (group_id, channel)
      );",
+    // 28: the users at Warpgate that ProxyBox made, each for one environment of one owner,
+    // with what Warpgate knows it by once Warpgate has said so. A name is kept in small
+    // letters: Warpgate takes names without regard to case, and two rows that differ in that
+    // alone would be one user there. Tied to nothing in the definitions: a user outlives the
+    // environment it was made for, and is then one to take roles away from. The mark is
+    // ProxyBox's own, noted before Warpgate is asked and made known to it with the user:
+    // where the id could not be noted, the user is known again by it, so no two rows have one
+    "CREATE TABLE warpgate_users (
+         username TEXT NOT NULL PRIMARY KEY
+             CHECK (username <> '' AND username = lower(username)),
+         environment_id TEXT NOT NULL,
+         owner_kind TEXT NOT NULL CHECK (owner_kind IN ('user', 'group')),
+         owner_id TEXT NOT NULL,
+         mark TEXT NOT NULL UNIQUE CHECK (mark <> ''),
+         user_id TEXT UNIQUE,
+         begun_at TEXT NOT NULL
+     );",
 ];
 
 /// The schema version this build writes.
@@ -495,6 +512,86 @@ mod tests {
             .execute_batch("DELETE FROM groups WHERE id = 'ops'")
             .unwrap();
         assert_eq!(places(&connection), 1);
+    }
+
+    #[test]
+    fn a_store_from_before_warpgate_gets_a_table_for_its_users_and_keeps_the_rest() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .unwrap();
+        for (index, migration) in MIGRATIONS[..27].iter().enumerate() {
+            let version = index + 1;
+            connection
+                .execute_batch(&format!(
+                    "BEGIN; {migration} PRAGMA user_version = {version}; COMMIT;"
+                ))
+                .unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO users (id) VALUES ('alice');
+                 INSERT INTO environments (id, owner_kind, owner_id) VALUES ('dev', 'user', 'alice');",
+            )
+            .unwrap();
+        migrate(&connection).unwrap();
+        let count = |connection: &Connection, table: &str| -> i64 {
+            connection
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(&connection, "environments"), 1);
+        assert_eq!(count(&connection, "warpgate_users"), 0);
+
+        // A user is one row by its name, one by its mark and one by Warpgate's id, which it
+        // may not have yet: any number of them are without one.
+        let insert = |row: &str| {
+            connection.execute_batch(&format!(
+                "INSERT INTO warpgate_users
+                     (username, environment_id, owner_kind, owner_id, mark, user_id, begun_at)
+                 VALUES {row};"
+            ))
+        };
+        let time = "'2026-11-18T09:00:00Z'";
+        insert(&format!(
+            "('mk.user.alice.dev', 'dev', 'user', 'alice', 'mark-1', 'id-1', {time})"
+        ))
+        .unwrap();
+        insert(&format!(
+            "('mk.user.alice.a', 'a', 'user', 'alice', 'mark-2', NULL, {time})"
+        ))
+        .unwrap();
+        insert(&format!(
+            "('mk.user.alice.b', 'b', 'user', 'alice', 'mark-3', NULL, {time})"
+        ))
+        .unwrap();
+        for row in [
+            format!("('mk.user.alice.dev', 'dev', 'user', 'alice', 'mark-4', 'id-2', {time})"),
+            format!("('mk.user.alice.c', 'c', 'user', 'alice', 'mark-4', 'id-1', {time})"),
+            format!("('mk.robot.alice.c', 'c', 'robot', 'alice', 'mark-4', NULL, {time})"),
+            // The same user to Warpgate as one above, and no name at all.
+            format!("('MK.User.Alice.A', 'a', 'user', 'alice', 'mark-4', NULL, {time})"),
+            format!("('', 'c', 'user', 'alice', 'mark-4', NULL, {time})"),
+            format!("(NULL, 'c', 'user', 'alice', 'mark-4', NULL, {time})"),
+            // The mark of another user, and none.
+            format!("('mk.user.alice.c', 'c', 'user', 'alice', 'mark-2', NULL, {time})"),
+            format!("('mk.user.alice.c', 'c', 'user', 'alice', '', NULL, {time})"),
+            format!("('mk.user.alice.c', 'c', 'user', 'alice', NULL, NULL, {time})"),
+        ] {
+            assert!(insert(&row).is_err(), "{row}");
+        }
+        // With a mark of its own, that last one is kept.
+        insert(&format!(
+            "('mk.user.alice.c', 'c', 'user', 'alice', 'mark-4', NULL, {time})"
+        ))
+        .unwrap();
+        // The environment and its owner go, and the users stay.
+        connection
+            .execute_batch("DELETE FROM environments; DELETE FROM users;")
+            .unwrap();
+        assert_eq!(count(&connection, "warpgate_users"), 4);
     }
 
     #[test]

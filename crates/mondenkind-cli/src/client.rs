@@ -338,6 +338,23 @@ impl Client {
         self.call(Method::POST, "/ssh/sign", Some(body)).await
     }
 
+    /// What this environment has at the Warpgate bastion: its user there, the roles it
+    /// holds, and whether it can log in now. None where ProxyBox keeps no users at a
+    /// bastion, and where it is one that does not know of such a thing at all.
+    pub async fn warpgate(&self) -> Result<Option<api::Warpgate>, ClientError> {
+        const NOT_THERE: StatusCode = StatusCode::NOT_FOUND;
+        match self.call(Method::GET, "/warpgate", None::<&()>).await {
+            Ok(warpgate) => Ok(Some(warpgate)),
+            Err(
+                ClientError::Api {
+                    status: NOT_THERE, ..
+                }
+                | ClientError::Unexpected { status: NOT_THERE },
+            ) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn mcp_servers(&self) -> Result<Vec<api::McpServer>, ClientError> {
         self.call(Method::GET, "/mcp", None::<&()>).await
     }
@@ -406,5 +423,82 @@ impl Client {
                 Err(_) => Err(ClientError::Unexpected { status }),
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A ProxyBox that answers whatever it is asked with `status` and `body`.
+    pub(crate) async fn answering(status: &'static str, body: String) -> Client {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 4096];
+                let _ = stream.read(&mut request).await.unwrap();
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        Client::new(format!("http://{address}").parse().unwrap())
+    }
+
+    fn refusal(code: api::ErrorCode, message: &str) -> String {
+        serde_json::to_string(&api::Error {
+            code,
+            message: message.to_owned(),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_proxybox_that_keeps_no_users_at_a_bastion_has_nothing_to_tell_of_one() {
+        // What there is, where there is something.
+        let there = r#"{"host":"warpgate.example.com","port":2222,"host_keys":["ssh-ed25519 AAAA"],"user":"mk.user.alice.dev","roles":[{"role":"staging"}],"problem":"not yet"}"#;
+        let client = answering("200 OK", there.to_owned()).await;
+        let told = client.warpgate().await.unwrap().unwrap();
+        assert_eq!(told.user, "mk.user.alice.dev");
+        assert_eq!(
+            (told.host.as_str(), told.port),
+            ("warpgate.example.com", 2222)
+        );
+        assert_eq!(told.roles.len(), 1);
+        assert_eq!(told.public_key, None);
+        assert_eq!(told.problem.as_deref(), Some("not yet"));
+
+        // A ProxyBox that says it keeps no users at one, and an older one that knows no
+        // such question: nothing, and no error.
+        let said = refusal(api::ErrorCode::Internal, "[warpgate] is not configured");
+        let client = answering("404 Not Found", said).await;
+        assert_eq!(client.warpgate().await.unwrap(), None);
+        let client = answering("404 Not Found", String::new()).await;
+        assert_eq!(client.warpgate().await.unwrap(), None);
+
+        // Anything else that is no answer stays an error: an address ProxyBox knows no
+        // environment at, and a ProxyBox that failed.
+        let unknown = refusal(api::ErrorCode::UnknownEnvironment, "no environment here");
+        let client = answering("403 Forbidden", unknown).await;
+        assert!(matches!(
+            client.warpgate().await,
+            Err(ClientError::Api {
+                status: StatusCode::FORBIDDEN,
+                ..
+            })
+        ));
+        let client = answering("500 Internal Server Error", String::new()).await;
+        assert!(matches!(
+            client.warpgate().await,
+            Err(ClientError::Unexpected {
+                status: StatusCode::INTERNAL_SERVER_ERROR
+            })
+        ));
     }
 }

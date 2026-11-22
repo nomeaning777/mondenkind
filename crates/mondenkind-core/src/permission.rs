@@ -4,7 +4,7 @@ use std::fmt;
 
 use crate::{
     DomainMatcher, DomainName, EnvironmentAccess, GcpRole, HttpAccess, Injection, JwtAccess,
-    McpAccess, Scope, SecretRef, TcpAccess, display_scope,
+    McpAccess, Scope, SecretRef, TcpAccess, WarpgateRole, display_scope,
 };
 
 /// One rule allowing something. mondenkind denies everything that no permission allows.
@@ -50,6 +50,13 @@ pub enum Permission {
     /// of them, by the name the proxy gives it. The bytes pass through unchecked, as for raw
     /// TCP. Only sets carry this: an environment does not ask for it by itself.
     Environment(EnvironmentAccess),
+    /// Hold a role at the Warpgate bastion: ProxyBox keeps a user there for the environment
+    /// and gives it the role, and Warpgate's administrators decide which targets the role
+    /// reaches. Where the bastion is, is not a set's to say, so the permission names no
+    /// host by itself: the policy is told where it is, and whoever holds a role reaches it
+    /// there, to log in ([`crate::Policy::set_bastion`]). Only sets carry this: an
+    /// environment does not ask for a role by itself.
+    Warpgate(WarpgateRole),
 }
 
 impl Permission {
@@ -63,6 +70,11 @@ impl Permission {
     ///
     /// Every kind that implies network access to a name answers here, so that components which
     /// only see names, such as DNS, do not need to know about the other kinds.
+    ///
+    /// This is what the permission says by itself. A role at the bastion says nothing of
+    /// where the bastion is, and what it reaches is the policy's to answer: whoever asks
+    /// what a permission held reaches asks [`crate::Policy::covers_domain`], and likewise
+    /// for raw TCP ([`crate::Policy::allows_tcp`], [`crate::Policy::covers_tcp_host`]).
     pub fn covers_domain(&self, name: &DomainName) -> bool {
         match self {
             Self::Http(access) => access.covers_host(name),
@@ -73,6 +85,8 @@ impl Permission {
             // An environment's name is the proxy's to give, and is decided for the
             // environment it stands for (`Policy::environment_decision`), never as a domain.
             Self::Environment(_) => false,
+            // Where the bastion is, is no set's to say: the policy answers for a role.
+            Self::Warpgate(_) => false,
         }
     }
 
@@ -86,7 +100,8 @@ impl Permission {
             | Self::Gcp(_)
             | Self::GcpHost(_)
             | Self::Jwt(_)
-            | Self::Environment(_) => &[],
+            | Self::Environment(_)
+            | Self::Warpgate(_) => &[],
         }
     }
 
@@ -101,7 +116,8 @@ impl Permission {
             | Self::Gcp(_)
             | Self::GcpHost(_)
             | Self::Jwt(_)
-            | Self::Environment(_) => false,
+            | Self::Environment(_)
+            | Self::Warpgate(_) => false,
         }
     }
 
@@ -115,7 +131,8 @@ impl Permission {
             | Self::Gcp(_)
             | Self::GcpHost(_)
             | Self::Jwt(_)
-            | Self::Environment(_) => false,
+            | Self::Environment(_)
+            | Self::Warpgate(_) => false,
         }
     }
 
@@ -129,7 +146,8 @@ impl Permission {
             | Self::Gcp(_)
             | Self::GcpHost(_)
             | Self::Jwt(_)
-            | Self::Environment(_) => None,
+            | Self::Environment(_)
+            | Self::Warpgate(_) => None,
         }
     }
 
@@ -142,7 +160,8 @@ impl Permission {
             | Self::Gcp(_)
             | Self::GcpHost(_)
             | Self::Jwt(_)
-            | Self::Environment(_) => None,
+            | Self::Environment(_)
+            | Self::Warpgate(_) => None,
             Self::Secret { secret, scope, .. } => Some((secret, scope)),
         }
     }
@@ -156,7 +175,8 @@ impl Permission {
             | Self::Tcp(_)
             | Self::Gcp(_)
             | Self::GcpHost(_)
-            | Self::Environment(_) => &[],
+            | Self::Environment(_)
+            | Self::Warpgate(_) => &[],
             Self::Secret { inject, .. } => inject,
             Self::Jwt(access) => &access.inject,
         }
@@ -172,7 +192,8 @@ impl Permission {
             | Self::Gcp(_)
             | Self::GcpHost(_)
             | Self::Jwt(_)
-            | Self::Environment(_) => None,
+            | Self::Environment(_)
+            | Self::Warpgate(_) => None,
         }
     }
 
@@ -186,7 +207,8 @@ impl Permission {
             | Self::Gcp(_)
             | Self::GcpHost(_)
             | Self::Jwt(_)
-            | Self::Environment(_) => None,
+            | Self::Environment(_)
+            | Self::Warpgate(_) => None,
         }
     }
 
@@ -200,7 +222,8 @@ impl Permission {
             | Self::Tcp(_)
             | Self::GcpHost(_)
             | Self::Jwt(_)
-            | Self::Environment(_) => None,
+            | Self::Environment(_)
+            | Self::Warpgate(_) => None,
         }
     }
 
@@ -214,7 +237,8 @@ impl Permission {
             | Self::Tcp(_)
             | Self::Gcp(_)
             | Self::Jwt(_)
-            | Self::Environment(_) => None,
+            | Self::Environment(_)
+            | Self::Warpgate(_) => None,
         }
     }
 
@@ -228,7 +252,8 @@ impl Permission {
             | Self::Tcp(_)
             | Self::Gcp(_)
             | Self::GcpHost(_)
-            | Self::Environment(_) => None,
+            | Self::Environment(_)
+            | Self::Warpgate(_) => None,
         }
     }
 
@@ -242,7 +267,23 @@ impl Permission {
             | Self::Tcp(_)
             | Self::Gcp(_)
             | Self::GcpHost(_)
-            | Self::Jwt(_) => None,
+            | Self::Jwt(_)
+            | Self::Warpgate(_) => None,
+        }
+    }
+
+    /// The role at Warpgate this permission gives, if it is one.
+    pub fn warpgate(&self) -> Option<&WarpgateRole> {
+        match self {
+            Self::Warpgate(role) => Some(role),
+            Self::Http(_)
+            | Self::Secret { .. }
+            | Self::Mcp(_)
+            | Self::Tcp(_)
+            | Self::Gcp(_)
+            | Self::GcpHost(_)
+            | Self::Jwt(_)
+            | Self::Environment(_) => None,
         }
     }
 }
@@ -257,6 +298,8 @@ impl fmt::Display for Permission {
             Self::GcpHost(domain) => write!(f, "gcp host {domain}"),
             Self::Jwt(access) => write!(f, "{access}"),
             Self::Environment(access) => write!(f, "{access}"),
+            // In quotes: the name is Warpgate's administrators', and may have spaces in it.
+            Self::Warpgate(role) => write!(f, "warpgate role {:?}", role.as_str()),
             Self::Secret {
                 secret,
                 scope,

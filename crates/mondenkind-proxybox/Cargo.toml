@@ -32,6 +32,7 @@ mondenkind-slack = { path = "../mondenkind-slack" }
 mondenkind-store = { path = "../mondenkind-store" }
 mondenkind-tailnet = { path = "../mondenkind-tailnet" }
 mondenkind-tls = { path = "../mondenkind-tls" }
+mondenkind-warpgate = { path = "../mondenkind-warpgate" }
 regex = { workspace = true }
 ring = { workspace = true }
 rustls = { workspace = true, features = ["ring"] }
@@ -45,6 +46,6 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid = { workspace = true }
 
 [dev-dependencies]
-mondenkind-warpgate = { path = "../mondenkind-warpgate" }
 ring = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true, features = ["util"] }

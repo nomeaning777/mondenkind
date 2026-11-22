@@ -1,6 +1,6 @@
 ---
 name: mondenkind
-description: Network access from inside a mondenkind environment. Use when a host does not resolve, a request gets 403 or CONNECT fails, a token or MCP server is needed, a tool rejects the certificate issuer, or another environment (another agent's, say) is to be reached or served. Explains how to see what ProxyBox refused and what to ask for (`mondenkind env-log`), ask the owner for more with `mondenkind request`, use secrets and MCP servers through ProxyBox, and trust its CA.
+description: Network access from inside a mondenkind environment. Use when a host does not resolve, a request gets 403 or CONNECT fails, a token or MCP server is needed, a tool rejects the certificate issuer, an SSH login needs a key or goes through a bastion, or another environment (another agent's, say) is to be reached or served. Explains how to see what ProxyBox refused and what to ask for (`mondenkind env-log`), ask the owner for more with `mondenkind request`, use secrets and MCP servers through ProxyBox, and trust its CA.
 ---
 
 # Network access in a mondenkind environment
@@ -175,6 +175,19 @@ agent answers for the key, which is never in this environment, so do not look fo
 file or make one. `agent refused operation` means ProxyBox did not sign that login:
 `mondenkind env-log` says why (another login name, a server no set names, or a client
 other than OpenSSH where the set does not allow one).
+
+A bastion (Warpgate): where `mondenkind ssh` ends with a part that begins `warpgate at`
+(`mondenkind ssh warpgate` prints it alone), ProxyBox keeps a user for this environment at a
+bastion, and your permission sets give it roles there. Each `target` line is a server you
+may log in to, with the command that does: usually `ssh <target>.warpgate`, a name that
+`scp`, `rsync` and git take too. Run the command as printed and put no user before the name
+(`root@...` is refused): which account you get on the target is the bastion's choice. A
+`problem` line in place of `key` says why no login is signed now, and whether to wait or to
+tell the user. `Permission denied (publickey)` means the same, or that no role of yours
+reaches that target. Read `mondenkind ssh warpgate` rather than trying again: the bastion
+counts failed logins and shuts the whole gateway out after a few. A role you lack comes with
+a permission set (`mondenkind status`, then `mondenkind request --set`), never by itself;
+after an approval its targets and their names can take half a minute to appear.
 
 HTTP(S) needs no proxy variables: ports 80 and 443 are led to ProxyBox. A tool that must
 reach HTTPS on another port, or an environment without that redirect, goes through the

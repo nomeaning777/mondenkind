@@ -49,6 +49,8 @@ const ITEM_JWT: &str = "jwt";
 /// Kept for the sake of a row for every kind: the policy takes no request that asks for
 /// access to other environments by itself, so none is written.
 const ITEM_ENVIRONMENT: &str = "environment";
+/// Kept for the same sake: a role at Warpgate is not asked for by itself either.
+const ITEM_WARPGATE: &str = "warpgate";
 
 /// The row of a state: name, decider, time, expiry, denial reason.
 fn state_row(
@@ -163,6 +165,7 @@ fn item_row(item: &RequestedItem) -> (&'static str, String) {
         RequestedItem::Permission(Permission::Environment(access)) => {
             (ITEM_ENVIRONMENT, environment_value(access))
         }
+        RequestedItem::Permission(Permission::Warpgate(role)) => (ITEM_WARPGATE, role.to_string()),
     }
 }
 
@@ -192,6 +195,10 @@ fn item_from_row(kind: &str, value: &str) -> Result<RequestedItem, StoreError> {
         ITEM_ENVIRONMENT => {
             environment_from_value("request_items", value).map(RequestedItem::Permission)
         }
+        ITEM_WARPGATE => value
+            .parse::<mondenkind_core::WarpgateRole>()
+            .map(|role| RequestedItem::Permission(Permission::Warpgate(role)))
+            .map_err(|e| corrupt("request_items", format!("warpgate role {value:?}: {e}"))),
         other => Err(corrupt(
             "request_items",
             format!("unknown item kind {other:?}"),

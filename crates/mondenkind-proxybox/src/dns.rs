@@ -456,6 +456,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_bastion_is_answered_from_the_book_to_an_environment_that_holds_a_role() {
+        use crate::access::tests::{BASTION, HOLDER_IP, IDLE_IP, with_bastion};
+
+        let asked = format!("{BASTION}.");
+        let upstream = answer(vec![a(&asked, PUBLIC)]);
+        let handler = |told: bool| {
+            let book = std::sync::Arc::new(std::sync::Mutex::new(
+                crate::addresses::AddressBook::in_memory("198.18.0.0/16".parse().unwrap()),
+            ));
+            let resolver = FakeResolver::new([(RecordType::A, Ok(upstream.clone()))]);
+            PolicyQueryHandler::new(with_bastion(told), resolver).with_tcp_addresses(book)
+        };
+
+        // The environment that holds a role connects to the bastion over raw TCP, which
+        // carries no name: the name is answered with an address that stands for it, and
+        // upstream is not asked.
+        let told = handler(true);
+        let response = told.handle(request(HOLDER_IP, &asked, RecordType::A)).await;
+        assert_eq!(response.rcode, ResponseCode::NoError);
+        assert_eq!(response.answers.len(), 1, "{response:?}");
+        assert_eq!(
+            response.answers[0].data,
+            RData::A(A(Ipv4Addr::new(198, 18, 0, 1)))
+        );
+        assert_eq!(response.answers[0].ttl, TCP_ADDRESS_TTL);
+        assert!(told.resolver.seen.lock().unwrap().is_empty());
+        // The environment that holds none, and reaches the host over HTTP(S), is answered
+        // as for any host: from upstream.
+        let response = told.handle(request(IDLE_IP, &asked, RecordType::A)).await;
+        assert_eq!(response, upstream);
+        assert_eq!(told.resolver.seen.lock().unwrap().len(), 1);
+
+        // Where the policy was not told where the bastion is, a role resolves nothing.
+        let untold = handler(false);
+        let response = untold
+            .handle(request(HOLDER_IP, &asked, RecordType::A))
+            .await;
+        assert_eq!(response, refused());
+        assert!(untold.resolver.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn names_resolved_over_the_tailnet_are_answered_from_the_book() {
         use mondenkind_tailnet::fake::FakeTailnet;
         use mondenkind_tailnet::{NodeConfig, Tailnet};

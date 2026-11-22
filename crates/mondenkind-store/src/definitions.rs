@@ -257,6 +257,7 @@ const KIND_GCP: &str = "gcp";
 const KIND_GCP_HOST: &str = "gcp-host";
 const KIND_JWT: &str = "jwt";
 const KIND_ENVIRONMENT: &str = "environment";
+const KIND_WARPGATE: &str = "warpgate";
 const SOURCE_FILE: &str = "file";
 const MODE_GRANTED: &str = "granted";
 const MODE_REQUESTABLE: &str = "requestable";
@@ -300,6 +301,7 @@ fn permission_row(permission: &Permission) -> (&'static str, String) {
         Permission::GcpHost(domain) => (KIND_GCP_HOST, domain.to_string()),
         Permission::Jwt(access) => (KIND_JWT, jwt_value(access)),
         Permission::Environment(access) => (KIND_ENVIRONMENT, environment_value(access)),
+        Permission::Warpgate(role) => (KIND_WARPGATE, role.to_string()),
     }
 }
 
@@ -323,6 +325,10 @@ fn permission_from_row(kind: &str, value: &str) -> Result<Permission, StoreError
             .map_err(|e| corrupt("permissions", format!("gcp host {value:?}: {e}"))),
         KIND_JWT => jwt_from_value("permissions", value),
         KIND_ENVIRONMENT => environment_from_value("permissions", value),
+        KIND_WARPGATE => value
+            .parse::<mondenkind_core::WarpgateRole>()
+            .map(Permission::Warpgate)
+            .map_err(|e| corrupt("permissions", format!("warpgate role {value:?}: {e}"))),
         other => Err(corrupt(
             "permissions",
             format!("unknown permission kind {other:?}"),
@@ -1171,6 +1177,9 @@ mod tests {
         ));
         web.permissions.push(mondenkind_core::Permission::Gcp(
             mondenkind_core::GcpRole::new("deploy").unwrap(),
+        ));
+        web.permissions.push(mondenkind_core::Permission::Warpgate(
+            mondenkind_core::WarpgateRole::new("DB Admins").unwrap(),
         ));
         web.permissions.push(mondenkind_core::Permission::GcpHost(
             "*.googleapis.com".parse().unwrap(),

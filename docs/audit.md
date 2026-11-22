@@ -12,6 +12,7 @@ ProxyBox keeps a trail of what was decided, applied, handed out and used, in its
 | `definitions.applied` | the definitions were replaced                       | who and through what, how many sets, principals and environments, what each kept set gained or lost |
 | `secret.read`         | an environment read a secret's value over its API   | the secret                                                                                          |
 | `secret.injected`     | ProxyBox put a secret into an environment's request | the secret, the host (`detail.host`); counted                                                       |
+| `ssh.signed`          | ProxyBox signed a login with an SSH key it holds    | the key (a secret, or `warpgate:<user>`), where to (`detail.to`: `login@host:port`); counted        |
 | `token.issued`        | ProxyBox issued a token                             | `jwt:<audience>` or `gcp:<role>`, where it went (`detail.to`: `api` or the host); counted           |
 | `access.allowed`      | an environment's attempt went through               | the host (with the port for raw TCP) or MCP server, what it was (`detail.what`); counted            |
 | `access.refused`      | ProxyBox said no                                    | as above, and why (`detail.reason`); counted                                                        |
@@ -20,9 +21,11 @@ ProxyBox keeps a trail of what was decided, applied, handed out and used, in its
 A counted event is one row per environment, subject, detail and hour, with `count` and the
 first and last time in that hour (`at`, `last_at`): a secret sent to two hosts is two rows, a
 thousand requests to one host one. `detail.what` is `dns`, `connect`, `http` or `mcp` (or
-`secret`, `gcp`, `jwt` for a refusal of those). The attempts are what `mondenkind env-log` shows
+`secret`, `gcp`, `jwt` for a refusal of those, and `ssh` for a login at a Warpgate bastion
+that was not signed, `docs/warpgate.md`). The attempts are what `mondenkind env-log` shows
 an environment, counted: the env-log keeps a day in memory with an example of each, the trail
-keeps the counts for its retention.
+keeps the counts for its retention. A signed login also says whether the client proved
+which server it is with (`detail.server_proved`, `docs/ssh.md`).
 
 No value of a secret or token is ever on the trail, nor the paths and methods of requests,
 which may carry something private.

@@ -57,6 +57,18 @@ pub enum WatchError {
 /// How long before a token expires it is read again.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(5 * 60);
 
+/// Where `ssh_config` is kept, under the home of the account: what `~/.ssh/config`
+/// includes (`mondenkind setup`).
+const SSH_CONFIG: &str = ".config/mondenkind/ssh_config";
+
+/// `ssh_config` as the watcher of this account last wrote it. Empty where there is none
+/// to read: no watcher has run for the account, or none says where its home is.
+pub fn written_ssh_config() -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let written = home.and_then(|home| std::fs::read_to_string(home.join(SSH_CONFIG)).ok());
+    written.unwrap_or_default()
+}
+
 /// The directory of the files for the user running this, as the shells' hook finds it.
 pub fn default_dir() -> PathBuf {
     // SAFETY: getuid cannot fail and touches no memory.
@@ -182,11 +194,18 @@ impl Watcher {
             let path = home.join(".config/mondenkind/gitconfig");
             replace(&path, &crate::setup::gitconfig(&entries), 0o644)?;
             let keys = client.ssh_keys().await?;
+            // What the environment has at the bastion, where ProxyBox keeps users at one:
+            // the bastion is a server of the files while a role is held there.
+            let warpgate = client.warpgate().await?;
             let known_hosts = home.join(".config/mondenkind/ssh_known_hosts");
-            replace(&known_hosts, &crate::ssh::known_hosts(&keys), 0o644)?;
             replace(
-                &home.join(".config/mondenkind/ssh_config"),
-                &crate::ssh::config(&keys, &self.socket(), &known_hosts),
+                &known_hosts,
+                &crate::ssh::known_hosts(&keys, warpgate.as_ref()),
+                0o644,
+            )?;
+            replace(
+                &home.join(SSH_CONFIG),
+                &crate::ssh::config(&keys, warpgate.as_ref(), &self.socket(), &known_hosts),
                 0o644,
             )?;
         }

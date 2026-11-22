@@ -60,6 +60,9 @@ pub struct ApiState {
     pub listeners: Listeners,
     /// The names environments have for one another.
     pub environment_names: crate::environment_names::EnvironmentNames,
+    /// Logging in at Warpgate with the keys ProxyBox holds for the environments' users
+    /// there, when `[warpgate]` is configured.
+    pub warpgate: Option<std::sync::Arc<crate::warpgate_login::Logins>>,
 }
 
 /// The ports ProxyBox listens on, as `GET /v1/setup` tells the environments; `None` for a
@@ -98,6 +101,7 @@ pub fn environment_router(state: ApiState) -> Router {
         .route("/v1/secrets/{name}", get(get_secret))
         .route("/v1/ssh", get(list_ssh_keys))
         .route("/v1/ssh/sign", post(sign_ssh))
+        .route("/v1/warpgate", get(warpgate_status))
         .route("/v1/ca", get(get_ca))
         .route("/v1/skills", get(crate::skills::list))
         .route("/v1/skills/{name}/{*path}", get(crate::skills::file))
@@ -215,7 +219,8 @@ impl From<PolicyError> for ApiError {
             PolicyError::UnknownRequest(_) => (S::NOT_FOUND, Code::UnknownRequest),
             PolicyError::NotRequestable { .. }
             | PolicyError::SecretNotAvailable { .. }
-            | PolicyError::EnvironmentNotRequestable(_) => (S::FORBIDDEN, Code::NotRequestable),
+            | PolicyError::EnvironmentNotRequestable(_)
+            | PolicyError::WarpgateRoleNotRequestable(_) => (S::FORBIDDEN, Code::NotRequestable),
             PolicyError::NoApprover(_) => (S::CONFLICT, Code::NoApprover),
             PolicyError::NotAnApprover { .. } | PolicyError::RequestOfAnotherOwner { .. } => {
                 (S::FORBIDDEN, Code::NotAnApprover)
@@ -351,13 +356,61 @@ fn ssh_keys(
     keys
 }
 
+/// What the key ProxyBox holds for `user` at Warpgate is called where SSH keys are named
+/// by their secrets: it is nobody's secret, and no secret is called so.
+fn warpgate_key_name(user: &mondenkind_warpgate::Username) -> String {
+    format!("warpgate:{user}")
+}
+
+/// The key `environment` may log in with at Warpgate at `now`, as `GET /v1/ssh` lists a
+/// key: with Warpgate for the one server it logs in to. None while the environment has no
+/// such key, or one that is none to log in with at the moment.
+fn warpgate_key(
+    logins: &crate::warpgate_login::Logins,
+    policy: &Policy,
+    environment: &IsolatedEnvironment,
+    now: Timestamp,
+) -> Option<api::SshKey> {
+    let held = logins.key(policy, environment, now)?;
+    let bastion = logins.bastion();
+    Some(api::SshKey {
+        secret: warpgate_key_name(&held.user),
+        public_key: Some(held.public_key),
+        targets: vec![api::SshTarget {
+            host: bastion.host().to_string(),
+            port: bastion.port(),
+            host_keys: bastion
+                .host_keys()
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            // For whoever reads the list. What is signed is a login read as Warpgate reads
+            // one, which a pattern cannot say (`crate::warpgate_login`).
+            users: vec![format!("{}:*", held.user)],
+            any_client: bastion.any_client(),
+            source: "warpgate".to_owned(),
+            expires_at: held.until.map(as_warpgate_ends),
+        }],
+    })
+}
+
+/// When a role that the policy ends at `end` ends at Warpgate, which is what an
+/// environment is told: Warpgate keeps an end to the second, and is given the policy's
+/// without what is left of its second, so that the role is over there no later than here.
+fn as_warpgate_ends(end: Timestamp) -> Timestamp {
+    mondenkind_warpgate::to_the_second(end)
+}
+
 async fn list_ssh_keys(
-    State(ApiState { policy, .. }): State<ApiState>,
+    State(ApiState {
+        policy, warpgate, ..
+    }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
 ) -> ApiResult<Vec<api::SshKey>> {
     let policy = read(&policy);
     let environment = identify(&policy, peer.ip())?;
-    let keys = ssh_keys(&policy, environment, Timestamp::now())
+    let now = Timestamp::now();
+    let keys: Vec<api::SshKey> = ssh_keys(&policy, environment, now)
         .into_iter()
         .map(|(secret, public_key, targets)| api::SshKey {
             secret: secret.to_string(),
@@ -379,7 +432,228 @@ async fn list_ssh_keys(
                 .collect(),
         })
         .collect();
-    Ok(Json(keys))
+    // The key for Warpgate comes before the others: an agent offers a server its keys in
+    // the order they are listed in, and a server takes only so many that it does not know
+    // before it ends the connection. At Warpgate the first key offered is then the one
+    // that logs in.
+    let at_warpgate = warpgate
+        .as_deref()
+        .and_then(|logins| warpgate_key(logins, &policy, environment, now));
+    Ok(Json(at_warpgate.into_iter().chain(keys).collect()))
+}
+
+fn warpgate_not_configured() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_FOUND,
+        api::ErrorCode::Internal,
+        "this ProxyBox keeps no users at a Warpgate bastion; [warpgate] is not configured",
+    )
+}
+
+/// What an environment is told where it has no key to log in with at Warpgate as `user`:
+/// what is in the way, as far as the rounds know, and what to do about it, which is to
+/// wait, or to tell its user. None for an environment that holds no role: it has nothing
+/// to log in for, which is no problem to tell of.
+///
+/// What is in the way is said by its kind. Which release Warpgate is, what the token
+/// lacks and what Warpgate answered are for whoever runs ProxyBox, and are in its log.
+fn why_no_login(
+    why: &crate::warpgate_sync::NoKey,
+    user: &mondenkind_warpgate::Username,
+) -> Option<String> {
+    use crate::warpgate::Unfit;
+    use crate::warpgate_sync::NoKey;
+
+    let again = crate::warpgate_sync::BETWEEN_ROUNDS.as_secs();
+    let what = match why {
+        NoKey::NoRole => return None,
+        NoKey::NotYet => "ProxyBox has yet to see to it that the user holds at Warpgate what the permission sets give this environment now. That usually takes seconds; if it stays so, tell the user, and ProxyBox's log says why".to_owned(),
+        NoKey::Silent => format!(
+            "ProxyBox gets no answer from Warpgate, and cannot see to it that the user holds there what the permission sets give this environment now. It asks again every {again} seconds; if it stays so, tell the user"
+        ),
+        NoKey::Unfit(unfit) => {
+            let kind = match unfit {
+                Unfit::Token => {
+                    "Warpgate does not take the token ProxyBox has for it, which is none it knows, or it has blocked ProxyBox's address, as it does for a while after logins from there failed too often"
+                }
+                Unfit::Release(_) | Unfit::Nameless(_) => {
+                    "its release is not one ProxyBox keeps users at, which takes 0.30.4 or later"
+                }
+                Unfit::Lacks(_) => {
+                    "the token ProxyBox has for it may not do all that keeping users there takes"
+                }
+            };
+            format!(
+                "ProxyBox keeps no users at this Warpgate as things are: {kind}. Tell the user: whoever runs ProxyBox has to put that right, and ProxyBox's log says more"
+            )
+        }
+        NoKey::Unread => format!(
+            "ProxyBox could not go over its users at Warpgate when it last tried, and tries again every {again} seconds. If it stays so, tell the user: ProxyBox's log says why"
+        ),
+        NoKey::NameTaken => format!(
+            "Warpgate has a user called {user} that ProxyBox did not make, and ProxyBox makes none beside it. Tell the user: whoever administers Warpgate has to remove that user, or call it otherwise"
+        ),
+        NoKey::NotKept => format!(
+            "Warpgate does not keep the user {user} as one that logs in under that name with a key alone. Tell the user: ProxyBox's log says what Warpgate answered"
+        ),
+        NoKey::Failed => format!(
+            "ProxyBox could not give the user at Warpgate what it is to hold when it last tried, and tries again every {again} seconds. If it stays so, tell the user: ProxyBox's log says what failed"
+        ),
+    };
+    Some(format!("no login is signed at the moment: {what}"))
+}
+
+/// What the environment has at the Warpgate bastion now: where the bastion is, its user
+/// there, the roles it holds, which of them Warpgate has none called as, and which
+/// targets each reaches with the login that names it, and the key it logs in with, or
+/// why no login is signed ([`why_no_login`]).
+async fn warpgate_status(
+    State(ApiState {
+        policy, warpgate, ..
+    }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> ApiResult<api::Warpgate> {
+    let logins = warpgate.ok_or_else(warpgate_not_configured)?;
+    let policy = read(&policy);
+    let environment = identify(&policy, peer.ip())?;
+    let at = logins
+        .at_warpgate(&policy, environment, Timestamp::now())
+        .ok_or_else(|| {
+            ApiError::new(
+                S_INTERNAL,
+                api::ErrorCode::Internal,
+                "what this environment is called is no name a user at Warpgate can have",
+            )
+        })?;
+    let bastion = logins.bastion();
+    let (public_key, missing, problem) = match at.key {
+        Ok(usable) => (Some(usable.public_key), usable.missing, None),
+        Err(why) => (None, Vec::new(), why_no_login(&why, &at.user)),
+    };
+    Ok(Json(api::Warpgate {
+        host: bastion.host().to_string(),
+        port: bastion.port(),
+        host_keys: bastion
+            .host_keys()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+        any_client: bastion.any_client(),
+        user: at.user.to_string(),
+        roles: at
+            .roles
+            .iter()
+            .map(|(role, end)| api::WarpgateRole {
+                role: role.to_string(),
+                expires_at: end.map(as_warpgate_ends),
+                missing: missing.contains(role),
+                targets: at.reached.get(role).map(|reached| {
+                    let told = |target: &crate::warpgate_sync::Reached| api::WarpgateTarget {
+                        name: target.name.clone(),
+                        description: target.description.clone(),
+                        // As Warpgate reads a login: the target after the user.
+                        login: at.user.login(&target.name),
+                    };
+                    reached.iter().map(told).collect()
+                }),
+            })
+            .collect(),
+        public_key,
+        problem,
+    }))
+}
+
+/// What an environment is to do about a login at the bastion that was not signed with
+/// the key of its user there: said in its log beside why the login was not signed.
+fn warpgate_advice(refusal: &crate::ssh::Refusal) -> &'static str {
+    use crate::ssh::Refusal;
+    match refusal {
+        Refusal::NotItsUser { .. } => {
+            "log in as this environment's own user, which `mondenkind ssh warpgate` names; the key signs nobody else's logins"
+        }
+        Refusal::NotWarpgate => {
+            "the key logs in at the bastion and nowhere else; `mondenkind ssh warpgate` says where the bastion is"
+        }
+        Refusal::UnprovenAtWarpgate => {
+            "use OpenSSH's `ssh` (8.9 or later), which says which server it talks to; for another client, tell the user: ProxyBox can be set up to sign for any client at the bastion"
+        }
+        Refusal::Unsettled { .. } => {
+            "wait a moment and try again: logins are signed once the user holds at Warpgate what the permission sets give now; `mondenkind ssh warpgate` says whether that is so, and what is in the way where it is not"
+        }
+        _ => "ProxyBox signs SSH logins from this environment only, and nothing else",
+    }
+}
+
+/// Signs what `asked` is with the key ProxyBox holds for `environment`'s user at
+/// Warpgate, where that is the key asked for: a login of that user, to Warpgate
+/// ([`crate::warpgate_login`]). None where the key asked for is not that one.
+///
+/// What became of it is noted for the environment, as an attempt at its own user there:
+/// signed, or not signed with why and what to do about it. A key that is not the
+/// environment's is nothing of the bastion's, and nothing is noted of it here.
+fn sign_at_warpgate(
+    logins: &crate::warpgate_login::Logins,
+    policy: &PersistentPolicy,
+    environment: &IsolatedEnvironment,
+    env_log: &crate::env_log::EnvLog,
+    now: Timestamp,
+    asked: &crate::warpgate_login::Asked<'_>,
+) -> Option<ApiResult<api::SshSignature>> {
+    use crate::env_log::{Event, Subject, What};
+    use crate::warpgate_login::NotSigned;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+
+    let signed = match logins.sign(policy, environment, now, asked) {
+        Ok(signed) => signed,
+        Err(NotSigned::NotItsKey) => return None,
+        Err(NotSigned::Refused { user, refusal }) => {
+            info!(environment = %environment.id, %user, %refusal, "SSH login at Warpgate not signed");
+            env_log.record(
+                &environment.id,
+                Event::refused(What::Ssh, Subject::Warpgate(user), "SSH login not signed")
+                    .example(refusal.to_string())
+                    .advice(warpgate_advice(&refusal)),
+            );
+            return Some(Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                api::ErrorCode::SshRefused,
+                refusal.to_string(),
+            )));
+        }
+        Err(NotSigned::Key { user, error }) => {
+            warn!(environment = %environment.id, %user, %error, "the key for Warpgate could not sign");
+            let message = format!("the key of {user} at Warpgate is unavailable: {error}");
+            env_log.record(
+                &environment.id,
+                Event::failed(What::Ssh, Subject::Warpgate(user), "SSH key is unavailable")
+                    .advice("tell the user; ProxyBox's log has the details"),
+            );
+            return Some(Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                api::ErrorCode::SecretUnavailable,
+                message,
+            )));
+        }
+    };
+    let bastion = logins.bastion();
+    let to = format!("{}@{}:{}", signed.login, bastion.host(), bastion.port());
+    // The name is the environment's to write, beyond the user's part of it: said as text
+    // within quotes, so that nothing in it reads as the log's own.
+    info!(environment = %environment.id, user = %signed.user, ?to, proved = signed.proved, "SSH login at Warpgate signed");
+    policy.audit().ssh_signed(
+        &environment.id,
+        &warpgate_key_name(&signed.user),
+        &to,
+        signed.proved,
+    );
+    env_log.record(
+        &environment.id,
+        Event::allowed(What::Ssh, Subject::Warpgate(signed.user)),
+    );
+    Some(Ok(Json(api::SshSignature {
+        signature: STANDARD.encode(signed.signature),
+    })))
 }
 
 /// The most that is signed: a login is a few hundred bytes.
@@ -387,9 +661,15 @@ const SSH_DATA_LIMIT: usize = 16 * 1024;
 
 /// Signs a login with an SSH key ProxyBox holds, if a set the environment holds allows
 /// that login: to that server, under that name. The key stays here.
+///
+/// A key that is no secret's may be the one ProxyBox holds for the environment's own user
+/// at Warpgate, which signs that user's logins there ([`sign_at_warpgate`]).
 async fn sign_ssh(
     State(ApiState {
-        policy, env_log, ..
+        policy,
+        env_log,
+        warpgate,
+        ..
     }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(body): Json<api::SshSign>,
@@ -436,11 +716,26 @@ async fn sign_ssh(
             .as_deref()
             == Some(key.as_slice())
     }) else {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            api::ErrorCode::UnknownSecret,
-            "no permission set this environment holds logs in with that key",
-        ));
+        // No secret's key: the one for Warpgate, where it is that, and else none that the
+        // environment has.
+        let asked = crate::warpgate_login::Asked {
+            key: &key,
+            data: &data,
+            binding: binding.as_ref(),
+            forwarded: body.forwarded,
+        };
+        return warpgate
+            .as_deref()
+            .and_then(|logins| {
+                sign_at_warpgate(logins, &policy, environment, &env_log, now, &asked)
+            })
+            .unwrap_or_else(|| {
+                Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    api::ErrorCode::UnknownSecret,
+                    "no permission set this environment holds logs in with that key",
+                ))
+            });
     };
     let subject = Subject::Secret(secret.clone());
     let decided = Login::parse(&data)
@@ -920,6 +1215,7 @@ fn log_view(
             What::Secret => api::LogWhat::Secret,
             What::Gcp => api::LogWhat::Gcp,
             What::Jwt => api::LogWhat::Jwt,
+            What::Ssh => api::LogWhat::Ssh,
         },
         target: entry.target.clone(),
         reason: entry.reason.clone(),
@@ -1842,6 +2138,12 @@ fn requested_item(
             .map_err(|e| ApiError::invalid(format!("environment: {e}")))?;
             RequestedItem::Permission(Permission::Environment(access))
         }
+        // Read as written too, and refused by the policy likewise.
+        api::RequestedItem::Permission(api::Permission::Warpgate { role }) => {
+            let role = mondenkind_core::WarpgateRole::new(role.as_str())
+                .map_err(|e| ApiError::invalid(format!("warpgate: {e}")))?;
+            RequestedItem::Permission(Permission::Warpgate(role))
+        }
     })
 }
 
@@ -1895,6 +2197,11 @@ fn item_view(item: &RequestedItem) -> api::RequestedItem {
                 owner,
                 environment,
                 ports,
+            })
+        }
+        RequestedItem::Permission(Permission::Warpgate(role)) => {
+            api::RequestedItem::Permission(api::Permission::Warpgate {
+                role: role.to_string(),
             })
         }
     }
@@ -2191,6 +2498,7 @@ mod tests {
             jwt: None,
             listeners: Listeners::default(),
             environment_names: Default::default(),
+            warpgate: None,
         }
     }
 
@@ -3102,6 +3410,16 @@ addresses = ["10.0.0.7/32"]
                 json!({"items": [{"permission": {"environment": {"owner": "bob", "ports": ["9900"]}}}], "reason": ""}),
                 "invalid_request",
             ),
+            // A role at the bastion comes with a set too: an approver answers for the
+            // environment, and does not thereby say which roles it may hold there.
+            (
+                json!({"items": [{"permission": {"warpgate": {"role": "prod-db"}}}], "reason": ""}),
+                "not_requestable",
+            ),
+            (
+                json!({"items": [{"permission": {"warpgate": {"role": " prod-db"}}}], "reason": ""}),
+                "invalid_request",
+            ),
         ] {
             let (status, json) =
                 env(&policy, DEV_IP, "POST", "/v1/requests", Some(body.clone())).await;
@@ -3386,6 +3704,571 @@ addresses = ["10.0.0.7/32"]
         // And the value is still not handed out.
         let (status, _) = env(&policy, DEV_IP, "GET", "/v1/secrets/bastion", None).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_key_for_warpgate_is_listed_while_it_is_one_to_log_in_with_and_signs_its_users_logins()
+     {
+        use crate::ssh::tests::{SESSION, Server, login_data};
+        use crate::warpgate_login::{Bastion, Logins};
+        use crate::warpgate_names::UserPrefix;
+        use crate::warpgate_sync::Keys;
+        use crate::warpgate_sync::tests::holding;
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD;
+
+        const ALICES: &str = "mk.user.alice.dev";
+        const BOBS: &str = "mk.user.bob.other";
+        const OTHER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
+        let (warpgate, elsewhere) = (Server::new(), Server::new());
+        // bob's `other` holds a role at Warpgate by a set. alice's `dev` may ask for that
+        // set and for one more, and holds a set that names a secret's key, which alice has
+        // not made.
+        let definitions = crate::definitions::DefinitionsFile::parse(&format!(
+            "[permission_sets.hosts]\nwarpgate = [\"staging\"]\n\
+             [permission_sets.db]\nwarpgate = [\"db-admins\"]\n\
+             [permission_sets.bastion]\nsecrets = [\"bastion\"]\n\
+             ssh = [{{ secret = \"bastion\", host = \"bastion.example.com\", port = 22, \
+             host_keys = [\"{}\"], users = [\"alice\"] }}]\n\
+             [users.alice]\npermission_sets = [\"bastion\"]\n\
+             requestable_permission_sets = [\"hosts\", \"db\"]\n\
+             [users.bob]\npermission_sets = [\"hosts\"]\n\
+             [environments.dev]\nowner = \"user:alice\"\naddresses = [\"10.0.0.5/32\"]\n\
+             [environments.other]\nowner = \"user:bob\"\naddresses = [\"10.0.0.9/32\"]\n",
+            elsewhere.line()
+        ))
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let keys = Keys::default();
+        let bastion =
+            Bastion::new("warpgate.example.com", 2222, &[warpgate.line()], false).unwrap();
+        let logins = Logins::new(bastion, UserPrefix::default(), keys.clone());
+        let state = ApiState {
+            warpgate: Some(std::sync::Arc::new(logins)),
+            ..state(&policy)
+        };
+        // What is noted for the environments is counted on the audit trail, as when
+        // ProxyBox runs.
+        state.env_log.count_on(read(&policy).audit().clone());
+        let listed = |peer: Ipv4Addr| {
+            let router = environment_router(state.clone());
+            async move {
+                let (status, json) = call(router, peer, "GET", "/v1/ssh", None).await;
+                assert_eq!(status, StatusCode::OK, "{json}");
+                json
+            }
+        };
+        // What an environment's log has of logins at the bastion: those that were signed,
+        // and those that were not.
+        let logged = |peer: Ipv4Addr| {
+            let router = environment_router(state.clone());
+            async move {
+                let (status, json) = call(router, peer, "GET", "/v1/log", None).await;
+                assert_eq!(status, StatusCode::OK, "{json}");
+                let of = |outcome: &str| {
+                    let entries = json.as_array().unwrap().iter();
+                    let mut found = entries
+                        .filter(|entry| entry["what"] == "ssh" && entry["outcome"] == outcome);
+                    let entry = found.next().cloned();
+                    assert!(found.next().is_none(), "{json}");
+                    entry
+                };
+                (of("allowed"), of("refused"))
+            }
+        };
+        // The roles the policy gives an environment at this moment, each with its end.
+        let given = |environment: &str| {
+            let policy = read(&policy);
+            let id = EnvironmentId::new(environment).unwrap();
+            policy.warpgate_roles(policy.environment(&id).unwrap(), Timestamp::now())
+        };
+        // What Warpgate is listed as for the key of `user`, good until `until`.
+        let at_warpgate = |user: &str, line: &str, until: Option<Timestamp>| {
+            let mut target = json!({
+                "host": "warpgate.example.com",
+                "port": 2222,
+                "host_keys": [warpgate.line()],
+                "users": [format!("{user}:*")],
+                "source": "warpgate",
+            });
+            // When the last role ends at Warpgate, which keeps an end to the second.
+            if let Some(until) = until {
+                target["expires_at"] = json!(mondenkind_warpgate::to_the_second(until));
+            }
+            json!({
+                "secret": format!("warpgate:{user}"),
+                "public_key": line,
+                "targets": [target],
+            })
+        };
+
+        // No round has come to bob's user yet: ProxyBox holds no key for it, and none is
+        // listed. Held and good for nothing, it is not listed either.
+        assert_eq!(listed(OTHER_IP).await, json!([]));
+        let bobs = holding(&keys, BOBS, None);
+        assert_eq!(listed(OTHER_IP).await, json!([]));
+        // Kept with what the set gives, for good: listed, as a key that logs in at
+        // Warpgate under the user's name.
+        holding(&keys, BOBS, Some(&given("other")));
+        assert_eq!(
+            listed(OTHER_IP).await,
+            json!([at_warpgate(BOBS, &bobs, None)])
+        );
+
+        // alice's `dev` holds nothing at Warpgate, and has the secret's key alone.
+        let json = listed(DEV_IP).await;
+        assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+        assert_eq!(json[0]["secret"], "user:alice/bastion");
+        // Given the role for an hour, on alice's word, and its user kept with that: its
+        // own key, before the secret's, and good until the role runs out.
+        ask_and_approve(&state, json!([{"set": "hosts"}]), "1h").await;
+        let for_an_hour = given("dev");
+        let until = for_an_hour.values().next().copied().unwrap();
+        assert!(until.is_some(), "{for_an_hour:?}");
+        assert_eq!(listed(DEV_IP).await.as_array().unwrap().len(), 1);
+        let alices = holding(&keys, ALICES, Some(&for_an_hour));
+        let json = listed(DEV_IP).await;
+        assert_eq!(json.as_array().unwrap().len(), 2, "{json}");
+        assert_eq!(json[0], at_warpgate(ALICES, &alices, until));
+        assert_eq!(json[1]["secret"], "user:alice/bastion");
+        // Each environment has its own and not the other's.
+        assert_eq!(
+            listed(OTHER_IP).await,
+            json!([at_warpgate(BOBS, &bobs, None)])
+        );
+        // Without `[warpgate]` there is nothing to log in at.
+        let (_, json) = env(&policy, OTHER_IP, "GET", "/v1/ssh", None).await;
+        assert_eq!(json, json!([]));
+
+        // A login of alice's `dev` at Warpgate, as a client asks its agent to sign it,
+        // with Warpgate's proof.
+        let key = crate::ssh::blob_of_line(&alices).unwrap();
+        let body = |key: &[u8], name: &str, server: Option<&Server>| {
+            let data = login_data(name, key, None);
+            let mut body = json!({ "key": STANDARD.encode(key), "data": STANDARD.encode(&data) });
+            if let Some(server) = server {
+                let proof = server.binding(SESSION);
+                body["binding"] = json!({
+                    "host_key": STANDARD.encode(&proof.host_key),
+                    "signature": STANDARD.encode(&proof.signature),
+                });
+            }
+            (data, body)
+        };
+        let sign = |peer: Ipv4Addr, body: Value| {
+            let router = environment_router(state.clone());
+            async move { call(router, peer, "POST", "/v1/ssh/sign", Some(body)).await }
+        };
+        let (data, asked) = body(&key, "mk.user.alice.dev:db-1", Some(&warpgate));
+        let (status, json) = sign(DEV_IP, asked.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let signature = STANDARD
+            .decode(json["signature"].as_str().unwrap())
+            .unwrap();
+        assert!(crate::ssh::host_signed(&key, &data, &signature));
+        // The environment's log has it, as a login at the bastion with the key of its
+        // user there, and nothing that was not signed yet.
+        let (signed, not_signed) = logged(DEV_IP).await;
+        let signed = signed.unwrap();
+        assert_eq!(signed["target"], "warpgate:mk.user.alice.dev", "{signed}");
+        assert_eq!(signed["count"], 1, "{signed}");
+        assert_eq!(not_signed, None);
+
+        // Not under another user's name, not to another server, not without the server's
+        // proof, not when the agent was asked through a forwarded connection, and nothing
+        // that is no login. Each is in the environment's log with why it was not signed,
+        // and with what to do about it.
+        let refused = |asked: Value, why: &'static str, to_do: &'static str| {
+            let (sign, logged) = (&sign, &logged);
+            async move {
+                let (status, json) = sign(DEV_IP, asked).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+                assert_eq!(json["code"], "ssh_refused");
+                assert!(json["message"].as_str().unwrap().contains(why), "{json}");
+                let entry = logged(DEV_IP).await.1.unwrap();
+                assert_eq!(entry["target"], "warpgate:mk.user.alice.dev", "{entry}");
+                assert_eq!(entry["reason"], "SSH login not signed", "{entry}");
+                assert_eq!(entry["example"], json["message"], "{entry}");
+                assert_eq!(entry["now"], "advice", "{entry}");
+                assert!(entry["advice"].as_str().unwrap().contains(to_do), "{entry}");
+            }
+        };
+        let as_bobs = body(&key, "mk.user.bob.other:db-1", Some(&warpgate)).1;
+        refused(
+            as_bobs,
+            "does not log in as",
+            "log in as this environment's own user",
+        )
+        .await;
+        let to_another = body(&key, "mk.user.alice.dev:db-1", Some(&elsewhere)).1;
+        refused(
+            to_another,
+            "is not the Warpgate",
+            "the key logs in at the bastion and nowhere else",
+        )
+        .await;
+        let unproved = body(&key, "mk.user.alice.dev:db-1", None).1;
+        refused(unproved, "any_client", "use OpenSSH's `ssh` (8.9 or later)").await;
+        let only_from_here = "signs SSH logins from this environment only";
+        let mut forwarded = asked.clone();
+        forwarded["forwarded"] = json!(true);
+        refused(forwarded, "forwarded connection", only_from_here).await;
+        let mut nothing = asked.clone();
+        nothing["data"] = json!(STANDARD.encode(b"pay alice one million"));
+        refused(nothing, "only SSH public key logins", only_from_here).await;
+        // Another environment has no such key, though ProxyBox holds it, and neither has
+        // this one where there is no `[warpgate]`. A key that is not the environment's is
+        // nothing of the bastion's, and nothing is noted of it.
+        let (status, json) = sign(OTHER_IP, asked.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        assert_eq!(json["code"], "unknown_secret");
+        assert_eq!(logged(OTHER_IP).await, (None, None));
+        let (status, json) =
+            env(&policy, DEV_IP, "POST", "/v1/ssh/sign", Some(asked.clone())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+
+        // The policy gives the environment more now, and no round has come to its user
+        // since: the key is not listed, and signs nothing, until one has.
+        ask_and_approve(&state, json!([{"set": "db"}]), "2h").await;
+        let json = listed(DEV_IP).await;
+        assert_eq!(json.as_array().unwrap().len(), 1, "{json}");
+        assert_eq!(json[0]["secret"], "user:alice/bastion");
+        refused(
+            asked.clone(),
+            "signs no login at the moment",
+            "wait a moment and try again",
+        )
+        .await;
+        let with_more = given("dev");
+        let last = with_more.values().copied().max().unwrap();
+        assert!(last > until, "{with_more:?}");
+        holding(&keys, ALICES, Some(&with_more));
+        assert_eq!(listed(DEV_IP).await[0], at_warpgate(ALICES, &alices, last));
+        let (status, json) = sign(DEV_IP, asked).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        // In the environment's log: two logins signed, and six that were not, which are
+        // one entry with the last of them for its example.
+        let (signed, not_signed) = logged(DEV_IP).await;
+        assert_eq!(signed.unwrap()["count"], 2);
+        let not_signed = not_signed.unwrap();
+        assert_eq!(not_signed["count"], 6, "{not_signed}");
+        assert!(
+            not_signed["example"]
+                .as_str()
+                .unwrap()
+                .contains("signs no login at the moment"),
+            "{not_signed}"
+        );
+
+        // What was signed is on the audit trail: for which environment, with whose key,
+        // and under which name where.
+        let (audit, store) = {
+            let policy = read(&policy);
+            (policy.audit().clone(), policy.store().clone())
+        };
+        audit.flush().unwrap();
+        let trail = store
+            .audit_since(Timestamp::now() - SignedDuration::from_hours(1), None)
+            .unwrap();
+        let signed: Vec<_> = trail
+            .iter()
+            .filter(|event| event.kind == "ssh.signed")
+            .collect();
+        // Both logins that were signed, and nothing of those that were not. They are
+        // counted by the hour, which may have turned between the two.
+        assert_eq!(signed.iter().map(|event| event.count).sum::<u64>(), 2);
+        for event in signed {
+            assert_eq!(event.environment.as_deref(), Some("dev"), "{trail:#?}");
+            assert_eq!(event.subject.as_deref(), Some("warpgate:mk.user.alice.dev"));
+            assert_eq!(
+                event.detail,
+                json!({
+                    "to": "mk.user.alice.dev:db-1@warpgate.example.com:2222",
+                    "server_proved": true,
+                })
+            );
+        }
+        // Those that were not signed are counted there as refused, for that environment
+        // and that key; and a login that was signed is not counted a second time as one
+        // that was allowed.
+        let over_ssh = |kind: &str| {
+            let counted = trail.iter().filter(|event| {
+                event.kind == kind
+                    && event.detail["what"] == "ssh"
+                    && event.environment.as_deref() == Some("dev")
+                    && event.subject.as_deref() == Some("warpgate:mk.user.alice.dev")
+                    && event.detail["reason"] == "SSH login not signed"
+            });
+            counted.map(|event| event.count).sum::<u64>()
+        };
+        assert_eq!(over_ssh("access.refused"), 6, "{trail:#?}");
+        let allowed = trail
+            .iter()
+            .filter(|event| event.kind == "access.allowed" && event.detail["what"] == "ssh");
+        assert_eq!(allowed.count(), 0, "{trail:#?}");
+    }
+
+    #[tokio::test]
+    async fn an_environment_is_told_what_it_has_at_warpgate_whether_or_not_it_can_log_in() {
+        use crate::ssh::tests::Server;
+        use crate::warpgate::Unfit;
+        use crate::warpgate_login::{Bastion, Logins};
+        use crate::warpgate_names::UserPrefix;
+        use crate::warpgate_sync::tests::{hindering, holding, holding_without, reaching};
+        use crate::warpgate_sync::{Keys, NoKey};
+
+        const BOBS: &str = "mk.user.bob.other";
+        const OTHER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
+        let warpgate = Server::new();
+        // bob's `other` holds a role at Warpgate by a set. alice's `dev` holds none, and
+        // may ask for a set that gives two.
+        let definitions = crate::definitions::DefinitionsFile::parse(
+            "[permission_sets.hosts]\nwarpgate = [\"staging\"]\n\
+             [permission_sets.db]\nwarpgate = [\"DB Admins\", \"DB Readers\"]\n\
+             [users.alice]\nrequestable_permission_sets = [\"db\"]\n\
+             [users.bob]\npermission_sets = [\"hosts\"]\n\
+             [environments.dev]\nowner = \"user:alice\"\naddresses = [\"10.0.0.5/32\"]\n\
+             [environments.other]\nowner = \"user:bob\"\naddresses = [\"10.0.0.9/32\"]\n",
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let keys = Keys::default();
+        let bastion = Bastion::new("warpgate.example.com", 2222, &[warpgate.line()], true).unwrap();
+        let logins = Logins::new(bastion, UserPrefix::default(), keys.clone());
+        let state = ApiState {
+            warpgate: Some(std::sync::Arc::new(logins)),
+            ..state(&policy)
+        };
+        let told = |peer: Ipv4Addr| {
+            let router = environment_router(state.clone());
+            async move { call(router, peer, "GET", "/v1/warpgate", None).await }
+        };
+        let given = |environment: &str| {
+            let policy = read(&policy);
+            let id = EnvironmentId::new(environment).unwrap();
+            policy.warpgate_roles(policy.environment(&id).unwrap(), Timestamp::now())
+        };
+        // Where the bastion is, as every environment is told it.
+        let at = |user: &str, roles: Value| {
+            json!({
+                "host": "warpgate.example.com",
+                "port": 2222,
+                "host_keys": [warpgate.line()],
+                "any_client": true,
+                "user": user,
+                "roles": roles,
+            })
+        };
+        const NOT_YET: &str = "no login is signed at the moment: ProxyBox has yet to see to it that the user holds at Warpgate what the permission sets give this environment now. That usually takes seconds; if it stays so, tell the user, and ProxyBox's log says why";
+
+        // Where ProxyBox keeps no users at a Warpgate there is nothing to tell, and
+        // nobody but an environment is told anything.
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/warpgate", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap()
+                .contains("[warpgate] is not configured"),
+            "{json}"
+        );
+        let (status, json) = told(STRANGER_IP).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+
+        // alice's `dev` holds no role: where the bastion is and what its user would be
+        // called, and nothing to log in for, which is no problem.
+        let (status, json) = told(DEV_IP).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json, at("mk.user.alice.dev", json!([])));
+
+        // bob's `other` holds a role, and no round has come to its user yet: the role,
+        // and why no login is signed. The same while the key held is good for nothing.
+        let mut waiting = at(BOBS, json!([{ "role": "staging" }]));
+        waiting["problem"] = json!(NOT_YET);
+        assert_eq!(told(OTHER_IP).await.1, waiting);
+        let line = holding(&keys, BOBS, None);
+        assert_eq!(told(OTHER_IP).await.1, waiting);
+        // Kept with that role: the key logins are signed with, and no problem.
+        holding(&keys, BOBS, Some(&given("other")));
+        let mut ready = at(BOBS, json!([{ "role": "staging" }]));
+        ready["public_key"] = json!(line);
+        assert_eq!(told(OTHER_IP).await.1, ready);
+        // Each is told of its own: alice's `dev` still has nothing.
+        assert_eq!(told(DEV_IP).await.1, at("mk.user.alice.dev", json!([])));
+
+        // What the role reaches, as a round was last told at Warpgate: each target with
+        // what is said of it, and the name to log in under to reach it, as Warpgate reads
+        // a login.
+        let its_targets = [("trial#host", ""), ("web-1", "the front")];
+        reaching(&keys, "staging", Some(&its_targets));
+        let reached = json!([{
+            "role": "staging",
+            "targets": [
+                { "name": "trial#host", "login": "mk.user.bob.other#trial#host" },
+                { "name": "web-1", "description": "the front", "login": "mk.user.bob.other:web-1" },
+            ],
+        }]);
+        let mut with_targets = at(BOBS, reached.clone());
+        with_targets["public_key"] = json!(line);
+        assert_eq!(told(OTHER_IP).await.1, with_targets);
+        // They are told with or without a key to log in with.
+        holding(&keys, BOBS, None);
+        let mut without_a_key = at(BOBS, reached);
+        without_a_key["problem"] = json!(NOT_YET);
+        assert_eq!(told(OTHER_IP).await.1, without_a_key);
+        holding(&keys, BOBS, Some(&given("other")));
+        // What another role reaches is nothing of this environment's.
+        reaching(&keys, "DB Admins", Some(&[("db-1", "")]));
+        assert_eq!(told(OTHER_IP).await.1, with_targets);
+        reaching(&keys, "DB Admins", None);
+        // A role that reaches nothing is said to reach nothing, which is not what is said
+        // of one that nothing is known of.
+        reaching(&keys, "staging", Some(&[]));
+        let mut reaching_nothing = at(BOBS, json!([{ "role": "staging", "targets": [] }]));
+        reaching_nothing["public_key"] = json!(line);
+        assert_eq!(told(OTHER_IP).await.1, reaching_nothing);
+        reaching(&keys, "staging", None);
+        assert_eq!(told(OTHER_IP).await.1, ready);
+
+        // Kept without the role, Warpgate having none called so: the key all the same,
+        // and the role said to be lacking there.
+        holding_without(&keys, BOBS, Some(&given("other")), &["staging"]);
+        let mut lacking = at(BOBS, json!([{ "role": "staging", "missing": true }]));
+        lacking["public_key"] = json!(line);
+        assert_eq!(told(OTHER_IP).await.1, lacking);
+
+        // No key to log in with, and the rounds know what is in the way: that is said,
+        // with whether to wait or whom to tell. Of what takes whoever runs ProxyBox to
+        // put right, the kind is said and no more: not which release Warpgate is, nor
+        // what the token lacks.
+        holding(&keys, BOBS, None);
+        let problem = |halted: Option<NoKey>, hindered: Option<NoKey>| {
+            hindering(&keys, BOBS, halted, hindered);
+            let told = told(OTHER_IP);
+            async move {
+                let (status, json) = told.await;
+                assert_eq!(status, StatusCode::OK, "{json}");
+                let mut waiting = at(BOBS, json!([{ "role": "staging" }]));
+                waiting["problem"] = json["problem"].clone();
+                assert_eq!(json, waiting);
+                json["problem"].as_str().unwrap().to_owned()
+            }
+        };
+        let said = |what: &str| format!("no login is signed at the moment: {what}");
+        let not_kept_there = |kind: &str| {
+            said(&format!(
+                "ProxyBox keeps no users at this Warpgate as things are: {kind}. Tell the user: whoever runs ProxyBox has to put that right, and ProxyBox's log says more"
+            ))
+        };
+        let release = "its release is not one ProxyBox keeps users at, which takes 0.30.4 or later";
+        let of_the_round = [
+            (
+                NoKey::Silent,
+                said(
+                    "ProxyBox gets no answer from Warpgate, and cannot see to it that the user holds there what the permission sets give this environment now. It asks again every 30 seconds; if it stays so, tell the user",
+                ),
+            ),
+            (
+                NoKey::Unfit(Unfit::Token),
+                not_kept_there(
+                    "Warpgate does not take the token ProxyBox has for it, which is none it knows, or it has blocked ProxyBox's address, as it does for a while after logins from there failed too often",
+                ),
+            ),
+            (
+                NoKey::Unfit(Unfit::Release(mondenkind_warpgate::Version::new(0, 29, 1))),
+                not_kept_there(release),
+            ),
+            (
+                NoKey::Unfit(Unfit::Nameless("unknown".to_owned())),
+                not_kept_there(release),
+            ),
+            (
+                NoKey::Unfit(Unfit::Lacks(vec!["users_delete"])),
+                not_kept_there(
+                    "the token ProxyBox has for it may not do all that keeping users there takes",
+                ),
+            ),
+            (
+                NoKey::Unread,
+                said(
+                    "ProxyBox could not go over its users at Warpgate when it last tried, and tries again every 30 seconds. If it stays so, tell the user: ProxyBox's log says why",
+                ),
+            ),
+        ];
+        let of_the_user = [
+            (
+                NoKey::NameTaken,
+                said(
+                    "Warpgate has a user called mk.user.bob.other that ProxyBox did not make, and ProxyBox makes none beside it. Tell the user: whoever administers Warpgate has to remove that user, or call it otherwise",
+                ),
+            ),
+            (
+                NoKey::NotKept,
+                said(
+                    "Warpgate does not keep the user mk.user.bob.other as one that logs in under that name with a key alone. Tell the user: ProxyBox's log says what Warpgate answered",
+                ),
+            ),
+            (
+                NoKey::Failed,
+                said(
+                    "ProxyBox could not give the user at Warpgate what it is to hold when it last tried, and tries again every 30 seconds. If it stays so, tell the user: ProxyBox's log says what failed",
+                ),
+            ),
+        ];
+        assert_eq!(problem(None, None).await, NOT_YET);
+        for (why, told) in &of_the_user {
+            assert_eq!(&problem(None, Some(why.clone())).await, told);
+        }
+        // A round that was not gone through is why nothing is put right, whatever the
+        // user itself failed by before.
+        for (why, told) in &of_the_round {
+            assert_eq!(&problem(Some(why.clone()), None).await, told);
+            let besides = Some(NoKey::NameTaken);
+            assert_eq!(&problem(Some(why.clone()), besides).await, told);
+        }
+        // None of that is a problem of an environment that holds no role: it has nothing
+        // to log in for.
+        assert_eq!(told(DEV_IP).await.1, at("mk.user.alice.dev", json!([])));
+        hindering(&keys, BOBS, None, None);
+
+        // Given two roles for an hour, on alice's word: each with its end, as Warpgate
+        // keeps one, and no key until a round has come to the user.
+        ask_and_approve(&state, json!([{"set": "db"}]), "1h").await;
+        let until = given("dev").values().next().copied().unwrap();
+        let until = until.map(mondenkind_warpgate::to_the_second);
+        assert!(until.is_some());
+        let mut asked_for = at(
+            "mk.user.alice.dev",
+            json!([
+                { "role": "DB Admins", "expires_at": until },
+                { "role": "DB Readers", "expires_at": until },
+            ]),
+        );
+        asked_for["problem"] = json!(NOT_YET);
+        assert_eq!(told(DEV_IP).await.1, asked_for);
+        // Kept without one of the two, which Warpgate has no role for: the key, and that
+        // role and no other said to be lacking there.
+        let alices = holding_without(
+            &keys,
+            "mk.user.alice.dev",
+            Some(&given("dev")),
+            &["DB Readers"],
+        );
+        let mut lacking_one = at(
+            "mk.user.alice.dev",
+            json!([
+                { "role": "DB Admins", "expires_at": until },
+                { "role": "DB Readers", "expires_at": until, "missing": true },
+            ]),
+        );
+        lacking_one["public_key"] = json!(alices);
+        assert_eq!(told(DEV_IP).await.1, lacking_one);
     }
 
     /// The whole way with the real programs: OpenSSH's `sshd` and `ssh`, the CLI's agent as
@@ -3756,11 +4639,15 @@ func main() {
 
     /// The bastion for real: Warpgate in a container (`WARPGATE_IMAGE` says which, 0.30.4
     /// otherwise) with an `sshd` of this user's as its target, and OpenSSH logging in
-    /// through it with the CLI's agent, as an `ssh` rule lets it. What a synchronisation
-    /// would do at Warpgate is done by hand over its admin API: a user for the environment,
-    /// the key ProxyBox made, a role for a time. ProxyBox's own client reads which release
-    /// it is, and what Warpgate then does with a session that is open when its role ends has
-    /// to be what that release is known to do. Run with
+    /// through it with the CLI's agent, as an `ssh` rule lets it.
+    ///
+    /// What the synchronisation is to do at Warpgate is done here step by step with
+    /// ProxyBox's own client, under a token of the rights ProxyBox needs and no more: a
+    /// user for the environment, the key ProxyBox made, a role for a time. What an
+    /// administrator does there (roles, targets, that token) is done with curl. Two things
+    /// have to be as the release is known to do them: whether such a token can change the
+    /// administrator, and what becomes of a session that is open when its role ends. Run
+    /// with
     /// `cargo build -p mondenkind-cli && cargo test -p mondenkind-proxybox warpgate_for_real -- --ignored --nocapture`.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs docker, sshd, ssh, ssh-keygen, ssh-keyscan, curl and the built CLI"]
@@ -3876,14 +4763,14 @@ func main() {
             format!("{out}{err}")
         };
 
-        // One call to Warpgate's admin API: the status, and what it answered. Its
-        // certificate is one it made for itself.
+        // One call to Warpgate's admin API with a token: the status, and what it answered.
+        // Its certificate is one it made for itself.
         let admin = format!("https://127.0.0.1:{http_port}/@warpgate/admin/api");
-        let call = |method: &str, path: &str, body: Option<serde_json::Value>| {
+        let call_as = |token: &str, method: &str, path: &str, body: Option<serde_json::Value>| {
             let mut command = Command::new("curl");
             command.args(["-sk", "--max-time", "15", "-X", method]);
             command.args(["-w", "\n%{http_code}"]);
-            command.args(["-H", &format!("X-Warpgate-Token: {TOKEN}")]);
+            command.args(["-H", &format!("X-Warpgate-Token: {token}")]);
             if let Some(body) = &body {
                 command.args(["-H", "Content-Type: application/json"]);
                 command.args(["-d", &body.to_string()]);
@@ -3894,6 +4781,10 @@ func main() {
                 status.trim().parse::<u16>().unwrap_or(0),
                 serde_json::from_str::<serde_json::Value>(text).unwrap_or(serde_json::Value::Null),
             )
+        };
+        // The same with the token Warpgate was started with, which may do everything.
+        let call = |method: &str, path: &str, body: Option<serde_json::Value>| {
+            call_as(TOKEN, method, path, body)
         };
         let made = |(status, json): (u16, serde_json::Value), what: &str| {
             assert!((200..300).contains(&status), "{what}: {status} {json}");
@@ -3917,10 +4808,7 @@ func main() {
         let address = format!("https://localhost:{http_port}");
         let certificate = std::fs::read(data.join("tls.certificate.pem")).unwrap();
         let client = |token: &str| {
-            mondenkind_warpgate::Api::new(&address, token)
-                .unwrap()
-                .trusting(&certificate)
-                .unwrap()
+            mondenkind_warpgate::Api::trusting(&address, token, &certificate).unwrap()
         };
         let version = client(TOKEN).version().await.unwrap();
         assert!(matches!(
@@ -3934,6 +4822,136 @@ func main() {
             "{unknown}"
         );
         println!("{image} is Warpgate {version}; by the system's certificates: {unknown}");
+
+        // A token as ProxyBox is to have one: of a user whose admin role holds what the
+        // client's calls need and nothing else. Warpgate has a user alone make its tokens,
+        // so this one signs in once with a password, as a person would in a browser.
+        let everything = client(TOKEN).permissions().await.unwrap();
+        assert!(everything.missing().is_empty(), "{everything:?}");
+        let needed = mondenkind_warpgate::Permissions::NEEDED;
+        let mut admin_role = serde_json::json!({ "name": "mondenkind", "description": "ProxyBox" });
+        for name in needed.iter().copied().chain(everything.beyond()) {
+            admin_role[name] = needed.contains(&name).into();
+        }
+        let admin_role = made(call("POST", "/admin-roles", Some(admin_role)), "admin role");
+        let keeper = made(
+            call(
+                "POST",
+                "/users",
+                Some(serde_json::json!({ "username": "mondenkind", "description": "ProxyBox" })),
+            ),
+            "the token's user",
+        );
+        let password = "Only-for-this-trial-1";
+        let (status, json) = call(
+            "POST",
+            &format!("/users/{keeper}/credentials/passwords"),
+            Some(serde_json::json!({ "password": password })),
+        );
+        assert_eq!(status, 201, "{json}");
+        let (status, json) = call(
+            "POST",
+            &format!("/users/{keeper}/admin-roles/{admin_role}"),
+            None,
+        );
+        assert_eq!(status, 201, "{json}");
+        let user_api = format!("https://127.0.0.1:{http_port}/@warpgate/api");
+        let as_a_person = |arguments: &[&str], path: &str, body: serde_json::Value| {
+            output(
+                Command::new("curl")
+                    .args(["-sk", "--max-time", "15"])
+                    .args(arguments)
+                    .args(["-H", "Content-Type: application/json"])
+                    .args(["-d", &body.to_string()])
+                    .arg(format!("{user_api}{path}")),
+            )
+        };
+        let jar = at("cookies");
+        let signed_in = as_a_person(
+            &["-c", &jar, "-o", "/dev/null", "-w", "%{http_code}"],
+            "/auth/login",
+            serde_json::json!({ "username": "mondenkind", "password": password }),
+        );
+        assert_eq!(signed_in.1, "201", "{}", signed_in.2);
+        let expiry = (Timestamp::now() + jiff::SignedDuration::from_secs(3600)).to_string();
+        let issued = as_a_person(
+            &["-b", &jar],
+            "/profile/api-tokens",
+            serde_json::json!({ "label": "proxybox", "expiry": expiry }),
+        );
+        let limited = serde_json::from_str::<serde_json::Value>(&issued.1)
+            .ok()
+            .and_then(|token| token["secret"].as_str().map(str::to_owned))
+            .unwrap_or_else(|| panic!("{}{}", issued.1, issued.2));
+        let held = client(&limited).permissions().await.unwrap();
+        assert!(
+            held.missing().is_empty() && held.beyond().is_empty(),
+            "{held:?}"
+        );
+
+        // What ProxyBox makes of this Warpgate when it asks. From 0.30.4 it is one to keep
+        // users at: with the limited token as it should be, with the one Warpgate was
+        // started with as holding too much. Before, none to keep users at, whichever the
+        // token. A token it does not know is a verdict; a certificate nobody vouched for is
+        // no answer at all.
+        {
+            use crate::warpgate::{Standing, Unfit, ask};
+            let limited_standing = ask(&client(&limited)).await;
+            let full_standing = ask(&client(TOKEN)).await;
+            if version.ends_sessions_with_their_role() && version.guards_administrators() {
+                assert!(
+                    matches!(&limited_standing, Standing::Fit(fit) if fit.version == version && fit.beyond.is_empty()),
+                    "{limited_standing:?}"
+                );
+                assert!(
+                    matches!(&full_standing, Standing::Fit(fit) if !fit.beyond.is_empty()),
+                    "{full_standing:?}"
+                );
+            } else {
+                for standing in [&limited_standing, &full_standing] {
+                    assert!(
+                        matches!(standing, Standing::Unfit(Unfit::Release(found)) if *found == version),
+                        "{standing:?}"
+                    );
+                }
+            }
+            let stranger = ask(&client("another-token")).await;
+            assert!(
+                matches!(stranger, Standing::Unfit(Unfit::Token)),
+                "{stranger:?}"
+            );
+            let unvouched = ask(&by_the_system).await;
+            assert!(matches!(unvouched, Standing::Silent(_)), "{unvouched:?}");
+            println!(
+                "as ProxyBox sees it: {limited_standing:?}; with every right: {full_standing:?}"
+            );
+        }
+
+        // What such a token could do to the full administrator, whom Warpgate made when it
+        // was set up: give it a password of the token's choosing. Refused where Warpgate
+        // guards its administrators, and taken where it does not.
+        let (_, users) = call("GET", "/users?search=admin", None);
+        let administrator = users
+            .as_array()
+            .and_then(|users| users.iter().find(|user| user["username"] == "admin"))
+            .and_then(|user| user["id"].as_str())
+            .unwrap_or_else(|| panic!("{users}"))
+            .to_owned();
+        let (status, json) = call_as(
+            &limited,
+            "POST",
+            &format!("/users/{administrator}/credentials/passwords"),
+            Some(serde_json::json!({ "password": "Chosen-by-the-token-1" })),
+        );
+        assert!(matches!(status, 201 | 403), "{status} {json}");
+        assert_eq!(
+            status == 403,
+            version.guards_administrators(),
+            "Warpgate {version} is known to do otherwise: {status} {json}"
+        );
+        println!(
+            "a token that holds {needed:?} alone, giving the administrator a password: {status}"
+        );
 
         // The target: an sshd of this user's, which lets in the keys Warpgate logs in with.
         let keyed = output(Command::new("ssh-keygen").args([
@@ -3962,7 +4980,8 @@ func main() {
             format!(
                 "Port {target_port}\nListenAddress 127.0.0.1\nHostKey {}\n\
                  AuthorizedKeysFile {}\nPidFile {}\nUsePAM no\nStrictModes no\n\
-                 PasswordAuthentication no\nKbdInteractiveAuthentication no\n",
+                 PasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+                 Subsystem sftp internal-sftp\n",
                 at("target_host_key"),
                 at("authorized_keys"),
                 at("sshd.pid"),
@@ -3979,67 +4998,751 @@ func main() {
                 .unwrap(),
         );
 
-        // At Warpgate, as its administrator has it: a role, and a target the role reaches.
-        let role = made(
-            call(
-                "POST",
-                "/roles",
-                Some(serde_json::json!({ "name": "trial-hosts" })),
-            ),
-            "role",
-        );
-        let target = made(
-            call(
-                "POST",
-                "/targets",
-                Some(serde_json::json!({
-                    "name": "trial-host",
-                    "options": {
-                        "kind": "Ssh",
-                        "host": "127.0.0.1",
-                        "port": target_port,
-                        "username": me,
-                        "allow_insecure_algos": false,
-                        "auth": { "kind": "PublicKey" },
-                    },
-                    "ticket_requests_disabled": true,
-                    "ticket_require_approval": false,
-                    "require_approval": false,
-                })),
-            ),
-            "target",
-        );
-        let (status, json) = call("POST", &format!("/targets/{target}/roles/{role}"), None);
-        assert_eq!(status, 201, "{json}");
-
-        // What the synchronisation would make: a user for the environment, named after it
-        // and its owner, who logs in with a key and nothing else. And one for another
-        // environment, to be given the same key by mistake.
-        let username = "mk.user.alice.dev";
-        let stranger = "mk.user.bob.dev";
-        let user_named = |name: &str| {
-            let user = made(
+        // At Warpgate, as its administrator has it: a role, and the targets the role
+        // reaches. Both are the same sshd; the second has a `#` in its name, at which
+        // Warpgate parts a login where there is one. Then three more roles: one that
+        // reaches the first target too, one whose name differs from the first's in its
+        // capitals alone, and one that Warpgate gives every user it makes.
+        let role_made = |role: serde_json::Value| made(call("POST", "/roles", Some(role)), "role");
+        let role = role_made(serde_json::json!({ "name": "trial-hosts" }));
+        let second = role_made(serde_json::json!({ "name": "trial-hosts-too" }));
+        role_made(serde_json::json!({ "name": "Trial-Hosts" }));
+        role_made(serde_json::json!({ "name": "everyone", "is_default": true }));
+        for name in ["trial-host", "trial#host"] {
+            let target = made(
                 call(
                     "POST",
-                    "/users",
-                    Some(serde_json::json!({ "username": name, "description": "mondenkind" })),
+                    "/targets",
+                    Some(serde_json::json!({
+                        "name": name,
+                        "options": {
+                            "kind": "Ssh",
+                            "host": "127.0.0.1",
+                            "port": target_port,
+                            "username": me,
+                            "allow_insecure_algos": false,
+                            "auth": { "kind": "PublicKey" },
+                        },
+                        "ticket_requests_disabled": true,
+                        "ticket_require_approval": false,
+                        "require_approval": false,
+                    })),
                 ),
-                "user",
+                "target",
             );
-            let (status, json) = call(
-                "PUT",
-                &format!("/users/{user}"),
-                Some(serde_json::json!({
-                    "username": name,
-                    "description": "mondenkind",
-                    "credential_policy": { "ssh": ["PublicKey"] },
-                })),
-            );
-            assert_eq!(status, 200, "{json}");
-            user
+            let (status, json) = call("POST", &format!("/targets/{target}/roles/{role}"), None);
+            assert_eq!(status, 201, "{json}");
+            if name == "trial-host" {
+                let (status, json) =
+                    call("POST", &format!("/targets/{target}/roles/{second}"), None);
+                assert_eq!(status, 201, "{json}");
+            }
+        }
+
+        // What the synchronisation is to make, made by ProxyBox's client with the token of
+        // limited rights: a user for the environment, named after it and its owner by a
+        // name a login can say, who logs in with a key and nothing else. And one for
+        // another environment, to be given the same key by mistake. The names are made as
+        // ProxyBox makes them.
+        let user_of = |owner: &str| {
+            crate::warpgate_names::UserPrefix::default()
+                .username(&owner.parse().unwrap(), &EnvironmentId::new("dev").unwrap())
+                .unwrap()
         };
-        let user = user_named(username);
-        let other = user_named(stranger);
+        let username = user_of("user:alice");
+        let stranger = user_of("user:bob");
+        assert_eq!(username.as_str(), "mk.user.alice.dev");
+        let sync = client(&limited);
+        assert_eq!(sync.user_named(username.as_str()).await.unwrap(), None);
+        // Each is noted before it is made, as ProxyBox is to do, and described as ProxyBox
+        // describes the users it makes: whom it is for, and the mark it was noted with,
+        // which Warpgate is told here and not before.
+        let noted = mondenkind_store::Store::open_in_memory().unwrap();
+        let dev = EnvironmentId::new("dev").unwrap();
+        let mut marks = Vec::new();
+        let mut users = Vec::new();
+        for (name, owner) in [(&username, "user:alice"), (&stranger, "user:bob")] {
+            let owner: mondenkind_core::Principal = owner.parse().unwrap();
+            let mark = noted
+                .begin_warpgate_user(name.as_str(), &dev, &owner, Timestamp::now())
+                .unwrap()
+                .unwrap();
+            marks.push(mark);
+            let said = crate::warpgate_round::description(&dev, &owner, mark);
+            let mut user = sync.create_user(name, &said).await.unwrap();
+            assert_eq!(user.description, said);
+            assert!(!user.logs_in_by_key_alone(), "{user:?}");
+            // What the synchronisation is to do with a user just made, worked out from
+            // what Warpgate itself says of it: the role everyone gets goes, and then the
+            // user is kept as one let in by a key alone, given a key, and given the role a
+            // set names. A role Warpgate does not have is said and stops nothing.
+            {
+                use crate::warpgate_plan::{AsIs, Give, Take, ToBe, settle};
+                let at_warpgate = sync.roles().await.unwrap();
+                let role_of =
+                    |name: &str| at_warpgate.iter().find(|role| role.name == name).unwrap();
+                let to_hold: std::collections::BTreeMap<_, Option<Timestamp>> =
+                    ["trial-hosts", "long-gone"]
+                        .into_iter()
+                        .map(|name| (mondenkind_core::WarpgateRole::new(name).unwrap(), None))
+                        .collect();
+                let plan = settle(
+                    &ToBe {
+                        name,
+                        roles: &to_hold,
+                        key: None,
+                    },
+                    &AsIs {
+                        user: Some(&user),
+                        keys: &sync.public_keys(user.id).await.unwrap(),
+                        held: &sync.roles_of(user.id).await.unwrap(),
+                    },
+                    &at_warpgate,
+                );
+                let mut kept = user.clone();
+                kept.log_in_by_key_alone();
+                assert_eq!(
+                    plan.take,
+                    [Take::Role {
+                        role: role_of("everyone").id,
+                        name: "everyone".to_owned(),
+                    }]
+                );
+                assert_eq!(
+                    plan.give,
+                    [
+                        Give::Keep(kept),
+                        Give::Key,
+                        Give::Role {
+                            role: role_of("trial-hosts").id,
+                            name: "trial-hosts".to_owned(),
+                            until: None,
+                        },
+                    ]
+                );
+                assert_eq!(
+                    plan.missing,
+                    [mondenkind_core::WarpgateRole::new("long-gone").unwrap()]
+                );
+            }
+            user.log_in_by_key_alone();
+            let saved = sync.save_user(&user).await.unwrap();
+            assert_eq!(saved, user);
+            // Warpgate gave it the role it gives everyone. The client sees that and takes
+            // it away, as the synchronisation is to do with a role no permission set names.
+            let given = sync.roles_of(saved.id).await.unwrap();
+            let held: Vec<(&str, bool)> = given
+                .iter()
+                .map(|held| (held.name.as_str(), held.active))
+                .collect();
+            assert_eq!(held, [("everyone", true)]);
+            sync.revoke(saved.id, given[0].role).await.unwrap();
+            let left = sync.roles_of(saved.id).await.unwrap();
+            assert!(left.iter().all(|held| !held.active), "{left:?}");
+            users.push(saved);
+        }
+        // Found by its name, however that is written, and not by a part of it; and the name
+        // is taken.
+        let found = sync.user_named("MK.User.Alice.Dev").await.unwrap();
+        assert_eq!(found.as_ref(), Some(&users[0]));
+        assert!(users[0].logs_in_by_key_alone());
+        assert_eq!(sync.user_named("mk.user.alice").await.unwrap(), None);
+        // What ProxyBox knows a user again by where it could not note what Warpgate knows
+        // it by: the user found under the name bears the mark it was made with, also after
+        // it was saved, and not the mark of another.
+        {
+            use crate::warpgate_round::has_mark;
+            for (user, name, mark) in [(&users[0], &username, 0), (&users[1], &stranger, 1)] {
+                let found = sync.user_named(name.as_str()).await.unwrap().unwrap();
+                assert_eq!(&found, user);
+                assert!(has_mark(&found.description, marks[mark]), "{found:?}");
+                assert!(!has_mark(&found.description, marks[1 - mark]), "{found:?}");
+            }
+        }
+        let taken = sync.create_user(&username, "").await.unwrap_err();
+        assert!(
+            matches!(
+                taken,
+                mondenkind_warpgate::ApiError::Refused { status: 400, .. }
+            ),
+            "{taken}"
+        );
+        // Capitals outside ASCII, in a name an administrator gave a user (the client makes
+        // none such): Warpgate takes the name asked for in small letters, so the name in
+        // capitals is the user kept in small ones, to the client as to Warpgate, which does
+        // not make it again.
+        let named = |name: &str| {
+            call(
+                "POST",
+                "/users",
+                Some(serde_json::json!({ "username": name })),
+            )
+        };
+        let (status, json) = named("mk.ärger");
+        assert_eq!(status, 201, "{json}");
+        let small = sync.user_named("MK.ÄRGER").await.unwrap();
+        assert_eq!(small.map(|user| user.username).as_deref(), Some("mk.ärger"));
+        let (status, json) = named("MK.ÄRGER");
+        assert_eq!(status, 400, "{json}");
+        let (environment, others) = (users[0].id, users[1].id);
+
+        // The roles as the client finds them: by their names, letter for letter.
+        let role_named = |name: &'static str| {
+            let sync = &sync;
+            async move { sync.role_named(name).await.unwrap() }
+        };
+        let trial = role_named("trial-hosts").await.unwrap();
+        assert_eq!(trial.id.to_string(), role);
+        let too = role_named("trial-hosts-too").await.unwrap();
+        let capital = role_named("Trial-Hosts").await.unwrap();
+        assert_ne!(capital.id, trial.id);
+        assert_eq!(role_named("TRIAL-HOSTS").await, None);
+        assert!(role_named("everyone").await.unwrap().is_default);
+        assert!(!trial.is_default);
+        // What Warpgate does not have, or the user never held: refused, each in its way.
+        let nowhere: mondenkind_warpgate::RoleId =
+            serde_json::from_value(serde_json::json!(uuid::Uuid::new_v4().to_string())).unwrap();
+        // The targets a role reaches, read with the token that keeps the users, which may
+        // do nothing to targets: by what they are called and how they are reached, in the
+        // order of their names.
+        let reached = |role: mondenkind_warpgate::RoleId| {
+            let sync = &sync;
+            async move {
+                let targets = sync.targets_of(role).await.unwrap();
+                let said = |target: mondenkind_warpgate::Target| (target.name, target.kind);
+                targets.into_iter().map(said).collect::<Vec<_>>()
+            }
+        };
+        let over_ssh = |name: &str| (name.to_owned(), mondenkind_warpgate::TargetKind::Ssh);
+        assert_eq!(
+            reached(trial.id).await,
+            [over_ssh("trial#host"), over_ssh("trial-host")]
+        );
+        assert_eq!(reached(too.id).await, [over_ssh("trial-host")]);
+        assert_eq!(reached(capital.id).await, []);
+        let no_such_role = sync.targets_of(nowhere).await.unwrap_err();
+        assert!(
+            matches!(
+                no_such_role,
+                mondenkind_warpgate::ApiError::Refused { status: 404, .. }
+            ),
+            "{no_such_role}"
+        );
+        println!(
+            "the targets of a role, read with the token of limited rights: {:?}",
+            reached(trial.id).await
+        );
+
+        for (refused, status) in [
+            (
+                sync.grant(environment, nowhere, None).await.map(|_| ()),
+                409,
+            ),
+            (sync.revoke(environment, capital.id).await, 404),
+        ] {
+            match refused {
+                Err(mondenkind_warpgate::ApiError::Refused { status: said, .. }) => {
+                    assert_eq!(said, status)
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+
+        // The whole of it as ProxyBox is to do it: rounds gone through for an environment
+        // of carol's, under the token of limited rights, and the user read back from
+        // Warpgate after each. Where Warpgate is none to keep users at, nothing is made.
+        {
+            use crate::warpgate::Unfit;
+            use crate::warpgate_names::UserPrefix;
+            use crate::warpgate_round::{Round, Wanted, description, has_mark};
+            use crate::warpgate_sync::{
+                Failure, Halted, KEY_LABEL, Keys, Outcome, Report, go_over,
+            };
+            use mondenkind_core::{
+                Attachment, IsolatedEnvironment, Permission, PermissionRequest, PermissionSet,
+                PermissionSetId, Policy, RequestId, RequestedItem, WarpgateRole,
+            };
+            use mondenkind_warpgate::Api;
+
+            /// What the names of this ProxyBox's users begin with. Not what the users made
+            /// above begin with: every user under its prefix that this ProxyBox did not
+            /// make is removed, and those are for what follows.
+            const PREFIX: &str = "kept";
+
+            /// The round now, under `policy`, gone through. The policy is the same for as
+            /// long as the round is under way.
+            async fn round(
+                api: &Api,
+                store: &mondenkind_store::Store,
+                keys: &Keys,
+                policy: &Policy,
+            ) -> Result<Report, Halted> {
+                let now = Timestamp::now();
+                let prefix = UserPrefix::new(PREFIX).unwrap();
+                let noted = store.warpgate_users().unwrap();
+                let round = Round::of(policy, &prefix, &noted, now);
+                let stands = |wanted: &Wanted| wanted.stands(policy, now);
+                go_over(api, store, keys, &prefix, &round, &stands, now).await
+            }
+            /// What became of the one user a round was about.
+            fn one(report: Result<Report, Halted>) -> Result<Outcome, Failure> {
+                let mut report = report.unwrap();
+                assert_eq!(report.users.len(), 1, "{report:?}");
+                report.users.remove(0).came_to
+            }
+
+            let name = UserPrefix::new(PREFIX)
+                .unwrap()
+                .username(&"user:carol".parse().unwrap(), &dev)
+                .unwrap();
+            assert_eq!(name.as_str(), "kept.user.carol.dev");
+            let set = |id: &str| PermissionSetId::new(id).unwrap();
+            let role = |name: &str| WarpgateRole::new(name).unwrap();
+            // carol holds the set `hosts`, which gives those roles, and may ask for `more`,
+            // which gives `trial-hosts-too`. Her environment `dev` is there or is not.
+            let carol_holding = |roles: &[&str], with_dev: bool| {
+                let gives = |id: &str, roles: &[&str]| {
+                    let roles = roles.iter().map(|name| Permission::Warpgate(role(name)));
+                    PermissionSet::new(set(id), roles.collect())
+                };
+                let dev = IsolatedEnvironment::new(
+                    EnvironmentId::new("dev").unwrap(),
+                    "user:carol".parse().unwrap(),
+                );
+                Policy::new(
+                    vec![gives("hosts", roles), gives("more", &["trial-hosts-too"])],
+                    std::collections::BTreeMap::from([(
+                        "user:carol".parse().unwrap(),
+                        Attachment {
+                            granted: vec![set("hosts")],
+                            requestable: vec![set("more")],
+                            selectable: Vec::new(),
+                        },
+                    )]),
+                    Vec::from_iter(with_dev.then_some(dev)),
+                )
+                .unwrap()
+            };
+            let holding = |roles: &[&str]| carol_holding(roles, true);
+            let kept = Outcome::Kept {
+                missing: Vec::new(),
+            };
+            let store = mondenkind_store::Store::open_in_memory().unwrap();
+            let mut keys = Keys::default();
+            // The key carol's `dev` may log in with at this moment, `policy` giving it what
+            // it gives now; none where there is none to log in with.
+            let usable = |keys: &Keys, policy: &Policy| {
+                let now = Timestamp::now();
+                let given = policy.warpgate_roles(policy.environment(&dev)?, now);
+                keys.usable(name.as_str(), &given, now)
+            };
+
+            // A user Warpgate does not have is none to the client, whichever the release.
+            // What ProxyBox takes a user for gone by is that it is not among all the users:
+            // those made above are, by what Warpgate knows them by, and so is the
+            // administrator Warpgate made for itself.
+            let nobody = mondenkind_warpgate::UserId::from(uuid::Uuid::new_v4());
+            assert_eq!(sync.user(nobody).await.unwrap(), None);
+            let all = sync.users().await.unwrap();
+            for known in &users {
+                assert!(all.iter().any(|user| user.id == known.id), "{all:?}");
+                assert_eq!(sync.user(known.id).await.unwrap().as_ref(), Some(known));
+            }
+            assert!(all.iter().any(|user| user.username == "admin"), "{all:?}");
+            assert!(!all.iter().any(|user| user.id == nobody), "{all:?}");
+            // Whose a token is, as Warpgate tells the token: the user's that made it, and
+            // nobody's for the one Warpgate is started with.
+            let whose = sync.told().await.unwrap().username;
+            assert_eq!(whose.as_deref(), Some("mondenkind"));
+            assert_eq!(client(TOKEN).told().await.unwrap().username, None);
+
+            // Users under this ProxyBox's prefix that it did not make, as an administrator
+            // might leave them: a person's, one under the very name carol's environment is
+            // to have, and one that holds the administrator's own role. And one whose name
+            // only looks like one under the prefix.
+            let made_by_hand = |username: &str| {
+                made(
+                    call(
+                        "POST",
+                        "/users",
+                        Some(serde_json::json!({ "username": username })),
+                    ),
+                    "user",
+                )
+            };
+            let person = made_by_hand("kept.tanaka");
+            let in_the_way = made_by_hand(name.as_str());
+            let guarded = made_by_hand("kept.root");
+            let alike = made_by_hand("keptx.user.carol.dev");
+            let (status, roles_of_administrator) =
+                call("GET", &format!("/users/{administrator}/admin-roles"), None);
+            assert_eq!(status, 200, "{roles_of_administrator}");
+            let full = roles_of_administrator[0]["id"].as_str().unwrap().to_owned();
+            let (status, json) = call(
+                "POST",
+                &format!("/users/{guarded}/admin-roles/{full}"),
+                None,
+            );
+            assert_eq!(status, 201, "{json}");
+            let there = |id: &str| {
+                let id: mondenkind_warpgate::UserId =
+                    serde_json::from_value(serde_json::json!(id)).unwrap();
+                let sync = &sync;
+                async move { sync.user(id).await.unwrap().is_some() }
+            };
+
+            let wanted = holding(&["trial-hosts", "long-gone"]);
+            let first = round(&sync, &store, &keys, &wanted).await;
+            if version.ends_sessions_with_their_role() && version.guards_administrators() {
+                // Those under the prefix are removed before anything else: the person's,
+                // and the one in the way, whose name is free in the same round. Warpgate
+                // does not have the token remove the one that holds what the token does
+                // not, and that is said. The one that only looks alike is not looked at.
+                let removed: Vec<(String, bool)> = first
+                    .as_ref()
+                    .unwrap()
+                    .strangers
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|stranger| (stranger.username.clone(), stranger.removed.is_ok()))
+                    .collect();
+                let mut expected = vec![
+                    ("kept.root".to_owned(), false),
+                    ("kept.tanaka".to_owned(), true),
+                    (name.as_str().to_owned(), true),
+                ];
+                expected.sort();
+                let mut sorted = removed.clone();
+                sorted.sort();
+                assert_eq!(sorted, expected, "{first:?}");
+                assert!(!there(&person).await && !there(&in_the_way).await);
+                assert!(there(&guarded).await && there(&alike).await);
+
+                // The user as Warpgate has it: itself, its keys, and the roles it holds
+                // now, each with its end.
+                let as_warpgate_has_it = || {
+                    let (sync, name) = (&sync, &name);
+                    async move {
+                        let user = sync.user_named(name.as_str()).await.unwrap().unwrap();
+                        let its_keys = sync.public_keys(user.id).await.unwrap();
+                        let mut held: Vec<(String, Option<Timestamp>)> = sync
+                            .roles_of(user.id)
+                            .await
+                            .unwrap()
+                            .into_iter()
+                            .filter(|held| held.active)
+                            .map(|held| (held.name, held.expires_at))
+                            .collect();
+                        held.sort();
+                        (user, its_keys, held)
+                    }
+                };
+
+                // Made: noted with what Warpgate knows it by, bearing the mark it is noted
+                // with, let in by the key ProxyBox holds and nothing else, and holding what
+                // the set gives and not what Warpgate gives everyone. The role Warpgate
+                // does not have is said.
+                assert_eq!(
+                    one(first).unwrap(),
+                    Outcome::Kept {
+                        missing: vec![role("long-gone")]
+                    }
+                );
+                let (user, its_keys, held) = as_warpgate_has_it().await;
+                let noted = store.warpgate_users().unwrap();
+                assert_eq!(noted.len(), 1, "{noted:?}");
+                assert_eq!(noted[0].id, Some(uuid::Uuid::from(user.id)));
+                assert!(has_mark(&user.description, noted[0].mark), "{user:?}");
+                assert!(user.logs_in_by_key_alone(), "{user:?}");
+                assert_eq!(its_keys.len(), 1, "{its_keys:?}");
+                assert_eq!(its_keys[0].label, KEY_LABEL);
+                assert!(its_keys[0].is(&keys.line(name.as_str()).unwrap()));
+                assert_eq!(held, [("trial-hosts".to_owned(), None)]);
+                // That key is one to log in with, for as long as the policy gives what the
+                // user was kept with, the role Warpgate does not have among it.
+                assert!(its_keys[0].is(&usable(&keys, &wanted).unwrap()));
+                assert_eq!(usable(&keys, &holding(&["trial-hosts"])), None);
+
+                // The round after changes nothing.
+                let again = round(&sync, &store, &keys, &wanted).await;
+                assert!(matches!(one(again), Ok(Outcome::Kept { .. })));
+                assert_eq!(
+                    as_warpgate_has_it().await,
+                    (user.clone(), its_keys.clone(), held)
+                );
+
+                // A ProxyBox that has just started holds no key: the user has a new one,
+                // and that one alone.
+                keys = Keys::default();
+                assert_eq!(usable(&keys, &wanted), None);
+                let restarted = round(&sync, &store, &keys, &holding(&["trial-hosts"])).await;
+                assert_eq!(one(restarted).unwrap(), kept);
+                let (_, new_keys, _) = as_warpgate_has_it().await;
+                assert_eq!(new_keys.len(), 1, "{new_keys:?}");
+                assert_ne!(new_keys[0].id, its_keys[0].id);
+                assert!(new_keys[0].is(&keys.line(name.as_str()).unwrap()));
+                assert!(new_keys[0].is(&usable(&keys, &holding(&["trial-hosts"])).unwrap()));
+
+                // Other roles: one whose name differs in its capitals alone, for good, and
+                // one for an hour, on carol's word.
+                let mut policy = holding(&["Trial-Hosts"]);
+                let asked = Timestamp::now();
+                let until = asked + jiff::SignedDuration::from_secs(3600);
+                let request = RequestId::new("more-for-dev").unwrap();
+                policy
+                    .submit_request(
+                        PermissionRequest::new(
+                            request.clone(),
+                            EnvironmentId::new("dev").unwrap(),
+                            vec![RequestedItem::Set(set("more"))],
+                            "the trial",
+                            None,
+                            asked,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
+                policy
+                    .approve_request(&request, &UserId::new("carol").unwrap(), asked, Some(until))
+                    .unwrap();
+                // The policy gives them from the approval on, and Warpgate holds them once
+                // a round has come to the user: only then is the key one to log in with
+                // again.
+                assert_eq!(usable(&keys, &policy), None);
+                let changed = round(&sync, &store, &keys, &policy).await;
+                assert_eq!(one(changed).unwrap(), kept);
+                assert!(new_keys[0].is(&usable(&keys, &policy).unwrap()));
+                let (_, _, held) = as_warpgate_has_it().await;
+                assert_eq!(
+                    held,
+                    [
+                        ("Trial-Hosts".to_owned(), None),
+                        (
+                            "trial-hosts-too".to_owned(),
+                            Some(mondenkind_warpgate::to_the_second(until))
+                        ),
+                    ]
+                );
+
+                // An administrator calls the user otherwise and has it let in by a
+                // password: it is put back.
+                let by_hand = || {
+                    call(
+                        "PUT",
+                        &format!("/users/{}", user.id),
+                        Some(serde_json::json!({
+                            "username": "renamed-by-hand",
+                            "description": user.description,
+                            "credential_policy": { "ssh": ["Password"] },
+                        })),
+                    )
+                };
+                let (status, json) = by_hand();
+                assert_eq!(status, 200, "{json}");
+                assert_eq!(sync.user_named(name.as_str()).await.unwrap(), None);
+                let put_back = round(&sync, &store, &keys, &policy).await;
+                assert_eq!(one(put_back).unwrap(), kept);
+                let (back, ..) = as_warpgate_has_it().await;
+                assert_eq!(back.id, user.id);
+                assert!(back.logs_in_by_key_alone(), "{back:?}");
+
+                // The same once more, and somebody makes a user of their own under the
+                // name meanwhile. Theirs is under the prefix and not ProxyBox's: it is
+                // removed, and ProxyBox's put back, in one round.
+                let (status, json) = by_hand();
+                assert_eq!(status, 200, "{json}");
+                let taker = made_by_hand(name.as_str());
+                let put_back = round(&sync, &store, &keys, &policy).await;
+                assert_eq!(one(put_back).unwrap(), kept);
+                let (back, ..) = as_warpgate_has_it().await;
+                assert_eq!(back.id, user.id);
+                assert!(!there(&taker).await);
+
+                // And once more with a user under the name that Warpgate does not have the
+                // token remove. ProxyBox's cannot be put back, and so it is left with
+                // nothing: the roles it held go, the one it is still to hold too, and its
+                // key. It stays, noted as it was.
+                let (status, json) = by_hand();
+                assert_eq!(status, 200, "{json}");
+                let squatter = made_by_hand(name.as_str());
+                let (status, json) = call(
+                    "POST",
+                    &format!("/users/{squatter}/admin-roles/{full}"),
+                    None,
+                );
+                assert_eq!(status, 201, "{json}");
+                let both = holding(&["Trial-Hosts", "trial-hosts"]);
+                let stuck = one(round(&sync, &store, &keys, &both).await);
+                assert!(
+                    matches!(&stuck, Err(Failure::NotKept { left: None, .. })),
+                    "{stuck:?}"
+                );
+                println!("a user whose name is taken: {}", stuck.unwrap_err());
+                let stuck = sync.user(user.id).await.unwrap().unwrap();
+                assert_eq!(stuck.username, "renamed-by-hand");
+                let in_force: Vec<String> = sync
+                    .roles_of(user.id)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .filter(|held| held.active)
+                    .map(|held| held.name)
+                    .collect();
+                assert_eq!(in_force, [] as [&str; 0]);
+                assert_eq!(sync.public_keys(user.id).await.unwrap(), []);
+                assert_eq!(keys.line(name.as_str()), None);
+                assert_eq!(store.warpgate_users().unwrap(), noted);
+                // With the name free again, it is put back, and given a key and what it is
+                // to hold.
+                let (status, json) = call("DELETE", &format!("/users/{squatter}"), None);
+                assert_eq!(status, 204, "{json}");
+                let freed = round(&sync, &store, &keys, &both).await;
+                assert_eq!(one(freed).unwrap(), kept);
+                let (back, back_keys, held) = as_warpgate_has_it().await;
+                assert_eq!(back.id, user.id);
+                assert!(back.logs_in_by_key_alone(), "{back:?}");
+                assert_eq!(back_keys.len(), 1, "{back_keys:?}");
+                assert!(back_keys[0].is(&keys.line(name.as_str()).unwrap()));
+                assert_eq!(
+                    held,
+                    [
+                        ("Trial-Hosts".to_owned(), None),
+                        ("trial-hosts".to_owned(), None)
+                    ]
+                );
+
+                // The environment holds nothing any more: its user is left with nothing,
+                // and stays, noted as it was.
+                let idle = round(&sync, &store, &keys, &holding(&[])).await;
+                assert_eq!(one(idle).unwrap(), Outcome::Stripped);
+                let (left, left_keys, left_held) = as_warpgate_has_it().await;
+                assert_eq!(left.id, user.id);
+                assert!(left_keys.is_empty(), "{left_keys:?}");
+                assert!(left_held.is_empty(), "{left_held:?}");
+                assert_eq!(keys.line(name.as_str()), None);
+                assert_eq!(store.warpgate_users().unwrap(), noted);
+
+                // An administrator removes the user. Warpgate says there is none, and the
+                // environment, which holds a role again, gets a new one.
+                let (status, json) = call("DELETE", &format!("/users/{}", user.id), None);
+                assert_eq!(status, 204, "{json}");
+                assert_eq!(sync.user(user.id).await.unwrap(), None);
+                let anew = round(&sync, &store, &keys, &holding(&["trial-hosts"])).await;
+                assert_eq!(one(anew).unwrap(), kept);
+                let (new_user, new_keys, new_held) = as_warpgate_has_it().await;
+                let renoted = store.warpgate_users().unwrap();
+                assert_ne!(new_user.id, user.id);
+                assert_eq!(renoted[0].id, Some(uuid::Uuid::from(new_user.id)));
+                assert_ne!(renoted[0].mark, noted[0].mark);
+                assert!(has_mark(&new_user.description, renoted[0].mark));
+                assert!(new_keys[0].is(&keys.line(name.as_str()).unwrap()));
+                assert_eq!(new_held, [("trial-hosts".to_owned(), None)]);
+                // Removed again, with nothing to have it: it is no longer noted.
+                let (status, json) = call("DELETE", &format!("/users/{}", new_user.id), None);
+                assert_eq!(status, 204, "{json}");
+                let over = round(&sync, &store, &keys, &holding(&[])).await;
+                assert_eq!(one(over).unwrap(), Outcome::Forgotten);
+                assert_eq!(store.warpgate_users().unwrap(), []);
+
+                // A user ProxyBox made and did not get to note, which an administrator
+                // has called otherwise since: it is known among Warpgate's users by the
+                // mark it was made with, noted, and put back under its name. No other is
+                // made.
+                let carol: mondenkind_core::Principal = "user:carol".parse().unwrap();
+                let mark = store
+                    .begin_warpgate_user(name.as_str(), &dev, &carol, Timestamp::now())
+                    .unwrap()
+                    .unwrap();
+                let unnoted = made(
+                    call(
+                        "POST",
+                        "/users",
+                        Some(serde_json::json!({
+                            "username": "called-otherwise",
+                            "description": description(&dev, &carol, mark),
+                        })),
+                    ),
+                    "user",
+                );
+                let known = round(&sync, &store, &keys, &holding(&["trial-hosts"])).await;
+                assert_eq!(one(known).unwrap(), kept);
+                let (known, known_keys, known_held) = as_warpgate_has_it().await;
+                assert_eq!(known.id.to_string(), unnoted);
+                assert!(known.logs_in_by_key_alone(), "{known:?}");
+                assert!(known_keys[0].is(&keys.line(name.as_str()).unwrap()));
+                assert_eq!(known_held, [("trial-hosts".to_owned(), None)]);
+                let renoted = store.warpgate_users().unwrap();
+                assert_eq!(renoted[0].id.map(|id| id.to_string()), Some(unnoted));
+                assert_eq!(sync.user_named("called-otherwise").await.unwrap(), None);
+
+                // carol's `dev` is gone from the definitions: its user is removed at
+                // Warpgate, and nothing is noted of it or held for it any more.
+                let without_dev = carol_holding(&["trial-hosts"], false);
+                let removed = round(&sync, &store, &keys, &without_dev).await;
+                assert_eq!(one(removed).unwrap(), Outcome::Removed);
+                assert_eq!(sync.user(known.id).await.unwrap(), None);
+                assert_eq!(store.warpgate_users().unwrap(), []);
+                assert_eq!(keys.line(name.as_str()), None);
+
+                // The environment is there again and gets a user made anew, which an
+                // administrator then gives the administrator's own role. When the
+                // environment goes again, Warpgate does not have the token do anything
+                // to such a user: neither remove it, nor take a role or a key from it.
+                // That is said, the user stays noted, and what ProxyBox can do by itself
+                // it does: it holds no key for the user any more.
+                let anew = round(&sync, &store, &keys, &holding(&["trial-hosts"])).await;
+                assert_eq!(one(anew).unwrap(), kept);
+                let (raised, ..) = as_warpgate_has_it().await;
+                assert_ne!(raised.id, known.id);
+                let raising = format!("/users/{}/admin-roles/{full}", raised.id);
+                let (status, json) = call("POST", &raising, None);
+                assert_eq!(status, 201, "{json}");
+                let stays = one(round(&sync, &store, &keys, &without_dev).await);
+                assert!(
+                    matches!(
+                        &stays,
+                        Err(Failure::NotRemoved {
+                            error: mondenkind_warpgate::ApiError::Refused { status: 403, .. },
+                            left: Some(_),
+                        })
+                    ),
+                    "{stays:?}"
+                );
+                println!(
+                    "a user Warpgate does not have removed: {}",
+                    stays.unwrap_err()
+                );
+                let (stayed, its_keys, held) = as_warpgate_has_it().await;
+                assert_eq!(stayed.id, raised.id);
+                assert_eq!(its_keys.len(), 1, "{its_keys:?}");
+                assert_eq!(held, [("trial-hosts".to_owned(), None)]);
+                assert_eq!(keys.line(name.as_str()), None);
+                assert_eq!(store.warpgate_users().unwrap().len(), 1);
+                // Once the administrator has taken that role back, the user is removed.
+                let (status, json) = call("DELETE", &raising, None);
+                assert_eq!(status, 204, "{json}");
+                let removed = round(&sync, &store, &keys, &without_dev).await;
+                assert_eq!(one(removed).unwrap(), Outcome::Removed);
+                assert_eq!(sync.user(raised.id).await.unwrap(), None);
+                assert_eq!(store.warpgate_users().unwrap(), []);
+                println!("rounds gone through at Warpgate {version}, as ProxyBox is to: ok");
+            } else {
+                assert!(
+                    matches!(&first, Err(Halted::Unfit(Unfit::Release(found))) if *found == version),
+                    "{first:?}"
+                );
+                // Nothing is made there, and nobody removed: the users under the prefix are
+                // as their makers left them, the one under the name too.
+                let under_the_name = sync.user_named(name.as_str()).await.unwrap().unwrap();
+                assert_eq!(under_the_name.id.to_string(), in_the_way);
+                for left in [&person, &in_the_way, &guarded, &alike] {
+                    assert!(there(left).await, "{left}");
+                }
+                assert_eq!(store.warpgate_users().unwrap(), []);
+                println!("a round at Warpgate {version}: {}", first.unwrap_err());
+            }
+        }
 
         // ProxyBox: the key it makes, and the rule that says where the key logs in.
         let scanned =
@@ -4057,7 +5760,7 @@ func main() {
         let definitions = crate::definitions::DefinitionsFile::parse(&format!(
             "[permission_sets.bastion]\nsecrets = [\"warpgate\"]\n\
              ssh = [{{ secret = \"warpgate\", host = \"localhost\", port = {ssh_port}, \
-             host_keys = {host_keys:?}, users = [\"{username}:*\"] }}]\n\
+             host_keys = {host_keys:?}, users = [\"{username}:*\", \"{username}#*\"] }}]\n\
              [users.alice]\npermission_sets = [\"bastion\"]\n\
              [environments.dev]\nowner = \"user:alice\"\naddresses = [\"127.0.0.1/32\"]\n",
         ))
@@ -4085,17 +5788,28 @@ func main() {
                 updated_by: UserId::new("alice").unwrap(),
             })
             .unwrap();
-        for holder in [&user, &other] {
-            let (status, json) = call(
-                "POST",
-                &format!("/users/{holder}/credentials/public-keys"),
-                Some(serde_json::json!({
-                    "label": "mondenkind",
-                    "openssh_public_key": key.public_key,
-                })),
+        // The key at Warpgate, given by the client to each of the two users: kept without
+        // its comment, and known again as the key ProxyBox made.
+        let mut keys = Vec::new();
+        for holder in &users {
+            assert_eq!(sync.public_keys(holder.id).await.unwrap(), []);
+            let kept = sync
+                .add_public_key(holder.id, "mondenkind", &key.public_key)
+                .await
+                .unwrap();
+            assert!(kept.is(&key.public_key), "{kept:?}");
+            assert_eq!(
+                sync.public_keys(holder.id).await.unwrap(),
+                std::slice::from_ref(&kept)
             );
-            assert_eq!(status, 201, "{json}");
+            keys.push(kept);
         }
+        let no_key = sync
+            .add_public_key(users[0].id, "mondenkind", "nonsense")
+            .await
+            .unwrap_err();
+        println!("what is no key, given to a user as one: {no_key}");
+        assert_eq!(sync.public_keys(users[0].id).await.unwrap().len(), 1);
 
         // ProxyBox's API for the environment, and the watcher: the agent and the files.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4156,33 +5870,33 @@ func main() {
                     .env_remove("SSH_AUTH_SOCK"),
             )
         };
-        let login = format!("{username}:trial-host@localhost");
+        let login = format!("{}@localhost", username.login("trial-host"));
         let failed_attempts = || {
             call("GET", "/login-protection/status", None).1["failed_attempts_last_hour"].as_u64()
         };
-        let until = |seconds: i64| {
-            (Timestamp::now() + jiff::SignedDuration::from_secs(seconds)).to_string()
-        };
-        let assignment = |holder: &str| format!("/users/{holder}/roles/{role}");
+        let in_seconds =
+            |seconds: i64| Some(Timestamp::now() + jiff::SignedDuration::from_secs(seconds));
 
         // Without the role: ProxyBox signs, since the name is the environment's, and
-        // Warpgate knows the user and lets it in nowhere.
+        // Warpgate knows the user and lets it in nowhere. That is no login that failed, to
+        // Warpgate, which took the key: it counts none, and it would have by now, a login
+        // that failed being counted when its session is over, a moment after `ssh` is.
+        let counted = failed_attempts();
         let nowhere = ssh(&login, "echo reached");
         assert_ne!(nowhere.1, "reached\n", "{}", watch_log());
         assert!(nowhere.2.contains("Permission denied"), "{}", nowhere.2);
-        println!(
-            "without the role: refused by Warpgate; failed attempts counted there: {:?}",
-            failed_attempts()
-        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(failed_attempts(), counted, "{}", warpgate_log());
+        println!("without the role: refused by Warpgate, which counts no login that failed for it");
 
         // With the role, for a time: in, through the agent, and to the target as Warpgate.
-        for holder in [&user, &other] {
-            let (status, json) = call(
-                "POST",
-                &assignment(holder),
-                Some(serde_json::json!({ "expires_at": until(600) })),
-            );
-            assert_eq!(status, 201, "{json}");
+        for holder in [environment, others] {
+            let asked = in_seconds(600);
+            let held = sync.grant(holder, trial.id, asked).await.unwrap();
+            assert!(held.active, "{held:?}");
+            // Kept to the second, and never later than asked.
+            assert!(held.expires_at <= asked, "{held:?}");
+            assert!(held.expires_at > in_seconds(598), "{held:?}");
         }
         let reached = ssh(&login, "echo reached as $(id -un)");
         assert_eq!(
@@ -4195,10 +5909,42 @@ func main() {
         );
         println!("with the role: in, with a login ProxyBox signed for the agent");
 
+        // A login that offers Warpgate nothing it takes: under the name of a user it does
+        // not have, with the one key the agent lists. Warpgate does not take the key, so
+        // no signature is asked for; what it counts of a session that came to nothing
+        // but that is said here. The login after this one gets in, which clears what was
+        // counted against this address.
+        let before = failed_attempts();
+        let nobody = ssh("mk.user.zed.dev:trial-host@localhost", "echo reached");
+        assert_ne!(nobody.1, "reached\n", "{}", nobody.2);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        println!(
+            "a key offered that Warpgate does not take, and nothing else: failed attempts at Warpgate went from {before:?} to {:?}",
+            failed_attempts()
+        );
+
+        // The target with a `#` in its name: asked for with a `#` between the user and it,
+        // Warpgate reads the login as that user and that target.
+        let hashed = username.login("trial#host");
+        assert_eq!(hashed, "mk.user.alice.dev#trial#host");
+        let reached = ssh(&format!("{hashed}@localhost"), "echo reached");
+        assert_eq!(
+            reached.1,
+            "reached\n",
+            "{}\n{}\n{}",
+            reached.2,
+            watch_log(),
+            warpgate_log()
+        );
+        println!("a target with a `#` in its name: in as {hashed}");
+
         // The same key registered for another user, as a mistake would have it: Warpgate
         // would take the login, and ProxyBox does not sign one under that name.
         let before = failed_attempts();
-        let refused = ssh(&format!("{stranger}:trial-host@localhost"), "echo reached");
+        let refused = ssh(
+            &format!("{}@localhost", stranger.login("trial-host")),
+            "echo reached",
+        );
         assert_ne!(refused.1, "reached\n");
         assert!(
             refused.2.contains("agent refused operation"),
@@ -4215,6 +5961,16 @@ func main() {
             "another user's name with the same key: not signed; failed attempts at Warpgate went from {before:?} to {:?}",
             failed_attempts()
         );
+
+        // The `#` target again, asked for with a `:` after the user: Warpgate reads that as
+        // the user `mk.user.alice.dev:trial`, whom it does not know. The rule here lets the
+        // name through, as a pattern does; reading the login as Warpgate does would not.
+        let misread = format!("{username}:trial#host");
+        assert_eq!(username.target_of(&misread), None);
+        let refused = ssh(&format!("{misread}@localhost"), "echo reached");
+        assert_ne!(refused.1, "reached\n", "{}", refused.2);
+        assert!(refused.2.contains("Permission denied"), "{}", refused.2);
+        println!("the same target asked for as {misread}: refused by Warpgate");
 
         // A session that is open when its role ends, by running out and by being taken
         // away: what Warpgate does with it, and that a new login is refused either way.
@@ -4234,15 +5990,9 @@ func main() {
                 })
                 .unwrap_or_default()
         };
-        for way in ["runs out", "is taken away"] {
-            // Granting again what has ended gives it back; what is in force stays as it is.
-            let (status, json) = call(
-                "POST",
-                &assignment(&user),
-                Some(serde_json::json!({ "expires_at": until(600) })),
-            );
-            assert_eq!(status, 201, "{json}");
-            let mut held = Stopped(
+        // A session that stays open until something ends it.
+        let hold = || {
+            Stopped(
                 Command::new("ssh")
                     .args(["-F", &at("config")])
                     .args(quiet)
@@ -4253,7 +6003,16 @@ func main() {
                     .stderr(Stdio::null())
                     .spawn()
                     .unwrap(),
-            );
+            )
+        };
+        for way in ["runs out", "is taken away"] {
+            // Given again after it has ended, the role is in force again.
+            let held_again = sync
+                .grant(environment, trial.id, in_seconds(600))
+                .await
+                .unwrap();
+            assert!(held_again.active, "{held_again:?}");
+            let mut held = hold();
             let mut open = Vec::new();
             for _ in 0..50 {
                 open = open_sessions();
@@ -4263,15 +6022,18 @@ func main() {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
             assert_eq!(open.len(), 1, "{}\n{}", watch_log(), warpgate_log());
-            let (status, json) = match way {
-                "runs out" => call(
-                    "PUT",
-                    &assignment(&user),
-                    Some(serde_json::json!({ "expires_at": until(3) })),
-                ),
-                _ => call("DELETE", &assignment(&user), None),
-            };
-            assert!(matches!(status, 200 | 204), "{status} {json}");
+            match way {
+                // An end set on a role that is in force: Warpgate leaves such a role as it
+                // is when asked to give it, and the client sets the end after.
+                "runs out" => {
+                    let ending = sync
+                        .grant(environment, trial.id, in_seconds(3))
+                        .await
+                        .unwrap();
+                    assert!(ending.expires_at <= in_seconds(3), "{ending:?}");
+                }
+                _ => sync.revoke(environment, trial.id).await.unwrap(),
+            }
             // Past the end, and past the rounds in which Warpgate looks for such sessions.
             tokio::time::sleep(Duration::from_secs(12)).await;
             let ended = held.0.try_wait().unwrap().is_some();
@@ -4308,6 +6070,135 @@ func main() {
             }
         }
 
+        // Two roles that reach the same target: with one of them taken away the session
+        // stays and a new login is let in, and the session ends with the last of them,
+        // where Warpgate ends sessions at all.
+        for role in [trial.id, too.id] {
+            sync.grant(environment, role, in_seconds(600))
+                .await
+                .unwrap();
+        }
+        let mut held = hold();
+        for _ in 0..50 {
+            if !open_sessions().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(open_sessions().len(), 1, "{}", warpgate_log());
+        sync.revoke(environment, trial.id).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert!(
+            held.0.try_wait().unwrap().is_none(),
+            "Warpgate {version} ended a session that another role still lets in"
+        );
+        let reached = ssh(&login, "echo reached");
+        assert_eq!(reached.1, "reached\n", "{}", reached.2);
+        sync.revoke(environment, too.id).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        let ended = held.0.try_wait().unwrap().is_some();
+        assert_eq!(
+            ended,
+            version.ends_sessions_with_their_role(),
+            "Warpgate {version} is known to do otherwise"
+        );
+        println!(
+            "two roles to one target: the session stays while one is left, and with none Warpgate {}",
+            if ended { "ended it" } else { "left it open" }
+        );
+        // Whatever Warpgate did with it, no session is open before the next is.
+        drop(held);
+        for _ in 0..50 {
+            if open_sessions().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(open_sessions(), Vec::<String>::new(), "{}", warpgate_log());
+
+        // The key taken away while the role holds: no new login, and a session that is open
+        // then stays open. Taking the role away is what ends sessions.
+        let asked = in_seconds(600);
+        let held_again = sync.grant(environment, trial.id, asked).await.unwrap();
+        assert!(held_again.active, "{held_again:?}");
+        // As the trial has left it, the user is what the synchronisation would have it be,
+        // by what Warpgate says of it now: under its name, let in by a key alone, with the
+        // one key, and holding the one role until the end asked for, to the second. What
+        // it held before and holds no longer is listed too, and is nothing to take.
+        {
+            use crate::warpgate_plan::{AsIs, Take, ToBe, settle, strip};
+            let user = sync.user_named(username.as_str()).await.unwrap().unwrap();
+            let kept_keys = sync.public_keys(environment).await.unwrap();
+            let given = sync.roles_of(environment).await.unwrap();
+            assert!(
+                given.iter().filter(|held| !held.active).count() >= 2,
+                "{given:?}"
+            );
+            let as_is = AsIs {
+                user: Some(&user),
+                keys: &kept_keys,
+                held: &given,
+            };
+            let to_hold: std::collections::BTreeMap<_, _> = [(
+                mondenkind_core::WarpgateRole::new("trial-hosts").unwrap(),
+                asked,
+            )]
+            .into();
+            let plan = settle(
+                &ToBe {
+                    name: &username,
+                    roles: &to_hold,
+                    key: Some(&key.public_key),
+                },
+                &as_is,
+                &sync.roles().await.unwrap(),
+            );
+            assert!(plan.nothing_to_do() && plan.missing.is_empty(), "{plan:?}");
+            // And were it to hold nothing, that role and that key are what there is to take.
+            assert_eq!(
+                strip(&as_is),
+                [
+                    Take::Role {
+                        role: trial.id,
+                        name: "trial-hosts".to_owned(),
+                    },
+                    Take::Key {
+                        key: keys[0].id,
+                        label: "mondenkind".to_owned(),
+                    },
+                ]
+            );
+        }
+        let mut held = hold();
+        for _ in 0..50 {
+            if !open_sessions().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(open_sessions().len(), 1, "{}", warpgate_log());
+        sync.remove_public_key(users[0].id, keys[0].id)
+            .await
+            .unwrap();
+        assert_eq!(sync.public_keys(users[0].id).await.unwrap(), []);
+        let locked_out = ssh(&login, "echo reached");
+        assert_ne!(locked_out.1, "reached\n");
+        assert!(
+            locked_out.2.contains("Permission denied"),
+            "{}",
+            locked_out.2
+        );
+        // Past the rounds in which Warpgate looks for sessions to end.
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert!(
+            held.0.try_wait().unwrap().is_none(),
+            "Warpgate {version} ended a session when its key was taken away"
+        );
+        println!(
+            "the key taken away with a session open: a new login is refused, the session stays"
+        );
+        drop(held);
+
         // What Warpgate kept: the sessions under the environment's user, and their recordings.
         let (status, sessions) = call("GET", &format!("/sessions?username={username}"), None);
         assert_eq!(status, 200, "{sessions}");
@@ -4329,8 +6220,800 @@ func main() {
         }
         assert!(recordings > 0, "{sessions}");
         println!("{}", watch_log());
-
         drop(watch);
+
+        // Warpgate counts the logins that failed against the address they came from, and
+        // blocks an address that has too many. Everything here comes from one address, and
+        // what failed above is not to count against what follows: an administrator has
+        // Warpgate forget what it counted, and whether it had come to a block is said.
+        let blocked = || {
+            let (_, blocked) = call("GET", "/login-protection/blocked-ips", None);
+            blocked.as_array().map_or(0, Vec::len)
+        };
+        let forget_failed_logins = || {
+            call(
+                "DELETE",
+                "/login-protection/blocked-ips",
+                Some(serde_json::json!({ "ip": "127.0.0.1" })),
+            )
+        };
+        println!(
+            "after the logins above, failed ones counted in the last hour: {:?}; addresses Warpgate blocks: {}",
+            failed_attempts(),
+            blocked()
+        );
+        let (status, json) = forget_failed_logins();
+        println!("an administrator has Warpgate forget them: {status} {json}");
+
+        // The whole of it, as ProxyBox has it when it runs: a keeper of the users, the API
+        // for the environments holding the keeper's keys, the CLI's watcher and agent, and
+        // OpenSSH. dave's `dev` holds a role at Warpgate by a permission set and has no
+        // secret at all: what it logs in with is the key ProxyBox made for its user and
+        // holds in memory. Where Warpgate is none to keep users at, there is no such user
+        // and no key.
+        {
+            use crate::warpgate_login::{Bastion, Logins};
+            use crate::warpgate_names::UserPrefix;
+            use crate::warpgate_sync::{Halted, Keeper, Outcome, Report};
+
+            // Under a prefix of its own: a keeper removes every user under its prefix that
+            // it did not make, and the users above are not its own.
+            let prefix = UserPrefix::new("own").unwrap();
+            let name = prefix
+                .username(&"user:dave".parse().unwrap(), &dev)
+                .unwrap();
+            assert_eq!(name.as_str(), "own.user.dave.dev");
+            // dave's `dev`, dave holding those sets: `hosts` gives the role that reaches
+            // the targets, `more` one besides, and `lost` one that Warpgate has none
+            // called as.
+            let holding = |sets: &str| {
+                crate::definitions::DefinitionsFile::parse(&format!(
+                    "[permission_sets.hosts]\nwarpgate = [\"trial-hosts\"]\n\
+                     [permission_sets.more]\nwarpgate = [\"trial-hosts-too\"]\n\
+                     [permission_sets.lost]\nwarpgate = [\"trial-nowhere\"]\n\
+                     [users.dave]\npermission_sets = [{sets}]\n\
+                     [environments.dev]\nowner = \"user:dave\"\naddresses = [\"127.0.0.1/32\"]\n"
+                ))
+                .unwrap()
+                .into_definitions()
+                .unwrap()
+            };
+            let hosts = holding("\"hosts\"");
+            let policy = crate::state::shared_in_memory_with(hosts.policy().unwrap(), hosts);
+            let replace = |definitions| {
+                crate::state::write(&policy)
+                    .replace_definitions(definitions, mondenkind_store::Via::AdminApi, None)
+                    .unwrap()
+            };
+            let mut keeper = Keeper::new(
+                address.clone(),
+                client(&limited),
+                policy.clone(),
+                prefix.clone(),
+            );
+            let bastion = Bastion::new("localhost", ssh_port, &host_keys, false).unwrap();
+            // The policy is told where the bastion is, as `run` tells it from the
+            // configuration: an environment that holds a role may connect to it there.
+            crate::state::write(&policy).set_bastion(Some(bastion.address()));
+            let logins = Logins::new(bastion, prefix, keeper.keys());
+
+            // The way there, as ProxyBox has it for an environment's raw TCP: its proxy,
+            // which decides by that policy. Its resolver answers the bastion's name with a
+            // public address, as ProxyBox reaches hosts, and what stands at that address
+            // here is this machine.
+            struct ThisMachine;
+            impl crate::http::Dial for ThisMachine {
+                async fn dial(
+                    &self,
+                    address: SocketAddr,
+                ) -> std::io::Result<tokio::net::TcpStream> {
+                    let here = (std::net::Ipv4Addr::LOCALHOST, address.port());
+                    tokio::net::TcpStream::connect(here).await
+                }
+            }
+            let relay_at = {
+                use crate::resolve::tests::{FakeResolver, a, answer};
+                let public = std::net::Ipv4Addr::new(93, 184, 216, 34);
+                let resolver = FakeResolver::new([(
+                    hickory_proto::rr::RecordType::A,
+                    Ok(answer(vec![a("localhost.", public)])),
+                )]);
+                let handler = crate::http::PolicyConnectHandler::with_dial(
+                    policy.clone(),
+                    resolver,
+                    ThisMachine,
+                );
+                let relay = mondenkind_http::HttpProxy::new(
+                    handler,
+                    mondenkind_http::upstream_tls_config().unwrap(),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let relay_at = listener.local_addr().unwrap().to_string();
+                tokio::spawn(async move { relay.serve(listener).await });
+                relay_at
+            };
+            // What the relay makes of a connection from the environment to a port of the
+            // bastion's host: what the server there says first where it is let through,
+            // and what the relay answers where it is not.
+            let through_the_relay = |port: u16| {
+                let (_, greeting, refusal) = output(Command::new("nc").args([
+                    "-X",
+                    "connect",
+                    "-x",
+                    &relay_at,
+                    "-w",
+                    "3",
+                    "localhost",
+                    &port.to_string(),
+                ]));
+                (greeting, refusal)
+            };
+
+            // The API for that environment, and a watcher of its own beside it.
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let api = format!("http://{}", listener.local_addr().unwrap());
+            let router = environment_router(ApiState {
+                warpgate: Some(std::sync::Arc::new(logins)),
+                ..state(&policy)
+            });
+            tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+                .unwrap();
+            });
+            let home = dir.join("home-own");
+            std::fs::create_dir_all(&home).unwrap();
+            let watch = Stopped(
+                Command::new(&cli)
+                    .args(["--api", &api, "watch", "--interval", "1s", "--dir"])
+                    .arg(dir.join("run-own"))
+                    .env("HOME", &home)
+                    .stdin(Stdio::null())
+                    .stdout(log("watch-own.log"))
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let watch_log =
+                || std::fs::read_to_string(dir.join("watch-own.log")).unwrap_or_default();
+            let written = home.join(".config/mondenkind/ssh_config");
+            std::fs::write(
+                dir.join("config-own"),
+                format!("Include {}\n", written.display()),
+            )
+            .unwrap();
+            // Whether the watcher has Warpgate in the file it keeps for `ssh`, as a server
+            // to log in to: waited for, since the watcher looks once a second. Where it
+            // has, the bastion is known by the host keys the configuration lists and
+            // reached on its port, and nothing is tried there but a key the agent has.
+            let written_has_warpgate = |there: bool| {
+                let written = &written;
+                async move {
+                    for _ in 0..100 {
+                        let text = std::fs::read_to_string(written).unwrap_or_default();
+                        let blocks = &mut text.split("\nHost ");
+                        let block = blocks.find_map(|block| block.strip_prefix("localhost\n"));
+                        if !text.is_empty() && block.is_some() == there {
+                            for said in [
+                                "  StrictHostKeyChecking yes\n".to_owned(),
+                                "  IdentityFile none\n".to_owned(),
+                                "  PreferredAuthentications publickey\n".to_owned(),
+                                format!("  Port {ssh_port}\n"),
+                            ] {
+                                assert!(block.is_none_or(|block| block.contains(&said)), "{text}");
+                            }
+                            return true;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    false
+                }
+            };
+            let ssh = |login: &str, command: &str| {
+                output(
+                    Command::new("ssh")
+                        .args(["-F", &at("config-own")])
+                        .args(quiet)
+                        .args([login, command])
+                        .env_remove("SSH_AUTH_SOCK"),
+                )
+            };
+            // The keys the environment is told of, as the CLI asks for them.
+            let listed = || {
+                let (ok, out, err) =
+                    output(Command::new(&cli).args(["--api", &api, "--json", "ssh"]));
+                assert!(ok, "{err}");
+                serde_json::from_str::<serde_json::Value>(&out).unwrap_or_else(|_| panic!("{out}"))
+            };
+            let none = serde_json::json!([]);
+            let login = format!("{}@localhost", name.login("trial-host"));
+            // What the environment is told it has at the bastion, as the CLI asks for it.
+            let told_whole = || {
+                let asked = ["--api", &api, "--json", "ssh", "warpgate"];
+                let (ok, out, err) = output(Command::new(&cli).args(asked));
+                assert!(ok, "{err}");
+                let told: serde_json::Value =
+                    serde_json::from_str(&out).unwrap_or_else(|_| panic!("{out}"));
+                assert_eq!(told["user"], name.as_str(), "{told}");
+                assert_eq!(told["host"], "localhost", "{told}");
+                assert_eq!(told["port"], ssh_port, "{told}");
+                assert_eq!(told["host_keys"], serde_json::json!(host_keys), "{told}");
+                told
+            };
+            // Why no login is signed for it, where it is told so.
+            let problem = || told_whole()["problem"].as_str().map(str::to_owned);
+            // Of that: the roles it holds, the key its logins are signed with where there
+            // is one, and whether it is told why there is none.
+            let told = || {
+                let told = told_whole();
+                let roles: Vec<String> = told["roles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|role| role["role"].as_str().unwrap().to_owned())
+                    .collect();
+                let key = told["public_key"].as_str().map(str::to_owned);
+                (roles, key, told["problem"].is_string())
+            };
+            let hosts_alone = vec!["trial-hosts".to_owned()];
+
+            // Before a round has come to the user, ProxyBox holds no key for it, and the
+            // environment is told of none: it is told what it holds at the bastion, and
+            // that no login is signed yet.
+            assert_eq!(listed(), none);
+            assert_eq!(told(), (hosts_alone.clone(), None, true));
+            let not_yet = "ProxyBox has yet to see to it that the user holds at Warpgate";
+            assert!(problem().unwrap().contains(not_yet), "{:?}", problem());
+            // The bastion is in the file the watcher keeps for `ssh` all the same, for the
+            // role the environment holds, and known by its host keys.
+            assert!(written_has_warpgate(true).await, "{}", watch_log());
+            // `ssh` as the environment runs it, led by that file and by nothing a test
+            // adds, and apart from any terminal, so that nothing can be asked of anybody.
+            let led = |more: &[&str]| {
+                output(
+                    Command::new("setsid")
+                        .args(["--wait", "ssh", "-F", &at("config-own")])
+                        .args(["-o", "ConnectTimeout=10"])
+                        .args(more)
+                        .args([login.as_str(), "true"])
+                        .env_remove("SSH_AUTH_SOCK"),
+                )
+            };
+            let denied = |came: (bool, String, String)| {
+                let (ok, _, said) = came;
+                assert!(
+                    !ok && said.contains("Permission denied (publickey"),
+                    "{said}\n{}",
+                    watch_log()
+                );
+            };
+            // Without a key to log in with: denied by a server it knows, having offered it
+            // no key and tried nothing else, which is no login that failed, to Warpgate.
+            // Warpgate counts one when its session is over, a moment after `ssh` is.
+            let counted = failed_attempts();
+            denied(led(&[]));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(failed_attempts(), counted, "{}", warpgate_log());
+            println!(
+                "holding a role and no key yet: `ssh`, led by the watcher's file alone, is denied by a bastion it knows, offers it no key, and Warpgate counts no login that failed"
+            );
+            // The way to the bastion is the policy's to say, and the policy gives the
+            // environment a role: ProxyBox's relay lets it through to where the bastion
+            // takes logins before any round has made its user, and whether or not this
+            // Warpgate is one to keep users at. And to no other port of that host, the
+            // target's own `sshd` being on it.
+            let (greeting, refusal) = through_the_relay(ssh_port);
+            assert!(greeting.starts_with("SSH-2.0"), "{greeting}{refusal}");
+            let (greeting, refusal) = through_the_relay(target_port);
+            assert!(
+                greeting.is_empty() && refusal.contains("403"),
+                "{greeting}{refusal}"
+            );
+            println!(
+                "through ProxyBox's relay, holding a role: let through to the bastion's port, and not to another port of its host"
+            );
+
+            let first = keeper.round(Timestamp::now()).await;
+            if version.ends_sessions_with_their_role() && version.guards_administrators() {
+                let came_to = |round: Result<Report, Halted>| {
+                    let mut report = round.unwrap();
+                    assert_eq!(report.users.len(), 1, "{report:?}");
+                    report.users.remove(0).came_to.unwrap()
+                };
+                let kept = Outcome::Kept {
+                    missing: Vec::new(),
+                };
+                assert_eq!(came_to(first), kept);
+
+                // The user is made and kept, and its key is listed: the one Warpgate has
+                // for it, logging in at Warpgate under the user's name.
+                let user = sync.user_named(name.as_str()).await.unwrap().unwrap();
+                let at_warpgate = sync.public_keys(user.id).await.unwrap();
+                assert_eq!(at_warpgate.len(), 1, "{at_warpgate:?}");
+                let keys = listed();
+                assert_eq!(keys.as_array().unwrap().len(), 1, "{keys}");
+                assert_eq!(keys[0]["secret"], format!("warpgate:{name}"));
+                let line = keys[0]["public_key"].as_str().unwrap().to_owned();
+                assert!(at_warpgate[0].is(&line), "{keys}");
+                assert_eq!(
+                    keys[0]["targets"],
+                    serde_json::json!([{
+                        "host": "localhost",
+                        "port": ssh_port,
+                        "host_keys": host_keys,
+                        "users": [format!("{name}:*")],
+                        "source": "warpgate",
+                    }])
+                );
+                // And it is told so of the bastion: the role, that key, and no problem.
+                assert_eq!(told(), (hosts_alone.clone(), Some(line.clone()), false));
+                // With the targets the role reaches, as the round read them at Warpgate
+                // when it had come to the user: each with the name to log in under.
+                let reached_by_hosts = serde_json::json!([
+                    { "name": "trial#host", "login": format!("{name}#trial#host") },
+                    { "name": "trial-host", "login": format!("{name}:trial-host") },
+                ]);
+                assert_eq!(
+                    told_whole()["roles"],
+                    serde_json::json!([{ "role": "trial-hosts", "targets": reached_by_hosts }])
+                );
+                // What the CLI says of the bastion to an account whose home is `home`.
+                let shown_at = |home: &Path, asked: &[&str]| {
+                    let asking = &mut Command::new(&cli);
+                    let (_, shown, _) =
+                        output(asking.args(["--api", &api]).args(asked).env("HOME", home));
+                    shown
+                };
+                let shown = shown_at(&dir.join("home-without-a-watcher"), &["ssh"]);
+                assert!(
+                    shown.contains(&format!("warpgate at localhost:{ssh_port}\n"))
+                        && shown.contains(&format!("'{name}:<target>'@localhost\n"))
+                        && shown.contains(&format!("  key     {line}\n")),
+                    "{shown}"
+                );
+                // The command it prints for a target is under the target's login, where
+                // no watcher keeps the files of the account that asks: the login this
+                // trial makes.
+                let under_its_login = |target: &str| {
+                    format!(
+                        "  target  {target}: ssh -p {ssh_port} '{}'@localhost  (by \"trial-hosts\")\n",
+                        name.login(target)
+                    )
+                };
+                assert!(
+                    shown.contains(&under_its_login("trial-host"))
+                        && shown.contains(&under_its_login("trial#host")),
+                    "{shown}"
+                );
+
+                // In, through the agent, with a login ProxyBox signed with that key.
+                assert!(written_has_warpgate(true).await, "{}", watch_log());
+                let before = failed_attempts();
+                let reached = ssh(&login, "echo reached as $(id -un)");
+                assert_eq!(
+                    reached.1,
+                    format!("reached as {me}\n"),
+                    "{}\n{}\n{}",
+                    reached.2,
+                    watch_log(),
+                    warpgate_log()
+                );
+                let (status, sessions) = call("GET", &format!("/sessions?username={name}"), None);
+                assert_eq!(status, 200, "{sessions}");
+                let under_the_name = sessions["items"].as_array().map_or(0, Vec::len);
+                assert_eq!(under_the_name, 1, "{sessions}");
+                println!(
+                    "with the key ProxyBox holds in memory: in as {login}; failed attempts at Warpgate went from {before:?} to {:?}",
+                    failed_attempts()
+                );
+                // In as well where `ssh` is led by the watcher's file and nothing else.
+                let (in_by_the_file, _, said) = led(&[]);
+                assert!(in_by_the_file, "{said}\n{}", watch_log());
+                // And in by the name the watcher's file has for the target, once the
+                // watcher has looked: under it stand the bastion and the login. The other
+                // target, with a `#` in what it is called, has no name there.
+                let under_the_name = format!(
+                    "  HostName localhost\n  Port {ssh_port}\n  User \"{}\"\n",
+                    name.login("trial-host")
+                );
+                let mut names = String::new();
+                for _ in 0..100 {
+                    names = std::fs::read_to_string(&written).unwrap_or_default();
+                    if names.contains("\nHost trial-host.warpgate\n") {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let blocks = &mut names.split("\nHost ");
+                let block = blocks.find_map(|block| block.strip_prefix("trial-host.warpgate\n"));
+                assert!(
+                    block.is_some_and(|block| block.ends_with(&under_the_name)),
+                    "{names}\n{}",
+                    watch_log()
+                );
+                assert_eq!(names.matches(".warpgate\n").count(), 1, "{names}");
+                // To the account the watcher keeps the files of, the CLI says that target
+                // by its name from then on, and the other under its login as before; and
+                // `mondenkind ssh warpgate` says the same of the bastion, by itself.
+                let by_its_name =
+                    "  target  trial-host: ssh trial-host.warpgate  (by \"trial-hosts\")\n";
+                let shown = shown_at(&home, &["ssh"]);
+                assert!(
+                    shown.contains(by_its_name) && shown.contains(&under_its_login("trial#host")),
+                    "{shown}"
+                );
+                println!("what `mondenkind ssh` says of the bastion:\n{shown}");
+                let alone = shown_at(&home, &["ssh", "warpgate"]);
+                assert!(
+                    alone.contains(by_its_name) && shown.ends_with(&alone),
+                    "{alone}\n{shown}"
+                );
+                let by_the_name = |program: &str, rest: &[&str]| {
+                    output(
+                        Command::new("setsid")
+                            .args(["--wait", program, "-F", &at("config-own")])
+                            .args(["-o", "ConnectTimeout=10"])
+                            .args(rest)
+                            .env_remove("SSH_AUTH_SOCK"),
+                    )
+                };
+                let reached =
+                    by_the_name("ssh", &["trial-host.warpgate", "echo reached as $(id -un)"]);
+                assert_eq!(
+                    reached.1,
+                    format!("reached as {me}\n"),
+                    "{}\n{}\n{}",
+                    reached.2,
+                    watch_log(),
+                    warpgate_log()
+                );
+                // `scp` takes the name as it takes a host's, where it would part the login
+                // at its `:`.
+                std::fs::write(dir.join("carried"), "carried by the name\n").unwrap();
+                let there = format!("trial-host.warpgate:{}", at("carried-over"));
+                let carried = by_the_name("scp", &[&at("carried"), &there]);
+                assert!(
+                    carried.0,
+                    "{}\n{}\n{}",
+                    carried.2,
+                    watch_log(),
+                    warpgate_log()
+                );
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("carried-over")).unwrap(),
+                    "carried by the name\n"
+                );
+                println!(
+                    "by the name the watcher's file has for the target: `ssh trial-host.warpgate` is in, and `scp` carries a file there"
+                );
+                // The agent tells a client of the keys that log in to the server the
+                // client says it is with, and OpenSSH says which before it asks for the
+                // keys. An `ssh` that is with the bastion is told of the key for the
+                // bastion; one that is with another server, here the target's own `sshd`,
+                // is told of none, and so offers that server none.
+                let own_agent = format!("IdentityAgent={}", at("run-own/ssh-agent.sock"));
+                let agent_told = |port: u16, login: &str| {
+                    let (_, _, said) = output(
+                        Command::new("ssh")
+                            .args(["-v", "-F", "/dev/null", "-p", &port.to_string()])
+                            .args(["-o", &own_agent])
+                            .args(quiet)
+                            .args(["-o", "StrictHostKeyChecking=no"])
+                            .args(["-o", "UserKnownHostsFile=/dev/null"])
+                            .args([login, "true"])
+                            .env_remove("SSH_AUTH_SOCK"),
+                    );
+                    assert!(said.contains("bound agent to hostkey"), "{said}");
+                    said
+                };
+                let at_the_bastion = agent_told(ssh_port, &login);
+                assert!(
+                    at_the_bastion.contains("agent returned 1 keys"),
+                    "{at_the_bastion}"
+                );
+                let elsewhere = agent_told(target_port, &format!("{me}@localhost"));
+                assert!(
+                    elsewhere.contains("agent contains no identities")
+                        || elsewhere.contains("agent returned 0 keys"),
+                    "{elsewhere}"
+                );
+                assert!(elsewhere.contains("Permission denied"), "{elsewhere}");
+                println!(
+                    "the agent, asked by an `ssh` that is with the bastion: told of its key; by one that is with another server: told of none"
+                );
+                // The same login with the connection led through ProxyBox's relay, as an
+                // environment's is: the whole way, by the role alone.
+                let by_the_relay = format!("ProxyCommand=nc -X connect -x {relay_at} %h %p");
+                let reached = output(
+                    Command::new("ssh")
+                        .args(["-F", &at("config-own")])
+                        .args(quiet)
+                        .args(["-o", &by_the_relay])
+                        .args([login.as_str(), "echo reached"])
+                        .env_remove("SSH_AUTH_SOCK"),
+                );
+                assert_eq!(
+                    reached.1,
+                    "reached\n",
+                    "{}\n{}\n{}",
+                    reached.2,
+                    watch_log(),
+                    warpgate_log()
+                );
+                println!("the same login through ProxyBox's relay: in");
+
+                // The same key given to another user at Warpgate, as a mistake would have
+                // it, and that user let in to the target: Warpgate would take the login,
+                // and ProxyBox signs none under that name.
+                let other = made(
+                    call(
+                        "POST",
+                        "/users",
+                        Some(serde_json::json!({ "username": "ownx.user.erin.dev" })),
+                    ),
+                    "user",
+                );
+                let (status, json) = call(
+                    "POST",
+                    &format!("/users/{other}/credentials/public-keys"),
+                    Some(serde_json::json!({ "label": "by mistake", "openssh_public_key": line })),
+                );
+                assert_eq!(status, 201, "{json}");
+                let (status, json) = call(
+                    "POST",
+                    &format!("/users/{other}/roles/{role}"),
+                    Some(serde_json::json!({ "expires_at": null })),
+                );
+                assert_eq!(status, 201, "{json}");
+                let refused = ssh("ownx.user.erin.dev:trial-host@localhost", "echo reached");
+                assert_ne!(refused.1, "reached\n");
+                assert!(
+                    refused.2.contains("agent refused operation"),
+                    "{}",
+                    refused.2
+                );
+                assert!(
+                    watch_log().contains("does not log in as"),
+                    "{}",
+                    watch_log()
+                );
+                println!("the same key under another user's name: not signed");
+                // The environment's log has why, and what to do about it: under the name
+                // of its key at the bastion, as something that was refused. The login
+                // that was signed is there as well.
+                let (ok, logged, err) =
+                    output(Command::new(&cli).args(["--api", &api, "--json", "env-log"]));
+                assert!(ok, "{err}");
+                let logged: serde_json::Value = serde_json::from_str(&logged).unwrap();
+                let over_ssh = |outcome: &str| {
+                    let entries = logged.as_array().unwrap().iter();
+                    entries
+                        .filter(|entry| entry["what"] == "ssh" && entry["outcome"] == outcome)
+                        .collect::<Vec<_>>()
+                };
+                let not_signed = over_ssh("refused");
+                assert_eq!(not_signed.len(), 1, "{logged}");
+                assert_eq!(not_signed[0]["target"], format!("warpgate:{name}"));
+                assert_eq!(not_signed[0]["reason"], "SSH login not signed");
+                let why = not_signed[0]["example"].as_str().unwrap();
+                assert!(why.contains("does not log in as"), "{logged}");
+                let to_do = not_signed[0]["advice"].as_str().unwrap();
+                assert!(to_do.contains("own user"), "{logged}");
+                assert_eq!(over_ssh("allowed").len(), 1, "{logged}");
+                let (_, shown, _) =
+                    output(Command::new(&cli).args(["--api", &api, "env-log", "--since", "5m"]));
+                let of_ssh: Vec<&str> = shown
+                    .split_inclusive('\n')
+                    .skip_while(|line| !line.contains("refused  ssh"))
+                    .take(3)
+                    .collect();
+                println!("what `mondenkind env-log` says of it:\n{}", of_ssh.concat());
+
+                // The policy gives the environment a role besides, and no round has come
+                // to its user yet: Warpgate does not hold what the environment is to hold,
+                // and the key is not listed. The round after makes it so, with the same
+                // key, and the environment is in again.
+                replace(holding("\"hosts\", \"more\""));
+                let both = vec!["trial-hosts".to_owned(), "trial-hosts-too".to_owned()];
+                assert_eq!(listed(), none);
+                assert_eq!(told(), (both.clone(), None, true));
+                assert!(problem().unwrap().contains(not_yet), "{:?}", problem());
+                // The file is as it was, and the agent tells of no key for the bastion
+                // from this moment: an `ssh` that tries now is denied, having offered
+                // nothing, and Warpgate counts no login that failed.
+                assert!(written_has_warpgate(true).await, "{}", watch_log());
+                let counted = failed_attempts();
+                denied(led(&[]));
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert_eq!(failed_attempts(), counted, "{}", warpgate_log());
+                assert_eq!(came_to(keeper.round(Timestamp::now()).await), kept);
+                let again = listed();
+                assert_eq!(again[0]["public_key"], line.as_str(), "{again}");
+                assert_eq!(told(), (both, Some(line.clone()), false));
+                assert!(written_has_warpgate(true).await, "{}", watch_log());
+                let reached = ssh(&login, "echo reached");
+                assert_eq!(
+                    reached.1,
+                    "reached\n",
+                    "{}\n{}\n{}",
+                    reached.2,
+                    watch_log(),
+                    warpgate_log()
+                );
+                println!(
+                    "what the policy gives changed: no key listed until a round had come to the user, then in again"
+                );
+
+                // A set gives a role Warpgate has none called as. The user is kept without
+                // it and logs in as before, and the environment is told which of its roles
+                // is lacking there.
+                replace(holding("\"hosts\", \"lost\""));
+                let lacking = came_to(keeper.round(Timestamp::now()).await);
+                assert!(
+                    matches!(&lacking, Outcome::Kept { missing } if missing.len() == 1),
+                    "{lacking:?}"
+                );
+                let whole = told_whole();
+                assert_eq!(
+                    whole["roles"],
+                    serde_json::json!([
+                        { "role": "trial-hosts", "targets": reached_by_hosts },
+                        { "role": "trial-nowhere", "missing": true },
+                    ]),
+                    "{whole}"
+                );
+                assert_eq!(whole["public_key"], line.as_str(), "{whole}");
+                assert_eq!(whole.get("problem"), None, "{whole}");
+                assert!(written_has_warpgate(true).await, "{}", watch_log());
+                let reached = ssh(&login, "echo reached");
+                assert_eq!(reached.1, "reached\n", "{}\n{}", reached.2, watch_log());
+                let asked = ["--api", &api, "ssh", "warpgate"];
+                let (_, shown, _) = output(Command::new(&cli).args(asked));
+                assert!(
+                    shown.contains("\"trial-nowhere\"  (Warpgate has no role of this name"),
+                    "{shown}"
+                );
+                println!(
+                    "a role Warpgate has none called as, in `mondenkind ssh warpgate`:\n{shown}"
+                );
+
+                // No role any more: no key from that moment, and after the round none at
+                // Warpgate either. With nothing to log in for, that is no problem to tell
+                // of.
+                replace(holding(""));
+                assert_eq!(listed(), none);
+                assert_eq!(told(), (Vec::new(), None, false));
+                assert_eq!(
+                    came_to(keeper.round(Timestamp::now()).await),
+                    Outcome::Stripped
+                );
+                assert_eq!(listed(), none);
+                assert_eq!(told(), (Vec::new(), None, false));
+                assert_eq!(sync.public_keys(user.id).await.unwrap(), []);
+                // Without a role the bastion is no server of the file.
+                assert!(written_has_warpgate(false).await, "{}", watch_log());
+                // And no way to the bastion: the relay lets nothing through to it.
+                let (greeting, refusal) = through_the_relay(ssh_port);
+                assert!(
+                    greeting.is_empty() && refusal.contains("403"),
+                    "{greeting}{refusal}"
+                );
+                println!(
+                    "no role any more: no key to log in with, here or at Warpgate, and no way to the bastion"
+                );
+
+                // What logins that fail come to. The environments' logins reach Warpgate
+                // from ProxyBox's address, as ProxyBox's own calls do. Warpgate blocks an
+                // address that failed to log in too often, and from a blocked address it
+                // takes no token either: ProxyBox's is refused as one it does not know,
+                // and no round is gone through until the block is over or lifted. Here the
+                // logins that fail offer a key of nobody's, under a name of nobody's.
+                let nobodys = at("nobodys_key");
+                let keyed = output(
+                    Command::new("ssh-keygen")
+                        .args(["-q", "-t", "ed25519", "-N", "", "-f", &nobodys]),
+                );
+                assert!(keyed.0, "{}", keyed.2);
+                assert_eq!(blocked(), 0);
+                let fail_a_login = || {
+                    let _ = output(
+                        Command::new("ssh")
+                            .args(["-F", "/dev/null", "-p", &ssh_port.to_string()])
+                            .args(["-i", &nobodys, "-o", "IdentitiesOnly=yes"])
+                            .args(["-o", "IdentityAgent=none", "-o", "BatchMode=yes"])
+                            .args(["-o", "PreferredAuthentications=publickey"])
+                            .args(["-o", "StrictHostKeyChecking=no"])
+                            .args(["-o", "UserKnownHostsFile=/dev/null"])
+                            .args(["-o", "ConnectTimeout=10"])
+                            .args(["nobody.at.all:trial-host@localhost", "true"])
+                            .env_remove("SSH_AUTH_SOCK"),
+                    );
+                };
+                let mut failed = 0;
+                while blocked() == 0 && failed < 10 {
+                    fail_a_login();
+                    failed += 1;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                assert_eq!(blocked(), 1, "after {failed} logins that failed");
+                // dave's `dev` is given its role again meanwhile, and the round that is
+                // to give it to its user is not gone through.
+                replace(holding("\"hosts\""));
+                let halted = keeper.round(Timestamp::now()).await;
+                assert!(
+                    matches!(halted, Err(Halted::Unfit(crate::warpgate::Unfit::Token))),
+                    "{halted:?}"
+                );
+                println!(
+                    "{failed} more logins failed from this address, and Warpgate blocked it; a round of ProxyBox's then: {}",
+                    halted.unwrap_err()
+                );
+                // The environment is told why no login is signed for it: what kind of
+                // thing is in the way, and whom to tell.
+                assert_eq!(told(), (hosts_alone.clone(), None, true));
+                assert!(written_has_warpgate(true).await, "{}", watch_log());
+                let why = problem().unwrap();
+                assert!(
+                    why.contains("Warpgate does not take the token ProxyBox has for it")
+                        && why.contains("blocked ProxyBox's address")
+                        && why.contains("Tell the user"),
+                    "{why}"
+                );
+                println!("what the environment is told meanwhile:\n  {why}");
+                // An administrator lifts the block, and the rounds are gone through again:
+                // the user holds its role, and has a key to log in with.
+                let (status, json) = forget_failed_logins();
+                assert_eq!(status, 200, "{json}");
+                let lifted = keeper.round(Timestamp::now()).await;
+                assert!(lifted.is_ok(), "{lifted:?}");
+                let (roles, key, told_why) = told();
+                assert_eq!((roles, told_why), (hosts_alone.clone(), false));
+                assert!(key.is_some());
+                println!("with the block lifted, the rounds are gone through again");
+
+                // With Warpgate's login protection turned off, by its parameters, logins
+                // that fail block nothing: twice as many as blocked the address before,
+                // and the rounds are gone through all the while.
+                let (status, json) = call(
+                    "PUT",
+                    "/parameters",
+                    Some(serde_json::json!({ "login_protection_enabled": false })),
+                );
+                assert!((200..300).contains(&status), "{status} {json}");
+                for _ in 0..10 {
+                    fail_a_login();
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert_eq!(blocked(), 0);
+                let unhindered = keeper.round(Timestamp::now()).await;
+                assert!(unhindered.is_ok(), "{unhindered:?}");
+                println!(
+                    "with login protection turned off at Warpgate (`login_protection_enabled`), ten failed logins blocked nothing"
+                );
+            } else {
+                assert!(matches!(&first, Err(Halted::Unfit(_))), "{first:?}");
+                assert_eq!(sync.user_named(name.as_str()).await.unwrap(), None);
+                assert_eq!(listed(), none);
+                // It is told the role it holds, that no login is signed, and why: by the
+                // kind of thing it is, without which release this Warpgate is.
+                assert_eq!(told(), (hosts_alone, None, true));
+                let why = problem().unwrap();
+                assert!(
+                    why.contains("its release is not one ProxyBox keeps users at")
+                        && why.contains("Tell the user"),
+                    "{why}"
+                );
+                assert!(!why.contains(&version.to_string()), "{why}");
+                println!(
+                    "at Warpgate {version} no user is kept, and the environment is told of no key to log in with there, and why:\n  {why}"
+                );
+            }
+            drop(watch);
+        }
+
         drop(sshd);
         drop(warpgate);
         std::fs::remove_dir_all(&dir).unwrap();

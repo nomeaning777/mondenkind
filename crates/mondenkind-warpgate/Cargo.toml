@@ -5,16 +5,20 @@ edition = "2024"
 
 [dependencies]
 bytes = { workspace = true }
+derive_more = { workspace = true }
+form_urlencoded = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper-rustls = { workspace = true }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+jiff = { workspace = true }
 rustls = { workspace = true, features = ["ring"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["time"] }
 tracing = { workspace = true }
+uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 axum = { workspace = true }

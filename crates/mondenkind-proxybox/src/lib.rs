@@ -37,6 +37,12 @@ pub mod ssh;
 pub mod state;
 pub mod tailnet;
 pub mod user_api;
+pub mod warpgate;
+pub mod warpgate_login;
+pub mod warpgate_names;
+pub mod warpgate_plan;
+pub mod warpgate_round;
+pub mod warpgate_sync;
 
 pub use net::is_public_address;
 pub use state::SharedPolicy;
