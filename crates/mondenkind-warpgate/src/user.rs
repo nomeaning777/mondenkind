@@ -40,6 +40,11 @@ impl From<UserId> for uuid::Uuid {
 /// Warpgate replaces all of this together when a user is saved ([`crate::Api::save_user`]),
 /// so a user to save is one Warpgate gave, changed: what is left as it came stays as it is
 /// there, also what this crate has no use for.
+///
+/// These are the fields a save takes at 0.30.4, all of them. What a later release takes
+/// besides is not carried here, and a save would leave it out, which Warpgate may read as
+/// taking it away: a field it adds is to be added here before users are saved at that
+/// release.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct User {
     #[serde(skip_serializing)]

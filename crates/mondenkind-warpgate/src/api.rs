@@ -50,16 +50,22 @@ pub enum ApiError {
         "the token holds what Warpgate reads no token from: a control character such as a line break, or a letter outside ASCII"
     )]
     Token,
+    /// Why, in the words of whatever carried the call: on one line, whatever is in them.
     #[error("Warpgate did not answer: {0}")]
     Transport(String),
     #[error("Warpgate does not take the token")]
     Unauthorized,
-    #[error("Warpgate answered {status}: {detail}")]
+    /// `detail` is what Warpgate said of why, in its own words. It is shown in quotes, as
+    /// Rust writes a string: whatever is in it, a line break say, it stays on its line,
+    /// and where Warpgate's words end is plain to see.
+    #[error("Warpgate answered {status}: {detail:?}")]
     Refused { status: u16, detail: String },
     /// It answered a token it knows, and what it calls itself says no release: `unknown`,
     /// as one built outside its repository does.
     #[error("Warpgate calls itself {0:?}, which names no release")]
     Release(String),
+    /// Why, in the words of whatever read the answer, which may say a piece of the answer
+    /// back: on one line, whatever is in them.
     #[error("Warpgate's answer could not be read: {0}")]
     Answer(String),
 }
@@ -445,7 +451,8 @@ impl Api {
         body: Option<serde_json::Value>,
     ) -> Result<T, ApiError> {
         let bytes = self.send(method, path, body).await?;
-        serde_json::from_slice(&bytes).map_err(|error| ApiError::Answer(error.to_string()))
+        serde_json::from_slice(&bytes)
+            .map_err(|error| ApiError::Answer(on_a_line(&error.to_string())))
     }
 
     /// One call that Warpgate answers with nothing but that it is done.
@@ -513,7 +520,13 @@ impl Api {
                 .chars()
                 .take(DETAIL_LIMIT)
                 .collect();
-            warn!(status = status.as_u16(), %detail, path, "Warpgate refused a call");
+            // In quotes, like every word of Warpgate's that goes into the log.
+            warn!(
+                status = status.as_u16(),
+                ?detail,
+                path,
+                "Warpgate refused a call"
+            );
             return Err(ApiError::Refused {
                 status: status.as_u16(),
                 detail,
@@ -552,9 +565,9 @@ fn release(name: &str) -> Result<Version, ApiError> {
     Version::parse(name).ok_or_else(|| ApiError::Release(name.to_owned()))
 }
 
-/// An error with what caused it, down to the first cause: the client's own words for a
-/// failed connection ("client error (Connect)") leave out the certificate or the refusal
-/// that explains it.
+/// An error with what caused it, down to the first cause, on one line: the client's own
+/// words for a failed connection ("client error (Connect)") leave out the certificate or
+/// the refusal that explains it.
 fn chain(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
     let mut source = error.source();
@@ -563,7 +576,26 @@ fn chain(error: &dyn std::error::Error) -> String {
         text.push_str(&cause.to_string());
         source = cause.source();
     }
-    text
+    on_a_line(&text)
+}
+
+/// Words that are not ProxyBox's own, for an error to carry in a sentence of its own: on
+/// one line, whatever is in them. What is no character to print as it is, a line break,
+/// any other control character, or one that moves the text around it or hides it, is
+/// written as Rust writes it in a string (`\n`, `\u{202e}`). Everything else is left as it
+/// is, quotes and backslashes too, since these words stand in no quotes.
+///
+/// An error's words go into ProxyBox's log, where each line is taken for something
+/// ProxyBox said.
+fn on_a_line(text: &str) -> String {
+    let mut line = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' | '\'' | '\\' => line.push(c),
+            c => line.extend(c.escape_debug()),
+        }
+    }
+    line
 }
 
 #[cfg(test)]
@@ -1533,21 +1565,38 @@ mod tests {
     #[tokio::test]
     async fn what_warpgate_refuses_is_told_with_its_reason() {
         // The administrators' API answers 401 to a token it does not take, with nothing
-        // more; other refusals come with a reason, in plain text or as a JSON string.
-        for (status, body, expected) in [
+        // more; other refusals come with a reason, in plain text or as a JSON string. The
+        // reason is kept as Warpgate gave it, and said in quotes: one with a line break in
+        // it stays on its line, and so cannot pass for a line of ProxyBox's log.
+        let forged = "no such user\n2026-11-22T09:00:00Z  INFO all is \"well\"";
+        for (status, body, expected, said) in [
             (
                 StatusCode::FORBIDDEN,
                 "admin permission required: UsersEdit",
                 "admin permission required: UsersEdit",
+                "Warpgate answered 403: \"admin permission required: UsersEdit\"",
             ),
-            (StatusCode::BAD_REQUEST, "\"username\"", "username"),
+            (
+                StatusCode::BAD_REQUEST,
+                "\"username\"",
+                "username",
+                "Warpgate answered 400: \"username\"",
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                forged,
+                forged,
+                "Warpgate answered 500: \"no such user\\n2026-11-22T09:00:00Z  INFO all is \\\"well\\\"\"",
+            ),
         ] {
             let router = Router::new().route(
                 "/@warpgate/api/info",
                 get(move || async move { (status, body).into_response() }),
             );
             let api = Api::new(serve(router).await, "good").unwrap();
-            match api.version().await.unwrap_err() {
+            let refused = api.version().await.unwrap_err();
+            assert_eq!(refused.to_string(), said);
+            match refused {
                 ApiError::Refused {
                     status: said,
                     detail,
@@ -1564,6 +1613,50 @@ mod tests {
         );
         let api = Api::new(serve(router).await, "good").unwrap();
         assert!(matches!(api.version().await, Err(ApiError::Unauthorized)));
+    }
+
+    #[tokio::test]
+    async fn words_that_are_not_proxyboxs_own_stay_on_one_line_in_an_error() {
+        // What is printed as it is is left as it is, quotes and backslashes too.
+        for plain in [
+            "missing field `id` at line 1 column 2",
+            "client error (Connect): tcp connect error: Connection refused (os error 111)",
+            "invalid type: string \"a\", expected a sequence",
+            "it's at C:\\here",
+            "ホスト db-1",
+        ] {
+            assert_eq!(on_a_line(plain), plain);
+        }
+        // A line break, any other control character, and what moves the text around it
+        // are written as Rust writes them in a string.
+        for (odd, written) in [
+            ("one\ntwo", "one\\ntwo"),
+            ("one\r\ntwo", "one\\r\\ntwo"),
+            ("a tab\there", "a tab\\there"),
+            ("a bell\u{7}", "a bell\\u{7}"),
+            ("an escape\u{1b}[2J", "an escape\\u{1b}[2J"),
+            ("the next\u{85}line", "the next\\u{85}line"),
+            ("a line\u{2028}separator", "a line\\u{2028}separator"),
+            ("right\u{202e}to left", "right\\u{202e}to left"),
+        ] {
+            assert_eq!(on_a_line(odd), written);
+        }
+
+        // So it is with what carried a call, in its own words and those of what caused it.
+        let cause = std::io::Error::other("gone\nFORGED");
+        assert_eq!(chain(&cause), "gone\\nFORGED");
+
+        // And with an answer that cannot be read, of which what reads it says a piece
+        // back: here an id that begins with a line break.
+        let router = Router::new().route(
+            "/@warpgate/admin/api/users",
+            get(|| async { axum::Json(serde_json::json!([{ "id": "\nFORGED" }])) }),
+        );
+        let api = Api::new(serve(router).await, "good").unwrap();
+        let unread = api.users().await.unwrap_err();
+        assert!(matches!(unread, ApiError::Answer(_)), "{unread}");
+        let said = unread.to_string();
+        assert!(!said.contains('\n') && said.contains("\\n"), "{said:?}");
     }
 
     #[tokio::test]

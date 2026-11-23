@@ -26,6 +26,21 @@
 //! has, other than as an SSH server does: to whoever connects, with nothing to vouch for
 //! the answer.
 //!
+//! # Where the client is
+//!
+//! That a session is with Warpgate says nothing of where its client is. What is signed is
+//! what a session's client hands over, and whoever is in an environment can hand over
+//! another's: a client on a machine outside opens the session with Warpgate, and has the
+//! environment ask for the signature, over whatever way the environment has to that
+//! machine. A forwarded agent is refused ([`Refusal::Forwarded`]) on the report of the
+//! environment's own agent, which has it from the client, and whoever lends a signature
+//! reports no such thing. So a signature can be lent, for what the environment's own user
+//! reaches and no more. Each one is asked for here and is on record, and the session then
+//! runs past ProxyBox. Nothing here can tell such a login from the environment's own.
+//! Where the logins are to come from ProxyBox's address alone, that is Warpgate's to hold
+//! them to, by the addresses a user may log in from, which ProxyBox neither sets nor
+//! changes.
+//!
 //! # For the environments' API
 //!
 //! [`Logins`] is what the API asks ([`crate::api`]): which key an environment may log in

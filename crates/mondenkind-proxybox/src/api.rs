@@ -6918,7 +6918,7 @@ func main() {
                 );
                 assert!(keyed.0, "{}", keyed.2);
                 assert_eq!(blocked(), 0);
-                let fail_a_login = || {
+                let fail_a_login_as = |login: &str| {
                     let _ = output(
                         Command::new("ssh")
                             .args(["-F", "/dev/null", "-p", &ssh_port.to_string()])
@@ -6928,10 +6928,11 @@ func main() {
                             .args(["-o", "StrictHostKeyChecking=no"])
                             .args(["-o", "UserKnownHostsFile=/dev/null"])
                             .args(["-o", "ConnectTimeout=10"])
-                            .args(["nobody.at.all:trial-host@localhost", "true"])
+                            .args([login, "true"])
                             .env_remove("SSH_AUTH_SOCK"),
                     );
                 };
+                let fail_a_login = || fail_a_login_as("nobody.at.all:trial-host@localhost");
                 let mut failed = 0;
                 while blocked() == 0 && failed < 10 {
                     fail_a_login();
@@ -6939,6 +6940,32 @@ func main() {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
                 assert_eq!(blocked(), 1, "after {failed} logins that failed");
+                // A login from a blocked address is refused, and Warpgate counts it all the
+                // same: with it the block begins anew, and for longer. So a block lasts for
+                // as long as logins go on being tried from the address.
+                let block = || {
+                    let (_, blocked) = call("GET", "/login-protection/blocked-ips", None);
+                    let until = blocked[0]["expires_at"].as_str().unwrap_or_default();
+                    let until = until.parse::<Timestamp>();
+                    (blocked[0]["block_count"].as_i64(), until.ok())
+                };
+                let (times, until) = block();
+                fail_a_login();
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let (times_then, until_then) = block();
+                assert_eq!(
+                    times_then,
+                    times.map(|times| times + 1),
+                    "{}",
+                    warpgate_log()
+                );
+                assert!(
+                    until.is_some() && until_then > until,
+                    "{until:?}, {until_then:?}"
+                );
+                println!(
+                    "one more login failed from the blocked address: the block began anew, for longer (block {times:?} until {until:?}, then block {times_then:?} until {until_then:?})"
+                );
                 // dave's `dev` is given its role again meanwhile, and the round that is
                 // to give it to its user is not gone through.
                 replace(holding("\"hosts\""));
@@ -6973,6 +7000,64 @@ func main() {
                 assert_eq!((roles, told_why), (hosts_alone.clone(), false));
                 assert!(key.is_some());
                 println!("with the block lifted, the rounds are gone through again");
+
+                // Warpgate locks a user as it blocks an address: by the logins that failed
+                // under the user's name, from whatever address they came. Here they offer
+                // a key of nobody's under the name of dave's user. Their address is blocked
+                // on the way, which an administrator lifts; the user stays locked, and its
+                // own login, which ProxyBox signs, is refused. Nothing of that is
+                // ProxyBox's to see: its rounds are gone through, and the environment is
+                // told of a key and of nothing in its way.
+                let locked = || {
+                    let (_, locked) = call("GET", "/login-protection/locked-users", None);
+                    let name =
+                        |one: &serde_json::Value| one["username"].as_str().map(str::to_owned);
+                    let names =
+                        |all: &Vec<serde_json::Value>| all.iter().filter_map(name).collect();
+                    locked
+                        .as_array()
+                        .map(names)
+                        .unwrap_or_else(Vec::<String>::new)
+                };
+                assert_eq!(locked(), Vec::<String>::new());
+                let reached = ssh(&login, "echo reached");
+                assert_eq!(reached.1, "reached\n", "{}\n{}", reached.2, watch_log());
+                let mut failed = 0;
+                while locked().is_empty() && failed < 15 {
+                    fail_a_login_as(&login);
+                    failed += 1;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                assert_eq!(
+                    locked(),
+                    [name.as_str()],
+                    "after {failed} logins that failed"
+                );
+                let (status, json) = forget_failed_logins();
+                assert_eq!(status, 200, "{json}");
+                assert_eq!(blocked(), 0);
+                let locked_out = ssh(&login, "echo reached");
+                assert_ne!(locked_out.1, "reached\n");
+                assert!(
+                    locked_out.2.contains("Permission denied"),
+                    "{}",
+                    locked_out.2
+                );
+                let unhindered = keeper.round(Timestamp::now()).await;
+                assert!(unhindered.is_ok(), "{unhindered:?}");
+                let (_, key, told_why) = told();
+                assert!(key.is_some() && !told_why);
+                println!(
+                    "{failed} logins failed under the name of dave's user, and Warpgate locked the user: its own login is refused, and ProxyBox knows of nothing in its way"
+                );
+                // An administrator unlocks the user, and it logs in again.
+                let unlock = format!("/login-protection/locked-users/{}", name.as_str());
+                let (status, json) = call("DELETE", &unlock, None);
+                assert!((200..300).contains(&status), "{status} {json}");
+                assert_eq!(locked(), Vec::<String>::new());
+                let reached = ssh(&login, "echo reached");
+                assert_eq!(reached.1, "reached\n", "{}\n{}", reached.2, watch_log());
+                println!("unlocked by an administrator, the user logs in again");
 
                 // With Warpgate's login protection turned off, by its parameters, logins
                 // that fail block nothing: twice as many as blocked the address before,

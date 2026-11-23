@@ -56,7 +56,8 @@
 //! because it cannot be kept is left so by what was read of it before, and nothing is read
 //! again for that. Only where Warpgate gives no answer at all while a user is read is the
 //! user left for the round after: each asking is a wait, and what would be asked next
-//! would likely get no answer either.
+//! would likely get no answer either. What it said of the user before that is known all
+//! the same, and is gone by as far as the user's key goes (see the keys, below).
 //!
 //! # Whose a user is, and whether it is there
 //!
@@ -105,7 +106,12 @@
 //!   for nothing until a round has put that right. One in which Warpgate gave no answer
 //!   when it was asked about the user changed nothing there and says nothing of the user:
 //!   the key is as good as it was before, as it is after a round that was not gone
-//!   through at all, or that did not come to the user.
+//!   through at all, or that did not come to the user. Unless Warpgate had answered about
+//!   a part of the user first, and that part was not what it is to be, or could not be
+//!   read: so much is known of the user then, and its key is good for nothing, as it
+//!   would be had Warpgate answered to the end. A user that is called otherwise by now,
+//!   say, is let in to nothing under its name, and Warpgate counts each login signed for
+//!   it as one that failed.
 //! - The roles the policy gives the environment at that moment are the ones the user was
 //!   kept with, each to the same end. What the policy gives may have changed since, by an
 //!   approval or by a revocation, and Warpgate holds the change only once a round has come
@@ -172,16 +178,23 @@
 //!
 //! What a round was worked out to do for a user may be overtaken by the time it comes to
 //! that user: an approval it is to give a role for was revoked meanwhile, say. So before
-//! a round makes a user for an environment, or changes what the user of one holds, it
-//! asks whether the policy still gives the environment what it gave when the round began
-//! ([`Wanted::stands`]). Where it does not, the round makes no user and changes nothing
-//! for that one ([`Outcome::Overtaken`]), and the round the change set off makes the user
-//! what it is to be. Until that one has, the user's key is good for nothing: the user was
-//! found otherwise than a round would have it, whatever could or could not be read of it,
-//! and nothing has made it what it is to be since. A role is thus given only if the policy
-//! gives it at that moment; what is decided after that, while the round is still changing
-//! the very user, is too late for that round, and is why the user's key is good for
-//! nothing while that goes on.
+//! a round makes a user for an environment, or gives the user of one anything, it asks
+//! whether the policy still gives the environment what it gave when the round began
+//! ([`Wanted::stands`]). Where it does not, the round makes no user and gives nothing
+//! ([`Outcome::Overtaken`]), and the round the change set off makes the user what it is
+//! to be. Until that one has, the user's key is good for nothing: the user was found
+//! otherwise than a round would have it, and nothing has made it what it is to be since.
+//! A role is thus given only if the policy gives it at that moment; what is decided after
+//! that, while the round is still giving to the very user, is too late for that round,
+//! and is why the user's key is good for nothing while that goes on.
+//!
+//! What a round is to take from a user it takes without asking, and before it asks. The
+//! policy did not give that when the round began, so it was to go then, whatever was
+//! decided since. Were it left for the round after, a role that was revoked would stay in
+//! force for a round longer whenever something else changed for the same environment
+//! meanwhile, and the sessions it let in would stay open as long. Should the policy give
+//! it again by now, the round after gives it anew. A user from which something was taken
+//! and to which nothing was to be given is what the round has for it, and is kept so.
 //!
 //! This is asked of a user that an environment is to have. A user that none is to have, by
 //! the policy as it was when the round began, is left with nothing or removed without
@@ -214,7 +227,9 @@ use std::time::Duration;
 use jiff::Timestamp;
 use mondenkind_core::WarpgateRole;
 use mondenkind_store::{Store, StoreError, WarpgateMark};
-use mondenkind_warpgate::{Api, ApiError, Permissions, Role, Target, TargetKind, User, UserId};
+use mondenkind_warpgate::{
+    Api, ApiError, Permissions, PublicKey, Role, Target, TargetKind, User, UserId,
+};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
@@ -600,8 +615,9 @@ impl Keys {
                 let why = NoKey::of(failure);
                 known.hindered.insert(username.to_owned(), why);
             }
-            // The round changed nothing for it and found nothing out: what going over it
-            // failed by before, if it did, stays said until the round after.
+            // The round gave it nothing, and so did not find out whether what going over
+            // it failed by before is over: that stays said, if anything was, until the
+            // round after.
             (Ok(Outcome::Overtaken), Some(_)) => {}
             // Kept, or one no environment is to have: nothing is in its way.
             _ => {
@@ -620,12 +636,14 @@ impl Keys {
                 });
             }
             // Warpgate gave no answer when it was asked about the user, and a user is read
-            // before anything of it is changed. So nothing was changed there, and nothing
-            // is known of the user that was not known before: its key is as good as it
-            // was.
+            // before anything of it is changed. So nothing was changed there, and the key
+            // is left as whoever read the user left it: as good as it was, where Warpgate
+            // said nothing of the user at all, or nothing but that it is what it is to
+            // be; and good for nothing, where it answered about a part of the user first
+            // and that part was something else ([`Hands::go_by_the_parts_read`]).
             (Err(Failure::Warpgate(ApiError::Transport(_))), _) => {}
             // It is not what its environment is to have, or nobody knows what it is: also
-            // where a round found it otherwise and left it so, being overtaken.
+            // where a round found it otherwise and gave it nothing, being overtaken.
             _ => key.settled = None,
         }
     }
@@ -769,12 +787,12 @@ pub enum Outcome {
     /// Nothing is to have it, and Warpgate has none of ProxyBox's under the name: it is no
     /// longer noted.
     Forgotten,
-    /// It is not what the round would have it be, or is not there yet, and what the policy
-    /// gives its environment is no longer what the round goes by: something was approved
-    /// or revoked, or the definitions were replaced, since the round began. Nothing was
-    /// changed at Warpgate, and no user made. The round that the change set off is the one
-    /// to make the user what it is to be, and until it has, the user's key is none to log
-    /// in with.
+    /// It was to be given something, or is not there yet, and what the policy gives its
+    /// environment is no longer what the round goes by: something was approved or revoked,
+    /// or the definitions were replaced, since the round began. Nothing was given to it,
+    /// and no user made; what the round was to take from it is taken all the same. The
+    /// round that the change set off is the one to make the user what it is to be, and
+    /// until it has, the user's key is none to log in with.
     Overtaken,
 }
 
@@ -922,10 +940,11 @@ fn said(take: &Take) -> String {
 /// `stands` says, when it is asked, whether the policy as it is at that moment still has
 /// an environment hold what the round has for its user ([`Wanted::stands`]). A round goes
 /// by the policy as it was when the round was worked out, and may come to a user a good
-/// while later. Before it makes the user, or changes what the user holds, it asks, and
-/// where the policy gives something else by now it does neither
-/// ([`Outcome::Overtaken`]): what it would give may have been revoked since. The key of
-/// such a user is none to log in with until a round has kept the user.
+/// while later. Before it makes the user, or gives the user anything, it asks, and where
+/// the policy gives something else by now it does neither ([`Outcome::Overtaken`]): what
+/// it would give may have been revoked since. What it is to take from the user it takes
+/// without asking. The key of a user that was given nothing so is none to log in with
+/// until a round has kept the user.
 ///
 /// After a user that failed, and before the next, Warpgate is asked again how it stands.
 /// Where it no longer stands as it did, the round ends there ([`Cut`]): each asking of a
@@ -1135,9 +1154,11 @@ async fn remove_strangers(
         let failed = removed.is_err();
         let (username, description) = (user.username.clone(), user.description.clone());
         match &removed {
+            // Both are whatever somebody wrote at Warpgate, and go into the log in quotes:
+            // a line break in one makes no line of its own there.
             Ok(()) => warn!(
-                user = %username,
-                %description,
+                user = ?username,
+                ?description,
                 "removed a user at Warpgate under ProxyBox's prefix that ProxyBox did not make"
             ),
             // It is still there, and its name is still taken.
@@ -1407,8 +1428,9 @@ impl Keeper {
                     continue;
                 }
                 Ok(Outcome::Kept { .. } | Outcome::Stripped) => continue,
-                // The round changed nothing for it and found nothing out: what was said
-                // to be wrong with it, if anything was, stays said.
+                // The round gave it nothing, and so did not find out whether what was
+                // wrong with it is over: what was said to be wrong with it, if anything
+                // was, stays said.
                 Ok(Outcome::Overtaken) => match self.wrong.get(&with) {
                     Some(what) => what.clone(),
                     None => continue,
@@ -1433,7 +1455,11 @@ impl Keeper {
         match &report.strangers {
             Ok(strangers) => {
                 for stranger in strangers {
-                    let with = format!("the user {}, not of ProxyBox's making,", stranger.username);
+                    // Its name is whatever somebody wrote at Warpgate: in quotes.
+                    let with = format!(
+                        "the user {:?}, not of ProxyBox's making,",
+                        stranger.username
+                    );
                     match &stranger.removed {
                         Ok(()) => gone.push(with),
                         Err(error) => {
@@ -1620,6 +1646,11 @@ impl Hands<'_> {
     /// for by `id`. That answer alone is nothing to go by (see [`Failure::NotGone`]):
     /// whether the user is gone is what all the users Warpgate has say.
     async fn gone(&mut self, username: &str, id: UserId, need: &Need) -> Result<Outcome, Failure> {
+        // Whatever the users say, the user's key is good for nothing from here on: the
+        // user is gone, or nobody knows what it is. That is so too where the users have
+        // yet to be asked for and Warpgate then gives no answer, which by itself would
+        // leave the key as good as it was.
+        self.keys.unsettle(username);
         if self.all().await?.iter().any(|user| user.id == id) {
             return Err(Failure::NotGone);
         }
@@ -1708,6 +1739,10 @@ impl Hands<'_> {
     /// cannot be read, what the others say is to be taken is taken all the same, and
     /// nothing is given. A role is not left in force because the keys could not be listed,
     /// or the user itself not read; nor a key because the roles could not.
+    ///
+    /// Where Warpgate gives no answer about a part, nothing is changed and the user is for
+    /// the round after. What was read of it until then is gone by all the same, as far as
+    /// its key goes ([`go_by_the_parts_read`](Self::go_by_the_parts_read)).
     async fn there(
         &mut self,
         username: &str,
@@ -1723,24 +1758,38 @@ impl Hands<'_> {
             Ok(user) => (Some(user), None),
             Err(error) => (None, Some(error)),
         };
-        let (its_keys, no_keys) = or_nothing(read(self.api.public_keys(id).await)?);
-        let (held, no_roles) = or_nothing(read(self.api.roles_of(id).await)?);
+        let key = self.keys.line(username);
+        let to_be = ToBe {
+            name: &wanted.name,
+            roles: &wanted.roles,
+            key: key.as_deref(),
+        };
+        let its_keys = match read(self.api.public_keys(id).await) {
+            Ok(answered) => answered,
+            Err(silent) => {
+                let unread = no_user.is_some();
+                self.go_by_the_parts_read(username, &to_be, user.as_ref(), None, unread);
+                return Err(silent);
+            }
+        };
+        let (its_keys, no_keys) = or_nothing(its_keys);
+        let held = match read(self.api.roles_of(id).await) {
+            Ok(answered) => answered,
+            Err(silent) => {
+                let unread = no_user.is_some() || no_keys.is_some();
+                let keys = no_keys.is_none().then_some(its_keys.as_slice());
+                self.go_by_the_parts_read(username, &to_be, user.as_ref(), keys, unread);
+                return Err(silent);
+            }
+        };
+        let (held, no_roles) = or_nothing(held);
         let unread = no_user.or(no_keys).or(no_roles);
         let as_is = AsIs {
             user: user.as_ref(),
             keys: &its_keys,
             held: &held,
         };
-        let key = self.keys.line(username);
-        let plan = settle(
-            &ToBe {
-                name: &wanted.name,
-                roles: &wanted.roles,
-                key: key.as_deref(),
-            },
-            &as_is,
-            self.roles,
-        );
+        let plan = settle(&to_be, &as_is, self.roles);
         if !(plan.take.is_empty() && plan.give.is_empty()) {
             // The user is not what the round would have it be, as far as it could be read,
             // and from here on what Warpgate holds for it is changed, a step at a time: it
@@ -1750,31 +1799,30 @@ impl Hands<'_> {
             // done would let a login in: the policy gives again what the key was good for,
             // and Warpgate holds the role until the round after has taken it.
             self.keys.unsettle(username);
-            // The round goes by the policy as it was when the round was worked out. Where
-            // the policy gives the environment something else by now, what was planned is
-            // no longer what is to be done, and a role it would give may have been revoked
-            // since: nothing is changed, and the user is for the round the change set off.
-            // This is asked once the key is good for nothing, and not before, so that no
-            // login is signed for between the asking and the first change. And the key
-            // stays good for nothing: the user was found otherwise than a round would have
-            // it, and no round has made it what it is to be since.
-            if !(self.stands)(wanted) {
-                info!(
-                    user = username,
-                    "left a user at Warpgate as it is: what the policy gives its environment changed since the round began, and the round after goes by that"
-                );
-                // What could not be read of it is said all the same.
-                return match unread {
-                    Some(error) => Err(error.into()),
-                    None => Ok(Outcome::Overtaken),
-                };
-            }
         }
+        // What is to be taken is taken whatever the policy gives by now: the policy did
+        // not give it when the round began, and nothing decided since is a reason to
+        // leave a role in force until the round after.
         let taken = self.take(username, id, plan.take.clone()).await;
         if let Some(error) = unread {
             return Err(error.into());
         }
         taken?;
+        // What is to be given goes by the policy as it was when the round was worked
+        // out. Where the policy gives the environment something else by now, a role the
+        // round would give may have been revoked since: nothing is given, and the user is
+        // for the round the change set off. This is asked as late as can be, once what was
+        // to be taken is taken, and the key has been good for nothing since before that,
+        // so that no login is signed for between the asking and the first thing given.
+        // The key stays good for nothing: the user was found otherwise than a round would
+        // have it, and no round has made it what it is to be since.
+        if !plan.give.is_empty() && !(self.stands)(wanted) {
+            info!(
+                user = username,
+                "gave a user at Warpgate nothing: what the policy gives its environment changed since the round began, and the round after goes by that"
+            );
+            return Ok(Outcome::Overtaken);
+        }
         for give in plan.give {
             match self.give(username, id, give).await {
                 Ok(()) => {}
@@ -1795,6 +1843,48 @@ impl Hands<'_> {
         Ok(Outcome::Kept {
             missing: plan.missing,
         })
+    }
+
+    /// Goes by what Warpgate said of a user that an environment is to have, before it gave
+    /// no answer about the next part of it, as far as the user's key goes: the user itself
+    /// (`user`, where it was read), and its keys (`keys`, where they were read before the
+    /// roles were asked for). `unread` says that one of those could not be read though
+    /// Warpgate answered.
+    ///
+    /// Nothing is changed at Warpgate on that, and the user is for the round after. But
+    /// what was said of it is known now. Where that is not what the user is to be, or
+    /// could not be read, the user's key is good for nothing from here on, as it is where
+    /// Warpgate answers to the end and the same is found. Left as good as it was, the key
+    /// would go on signing logins for a user known to be something else than the key was
+    /// good for, for as long as Warpgate answers in part only: one that is called
+    /// otherwise by now, say, or that lost its key, each of whose logins Warpgate counts
+    /// as one that failed.
+    fn go_by_the_parts_read(
+        &self,
+        username: &str,
+        to_be: &ToBe<'_>,
+        user: Option<&User>,
+        keys: Option<&[PublicKey]>,
+        unread: bool,
+    ) {
+        // The parts that were not read are handed in as nothing, and what would be given
+        // on that says nothing of the user: every role, the roles not being read, and its
+        // key, where the keys were not. What is to be taken goes by what was read, and so
+        // does that the user is to be kept otherwise than it is.
+        let as_is = AsIs {
+            user,
+            keys: keys.unwrap_or_default(),
+            held: &[],
+        };
+        let plan = settle(to_be, &as_is, self.roles);
+        let told = |give: &Give| match give {
+            Give::Keep(_) => true,
+            Give::Key => keys.is_some(),
+            Give::Role { .. } => false,
+        };
+        if unread || !plan.take.is_empty() || plan.give.iter().any(told) {
+            self.keys.unsettle(username);
+        }
     }
 
     /// Takes all of that from a user: each is tried, whatever becomes of the others.
@@ -1997,8 +2087,8 @@ pub(crate) mod tests {
         /// What was done that changed something, in the words of [`Inside::answer`].
         done: Vec<String>,
         /// What is answered otherwise than a Warpgate in order would: what is asked, as it
-        /// begins, and with what.
-        refusing: Vec<(String, StatusCode)>,
+        /// begins, with what, and in which words.
+        refusing: Vec<(String, StatusCode, String)>,
         /// What gets no answer at all: what is asked, as it begins.
         silent_to: Vec<String>,
         /// What becomes of this Warpgate once something is asked of it, before it answers
@@ -2087,13 +2177,12 @@ pub(crate) mod tests {
             user
         }
 
-        /// Whether what is asked is to be answered otherwise than in order, and with what.
-        fn refusal(&self, asked: &str) -> Option<StatusCode> {
-            let refused = |(what, _): &&(String, StatusCode)| asked.starts_with(what.as_str());
-            self.refusing
-                .iter()
-                .find(refused)
-                .map(|(_, status)| *status)
+        /// Whether what is asked is to be answered otherwise than in order, and with what,
+        /// in which words.
+        fn refusal(&self, asked: &str) -> Option<(StatusCode, String)> {
+            let refused = |(what, ..): &&(String, StatusCode, String)| asked.starts_with(what);
+            let found = self.refusing.iter().find(refused);
+            found.map(|(_, status, words)| (*status, words.clone()))
         }
 
         fn answer(&mut self, method: &Method, uri: &Uri, body: &[u8]) -> Response {
@@ -2171,8 +2260,8 @@ pub(crate) mod tests {
                 let (_, turn) = self.turns.remove(at);
                 turn(self);
             }
-            if let Some(status) = self.refusal(&asked) {
-                return (status, "not now").into_response();
+            if let Some(refusal) = self.refusal(&asked) {
+                return refusal.into_response();
             }
             if self.silent_to.iter().any(|what| asked.starts_with(what)) {
                 // An answer that breaks off before it says anything, as one does when
@@ -2464,8 +2553,14 @@ pub(crate) mod tests {
 
         /// Answers what is asked with `status` from now on, where it begins with `what`.
         fn refuse(&self, what: &str, status: u16) {
+            self.refuse_saying(what, status, "not now");
+        }
+
+        /// The same, in those words.
+        fn refuse_saying(&self, what: &str, status: u16, words: &str) {
             let status = StatusCode::from_u16(status).unwrap();
-            self.inside().refusing.push((what.to_owned(), status));
+            let refusal = (what.to_owned(), status, words.to_owned());
+            self.inside().refusing.push(refusal);
         }
 
         /// Gives no answer at all from now on to what is asked, where it begins with `what`.
@@ -3251,7 +3346,7 @@ pub(crate) mod tests {
             } => (*status, left.as_ref().map(|left| left.to_string())),
             other => panic!("{other}"),
         };
-        let refused = "Warpgate answered 500: not now".to_owned();
+        let refused = "Warpgate answered 500: \"not now\"".to_owned();
 
         // Warpgate does not have the token remove the user, as where somebody gave it
         // admin permissions the token lacks. Every role and every key is taken from it
@@ -3264,7 +3359,7 @@ pub(crate) mod tests {
         assert_eq!(not_removed(&failure), (403, None));
         assert_eq!(
             failure.to_string(),
-            "it is to be removed, and Warpgate did not remove it (Warpgate answered 403: not now), and everything was taken from it"
+            "it is to be removed, and Warpgate did not remove it (Warpgate answered 403: \"not now\"), and everything was taken from it"
         );
         assert_eq!(
             world.warpgate.done(),
@@ -3298,7 +3393,7 @@ pub(crate) mod tests {
         assert_eq!(
             failure.to_string(),
             format!(
-                "it is to be removed, and Warpgate did not remove it (Warpgate answered 403: not now), and not everything could be taken from it: {other}"
+                "it is to be removed, and Warpgate did not remove it (Warpgate answered 403: \"not now\"), and not everything could be taken from it: {other}"
             )
         );
         assert_eq!(
@@ -3934,7 +4029,7 @@ pub(crate) mod tests {
         let failure = world.one(&with_db).await.unwrap_err();
         assert_eq!(
             failure.to_string(),
-            "could not be taken: the role \"other\" (Warpgate answered 500: not now); nothing was given"
+            "could not be taken: the role \"other\" (Warpgate answered 500: \"not now\"); nothing was given"
         );
         match failure {
             Failure::NotTaken(failed) => {
@@ -3988,7 +4083,7 @@ pub(crate) mod tests {
         let failure = world.one(&staging()).await.unwrap_err();
         assert_eq!(
             failure.to_string(),
-            "it could not be kept under its name, let in by a key alone (Warpgate answered 500: not now), and everything was taken from it"
+            "it could not be kept under its name, let in by a key alone (Warpgate answered 500: \"not now\"), and everything was taken from it"
         );
         assert!(
             matches!(failure, Failure::NotKept { left: None, .. }),
@@ -4052,7 +4147,7 @@ pub(crate) mod tests {
         world.warpgate.add_user(DEV, "somebody's own");
         world.warpgate.hand_role("somebody", "other");
         let with_db = policy(&["staging", "db"], &[]);
-        let not_kept = "it could not be kept under its name, let in by a key alone (Warpgate answered 400: username)";
+        let not_kept = "it could not be kept under its name, let in by a key alone (Warpgate answered 400: \"username\")";
 
         // It cannot be put back under its name. All it holds is taken from it, the role it
         // is to hold and its key too; where Warpgate does not take one of them, that is
@@ -4063,7 +4158,7 @@ pub(crate) mod tests {
         assert_eq!(
             failure.to_string(),
             format!(
-                "{not_kept}, and not everything could be taken from it: the role \"staging\" (Warpgate answered 500: not now)"
+                "{not_kept}, and not everything could be taken from it: the role \"staging\" (Warpgate answered 500: \"not now\")"
             )
         );
         assert!(
@@ -4624,7 +4719,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             halted.to_string(),
-            "the roles Warpgate has could not be read: Warpgate answered 500: not now"
+            "the roles Warpgate has could not be read: Warpgate answered 500: \"not now\""
         );
         assert_eq!(world.warpgate.calls(), 4);
         assert_eq!(world.warpgate.done(), ["remove mk.tanaka"]);
@@ -4993,6 +5088,90 @@ pub(crate) mod tests {
         assert_eq!(world.usable(&staging(), NOW), None);
     }
 
+    #[tokio::test]
+    async fn what_warpgate_said_of_a_user_before_it_gave_no_answer_is_gone_by() {
+        let silent = |what: &str, failure: Failure| {
+            assert!(
+                matches!(failure, Failure::Warpgate(ApiError::Transport(_))),
+                "{what}: {failure}"
+            );
+        };
+        // What becomes of the user at Warpgate, or of how Warpgate answers about a part
+        // of it; and the part after that one, about which it then gives no answer.
+        type Doing = fn(&Warpgate);
+        let cases: [(&str, Doing, &str); 7] = [
+            (
+                "the user cannot be read",
+                |warpgate| warpgate.refuse("read mk.user.alice.dev", 500),
+                "list the keys of",
+            ),
+            (
+                "the user cannot be read, and its keys can",
+                |warpgate| warpgate.refuse("read mk.user.alice.dev", 500),
+                "list the roles of",
+            ),
+            (
+                "the user is called otherwise",
+                |warpgate| warpgate.rename(DEV, "somebody"),
+                "list the keys of",
+            ),
+            (
+                "the user is let in by more than a key",
+                |warpgate| warpgate.let_in_by(DEV, &["PublicKey", "Password"]),
+                "list the keys of",
+            ),
+            (
+                "its keys cannot be read",
+                |warpgate| warpgate.refuse("list the keys of", 500),
+                "list the roles of",
+            ),
+            (
+                "it has a key of somebody else's",
+                |warpgate| warpgate.hand_key(DEV, "theirs", THEIRS),
+                "list the roles of",
+            ),
+            (
+                "it has lost its key",
+                |warpgate| warpgate.inside().keys.clear(),
+                "list the roles of",
+            ),
+        ];
+        for (what, doing, unanswered) in cases {
+            let mut world = settled().await;
+            let key = Some(world.key());
+            assert_eq!(world.usable(&staging(), NOW), key, "{what}");
+            doing(&world.warpgate);
+            world.warpgate.fall_silent_to(unanswered);
+            silent(what, world.one(&staging()).await.unwrap_err());
+            // Nothing is changed at a Warpgate that stopped answering: the user is for the
+            // round after. But it is known not to be what its key was good for, or not
+            // known to be, and no login is signed for it meanwhile.
+            assert_eq!(world.warpgate.done(), nothing(), "{what}");
+            assert_eq!(world.usable(&staging(), NOW), None, "{what}");
+            assert_eq!(no_key(&world, &staging()), NoKey::Silent, "{what}");
+            // A round that Warpgate answers to the end puts the user right, and the very
+            // key is good again.
+            world.warpgate.relent();
+            assert_eq!(world.one(&staging()).await.unwrap(), kept(), "{what}");
+            assert_eq!(world.usable(&staging(), NOW), key, "{what}");
+        }
+
+        // The same where Warpgate answers that there is no such user, and then gives no
+        // answer when all its users are asked for, as it gave none when the round began:
+        // the user is gone, or nobody knows what it is.
+        let mut world = settled().await;
+        let key = Some(world.key());
+        world.warpgate.fall_silent_to("list the users");
+        world.warpgate.refuse("read mk.user.alice.dev", 404);
+        silent("no such user", world.one(&staging()).await.unwrap_err());
+        assert_eq!(world.warpgate.done(), nothing());
+        assert_eq!(world.usable(&staging(), NOW), None);
+        assert!(world.noted(DEV).unwrap().id.is_some());
+        world.warpgate.relent();
+        assert_eq!(world.one(&staging()).await.unwrap(), kept());
+        assert_eq!(world.usable(&staging(), NOW), key);
+    }
+
     /// Why alice's `dev` has no key to log in with at [`NOW`], `policy` giving it what it
     /// gives then.
     fn no_key(world: &World, policy: &Policy) -> NoKey {
@@ -5255,8 +5434,8 @@ pub(crate) mod tests {
         let failure = world.one(&staging()).await.unwrap_err();
         assert!(matches!(failure, Failure::NotGiven { .. }), "{failure}");
         assert_eq!(no_key(&world, &staging()), NoKey::Failed);
-        // A round that is overtaken changes nothing for the user and finds nothing out
-        // about it: what it failed by before stays said.
+        // A round that is overtaken gives the user nothing, and so does not find out
+        // whether what it failed by before is over: that stays said.
         let more = with_db_until("2026-11-19T11:00:00Z");
         world.overtaken("list the roles of", more.clone());
         assert_eq!(world.one(&staging()).await.unwrap(), Outcome::Overtaken);
@@ -5568,7 +5747,7 @@ pub(crate) mod tests {
         assert_eq!(of(Failure::Warpgate(refused())), NoKey::Failed);
         assert_eq!(of(Failure::NameTaken), NoKey::NameTaken);
         let not_kept = Failure::NotKept {
-            why: "Warpgate answered 400: username".to_owned(),
+            why: "Warpgate answered 400: \"username\"".to_owned(),
             left: None,
         };
         assert_eq!(of(not_kept), NoKey::NotKept);
@@ -5669,7 +5848,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_round_changes_nothing_for_a_user_whose_environment_is_given_otherwise_by_now() {
+    async fn a_round_gives_nothing_to_a_user_whose_environment_is_given_otherwise_by_now() {
         let until = "2026-11-19T11:00:00Z";
         let mut world = settled().await;
         let key = Some(world.key());
@@ -5702,39 +5881,28 @@ pub(crate) mod tests {
         assert_eq!(world.usable(&staging(), NOW), key);
 
         // What changed is found out as late as when the user was read, which is when the
-        // round is about to change it.
+        // round is about to give it something.
         world.overtaken("list the roles of", staging());
         assert_eq!(world.one(&more).await.unwrap(), Outcome::Overtaken);
         assert_eq!(world.warpgate.done(), nothing());
-        assert_eq!(good(&world), [false, false]);
-
-        // The other way about: the role is to be taken, and is given again before the
-        // round has come to the user.
-        assert_eq!(world.one(&more).await.unwrap(), kept());
-        assert_eq!(good(&world), [false, true]);
-        world.warpgate.done();
-        world.overtaken("say which release", with_db_until(until));
-        assert_eq!(world.one(&staging()).await.unwrap(), Outcome::Overtaken);
-        assert_eq!(world.warpgate.done(), nothing());
-        assert_eq!(world.warpgate.holds(DEV).len(), 2);
         assert_eq!(good(&world), [false, false]);
 
         // A role given to another end is another thing given, and so is an environment
         // that is gone by now.
         for by_now in [with_db_until("2026-11-19T12:00:00Z"), without_dev()] {
             world.overtaken("say which release", by_now);
-            assert_eq!(world.one(&staging()).await.unwrap(), Outcome::Overtaken);
+            assert_eq!(world.one(&more).await.unwrap(), Outcome::Overtaken);
             assert_eq!(world.warpgate.done(), nothing());
         }
 
         // A part of the user that could not be read is said all the same: that is a
         // failure, and nothing the round, being overtaken, passes over. The key, which a
         // round has made good meanwhile, is good for nothing after it.
-        assert_eq!(world.one(&more).await.unwrap(), kept());
-        assert_eq!(good(&world), [false, true]);
+        assert_eq!(world.one(&staging()).await.unwrap(), kept());
+        assert_eq!(good(&world), [true, false]);
         world.warpgate.refuse("list the roles of", 500);
-        world.overtaken("say which release", with_db_until(until));
-        let failure = world.one(&staging()).await.unwrap_err();
+        world.overtaken("say which release", staging());
+        let failure = world.one(&more).await.unwrap_err();
         assert!(
             matches!(
                 failure,
@@ -5748,21 +5916,22 @@ pub(crate) mod tests {
 
         // What changed for another environment is nothing to this user: it is made what
         // the round has for it.
-        world.overtaken("say which release", policy(&["staging"], &["staging"]));
-        assert_eq!(world.one(&staging()).await.unwrap(), kept());
+        let for_another = db_until(policy(&["staging"], &["staging"]), until);
+        world.overtaken("say which release", for_another);
+        assert_eq!(world.one(&more).await.unwrap(), kept());
         assert_eq!(
             world.warpgate.done(),
-            ["take DB Admins from mk.user.alice.dev"]
+            ["give DB Admins to mk.user.alice.dev until 2026-11-19T11:00:00Z"]
         );
-        assert_eq!(good(&world), [true, false]);
+        assert_eq!(good(&world), [false, true]);
 
         // A user that is already what the round has for it is not changed, whatever the
         // policy gives by now, and is kept: with what it holds, which its key is good for,
         // and not for what the policy gives now.
-        world.overtaken("say which release", with_db_until(until));
-        assert_eq!(world.one(&staging()).await.unwrap(), kept());
+        world.overtaken("say which release", staging());
+        assert_eq!(world.one(&more).await.unwrap(), kept());
         assert_eq!(world.warpgate.done(), nothing());
-        assert_eq!(good(&world), [true, false]);
+        assert_eq!(good(&world), [false, true]);
 
         // A user that is still to be made is not made by a round that was overtaken: its
         // environment may be to have none by now. The name stays noted, and the round
@@ -5784,6 +5953,91 @@ pub(crate) mod tests {
         assert_eq!(world.one(&more).await.unwrap(), kept());
         assert_eq!(world.warpgate.holds(DEV).len(), 2);
         assert!(world.usable(&more, NOW).is_some());
+    }
+
+    #[tokio::test]
+    async fn what_a_round_is_to_take_from_a_user_it_takes_whatever_the_policy_gives_by_now() {
+        let until = "2026-11-19T11:00:00Z";
+        let more = with_db_until(until);
+        // Whether the key of alice's `dev` is one to log in with: by what the policy gives
+        // without `db`, and by what it gives with it.
+        let good = |world: &World| {
+            let (without, with) = (staging(), with_db_until(until));
+            let good = |policy: &Policy| world.usable(policy, NOW).is_some();
+            [good(&without), good(&with)]
+        };
+        let took_other = ["take other from mk.user.alice.dev"];
+
+        // Somebody gave the user a role by hand, and alice's `db` is approved: a round is
+        // worked out that is to take the one and give the other. Before it has come to the
+        // user, alice takes `db` back. The role that is to go is taken all the same, and
+        // `db` is not given.
+        let mut world = settled().await;
+        world.warpgate.hand_role(DEV, "other");
+        world.overtaken("say which release", staging());
+        assert_eq!(world.one(&more).await.unwrap(), Outcome::Overtaken);
+        assert_eq!(world.warpgate.done(), took_other);
+        assert_eq!(world.warpgate.holds(DEV), [("staging".to_owned(), None)]);
+        assert_eq!(good(&world), [false, false]);
+        // The round the change set off finds the user as it is to be.
+        assert_eq!(world.one(&staging()).await.unwrap(), kept());
+        assert_eq!(world.warpgate.done(), nothing());
+        assert_eq!(good(&world), [true, false]);
+
+        // The policy is asked once what is to be taken is taken, and so goes by what was
+        // decided as late as while Warpgate was asked to take it.
+        world.warpgate.hand_role(DEV, "other");
+        world.overtaken("take other from", staging());
+        assert_eq!(world.one(&more).await.unwrap(), Outcome::Overtaken);
+        assert_eq!(world.warpgate.done(), took_other);
+        assert_eq!(world.warpgate.holds(DEV), [("staging".to_owned(), None)]);
+        assert_eq!(good(&world), [false, false]);
+
+        // `db` is alice's, and then taken back: a round is worked out that is to take the
+        // role. Before it has come to the user, something else changes for the same
+        // environment: here `db` is alice's once more, to another end. The role is taken
+        // all the same, since the policy did not give it when the round began, and is
+        // not held for a round longer. Nothing was to be given, so the user is what the
+        // round has for it and is kept so: its key is good for what the policy gave then,
+        // and not for what it gives now, which is for the round after.
+        assert_eq!(world.one(&more).await.unwrap(), kept());
+        assert_eq!(good(&world), [false, true]);
+        world.warpgate.done();
+        let again = with_db_until("2026-11-19T12:00:00Z");
+        world.overtaken("say which release", again.clone());
+        assert_eq!(world.one(&staging()).await.unwrap(), kept());
+        assert_eq!(
+            world.warpgate.done(),
+            ["take DB Admins from mk.user.alice.dev"]
+        );
+        assert_eq!(world.warpgate.holds(DEV), [("staging".to_owned(), None)]);
+        assert_eq!(good(&world), [true, false]);
+        assert_eq!(world.usable(&again, NOW), None);
+        assert_eq!(world.one(&again).await.unwrap(), kept());
+        assert_eq!(
+            world.warpgate.done(),
+            ["give DB Admins to mk.user.alice.dev until 2026-11-19T12:00:00Z"]
+        );
+        assert!(world.usable(&again, NOW).is_some());
+
+        // The same where its environment is gone by now: what the round is to take is
+        // taken, and the round after removes the user.
+        world.warpgate.hand_role(DEV, "other");
+        world.overtaken("say which release", without_dev());
+        assert_eq!(world.one(&again).await.unwrap(), kept());
+        assert_eq!(world.warpgate.done(), took_other);
+
+        // What cannot be taken is a failure in such a round as in any other, and keeps
+        // anything from being given before the policy is so much as asked.
+        let mut world = settled().await;
+        world.warpgate.hand_role(DEV, "other");
+        world.warpgate.refuse("take other from", 500);
+        world.overtaken("say which release", staging());
+        let failure = world.one(&more).await.unwrap_err();
+        assert!(matches!(failure, Failure::NotTaken(_)), "{failure}");
+        assert_eq!(world.warpgate.done(), nothing());
+        assert_eq!(world.warpgate.holds(DEV).len(), 2);
+        assert_eq!(good(&world), [false, false]);
     }
 
     #[tokio::test]
@@ -5878,7 +6132,7 @@ pub(crate) mod tests {
         ]);
         assert_eq!(
             failure.to_string(),
-            "could not be taken: the role \"DB Admins\" (Warpgate answered 500: not now), the role \"staging\" after 2026-11-19T10:00:00Z (Warpgate answered 500: not now), the key \"theirs\" (Warpgate does not take the token); nothing was given"
+            "could not be taken: the role \"DB Admins\" (Warpgate answered 500: \"not now\"), the role \"staging\" after 2026-11-19T10:00:00Z (Warpgate answered 500: \"not now\"), the key \"theirs\" (Warpgate does not take the token); nothing was given"
         );
     }
 
@@ -6026,8 +6280,8 @@ pub(crate) mod tests {
         warpgate.done();
 
         // `db` is approved, and taken back once the round that is to give it has begun.
-        // The round changes nothing for the user, and has nothing to say of it: neither
-        // that something is wrong with it, nor that what was wrong is right.
+        // The round gives the user nothing, and has nothing to say of it: neither that
+        // something is wrong with it, nor that what was wrong is right.
         let request = ask_for_db(&shared, "db-for-dev", now);
         approve(&shared, &request, now);
         let (policy, taken_back) = (shared.clone(), request.clone());
@@ -6083,8 +6337,8 @@ pub(crate) mod tests {
         warpgate.refuse("remove mk.user.alice.dev", 403);
         let taken = Failure::NameTaken.to_string();
         let theirs = (
-            format!("the user {DEV}, not of ProxyBox's making,"),
-            "could not be removed: Warpgate answered 403: not now".to_owned(),
+            format!("the user {DEV:?}, not of ProxyBox's making,"),
+            "could not be removed: Warpgate answered 403: \"not now\"".to_owned(),
         );
         let fit = Fit {
             version: Version::new(0, 30, 4),
@@ -6095,7 +6349,7 @@ pub(crate) mod tests {
             keeper.round(at(NOW)).await.unwrap();
             let (standing, wrong) = said(&keeper);
             assert_eq!(standing, format!("{fit:?}"));
-            assert_eq!(wrong, [(user.clone(), taken.clone()), theirs.clone()]);
+            assert_eq!(wrong, [theirs.clone(), (user.clone(), taken.clone())]);
         }
         // Once Warpgate has it removed, the user is made; what is said of it now is the
         // role Warpgate lacks.
@@ -6109,7 +6363,7 @@ pub(crate) mod tests {
         keeper.round(at(NOW)).await.unwrap();
         let unread = (
             "the users under ProxyBox's prefix".to_owned(),
-            "could not be looked through for those ProxyBox did not make: Warpgate answered 500: not now".to_owned(),
+            "could not be looked through for those ProxyBox did not make: Warpgate answered 500: \"not now\"".to_owned(),
         );
         assert_eq!(said(&keeper).1, [(user.clone(), lacking.clone()), unread]);
         warpgate.relent();
@@ -6142,7 +6396,7 @@ pub(crate) mod tests {
                 said(&keeper).1,
                 [(
                     "what the role \"staging\" reaches".to_owned(),
-                    "could not be read: Warpgate answered 500: not now".to_owned()
+                    "could not be read: Warpgate answered 500: \"not now\"".to_owned()
                 )]
             );
         }
@@ -6166,6 +6420,70 @@ pub(crate) mod tests {
                 format!("its user cannot be named at Warpgate: {}", unnamed.error)
             )]
         );
+    }
+
+    /// What a log is written to, for a test to read.
+    #[derive(Clone, Default)]
+    struct Written(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Written {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for Written {
+        type Writer = Self;
+
+        fn make_writer(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn what_somebody_wrote_at_warpgate_makes_no_line_of_its_own_in_the_log() {
+        let (warpgate, _, mut keeper) = keeper(staging()).await;
+        // Two users under the prefix that ProxyBox did not make, each with a line break in
+        // what it is called, and the first with one in what is said of it. Warpgate removes
+        // the first, and refuses to remove the second, with a line break in its reason.
+        warpgate.add_user("mk.gone\nFORGED name", "by hand\nFORGED description");
+        warpgate.add_user("mk.stays\nFORGED name", "theirs");
+        warpgate.refuse_saying("remove mk.stays", 403, "not yours\nFORGED reason");
+
+        // The log as ProxyBox writes it, for as long as the round is gone through. All of
+        // this test is on one thread, the Warpgate it speaks to included.
+        let written = Written::default();
+        let log = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(written.clone())
+            .finish();
+        let logging = tracing::subscriber::set_default(log);
+        let report = keeper.round(at(NOW)).await.unwrap();
+        drop(logging);
+        let strangers = report.strangers.unwrap();
+        let removed: Vec<bool> = strangers.iter().map(|one| one.removed.is_ok()).collect();
+        assert_eq!(removed, [true, false]);
+
+        // Each is in the log, in quotes, its line break written out: the first user's name
+        // and what was said of it, where it is removed; the second's name, in what is
+        // wrong after the round; and Warpgate's reason, where the call is refused and
+        // again in what is wrong.
+        let written = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+        for (said, times) in [
+            ("\"mk.gone\\nFORGED name\"", 1),
+            ("\"by hand\\nFORGED description\"", 1),
+            ("\"mk.stays\\nFORGED name\"", 1),
+            ("\"not yours\\nFORGED reason\"", 2),
+        ] {
+            assert_eq!(written.matches(said).count(), times, "{said}: {written}");
+        }
+        // So nothing of it begins a line.
+        assert!(!written.contains("\nFORGED"), "{written}");
     }
 
     #[tokio::test]
@@ -6253,14 +6571,14 @@ pub(crate) mod tests {
             detail: "not now".to_owned(),
         };
         let user = format!("the user {DEV}");
-        let theirs = "the user mk.tanaka, not of ProxyBox's making,".to_owned();
+        let theirs = "the user \"mk.tanaka\", not of ProxyBox's making,".to_owned();
         let taken = News::Wrong {
             with: user.clone(),
             what: Failure::NameTaken.to_string(),
         };
         let not_removed = News::Wrong {
             with: theirs.clone(),
-            what: "could not be removed: Warpgate answered 403: not now".to_owned(),
+            what: "could not be removed: Warpgate answered 403: \"not now\"".to_owned(),
         };
         let both = || round(Err(Failure::NameTaken), Err(refused()));
 
@@ -6505,8 +6823,8 @@ pub(crate) mod tests {
 
         // Warpgate answers again. The round under way was worked out to give the role for
         // an hour. By the time it comes to the user that is not what the policy gives, and
-        // it changes nothing. The next begins as soon as that one has ended, without
-        // waiting for its time, and gives the role for the two hours.
+        // it gives nothing. The next begins as soon as that one has ended, without waiting
+        // for its time, and gives the role for the two hours.
         warpgate.let_go();
         until(&warpgate, "the role is given", |warpgate| {
             !warpgate.inside().done.is_empty()

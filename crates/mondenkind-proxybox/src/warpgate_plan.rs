@@ -14,6 +14,14 @@
 //! - While it is to hold no role, it has no key either, and what it is called and how it
 //!   would be let in are left as they are: there is nothing to be let in to.
 //!
+//! That is all that is kept of how a user is let in. What a login needs by another way
+//! than SSH, Warpgate's web interface or a database say, is left as Warpgate has it, and a
+//! credential of another kind than a key, a password say, is neither read nor taken. Over
+//! SSH such a one lets nothing in; by the other ways it lets in whatever Warpgate's own
+//! rule has it let in, which is any one credential unless somebody said otherwise.
+//! Whoever may edit users at Warpgate can give any user there a password, and is the one
+//! to give these none.
+//!
 //! What is to be done comes in two parts, because the two are to fail differently. What
 //! takes something from the user ([`Take`]) is all tried, each whatever becomes of the
 //! others: that something else went wrong is no reason to leave a role in force. What

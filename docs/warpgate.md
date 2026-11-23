@@ -153,15 +153,35 @@ What `ssh` itself says:
 - **Put back when changed by hand.** A user that was renamed, let in over SSH by something
   else than a key, or given another key or role is made what it is to be again. One that
   cannot be kept under its name is left with nothing.
+- **Not put back: a credential of another kind.** ProxyBox keeps a user's keys and what a
+  login over SSH needs, and nothing else of how the user logs in. A password, a one-time
+  password or a single sign-on identity that an administrator gives one of these users
+  stays. Over SSH it lets nothing in. But what a login needs by the other ways Warpgate
+  serves (its web interface, HTTP and database targets and the like) ProxyBox leaves as
+  Warpgate has it, which is any one credential unless somebody said otherwise: whoever
+  knows such a password logs in there as the environment's user, and reaches what its
+  roles reach by those ways. Where Warpgate lets users manage their own credentials, as it
+  does unless that is turned off, they can also add a key of their own there. ProxyBox
+  takes that key away in its next round, within 30 seconds; a session opened with it
+  meanwhile stays open. So give these users no credentials. Whoever may edit users at
+  Warpgate (`users_edit`) can do as much to any user there.
 
 **The key** is ed25519, made in ProxyBox's memory for each user and written nowhere: not to
 a disk, not into the store, so into no backup either. A ProxyBox that starts makes new keys
 and replaces the ones Warpgate has, which takes its first round: seconds.
 
 **When.** ProxyBox goes over its users every 30 seconds, and at once when what the policy
-gives changes: definitions applied, a request approved, an approval revoked. A role given or
-taken is at Warpgate within a second or so then, and Warpgate (0.30.2 and later) ends the
-sessions open under a role as soon as the user holds no role that reaches their target.
+gives changes: definitions applied, a request approved, an approval revoked. A round that is
+under way then is gone through first, and the next begins as it ends. With a Warpgate that
+answers promptly, a role given or taken is there within a second or so. ProxyBox waits up
+to 15 seconds for each answer and goes over its users one after the other, so a Warpgate
+that is slow makes that as much longer. Warpgate (0.30.2 and later) ends the sessions open
+under a role as soon as the user holds no role that reaches their target.
+
+A round takes from a user what the sets did not give when the round began, whatever was
+decided since, and gives it only what the sets still give when the round comes to it. So a
+role that is revoked and approved again right after may be taken and given anew, which ends
+the sessions open under it.
 
 **While Warpgate is away**, or does not take ProxyBox's token, nothing is changed there.
 Environments whose users hold what their sets give go on logging in. One whose sets changed
@@ -179,8 +199,13 @@ every other user whose name begins with `<prefix>.`, whoever made it. So:
   anew. Their sessions stay on record under the names.
 
 Not removed are the user ProxyBox's token belongs to, and users Warpgate refuses to remove,
-which the log names. ProxyBox touches nothing else at Warpgate: no role, no target, no user
-outside the prefix.
+which the log names. ProxyBox touches nothing else at Warpgate: no role, no target, and no
+user but its own and those under the prefix. Its own are the users it made, whatever they
+are called by now: one that was renamed, out of the prefix too, is put back under its name,
+or removed when its environment is gone. ProxyBox knows a user it made by the id Warpgate
+gave it, and until it has noted that id, a moment unless ProxyBox stopped in between, by the
+mark at the end of the user's description (`[...]`). Write that mark into no other user's
+description.
 
 Giving one of these users an admin role takes it out of ProxyBox's hands: Warpgate refuses
 a token that lacks those rights every change to such a user. What the user holds there
@@ -215,6 +240,22 @@ Every environment's logins reach Warpgate from ProxyBox's address. Where ProxyBo
 calls come from that address too, one environment that fails five logins stops every
 environment's logins and ProxyBox's keeping of the users, the taking of roles included, for
 as long as the block lasts.
+
+And a block lasts for as long as logins go on being tried. Warpgate refuses a login from a
+blocked address and counts it all the same: each one, while five lie within the last
+fifteen minutes, begins the block anew and doubles its length, from half an hour at first
+to a day at most. ProxyBox goes on signing meanwhile for the users that hold what their sets
+give. It cannot tell a block from a token past its end, and were it to stop signing over
+that, a token that runs out would stop every environment's logins at once. So an
+environment that keeps trying keeps the block in place. It is over when the logins have
+stopped for as long as it lasts, or when an administrator lifts it.
+
+Warpgate also locks a user that too many logins failed for: ten under one name within an
+hour lock that user for an hour, from whatever address they came. Administrators are exempt
+from that, and the users ProxyBox keeps are not. Whoever reaches the bastion's SSH port can
+lock an environment's user so, by its name. The user's own logins are then refused
+(`Permission denied`), and ProxyBox, which is told nothing of it, shows a key and no
+problem. An administrator unlocks the user at Warpgate, which lists the users it locked.
 
 ProxyBox keeps its own machinery from causing such logins: the key is listed only while
 logins are signed with it, the agent tells an OpenSSH client of the keys for the server it
@@ -300,7 +341,9 @@ holds:
   Warpgate's to decide, by the roles.
 - **Settled.** The user holds at Warpgate what the sets give at that moment, as the last
   round left it. A key is good for nothing while a round changes what its user holds.
-- **Not lent.** Nothing is signed for a connection the agent was forwarded on (`ssh -A`).
+- **Not forwarded.** Nothing is signed for a connection the agent was forwarded on
+  (`ssh -A`), which is what the environment's own agent reports of it. That does not keep
+  out every way of lending a signature: see the limits below.
 
 ## On record
 
@@ -317,7 +360,8 @@ holds:
 ## Limits worth knowing
 
 - SSH alone. What else Warpgate serves (HTTP and databases, say) is not told to
-  environments, and nothing of it comes with a role here.
+  environments, and their users have no credential that it takes, unless somebody gives
+  them one: see what is not put back, above.
 - ProxyBox does not read or record the session. That is Warpgate's work.
 - Whoever holds a role reaches the port Warpgate takes SSH logins on, with any client and
   any user name: see the login protection above.
@@ -327,11 +371,27 @@ holds:
   line back, so keep it away from the bastion in the line itself:
   `Host * !*.warpgate !warpgate.example.com`.
 - Two approvals for one role are one role at Warpgate, until the later end.
+- When ProxyBox puts a user back under its name, or back to a key alone, it saves the user
+  whole, with the settings Warpgate 0.30.4 has for a user: its name, its description, what
+  a login needs by each way, its rate limit and the addresses it may log in from. A setting
+  that a later release adds may be cleared by that until ProxyBox knows of it: look at one
+  of these users after an update that brings such a setting.
 - Tried with Warpgate 0.30.4 and OpenSSH 9.6.
 
 Whoever can run commands in the environment can log in to whatever its roles reach, for as
 long as it holds them. What the key cannot do is leave: it is in no file, it signs nothing
 but this environment's own logins at this bastion, and it is gone when ProxyBox stops.
+
+A signature can be lent, though. ProxyBox checks which server a login is with, and has no
+way to know where the client of that login is. So whoever runs commands in an environment
+can have a machine elsewhere open the session with the bastion, and have the environment's
+agent sign for it, over any connection the environment may open to that machine. That
+reaches what the environment itself reaches and no more, for as long as it holds the roles,
+and each such login is asked of ProxyBox and is on its audit trail. But the session then
+runs between that machine and Warpgate, and not through ProxyBox. Where that matters, have
+the bastion's SSH port take connections from ProxyBox's address alone, or tell Warpgate
+which addresses these users may log in from (`allowed_ip_ranges` of a user, which ProxyBox
+neither sets nor changes).
 
 ## Troubleshooting
 
@@ -349,6 +409,7 @@ but this environment's own logins at this bastion, and it is gone when ProxyBox 
   `<target>.warpgate`: `mondenkind watch` is not running, has yet to look, or `~/.ssh/config`
   does not include its file (`mondenkind setup`).
 - `Permission denied (publickey)` although `mondenkind ssh warpgate` shows a key: a user name
-  was put before the name, or no role of the environment reaches that target.
+  was put before the name, no role of the environment reaches that target, or Warpgate has
+  locked the user after logins that failed under its name (see the login protection).
 - A user under the prefix that an administrator made is gone: names under the prefix are
   ProxyBox's.
