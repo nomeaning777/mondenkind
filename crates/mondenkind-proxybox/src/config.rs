@@ -1144,6 +1144,11 @@ ca_dir = "/tmp/ca"
             .request_limits()
             .unwrap_err();
         assert!(matches!(error, ConfigError::Duration { .. }), "{error}");
+        let error = Config::parse("[requests]\npending_timeout = \"8766001h\"\n")
+            .unwrap()
+            .request_limits()
+            .unwrap_err();
+        assert!(error.to_string().contains("at most 1000 years"), "{error}");
         assert!(matches!(
             Config::parse("[requests]\npending_timeout = \"soon\"\n").unwrap_err(),
             ConfigError::Toml(_)

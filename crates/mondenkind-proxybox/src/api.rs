@@ -3128,8 +3128,9 @@ addresses = ["10.0.0.7/32"]
         assert_eq!(other["now"], "ask");
         assert_eq!(other["arguments"], "--read example.org");
 
-        // A window must be a positive duration.
-        for since in ["0s", "soon", "-1h"] {
+        // A window must be a positive duration, and no longer than durations get: the
+        // time it starts at is counted back from the present.
+        for since in ["0s", "soon", "-1h", "8766001h", "7304484d"] {
             let router = environment_router(state.clone());
             let (status, json) = call(
                 router,
@@ -3396,6 +3397,16 @@ addresses = ["10.0.0.7/32"]
                 json!({"items": [{"set": "prod"}], "reason": "", "requested_for": "0s"}),
                 "invalid_request",
             ),
+            // Longer than durations get: an hour more than a thousand years, and a second
+            // more than a span holds, which used to be kept and then could not be shown.
+            (
+                json!({"items": [{"set": "prod"}], "reason": "", "requested_for": "8766001h"}),
+                "invalid_request",
+            ),
+            (
+                json!({"items": [{"set": "prod"}], "reason": "", "requested_for": "175307616h 1s"}),
+                "invalid_request",
+            ),
             (
                 json!({"items": [{"set": "web"}], "reason": ""}),
                 "not_requestable",
@@ -3429,6 +3440,49 @@ addresses = ["10.0.0.7/32"]
         }
         let (_, json) = env(&policy, DEV_IP, "GET", "/v1/requests", None).await;
         assert_eq!(json, json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_request_kept_from_before_durations_had_a_limit_is_still_shown() {
+        let policy = policy();
+        // As a store may hold one: asked for a second longer than a span holds, which no
+        // request made now is. Showing it used to end whatever task did.
+        let old = mondenkind_core::PermissionRequest::new(
+            RequestId::new("old").unwrap(),
+            EnvironmentId::new("dev").unwrap(),
+            vec![mondenkind_core::RequestedItem::Set(
+                PermissionSetId::new("prod").unwrap(),
+            )],
+            "deploy",
+            Some(SignedDuration::from_secs(631_107_417_601)),
+            Timestamp::now(),
+        )
+        .unwrap();
+        write(&policy).submit_request(old).unwrap();
+
+        for (status, json) in [
+            env(&policy, DEV_IP, "GET", "/v1/requests", None).await,
+            env(&policy, DEV_IP, "GET", "/v1/requests/old", None).await,
+            admin(&policy, "GET", "/v1/requests?state=pending", None).await,
+        ] {
+            assert_eq!(status, StatusCode::OK, "{json}");
+            let shown = if json.is_array() { &json[0] } else { &json };
+            assert_eq!(shown["id"], "old", "{json}");
+            // The longest span there is: less than was asked, and no more can be written.
+            assert_eq!(shown["requested_for"], "PT175307616H", "{json}");
+        }
+        // Approving it for what is shown is refused as any expiry that long is.
+        let (status, json) = admin(
+            &policy,
+            "POST",
+            "/v1/requests/old/approve",
+            Some(json!({"by": "alice", "expires_in": "PT175307616H"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert_eq!(json["code"], "invalid_request");
+        let (_, json) = env(&policy, DEV_IP, "GET", "/v1/requests/old", None).await;
+        assert_eq!(json["state"], "pending");
     }
 
     #[tokio::test]
@@ -7471,6 +7525,17 @@ func main() {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(json["code"], "approval_too_long");
+        // An expiry no time can be counted to is no duration at all: it is refused as one,
+        // where the answer used to be none.
+        let (status, json) = admin(
+            &policy,
+            "POST",
+            &path,
+            Some(json!({"by": "alice", "expires_in": "3000000d"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert_eq!(json["code"], "invalid_request");
         let (status, json) = admin(&policy, "POST", &path, Some(json!({"by": "alice"}))).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
         let (status, json) = admin(

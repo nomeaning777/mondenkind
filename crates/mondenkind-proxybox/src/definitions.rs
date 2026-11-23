@@ -4305,7 +4305,7 @@ owner = "user:bob"
         assert_eq!(max("7d"), Some(SignedDuration::from_hours(7 * 24)));
         assert_eq!(max("2w"), Some(SignedDuration::from_hours(14 * 24)));
         assert_eq!(max("30m"), Some(SignedDuration::from_mins(30)));
-        for bad in ["1mo", "1y", "0s", "-1h"] {
+        for bad in ["1mo", "1y", "0s", "-1h", "8766001h"] {
             let error = policy(&set(bad)).unwrap_err();
             assert!(
                 matches!(error, DefinitionsError::Duration { .. }),

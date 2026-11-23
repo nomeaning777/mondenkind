@@ -1581,6 +1581,17 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(json["code"], "approval_too_long");
+        // An expiry no time can be counted to is no duration at all.
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "POST",
+            &path,
+            Some(json!({"expires_in": "3000000d"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert_eq!(json["code"], "invalid_request");
         let (status, json) = call(
             &router,
             LAPTOP,

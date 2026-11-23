@@ -424,6 +424,29 @@ mod tests {
             ),
             "{error:?}"
         );
+
+        // Nor is an expiry no time can be counted to. The approver is told so; the click
+        // used to end the task that handled it, with nothing said.
+        let error = handler
+            .decide(decision(
+                ALICE_IN_SLACK,
+                "r1",
+                Action::Approve {
+                    expires_in: Some("3000000d".parse().unwrap()),
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                DecisionError::Refused(api::Error {
+                    code: api::ErrorCode::InvalidRequest,
+                    message,
+                }) if message.contains("at most 1000 years")
+            ),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]

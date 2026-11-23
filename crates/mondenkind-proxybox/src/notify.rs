@@ -796,6 +796,43 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_kept_from_before_durations_had_a_limit_is_posted() {
+        let channel = FakeChannel::default();
+        let (notifications, notifier, policy) = notifier(channel.clone());
+        // As a store may hold one: asked for longer than a span holds, which no request made
+        // now is. Showing it used to end the notifier, and ProxyBox with it.
+        let old = RequestId::new("r6").unwrap();
+        crate::state::write(&policy)
+            .submit_request(
+                PermissionRequest::new(
+                    old.clone(),
+                    EnvironmentId::new("dev").unwrap(),
+                    vec![RequestedItem::Set(PermissionSetId::new("prod").unwrap())],
+                    "deploy",
+                    Some(jiff::SignedDuration::MAX),
+                    Timestamp::now(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        notifications.submitted(&old);
+        let next = submit(&policy, "r7", "dev");
+        notifications.submitted(&next);
+        drop(notifications);
+        notifier.run().await;
+
+        let posted = |request: &str| Call::Post {
+            to: "D0ALICE".into(),
+            request: request.into(),
+            state: "pending".into(),
+        };
+        assert_eq!(
+            *channel.calls.lock().unwrap(),
+            vec![posted("r6"), posted("r7")]
+        );
+    }
+
+    #[tokio::test]
     async fn a_failed_post_is_forgotten() {
         let channel = FakeChannel {
             broken: true,
