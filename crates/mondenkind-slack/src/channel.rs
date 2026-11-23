@@ -22,7 +22,10 @@ use crate::interaction::{
     ButtonValue, INPUT_EXPIRY, INPUT_REASON, Interaction, MODAL_APPROVE, MODAL_DENY, ModalContext,
     approve_modal, deny_modal, modal_error,
 };
-use crate::render::{ACTION_APPROVE, ACTION_APPROVE_WITH, ACTION_DENY, Message, escape, render};
+use crate::render::{
+    ACTION_APPROVE, ACTION_APPROVE_WITH, ACTION_DENY, DENIAL_REASON, Message,
+    denial_reason_too_long, escape, fits, render,
+};
 use crate::socket::{Envelope, EnvelopeHandler};
 use crate::web::{WebApi, WebApiError};
 
@@ -232,12 +235,23 @@ impl<H: DecisionHandler> SlackChannel<H> {
                 };
                 (INPUT_EXPIRY, Action::Approve { expires_in })
             }
-            MODAL_DENY => (
-                INPUT_REASON,
-                Action::Deny {
-                    reason: view.text(INPUT_REASON).map(str::to_owned),
-                },
-            ),
+            MODAL_DENY => {
+                let reason = view.text(INPUT_REASON).map(str::to_owned);
+                // Slack holds the input to a number of characters that always has room. If
+                // it counts them another way than that number reckons with, the reason is
+                // not taken: none is recorded here that would be shown cut short.
+                if let Some(len) = reason.as_deref().and_then(denial_reason_too_long) {
+                    info!(%user, len, "reason for a denial too long to be shown");
+                    return Some(modal_error(
+                        INPUT_REASON,
+                        format!(
+                            "Too long: this takes {len} bytes where it is shown, and at most \
+                             {DENIAL_REASON} fit."
+                        ),
+                    ));
+                }
+                (INPUT_REASON, Action::Deny { reason })
+            }
             other => {
                 warn!(%user, callback = other, "unknown modal; ignoring");
                 return None;
@@ -276,6 +290,10 @@ pub fn is_channel_id(id: &str) -> bool {
 impl<H: DecisionHandler> ApprovalChannel for SlackChannel<H> {
     fn name(&self) -> &str {
         CHANNEL_NAME
+    }
+
+    fn fits(&self, request: &PermissionRequest) -> Result<(), String> {
+        fits(request).map_err(|too_long| too_long.to_string())
     }
 
     async fn post(
@@ -499,6 +517,50 @@ mod tests {
             "Permission request r1 from dev: pending"
         );
         assert!(seen[1].body["blocks"].is_array());
+    }
+
+    #[tokio::test]
+    async fn the_channel_says_what_it_does_not_show_whole() {
+        let (channel, seen) = channel(Ok(approved())).await;
+        let fitting = request();
+        let mut long = request();
+        long.reason = "a".repeat(2990);
+
+        assert_eq!(channel.fits(&fitting), Ok(()));
+        assert_eq!(
+            channel.fits(&long),
+            Err(
+                "the reason takes 2992 bytes as an approver is shown it, and at most 2991 fit"
+                    .to_owned()
+            )
+        );
+        // Slack is not asked: the answer is there before a request is taken.
+        assert!(seen.lock().unwrap().is_empty());
+
+        // What the channel says of a request is how it posts it: the one that fits can be
+        // approved where it is read, the other cannot.
+        for request in [&fitting, &long] {
+            channel
+                .post(&Recipient::new("C0OPS"), request)
+                .await
+                .unwrap();
+        }
+        let seen = seen.lock().unwrap();
+        let buttons = |posted: &Seen| -> Vec<String> {
+            posted.body["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|block| block["type"] == "actions")
+                .expect("an actions block")["elements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|button| button["action_id"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert_eq!(buttons(&seen[0]), ["approve", "approve_with", "deny"]);
+        assert_eq!(buttons(&seen[1]), ["deny"]);
     }
 
     #[tokio::test]
@@ -745,6 +807,49 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(seen.lock().unwrap().is_empty(), "nothing is posted");
+    }
+
+    #[tokio::test]
+    async fn a_reason_for_a_denial_with_no_room_is_not_taken() {
+        let (channel, seen) = channel(Ok(approved())).await;
+
+        // As many characters as the modal takes are taken, whatever they are: the longest
+        // as they are shown is the `&`, at five bytes.
+        let most = "&".repeat(crate::interaction::REASON_MAX_CHARS);
+        let ack = channel
+            .handle(envelope(submit(MODAL_DENY, INPUT_REASON, Some(&most))))
+            .await;
+        assert_eq!(ack, None);
+        {
+            let decisions = channel.handler.decisions.lock().unwrap();
+            assert_eq!(decisions.len(), 1);
+            assert!(
+                matches!(&decisions[0].action, Action::Deny { reason: Some(reason) } if *reason == most)
+            );
+        }
+
+        // Slack holds the input to that many. If more arrive all the same, the modal stays
+        // open with what is wrong under the input, and nothing is decided.
+        let ack = channel
+            .handle(envelope(submit(
+                MODAL_DENY,
+                INPUT_REASON,
+                Some(&format!("{most}&")),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(
+            ack,
+            json!({"response_action": "errors", "errors": {"reason":
+                "Too long: this takes 1505 bytes where it is shown, and at most 1500 fit."}})
+        );
+        assert_eq!(channel.handler.decisions.lock().unwrap().len(), 1);
+        // Only the denial that was taken updates the post.
+        calls(&seen, 1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].path, "/api/chat.update");
     }
 
     #[tokio::test]

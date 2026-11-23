@@ -18,6 +18,9 @@ pub const MODAL_DENY: &str = "deny";
 pub const INPUT_EXPIRY: &str = "expiry";
 /// `block_id` and `action_id` of the reason input in the denial modal.
 pub const INPUT_REASON: &str = "reason";
+/// The most characters the denial modal takes as a reason. Slack holds the input to it, and
+/// so many always have room where the reason is shown afterwards.
+pub const REASON_MAX_CHARS: usize = 300;
 
 /// An interaction payload, as found in an `interactive` envelope.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -166,11 +169,14 @@ pub fn deny_modal(context: &ModalContext) -> Value {
             "block_id": INPUT_REASON,
             "optional": true,
             "label": plain("Reason"),
-            "hint": plain("Shown to the requester."),
+            "hint": plain(format!(
+                "Shown to the requester. At most {REASON_MAX_CHARS} characters."
+            )),
             "element": {
                 "type": "plain_text_input",
                 "action_id": INPUT_REASON,
                 "multiline": true,
+                "max_length": REASON_MAX_CHARS,
             },
         }],
     })
@@ -313,6 +319,12 @@ mod tests {
         let deny = deny_modal(&context);
         assert_eq!(deny["callback_id"], MODAL_DENY);
         assert_eq!(deny["blocks"][0]["element"]["multiline"], true);
+        // Slack holds the reason to a length, and the approver is told which.
+        assert_eq!(deny["blocks"][0]["element"]["max_length"], 300);
+        assert_eq!(
+            deny["blocks"][0]["hint"]["text"],
+            "Shown to the requester. At most 300 characters."
+        );
 
         assert_eq!(
             modal_error(INPUT_EXPIRY, "too long"),

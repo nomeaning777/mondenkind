@@ -257,12 +257,14 @@ pub(crate) mod tests {
         },
     }
 
-    /// Records calls; fails every call when `broken`, and a post to any of `refuses`.
+    /// Records calls; fails every call when `broken`, and a post to any of `refuses`. With
+    /// a `room`, it shows a reason of at most so many bytes whole.
     #[derive(Clone, Default)]
     pub(crate) struct FakeChannel {
         pub(crate) calls: Arc<Mutex<Vec<Call>>>,
         pub(crate) broken: bool,
         pub(crate) refuses: Vec<String>,
+        pub(crate) room: Option<usize>,
     }
 
     fn state_name(state: &api::RequestState) -> String {
@@ -276,6 +278,16 @@ pub(crate) mod tests {
     impl ApprovalChannel for FakeChannel {
         fn name(&self) -> &str {
             "fake"
+        }
+
+        fn fits(&self, request: &api::PermissionRequest) -> Result<(), String> {
+            match self.room {
+                Some(room) if request.reason.len() > room => Err(format!(
+                    "the reason takes {} bytes, and at most {room} fit",
+                    request.reason.len()
+                )),
+                _ => Ok(()),
+            }
         }
 
         async fn post(

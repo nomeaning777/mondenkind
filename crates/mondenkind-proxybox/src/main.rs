@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use clap::{Parser, Subcommand};
 use hickory_resolver::config::{ConnectionConfig, NameServerConfig};
-use mondenkind_approval::MessageRef;
+use mondenkind_approval::{ApprovalChannel, MessageRef};
 use mondenkind_dns::{HickoryResolver, HickoryServer, ServerOptions};
 use mondenkind_http::{HttpProxy, TransparentProxy};
 use mondenkind_proxybox::SharedPolicy;
@@ -865,9 +865,10 @@ async fn run(
             .expect("at least one listener")
     };
 
-    let (notifications, serve_slack) = match servers.slack {
+    let (notifications, approval_channel, serve_slack) = match servers.slack {
         Some(slack) => {
-            let (notifications, notifier, socket) = start_slack(slack, posted, policy.clone())?;
+            let (notifications, channel, notifier, socket) =
+                start_slack(slack, posted, policy.clone())?;
             let serve = async move {
                 tokio::select! {
                     _ = notifier => {},
@@ -876,12 +877,17 @@ async fn run(
             };
             (
                 notifications,
+                Some(channel),
                 Box::pin(serve) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
             )
         }
         None => {
             info!("no approval channel configured; requests are decided over the admin API");
-            (Notifications::none(), Box::pin(std::future::pending()) as _)
+            (
+                Notifications::none(),
+                None,
+                Box::pin(std::future::pending()) as _,
+            )
         }
     };
     let nodes = tailscale.as_ref().map(|up| up.nodes.clone());
@@ -915,6 +921,7 @@ async fn run(
     let api_state = api::ApiState {
         policy: policy.clone(),
         notifications: notifications.clone(),
+        approval_channel,
         authority: Some(authority.clone()),
         injector: Arc::new({
             let injector = mondenkind_proxybox::http::PolicyRequestHandler::new(
@@ -1244,7 +1251,8 @@ async fn start_tailscale(
 }
 
 /// Builds the Slack channel around the policy: the notifier that posts requests, and the
-/// Socket Mode client that brings decisions back.
+/// Socket Mode client that brings decisions back. The channel itself is handed out too, for
+/// the API to ask what it shows whole before a request is taken.
 fn start_slack(
     slack: Slack,
     posted: BTreeMap<mondenkind_core::RequestId, Vec<MessageRef>>,
@@ -1252,6 +1260,7 @@ fn start_slack(
 ) -> Result<
     (
         Notifications,
+        Arc<dyn ApprovalChannel>,
         impl std::future::Future<Output = ()>,
         impl std::future::Future<Output = ()>,
     ),
@@ -1280,7 +1289,12 @@ fn start_slack(
     let notifier = Notifier::new(policy, Box::new(channel.clone()), events).with_posted(posted);
     let socket = SocketMode::new(app).with_debug_reconnects(slack.debug_reconnects);
     info!(users, group_channels, "approvals over Slack");
-    Ok((notifications, notifier.run(), socket.run(Arc::new(channel))))
+    Ok((
+        notifications,
+        Arc::new(channel.clone()),
+        notifier.run(),
+        socket.run(Arc::new(channel)),
+    ))
 }
 
 /// How often pending requests are checked against the pending timeout.

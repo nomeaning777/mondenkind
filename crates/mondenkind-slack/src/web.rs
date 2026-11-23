@@ -66,9 +66,58 @@ pub enum WebApiError {
         #[source]
         source: serde_json::Error,
     },
-    /// Slack refused the call; `error` is its code, as in `channel_not_found`.
-    #[error("{method} failed: {error}")]
-    Slack { method: String, error: String },
+    /// Slack refused the call; `error` is its code, as in `channel_not_found`, and `messages`
+    /// is what it said besides about what is wrong, as in "must be less than 3001 characters
+    /// [json-pointer:/blocks/2/text/text]": often nothing.
+    #[error("{method} failed: {error}{}", explained(.messages))]
+    Slack {
+        method: String,
+        error: String,
+        messages: Vec<String>,
+    },
+}
+
+/// The most of Slack's messages about a refusal that are kept, and the most characters of one.
+/// They are Slack's words and go into the log, so they are kept to a size and to one line.
+const MESSAGES: usize = 5;
+const MESSAGE_CHARS: usize = 300;
+
+/// What Slack said about a refusal besides its code: the strings of `response_metadata.messages`.
+fn messages(response: &Value) -> Vec<String> {
+    let said = response
+        .pointer("/response_metadata/messages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut kept: Vec<String> = said
+        .iter()
+        .filter_map(Value::as_str)
+        .take(MESSAGES)
+        .map(|message| {
+            let mut line: String = message
+                .chars()
+                .take(MESSAGE_CHARS)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            if message.chars().nth(MESSAGE_CHARS).is_some() {
+                line.push('\u{2026}');
+            }
+            line
+        })
+        .collect();
+    if said.len() > kept.len() {
+        kept.push(format!("and {} more", said.len() - kept.len()));
+    }
+    kept
+}
+
+/// Slack's messages as they follow its code in an error: nothing when there are none.
+fn explained(messages: &[String]) -> String {
+    if messages.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", messages.join("; "))
+    }
 }
 
 /// A client for the Web API, bound to one token. Cheap to clone; clones share connections.
@@ -163,6 +212,7 @@ impl WebApi {
             return Err(WebApiError::Slack {
                 method: method.to_owned(),
                 error,
+                messages: messages(&value),
             });
         }
         serde_json::from_value(value).map_err(decode)
@@ -331,9 +381,76 @@ pub(crate) mod tests {
             .unwrap_err();
 
         assert!(
-            matches!(&error, WebApiError::Slack { method, error } if method == "chat.postMessage" && error == "channel_not_found"),
+            matches!(&error, WebApiError::Slack { method, error, messages } if method == "chat.postMessage" && error == "channel_not_found" && messages.is_empty()),
             "{error}"
         );
+        assert_eq!(
+            error.to_string(),
+            "chat.postMessage failed: channel_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn slack_errors_carry_what_slack_said_about_them() {
+        let (base, _) = fake_slack(
+            StatusCode::OK,
+            vec![],
+            json!({
+                "ok": false,
+                "error": "invalid_blocks",
+                "response_metadata": {"messages": [
+                    "[ERROR] must be less than 3001 characters [json-pointer:/blocks/2/text/text]",
+                    "[ERROR] must be less than 151 characters [json-pointer:/blocks/0/text/text]",
+                ]},
+            }),
+        )
+        .await;
+
+        let error = api(base)
+            .call::<Value>("chat.postMessage", &json!({}))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "chat.postMessage failed: invalid_blocks ([ERROR] must be less than 3001 characters \
+             [json-pointer:/blocks/2/text/text]; [ERROR] must be less than 151 characters \
+             [json-pointer:/blocks/0/text/text])"
+        );
+    }
+
+    #[test]
+    fn what_slack_said_is_kept_to_a_size_and_to_one_line() {
+        let said = |messages: Value| {
+            super::messages(&json!({"ok": false, "response_metadata": {"messages": messages}}))
+        };
+
+        // Nothing said, or said in a form that is not Slack's.
+        assert!(super::messages(&json!({"ok": false, "error": "x"})).is_empty());
+        assert!(super::messages(&json!({"response_metadata": {}})).is_empty());
+        assert!(said(json!("not a list")).is_empty());
+        assert_eq!(said(json!([1, "a", {"b": 2}])), ["a", "and 2 more"]);
+        assert_eq!(explained(&[]), "");
+
+        // As many as are kept, and one more.
+        let five: Vec<String> = (1..=5).map(|n| format!("m{n}")).collect();
+        assert_eq!(said(json!(five)), five);
+        let six: Vec<String> = (1..=6).map(|n| format!("m{n}")).collect();
+        assert_eq!(
+            said(json!(six)),
+            ["m1", "m2", "m3", "m4", "m5", "and 1 more"]
+        );
+
+        // As long as one is kept, and one character more; characters are not split.
+        let whole = "\u{5374}".repeat(300);
+        assert_eq!(said(json!([whole])), [whole.as_str()]);
+        assert_eq!(
+            said(json!([format!("{whole}x")])),
+            [format!("{whole}\u{2026}")]
+        );
+
+        // One line, whatever was said.
+        assert_eq!(said(json!(["a\nb\u{1b}[31mc\u{7f}"])), ["a b [31mc "]);
     }
 
     #[tokio::test]

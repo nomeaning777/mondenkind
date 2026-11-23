@@ -691,6 +691,7 @@ pub(crate) mod tests {
             )),
             policy,
             notifications: Notifications::none(),
+            approval_channel: None,
             authority: None,
             github,
             mcp: Arc::new(Relay::new().unwrap()),

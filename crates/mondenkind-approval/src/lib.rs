@@ -111,10 +111,19 @@ pub type ChannelError = Box<dyn std::error::Error + Send + Sync + 'static>;
 /// A channel updates its own message when it carried the decision itself; ProxyBox calls
 /// [`update`](Self::update) for changes that happened elsewhere, such as an approval over the
 /// API, expiry, or revocation.
+///
+/// A service has room for only so much in a message. ProxyBox asks [`fits`](Self::fits)
+/// before it takes a request, and takes none that the channel cannot show whole: nobody is
+/// to decide what they were not shown, and whoever asks hears at once.
 #[async_trait]
 pub trait ApprovalChannel: Send + Sync {
     /// The service's name, as in `slack`; keys the records of where requests were posted.
     fn name(&self) -> &str;
+
+    /// Whether the channel shows `request` to an approver whole: everything it asks for and
+    /// its reason to the end. When it does not, what is in the way, in words for whoever
+    /// asked: what is too long, by what measure, and what to do about it.
+    fn fits(&self, request: &PermissionRequest) -> Result<(), String>;
 
     /// Posts a pending request to `to`, with whatever controls the service offers to decide it.
     async fn post(

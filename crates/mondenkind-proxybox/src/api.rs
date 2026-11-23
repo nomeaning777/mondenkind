@@ -38,6 +38,9 @@ pub struct ApiState {
     pub policy: SharedPolicy,
     /// Told about submitted and changed requests.
     pub notifications: Notifications,
+    /// The approval channel, when one is configured: asked whether it shows a request whole
+    /// before the request is taken.
+    pub approval_channel: Option<std::sync::Arc<dyn mondenkind_approval::ApprovalChannel>>,
     /// The CA environments must trust for intercepted connections, when there is one.
     pub authority: Option<std::sync::Arc<mondenkind_tls::Authority>>,
     /// Mints GitHub App installation tokens.
@@ -1714,6 +1717,7 @@ async fn submit_request(
     State(ApiState {
         policy,
         notifications,
+        approval_channel,
         ..
     }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -1744,6 +1748,21 @@ async fn submit_request(
         Timestamp::now(),
     )
     .map_err(|e| ApiError::invalid(e.to_string()))?;
+    // What the policy refuses is refused for the policy's reason. What it would take must
+    // be one the approval channel shows whole: nobody is to decide what they were not
+    // shown, and whoever asks hears of it at once, while nothing is recorded yet. The
+    // channel is asked about the request as it will be posted; only the owner is missing,
+    // who is written down when the request is recorded.
+    policy.check_submission(&request)?;
+    if let Some(channel) = &approval_channel
+        && let Err(why) = channel.fits(&request_view(&policy, &request))
+    {
+        info!(%environment, %peer, channel = channel.name(), %why, "permission request refused: its approvers could not be shown it whole");
+        return Err(ApiError::invalid(format!(
+            "the request is too long to be shown to its approvers over {}: {why}",
+            channel.name()
+        )));
+    }
     policy.submit_request(request)?;
     info!(%environment, request = %id, %peer, "permission request submitted");
     notifications.submitted(&id);
@@ -2484,6 +2503,7 @@ mod tests {
         ApiState {
             policy: policy.clone(),
             notifications: Notifications::none(),
+            approval_channel: None,
             authority: None,
             injector: std::sync::Arc::new(crate::http::PolicyRequestHandler::new(
                 policy.clone(),
@@ -3440,6 +3460,88 @@ addresses = ["10.0.0.7/32"]
         }
         let (_, json) = env(&policy, DEV_IP, "GET", "/v1/requests", None).await;
         assert_eq!(json, json!([]));
+    }
+
+    #[tokio::test]
+    async fn a_request_the_approval_channel_does_not_show_whole_is_not_taken() {
+        use crate::notify::RequestEvent;
+        use crate::notify::tests::FakeChannel;
+
+        let policy = policy();
+        let (notifications, mut events) = crate::notify::channel();
+        // A channel that shows a reason of at most 20 bytes whole.
+        let with_channel = || ApiState {
+            notifications: notifications.clone(),
+            approval_channel: Some(std::sync::Arc::new(FakeChannel {
+                room: Some(20),
+                ..Default::default()
+            })),
+            ..state(&policy)
+        };
+        let ask = |reason: &str, set: &str| json!({"items": [{"set": set}], "reason": reason});
+        let long = "a".repeat(21);
+
+        // A byte too long: refused in the channel's words, under its name. Nothing is
+        // recorded, and nobody is told of a request.
+        let (status, json) = call(
+            environment_router(with_channel()),
+            DEV_IP,
+            "POST",
+            "/v1/requests",
+            Some(ask(&long, "prod")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert_eq!(json["code"], "invalid_request");
+        assert_eq!(
+            json["message"],
+            "the request is too long to be shown to its approvers over fake: the reason takes \
+             21 bytes, and at most 20 fit"
+        );
+        let (_, json) = env(&policy, DEV_IP, "GET", "/v1/requests", None).await;
+        assert_eq!(json, json!([]));
+        assert_eq!(read(&policy).requests().count(), 0);
+        assert!(events.try_recv().is_err());
+
+        // What the policy refuses is refused for the policy's reason, however long it is.
+        let (status, json) = call(
+            environment_router(with_channel()),
+            DEV_IP,
+            "POST",
+            "/v1/requests",
+            Some(ask(&long, "web")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{json}");
+        assert_eq!(json["code"], "not_requestable");
+
+        // A request that fits is taken, and its approvers are told.
+        let (status, json) = call(
+            environment_router(with_channel()),
+            DEV_IP,
+            "POST",
+            "/v1/requests",
+            Some(ask(&long[..20], "prod")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{json}");
+        assert_eq!(
+            events.try_recv().unwrap(),
+            RequestEvent::Submitted(RequestId::new(json["id"].as_str().unwrap()).unwrap())
+        );
+        assert!(events.try_recv().is_err());
+
+        // Where there is no channel, there is none whose room a request is held to.
+        let (status, json) = env(
+            &policy,
+            DEV_IP,
+            "POST",
+            "/v1/requests",
+            Some(ask(&long, "prod")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{json}");
+        assert_eq!(read(&policy).requests().count(), 2);
     }
 
     #[tokio::test]

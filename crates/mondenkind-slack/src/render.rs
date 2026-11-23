@@ -9,13 +9,27 @@
 //! here. A message that reaches a channel must not mention the channel because a reason says
 //! `<!channel>`, and an approver must see what is asked as it is, so every piece goes through
 //! [`escape`], or through [`code`] when it is a value.
+//!
+//! A message has room for only so much. Slack takes 3000 characters as the text of a section
+//! and does not say how it counts them, or how much a message may hold in all. So bytes are
+//! counted here, of the text as it is sent: they are never fewer than the characters, however
+//! those are counted. What is asked for goes into two sections, every item on a line that is
+//! whole, and the reason into one; with everything at its longest the texts of a message
+//! stay under 12,000 bytes. [`fits`] says whether a request has that room. [`render`] does
+//! not fail for one that has not, as a store may keep one from before: it shows what has
+//! room and says what is left out, and offers no way to approve then, since nobody is to
+//! approve what they were not shown. The names in a message (an environment's, a user's,
+//! the request's own) are identifiers, of 64 bytes at most where they are made, and have
+//! their room by that.
+
+use std::fmt;
 
 use jiff::{Span, SpanRelativeTo, Timestamp};
 use mondenkind_api::{Permission, PermissionRequest, RequestState, RequestedItem};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::interaction::ButtonValue;
+use crate::interaction::{ButtonValue, REASON_MAX_CHARS};
 
 /// `action_id` of the button that approves for exactly what was requested.
 pub const ACTION_APPROVE: &str = "approve";
@@ -25,6 +39,25 @@ pub const ACTION_APPROVE_WITH: &str = "approve_with";
 pub const ACTION_DENY: &str = "deny";
 /// `block_id` of the actions block; every button's `value` is an encoded [`ButtonValue`].
 pub const DECISION_BLOCK: &str = "decision";
+
+/// The most Slack takes as the text of a section: 3000 characters, against which bytes are
+/// counted here.
+const SECTION: usize = 3000;
+/// How many sections what is asked for is laid out in.
+const ITEM_SECTIONS: usize = 2;
+/// The room of a denial's reason in the line that says how a request ended. Whatever the
+/// modal that asks for the reason takes has room here: a character is five bytes at most as
+/// it is shown, which an `&` is.
+pub(crate) const DENIAL_REASON: usize = 1500;
+const _: () = assert!(REASON_MAX_CHARS * 5 <= DENIAL_REASON);
+/// About as much of a button's label as Slack shows.
+const BUTTON_LABEL: usize = 30;
+/// Stands where a text ends before its end.
+const ELLIPSIS: &str = "\u{2026}";
+/// What the first of the sections saying what is asked for starts with.
+const ASKS_FOR: &str = "*Asks for*";
+/// What the reason's section starts with.
+const REASON: &str = "*Reason*\n";
 
 /// A message body: the fallback text and the blocks. Serializes into the fields
 /// `chat.postMessage` and `chat.update` take.
@@ -36,6 +69,7 @@ pub struct Message {
 
 /// Renders `request` as it currently stands.
 pub fn render(request: &PermissionRequest) -> Message {
+    let layout = Layout::of(request);
     let mut blocks = vec![
         json!({
             "type": "header",
@@ -56,25 +90,19 @@ pub fn render(request: &PermissionRequest) -> Message {
                 })),
             ],
         }),
-        json!({
-            "type": "section",
-            "text": mrkdwn(format!(
-                "*Asks for*\n{}",
-                request
-                    .items
-                    .iter()
-                    .map(item)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )),
-        }),
-        json!({
-            "type": "section",
-            "text": mrkdwn(format!("*Reason*\n{}", quote(&request.reason))),
-        }),
     ];
+    blocks.extend(
+        layout
+            .asks
+            .into_iter()
+            .map(|text| json!({ "type": "section", "text": mrkdwn(text) })),
+    );
+    blocks.push(json!({ "type": "section", "text": mrkdwn(layout.reason) }));
+    if let Some(left_out) = &layout.left_out {
+        blocks.push(context(left_out.notice(request)));
+    }
     blocks.push(match &request.state {
-        RequestState::Pending => actions(request),
+        RequestState::Pending => actions(request, layout.left_out.is_none()),
         state => context(outcome(state)),
     });
     Message {
@@ -88,8 +116,142 @@ pub fn render(request: &PermissionRequest) -> Message {
     }
 }
 
-/// The buttons of a pending request.
-fn actions(request: &PermissionRequest) -> Value {
+/// Whether `request` has room in a message: everything it asks for, and its reason to the
+/// end. It is laid out as [`render`] lays it out, so that what is said here holds for what
+/// is posted.
+pub fn fits(request: &PermissionRequest) -> Result<(), TooLong> {
+    match Layout::of(request).left_out {
+        None => Ok(()),
+        Some(left_out) => Err(left_out),
+    }
+}
+
+/// What of a request has no room in a message. It reads as an answer to whoever asked: what
+/// is too long, by the measure it is held to, and what to do about it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TooLong {
+    /// The items, when not all of them are shown.
+    items: Option<ItemsLeftOut>,
+    /// How long the reason is as it is shown, when that is more than its room.
+    reason: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ItemsLeftOut {
+    /// How many items are shown: the first ones, up to the one that has no room.
+    shown: usize,
+    /// How many the request has.
+    asked: usize,
+    /// How long the line of the first item left out is.
+    next: usize,
+}
+
+impl fmt::Display for TooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::new();
+        if let Some(items) = &self.items {
+            // An item longer than a section has no room wherever it stands; any other is
+            // left out because of the ones before it.
+            parts.push(if items.next > SECTION {
+                format!(
+                    "item {} takes {} bytes as an approver is shown it, and at most {SECTION} fit",
+                    items.shown + 1,
+                    items.next
+                )
+            } else {
+                format!(
+                    "only the first {} of {} items fit in the message an approver is shown; \
+                     ask for the others in a request of their own",
+                    items.shown, items.asked
+                )
+            });
+        }
+        if let Some(len) = self.reason {
+            parts.push(format!(
+                "the reason takes {len} bytes as an approver is shown it, and at most {} fit",
+                SECTION - REASON.len()
+            ));
+        }
+        f.write_str(&parts.join("; "))
+    }
+}
+
+impl std::error::Error for TooLong {}
+
+impl TooLong {
+    /// What an approver reads under a request that is not shown whole.
+    fn notice(&self, request: &PermissionRequest) -> String {
+        let mut parts = Vec::new();
+        if let Some(items) = &self.items {
+            parts.push(format!(
+                "{} of {} items asked for",
+                items.asked - items.shown,
+                items.asked
+            ));
+        }
+        if self.reason.is_some() {
+            parts.push("part of the reason".to_owned());
+        }
+        format!(
+            "\u{26a0}\u{fe0f} This request is longer than a message holds. Not shown here: {}.{} \
+             Its id is {}.",
+            parts.join(", "),
+            match request.state {
+                RequestState::Pending => " It cannot be approved here.",
+                _ => "",
+            },
+            code(&request.id)
+        )
+    }
+}
+
+/// What a request says in the words of whoever asks, in the room a message has for it.
+struct Layout {
+    /// The sections that say what is asked for: the items in their order, each on a line
+    /// that is whole.
+    asks: Vec<String>,
+    /// The section that gives the reason.
+    reason: String,
+    /// What has no room, when not everything has.
+    left_out: Option<TooLong>,
+}
+
+impl Layout {
+    fn of(request: &PermissionRequest) -> Self {
+        let mut asks = vec![ASKS_FOR.to_owned()];
+        let mut items = None;
+        for (shown, line) in request.items.iter().map(item).enumerate() {
+            let section = asks.last_mut().expect("there is a section from the start");
+            if section.len() + 1 + line.len() <= SECTION {
+                section.push('\n');
+                section.push_str(&line);
+            } else if asks.len() < ITEM_SECTIONS && line.len() <= SECTION {
+                asks.push(line);
+            } else {
+                items = Some(ItemsLeftOut {
+                    shown,
+                    asked: request.items.len(),
+                    next: line.len(),
+                });
+                break;
+            }
+        }
+        if items.as_ref().is_some_and(|items| items.shown == 0) {
+            asks[0].push_str("\n_(not shown)_");
+        }
+        let quoted = quote(&request.reason, SECTION - REASON.len());
+        let reason = quoted.is_cut().then_some(quoted.len);
+        Self {
+            asks,
+            reason: format!("{REASON}{}", quoted.text),
+            left_out: (items.is_some() || reason.is_some()).then_some(TooLong { items, reason }),
+        }
+    }
+}
+
+/// The buttons of a pending request. The ones that approve are there for a request that is
+/// shown `whole`, and for no other.
+fn actions(request: &PermissionRequest, whole: bool) -> Value {
     let mut elements = Vec::new();
     let value = ButtonValue {
         request: request.id.clone(),
@@ -97,7 +259,7 @@ fn actions(request: &PermissionRequest) -> Value {
         max_duration: None,
     }
     .encode();
-    if as_requested_is_allowed(request) {
+    if whole && as_requested_is_allowed(request) {
         elements.push(json!({
             "type": "button",
             "action_id": ACTION_APPROVE,
@@ -109,22 +271,24 @@ fn actions(request: &PermissionRequest) -> Value {
             .encode(),
             "style": "primary",
             "text": plain(match request.requested_for {
-                Some(span) => format!("Approve for {}", duration(span)),
+                Some(span) => approve_label(span),
                 None => "Approve without expiry".to_owned(),
             }),
         }));
     }
-    elements.push(json!({
-        "type": "button",
-        "action_id": ACTION_APPROVE_WITH,
-        "value": ButtonValue {
-            request: request.id.clone(),
-            expires_in: None,
-            max_duration: request.max_duration,
-        }
-        .encode(),
-        "text": plain("Approve with expiry…"),
-    }));
+    if whole {
+        elements.push(json!({
+            "type": "button",
+            "action_id": ACTION_APPROVE_WITH,
+            "value": ButtonValue {
+                request: request.id.clone(),
+                expires_in: None,
+                max_duration: request.max_duration,
+            }
+            .encode(),
+            "text": plain("Approve with expiry…"),
+        }));
+    }
     elements.push(json!({
         "type": "button",
         "action_id": ACTION_DENY,
@@ -133,6 +297,18 @@ fn actions(request: &PermissionRequest) -> Value {
         "text": plain("Deny…"),
     }));
     json!({ "type": "actions", "block_id": DECISION_BLOCK, "elements": elements })
+}
+
+/// The label of the button that approves for the time asked. Slack shows about thirty
+/// characters of a label, and a time that would end in the middle is not named: it is read
+/// in full above the buttons.
+fn approve_label(requested_for: Span) -> String {
+    let label = format!("Approve for {}", duration(requested_for));
+    if label.len() <= BUTTON_LABEL {
+        label
+    } else {
+        "Approve as requested".to_owned()
+    }
 }
 
 /// Whether approving for exactly `requested_for` can succeed under `max_duration`.
@@ -169,7 +345,7 @@ fn outcome(state: &RequestState) -> String {
             escape(by),
             date(*at),
             match denial_reason {
-                Some(reason) => format!(": {}", escape(reason)),
+                Some(reason) => format!(": {}", shown_denial_reason(reason).text),
                 None => String::new(),
             }
         ),
@@ -182,6 +358,20 @@ fn outcome(state: &RequestState) -> String {
             )
         }
     }
+}
+
+/// The reason given for denying a request, in the room it has.
+fn shown_denial_reason(reason: &str) -> Bounded {
+    let mut shown = Bounded::new(DENIAL_REASON);
+    reason.chars().for_each(|c| shown.push_char(c));
+    shown
+}
+
+/// How long a reason given for denying a request is as it is shown, when that is more than
+/// the room it has: [`DENIAL_REASON`] bytes.
+pub(crate) fn denial_reason_too_long(reason: &str) -> Option<usize> {
+    let shown = shown_denial_reason(reason);
+    shown.is_cut().then_some(shown.len)
 }
 
 fn state_name(state: &RequestState) -> &'static str {
@@ -285,14 +475,23 @@ fn duration(span: Span) -> String {
 pub(crate) fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
-        match c {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            c => escaped.push(c),
+        match entity(c) {
+            Some(entity) => escaped.push_str(entity),
+            None => escaped.push(c),
         }
     }
     escaped
+}
+
+/// The entity that stands for `c`, where `c` is one of the three Slack reads its syntax
+/// out of.
+fn entity(c: char) -> Option<&'static str> {
+    match c {
+        '&' => Some("&amp;"),
+        '<' => Some("&lt;"),
+        '>' => Some("&gt;"),
+        _ => None,
+    }
 }
 
 /// A value in a code span, on one line: a name, a regular expression, a path. It is shown in
@@ -335,23 +534,81 @@ fn is_line_break(c: char) -> bool {
     )
 }
 
-/// The reason, every line of it in a quote.
-fn quote(text: &str) -> String {
+/// The reason, every line of it in a quote, in a room of `room` bytes.
+fn quote(text: &str, room: usize) -> Bounded {
+    let mut quoted = Bounded::new(room);
     if text.trim().is_empty() {
-        return "_(no reason given)_".to_owned();
+        quoted.push("_(no reason given)_");
+        return quoted;
     }
-    text.replace("\r\n", "\n")
+    let text = text.replace("\r\n", "\n");
+    for (number, line) in text
         .trim_end_matches(is_line_break)
         .split(is_line_break)
-        .map(|line| {
-            let line: String = line
-                .chars()
-                .map(|c| if c.is_control() { ' ' } else { c })
-                .collect();
-            format!("> {}", escape(&line))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .enumerate()
+    {
+        quoted.push(if number == 0 { "> " } else { "\n> " });
+        for c in line.chars() {
+            quoted.push_char(if c.is_control() { ' ' } else { c });
+        }
+    }
+    quoted
+}
+
+/// Text written piece by piece into a room of so many bytes. A piece is taken whole or not
+/// at all, and from the first that has no room nothing more is taken: an ellipsis stands
+/// where the text ends then. So a text is never cut inside a character, an entity, or the
+/// mark that starts a quoted line.
+struct Bounded {
+    text: String,
+    room: usize,
+    /// Where the text is cut when the next piece has no room: the last place between two
+    /// pieces that leaves the ellipsis its room.
+    mark: usize,
+    /// How long the text is with every piece taken.
+    len: usize,
+}
+
+impl Bounded {
+    fn new(room: usize) -> Self {
+        debug_assert!(room >= ELLIPSIS.len());
+        Self {
+            text: String::new(),
+            room,
+            mark: 0,
+            len: 0,
+        }
+    }
+
+    /// Whether a piece had no room.
+    fn is_cut(&self) -> bool {
+        self.len > self.room
+    }
+
+    fn push(&mut self, piece: &str) {
+        let cut = self.is_cut();
+        self.len += piece.len();
+        if cut {
+            return;
+        }
+        if self.text.len() + ELLIPSIS.len() <= self.room {
+            self.mark = self.text.len();
+        }
+        if self.is_cut() {
+            self.text.truncate(self.mark);
+            self.text.push_str(ELLIPSIS);
+        } else {
+            self.text.push_str(piece);
+        }
+    }
+
+    /// Takes `c` as text that stands for itself, the way [`escape`] writes it.
+    fn push_char(&mut self, c: char) {
+        match entity(c) {
+            Some(entity) => self.push(entity),
+            None => self.push(c.encode_utf8(&mut [0; 4])),
+        }
+    }
 }
 
 fn plain(text: impl Into<String>) -> Value {
@@ -444,6 +701,111 @@ mod tests {
             .find(|text| text.starts_with(label))
             .unwrap_or_else(|| panic!("no section {label}"))
             .to_owned()
+    }
+
+    /// A request that asks for domains, each on a line of the length given. The domains are
+    /// numbered, so that every line is told from the others.
+    fn asking(lines: &[usize]) -> PermissionRequest {
+        let mut request = request(RequestState::Pending);
+        request.items = lines
+            .iter()
+            .enumerate()
+            .map(|(number, line)| {
+                // The bullet, the word and the code span around the name take 13 bytes.
+                let name = format!("{number:03}.");
+                RequestedItem::Permission(Permission::Domain(format!(
+                    "{name}{}",
+                    "a".repeat(line - 13 - name.len())
+                )))
+            })
+            .collect();
+        request
+    }
+
+    /// The sections that say what is asked for: the ones before the reason's.
+    fn asks(message: &Message) -> Vec<String> {
+        let mut sections: Vec<String> = message
+            .blocks
+            .iter()
+            .filter(|block| block["type"] == "section")
+            .filter_map(|block| block["text"]["text"].as_str())
+            .map(str::to_owned)
+            .collect();
+        let reason = sections.pop().expect("a section for the reason");
+        assert!(reason.starts_with("*Reason*\n"), "{reason}");
+        sections
+    }
+
+    fn lengths(sections: &[String]) -> Vec<usize> {
+        sections.iter().map(String::len).collect()
+    }
+
+    /// The text of every context block: what is said of a request that is not shown whole,
+    /// and how a decided one ended.
+    fn contexts(message: &Message) -> Vec<String> {
+        message
+            .blocks
+            .iter()
+            .filter(|block| block["type"] == "context")
+            .map(|block| block["elements"][0]["text"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    fn button_ids(message: &Message) -> Vec<String> {
+        buttons(message).into_iter().map(|(id, _, _)| id).collect()
+    }
+
+    /// Slack's limits as its documentation gives them, held to in bytes, and the room this
+    /// module keeps for the texts of a whole message.
+    fn assert_slack_takes(message: &Message) {
+        let within = |text: &Value, most: usize| {
+            let text = text.as_str().unwrap_or_else(|| panic!("no text: {text}"));
+            assert!(
+                (1..=most).contains(&text.len()),
+                "{} bytes where at most {most} are taken: {text}",
+                text.len()
+            );
+            text.len()
+        };
+        assert!(
+            message.blocks.len() <= 50,
+            "{} blocks",
+            message.blocks.len()
+        );
+        within(&Value::from(message.text.clone()), 4000);
+        let mut total = 0;
+        for block in &message.blocks {
+            match block["type"].as_str().unwrap() {
+                "header" => total += within(&block["text"]["text"], 150),
+                "section" => match block["fields"].as_array() {
+                    Some(fields) => {
+                        assert!(fields.len() <= 10);
+                        for field in fields {
+                            total += within(&field["text"], 2000);
+                        }
+                    }
+                    None => total += within(&block["text"]["text"], 3000),
+                },
+                "context" => {
+                    let elements = block["elements"].as_array().unwrap();
+                    assert!(elements.len() <= 10);
+                    for element in elements {
+                        total += within(&element["text"], 3000);
+                    }
+                }
+                "actions" => {
+                    let elements = block["elements"].as_array().unwrap();
+                    assert!((1..=25).contains(&elements.len()));
+                    for element in elements {
+                        total += within(&element["text"]["text"], 75);
+                        within(&element["value"], 2000);
+                        within(&element["action_id"], 255);
+                    }
+                }
+                other => panic!("a block of type {other}"),
+            }
+        }
+        assert!(total < 12_000, "{total} bytes of text in all");
     }
 
     #[test]
@@ -815,5 +1177,442 @@ mod tests {
             outcome.starts_with("\u{26d4} Denied by alice on <!date^"),
             "{outcome}"
         );
+    }
+
+    #[test]
+    fn what_is_asked_for_goes_into_two_sections_a_line_at_a_time() {
+        // One section while it holds every line: the label's 10 bytes, and 29 lines of 100
+        // with the line break before each.
+        let request = asking(&[100; 29]);
+        let sections = asks(&render(&request));
+        assert_eq!(lengths(&sections), [10 + 29 * 101]);
+        assert_eq!(fits(&request), Ok(()));
+
+        // The line that has no room there starts the second section, whole. Nothing else
+        // changes for the approver.
+        let request = asking(&[100; 30]);
+        let message = render(&request);
+        let sections = asks(&message);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].len(), 10 + 29 * 101);
+        assert_eq!(sections[1], format!("• domain `029.{}`", "a".repeat(83)));
+        assert_eq!(fits(&request), Ok(()));
+        assert_eq!(button_ids(&message), ["approve", "approve_with", "deny"]);
+        assert_eq!(contexts(&message), Vec::<String>::new());
+
+        // A section is filled to its last byte, and not past it.
+        let mut lines = vec![100; 28];
+        lines.push(161);
+        assert_eq!(lengths(&asks(&render(&asking(&lines)))), [3000]);
+        lines[28] = 162;
+        assert_eq!(
+            lengths(&asks(&render(&asking(&lines)))),
+            [10 + 28 * 101, 162]
+        );
+
+        // Two sections hold 58 such lines: 29 after the label, and 29 without one. Every
+        // item is there once, on a line of its own, in the order asked.
+        let request = asking(&[100; 58]);
+        let message = render(&request);
+        let sections = asks(&message);
+        assert_eq!(lengths(&sections), [10 + 29 * 101, 29 * 101 - 1]);
+        let lines: Vec<&str> = sections
+            .iter()
+            .flat_map(|section| section.lines())
+            .collect();
+        assert_eq!(lines.len(), 1 + 58);
+        assert_eq!(lines[0], "*Asks for*");
+        for (number, line) in lines[1..].iter().enumerate() {
+            assert_eq!(*line, format!("• domain `{number:03}.{}`", "a".repeat(83)));
+        }
+        assert_eq!(fits(&request), Ok(()));
+        assert_eq!(button_ids(&message), ["approve", "approve_with", "deny"]);
+        assert_slack_takes(&message);
+
+        // One item may take a section by itself; the label stands alone before it then.
+        let request = asking(&[3000]);
+        assert_eq!(lengths(&asks(&render(&request))), [10, 3000]);
+        assert_eq!(fits(&request), Ok(()));
+    }
+
+    #[test]
+    fn a_request_with_no_room_is_not_shown_whole_and_cannot_be_approved() {
+        // One line more than two sections hold.
+        let request = asking(&[100; 59]);
+        assert_eq!(
+            fits(&request).unwrap_err().to_string(),
+            "only the first 58 of 59 items fit in the message an approver is shown; ask for \
+             the others in a request of their own"
+        );
+        let message = render(&request);
+        let sections = asks(&message);
+        assert_eq!(lengths(&sections), [10 + 29 * 101, 29 * 101 - 1]);
+        assert!(all_text(&message).contains("`057."));
+        assert!(!all_text(&message).contains("`058."));
+        assert_eq!(
+            contexts(&message),
+            [
+                "\u{26a0}\u{fe0f} This request is longer than a message holds. Not shown here: 1 \
+                 of 59 items asked for. It cannot be approved here. Its id is `r1`."
+            ]
+        );
+        assert_eq!(button_ids(&message), ["deny"]);
+        assert_slack_takes(&message);
+
+        // An item longer than a section has no room wherever it stands, and what comes
+        // after it is not shown either: the list ends where it is no longer whole.
+        let request = asking(&[100, 3001, 100]);
+        assert_eq!(
+            fits(&request).unwrap_err().to_string(),
+            "item 2 takes 3001 bytes as an approver is shown it, and at most 3000 fit"
+        );
+        let message = render(&request);
+        assert_eq!(
+            asks(&message),
+            [format!("*Asks for*\n• domain `000.{}`", "a".repeat(83))]
+        );
+        assert!(
+            contexts(&message)[0].contains("Not shown here: 2 of 3 items asked for."),
+            "{:?}",
+            contexts(&message)
+        );
+        assert_eq!(button_ids(&message), ["deny"]);
+        assert_slack_takes(&message);
+
+        // The first one already: nothing stands under the label then, and that is said.
+        let request = asking(&[3001]);
+        assert_eq!(
+            fits(&request).unwrap_err().to_string(),
+            "item 1 takes 3001 bytes as an approver is shown it, and at most 3000 fit"
+        );
+        let message = render(&request);
+        assert_eq!(asks(&message), ["*Asks for*\n_(not shown)_"]);
+        assert!(
+            contexts(&message)[0].contains("Not shown here: 1 of 1 items asked for."),
+            "{:?}",
+            contexts(&message)
+        );
+        assert_eq!(button_ids(&message), ["deny"]);
+        assert_slack_takes(&message);
+
+        // An item that fills a section is not too long by itself: two of them are, since
+        // the first section has the label in it.
+        assert_eq!(
+            fits(&asking(&[3000, 3000])).unwrap_err().to_string(),
+            "only the first 1 of 2 items fit in the message an approver is shown; ask for \
+             the others in a request of their own"
+        );
+
+        // The reason has one section: the label, and 2991 bytes of the reason as it is
+        // quoted.
+        let mut request = self::request(RequestState::Pending);
+        request.reason = "a".repeat(2989);
+        assert_eq!(fits(&request), Ok(()));
+        let message = render(&request);
+        assert_eq!(
+            section(&message, "*Reason*"),
+            format!("*Reason*\n> {}", "a".repeat(2989))
+        );
+        assert_eq!(button_ids(&message), ["approve", "approve_with", "deny"]);
+        assert_eq!(contexts(&message), Vec::<String>::new());
+        assert_slack_takes(&message);
+
+        // A byte more: the ellipsis has its room within the section.
+        request.reason.push('a');
+        assert_eq!(
+            fits(&request).unwrap_err().to_string(),
+            "the reason takes 2992 bytes as an approver is shown it, and at most 2991 fit"
+        );
+        let message = render(&request);
+        assert_eq!(
+            section(&message, "*Reason*"),
+            format!("*Reason*\n> {}\u{2026}", "a".repeat(2986))
+        );
+        assert_eq!(
+            contexts(&message),
+            [
+                "\u{26a0}\u{fe0f} This request is longer than a message holds. Not shown here: \
+                 part of the reason. It cannot be approved here. Its id is `r1`."
+            ]
+        );
+        assert_eq!(button_ids(&message), ["deny"]);
+        assert_slack_takes(&message);
+
+        // Both at once are said at once, to whoever asked and to whoever reads.
+        let mut request = asking(&[100; 59]);
+        request.reason = "a".repeat(5000);
+        assert_eq!(
+            fits(&request).unwrap_err().to_string(),
+            "only the first 58 of 59 items fit in the message an approver is shown; ask for \
+             the others in a request of their own; the reason takes 5002 bytes as an approver \
+             is shown it, and at most 2991 fit"
+        );
+        assert_eq!(
+            contexts(&render(&request)),
+            [
+                "\u{26a0}\u{fe0f} This request is longer than a message holds. Not shown here: 1 \
+                 of 59 items asked for, part of the reason. It cannot be approved here. Its id \
+                 is `r1`."
+            ]
+        );
+
+        // A request decided before is updated all the same. Its message says what is not
+        // shown and how it ended, and there is nothing left to approve. The id is a value
+        // like any other.
+        let at: Timestamp = "2026-11-06T10:05:00Z".parse().unwrap();
+        request.id = "<!channel>".into();
+        for state in [
+            RequestState::Approved {
+                by: "alice".into(),
+                at,
+                expires_at: None,
+            },
+            RequestState::Denied {
+                by: "alice".into(),
+                at,
+                denial_reason: None,
+            },
+            RequestState::Expired,
+            RequestState::Revoked {
+                by: "alice".into(),
+                at,
+            },
+        ] {
+            request.state = state;
+            assert!(fits(&request).is_err());
+            let message = render(&request);
+            let contexts = contexts(&message);
+            assert_eq!(contexts.len(), 2, "{contexts:?}");
+            assert_eq!(
+                contexts[0],
+                "\u{26a0}\u{fe0f} This request is longer than a message holds. Not shown here: 1 \
+                 of 59 items asked for, part of the reason. Its id is `&lt;!channel&gt;`."
+            );
+            assert!(
+                !message
+                    .blocks
+                    .iter()
+                    .any(|block| block["type"] == "actions"),
+                "{contexts:?}"
+            );
+            assert_eq!(message.blocks.last().unwrap()["type"], "context");
+            assert_slack_takes(&message);
+        }
+    }
+
+    #[test]
+    fn a_reason_is_cut_between_characters_entities_and_lines() {
+        let cut = |reason: String| {
+            let mut request = request(RequestState::Pending);
+            request.reason = reason;
+            assert!(fits(&request).is_err());
+            let message = render(&request);
+            assert_slack_takes(&message);
+            section(&message, "*Reason*")
+        };
+        // Three bytes a character: 996 of them fit beside the mark of the quote. Of 997, as
+        // many are shown as leave the ellipsis its room.
+        let mut whole = request(RequestState::Pending);
+        whole.reason = "あ".repeat(996);
+        assert_eq!(fits(&whole), Ok(()));
+        assert_eq!(
+            cut("あ".repeat(997)),
+            format!("*Reason*\n> {}\u{2026}", "あ".repeat(995))
+        );
+        // Four bytes a character.
+        assert_eq!(
+            cut("\u{1f642}".repeat(1000)),
+            format!("*Reason*\n> {}\u{2026}", "\u{1f642}".repeat(746))
+        );
+        // An entity is there whole or not at all.
+        assert_eq!(
+            cut("&".repeat(1000)),
+            format!("*Reason*\n> {}\u{2026}", "&amp;".repeat(597))
+        );
+        // Every line shown is a quoted one, and the text ends in one.
+        assert_eq!(
+            cut("line\n".repeat(1000)),
+            format!("*Reason*\n{}\u{2026}", vec!["> line"; 427].join("\n"))
+        );
+        // The mark that starts a quoted line is whole or not there: 2988 bytes of the first
+        // line leave the ellipsis its room and the second line none.
+        assert_eq!(
+            cut(format!("{}\nsecond", "a".repeat(2986))),
+            format!("*Reason*\n> {}\u{2026}", "a".repeat(2986))
+        );
+        // Megabytes are no different.
+        let text = cut("理由 & <more>\n".repeat(100_000));
+        assert!(text.len() <= 3000, "{}", text.len());
+        assert!(text.ends_with('\u{2026}'), "{text}");
+        assert!(
+            text.lines().skip(1).all(|line| line.starts_with("> ")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_long_denial_reason_ends_in_an_ellipsis() {
+        let outcome = |reason: String| {
+            let message = render(&request(RequestState::Denied {
+                by: "alice".into(),
+                at: "2026-11-06T10:05:00Z".parse().unwrap(),
+                denial_reason: Some(reason),
+            }));
+            assert_slack_takes(&message);
+            contexts(&message).pop().unwrap()
+        };
+        // Fifteen hundred bytes are shown as they are.
+        let whole = "a".repeat(1500);
+        assert!(outcome(whole.clone()).ends_with(&format!(">: {whole}")));
+        assert_eq!(denial_reason_too_long(&whole), None);
+        // A byte more, and the ellipsis has its room among them.
+        let long = "a".repeat(1501);
+        assert!(outcome(long.clone()).ends_with(&format!(">: {}\u{2026}", "a".repeat(1497))));
+        assert_eq!(denial_reason_too_long(&long), Some(1501));
+        // An entity is whole here too, and so is a character of several bytes.
+        assert!(outcome("<".repeat(500)).ends_with(&format!(">: {}\u{2026}", "&lt;".repeat(374))));
+        assert_eq!(denial_reason_too_long(&"<".repeat(500)), Some(2000));
+        assert!(outcome("却".repeat(600)).ends_with(&format!(">: {}\u{2026}", "却".repeat(499))));
+        assert_eq!(denial_reason_too_long(&"却".repeat(600)), Some(1800));
+    }
+
+    #[test]
+    fn what_the_denial_modal_takes_as_a_reason_is_shown_whole() {
+        // As many characters as the modal takes, of the kinds that are longest as they are
+        // shown: the three written as entities, and characters of one to four bytes.
+        for c in [
+            '&',
+            '<',
+            '>',
+            'a',
+            '\n',
+            'é',
+            '却',
+            '\u{1f642}',
+            '\u{10ffff}',
+        ] {
+            let reason = c.to_string().repeat(REASON_MAX_CHARS);
+            assert_eq!(denial_reason_too_long(&reason), None, "{c:?}");
+            let message = render(&request(RequestState::Denied {
+                by: "alice".into(),
+                at: "2026-11-06T10:05:00Z".parse().unwrap(),
+                denial_reason: Some(reason.clone()),
+            }));
+            assert_slack_takes(&message);
+            let outcome = contexts(&message).pop().unwrap();
+            assert!(
+                outcome.ends_with(&format!(">: {}", escape(&reason))),
+                "{c:?}"
+            );
+        }
+        // The room is no more than that: one `&` more has none.
+        assert_eq!(
+            denial_reason_too_long(&"&".repeat(REASON_MAX_CHARS + 1)),
+            Some(5 * (REASON_MAX_CHARS + 1))
+        );
+    }
+
+    #[test]
+    fn a_time_too_long_for_the_button_is_not_named_on_it() {
+        let shown = |time: &str| {
+            let mut request = request(RequestState::Pending);
+            request.requested_for = Some(time.parse().unwrap());
+            request.max_duration = None;
+            let message = render(&request);
+            assert_slack_takes(&message);
+            message
+        };
+        // Thirty bytes of a label are shown, twelve of them before the time.
+        assert_eq!(buttons(&shown("8766000h"))[0].2, "Approve for 8766000h");
+        assert_eq!(
+            buttons(&shown("100h 59m 59s 999ms"))[0].2,
+            "Approve for 100h 59m 59s 999ms"
+        );
+        // A byte more would not be shown. The button then says what it does without the
+        // time and approves for the same time, which is read in full above it.
+        let message = shown("1000h 59m 59s 999ms");
+        assert_eq!(
+            buttons(&message)[0],
+            (
+                "approve".to_owned(),
+                r#"{"request":"r1","expires_in":"PT1000H59M59.999S"}"#.to_owned(),
+                "Approve as requested".to_owned()
+            )
+        );
+        assert!(
+            all_text(&message).contains("*Requested for*\\n1000h 59m 59s 999ms"),
+            "{}",
+            all_text(&message)
+        );
+    }
+
+    #[test]
+    fn a_message_at_its_fullest_is_what_slack_takes() {
+        let name = "n".repeat(64);
+        let at = Timestamp::MAX;
+        let states = || {
+            [
+                RequestState::Pending,
+                RequestState::Approved {
+                    by: name.clone(),
+                    at,
+                    expires_at: Some(at),
+                },
+                RequestState::Denied {
+                    by: name.clone(),
+                    at,
+                    denial_reason: Some("&".repeat(5000)),
+                },
+                RequestState::Expired,
+                RequestState::Revoked {
+                    by: name.clone(),
+                    at,
+                },
+            ]
+        };
+        // Every name as long as an identifier may be, times with every unit at its most,
+        // and the three sections full to the last byte.
+        let longest: Span = "175307616h 59m 59s 999ms 999us 999ns".parse().unwrap();
+        let full = |state: RequestState| {
+            let mut request = asking(&[2989, 3000]);
+            request.id = name.clone();
+            request.environment = name.clone();
+            request.reason = "a".repeat(2989);
+            request.requested_for = Some(longest);
+            request.max_duration = Some(longest);
+            request.requested_at = at;
+            request.state = state;
+            request
+        };
+        for state in states() {
+            let request = full(state);
+            assert_eq!(fits(&request), Ok(()));
+            let message = render(&request);
+            assert_eq!(lengths(&asks(&message)), [3000, 3000]);
+            assert_eq!(section(&message, "*Reason*").len(), 3000);
+            // Nothing is said to be left out: the one context there is says how a decided
+            // request ended.
+            let decided = !matches!(request.state, RequestState::Pending);
+            assert_eq!(contexts(&message).len(), usize::from(decided));
+            assert_slack_takes(&message);
+        }
+        // Past it in every part at once: a thousand items more than have room and a reason
+        // of megabytes, or a single item of a megabyte.
+        let mut lines = vec![2989, 3000];
+        lines.extend([100; 1000]);
+        for (lines, sections) in [
+            (lines.as_slice(), [3000, 3000].as_slice()),
+            ([1_000_000].as_slice(), [24].as_slice()),
+        ] {
+            for state in states() {
+                let mut request = full(state);
+                request.items = asking(lines).items;
+                request.reason = "理由 & <more>\n".repeat(100_000);
+                assert!(fits(&request).is_err());
+                let message = render(&request);
+                assert_eq!(lengths(&asks(&message)), sections);
+                assert_slack_takes(&message);
+            }
+        }
     }
 }

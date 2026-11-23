@@ -84,10 +84,12 @@ to say so.
 - **Approve for …** grants exactly what was requested. The button is omitted when the
   policy could not accept it, for example when the requested duration exceeds the
   permission set's `max_request_duration`. A set the environment's owner may choose for it
-  (`selectable_permission_sets`) has no limit there.
+  (`selectable_permission_sets`) has no limit there. It reads **Approve as requested**
+  when the time asked for is too long to name on a button.
 - **Approve with expiry…** opens a dialog asking how long the grants should last, such as
   `1h 30m` or `2d`. Leave it empty for grants that never expire, where the policy allows.
-- **Deny…** opens a dialog for an optional reason, which the requester can read.
+- **Deny…** opens a dialog for an optional reason of at most 300 characters, which the
+  requester can read.
 
 After a decision the message is rewritten with the outcome. Decisions made elsewhere, such
 as over the admin API, or a request expiring undecided, update the message too.
@@ -99,6 +101,31 @@ approver sees. Nothing changes in that case.
 Whatever a request says is shown as text. Most of it is written by the environment that
 asks, the reason and what it asks for, and none of it can mention a person or a channel,
 or show a link under another label.
+
+### How long a request may be
+
+An approver decides on what the message shows, so a request is taken only when the message
+shows all of it. Where `[slack]` is configured, a request that would not fit is refused
+when it is made: `mondenkind request` ends with `invalid_request` and says what is too
+long, nothing is recorded and nobody is asked. Without `[slack]` nothing is measured.
+
+Lengths are counted in bytes of the text as the message shows it. A Japanese character
+takes three bytes in a reason. In what is asked for, a character that is not printable
+ASCII is written as `\u{…}` and takes six bytes or more, eight for a Japanese one.
+
+- **What is asked for** has about 6000 bytes: two parts of 3000, and a line is never
+  split between them. Some dozens of items fit, 58 when each takes a line of 100 bytes.
+  One item may take 3000 bytes at most. A request with more is refused with `only the
+  first 58 of 59 items fit`; the rest goes into a request of its own.
+- **The reason** has 2991 bytes, about 990 Japanese characters. A longer one is refused
+  with `the reason takes 3200 bytes as an approver is shown it, and at most 2991 fit`.
+- **The reason of a denial** is held to 300 characters by the dialog. One given over the
+  admin API or the tailnet has no limit: the message shows its first 1500 bytes and an
+  ellipsis, and the requester reads all of it.
+
+A request that was taken before these limits, or while `[slack]` was not configured, may
+still be too long. Its message shows what fits, says what is left out and the request's
+id, and offers **Deny…** only: what cannot be read whole cannot be approved in Slack.
 
 ### In a channel
 
@@ -135,6 +162,10 @@ goes to that user as before, also when the environment draws on such a group
   instead`: the post to the group's `slack_channel` failed, for the reason the line gives.
   `not_in_channel`: invite the app to the channel. `channel_not_found`: the ID is wrong, or
   the channel is private and the app is not in it. `is_archived`: the channel is archived.
+- `chat.postMessage failed: invalid_blocks (...)` or `chat.update failed: ...`: Slack did
+  not take a message. What Slack said about it follows in the parentheses, such as which
+  block is too long. ProxyBox keeps its messages within Slack's limits as documented, so
+  this is worth reporting with the line.
 - Someone clicks a button in a channel and is told they are `not a known user`: their
   Slack member ID is no user's `slack` in the definitions.
 - Buttons do nothing: check that Socket Mode and Interactivity are enabled for the app

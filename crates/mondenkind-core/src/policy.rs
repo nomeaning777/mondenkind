@@ -741,30 +741,48 @@ impl Policy {
         Ok(())
     }
 
-    /// Records a pending request after checking that its environment exists and that every
-    /// permission set it names is requestable by that environment. The request is recorded
-    /// as that environment's under its present owner.
+    /// Records a pending request after checking it as
+    /// [`check_submission`](Self::check_submission) does. The request is recorded as that
+    /// environment's under its present owner.
     pub fn submit_request(&mut self, mut request: PermissionRequest) -> Result<(), PolicyError> {
+        request.owner = Some(self.requester(&request)?.owner.clone());
+        self.requests.insert(request.id.clone(), request);
+        Ok(())
+    }
+
+    /// Whether [`submit_request`](Self::submit_request) would record `request`, and why not
+    /// otherwise; nothing is recorded. For whoever has a reason of their own to refuse a
+    /// request and gives it only for one the policy would take.
+    pub fn check_submission(&self, request: &PermissionRequest) -> Result<(), PolicyError> {
+        self.requester(request).map(|_| ())
+    }
+
+    /// The environment `request` is from, when the request may be recorded: it is pending
+    /// and new, its environment exists and has someone to approve for it, and that
+    /// environment may ask for everything in it. A permission set it names is requestable
+    /// by the environment, a secret is one of its principals', and no way into another
+    /// environment is asked for.
+    fn requester(&self, request: &PermissionRequest) -> Result<&IsolatedEnvironment, PolicyError> {
         if !request.is_pending() {
             return Err(RequestError::NotPending(request.id.clone()).into());
         }
         if self.requests.contains_key(&request.id) {
-            return Err(PolicyError::DuplicateRequest(request.id));
+            return Err(PolicyError::DuplicateRequest(request.id.clone()));
         }
         let environment = self
             .environments
             .get(&request.environment)
             .ok_or_else(|| PolicyError::UnknownEnvironment(request.environment.clone()))?;
         if self.approvers(environment).is_empty() {
-            return Err(PolicyError::NoApprover(request.environment));
+            return Err(PolicyError::NoApprover(request.environment.clone()));
         }
         for item in &request.items {
             match item {
                 RequestedItem::Set(id) => {
                     if !self.requestable_sets(environment).any(|set| set.id == *id) {
                         return Err(PolicyError::NotRequestable {
-                            request: request.id,
-                            environment: request.environment,
+                            request: request.id.clone(),
+                            environment: request.environment.clone(),
                             permission_set: id.clone(),
                         });
                     }
@@ -772,8 +790,8 @@ impl Policy {
                 RequestedItem::Permission(Permission::Secret { secret, .. }) => {
                     if !self.secret_available_to(environment, secret) {
                         return Err(PolicyError::SecretNotAvailable {
-                            request: request.id,
-                            environment: request.environment,
+                            request: request.id.clone(),
+                            environment: request.environment.clone(),
                             secret: secret.clone(),
                         });
                     }
@@ -781,14 +799,14 @@ impl Policy {
                 // Whoever approves answers for the environment that asks, not for the one
                 // it would get into: who reaches whose environments is written in the sets.
                 RequestedItem::Permission(Permission::Environment(_)) => {
-                    return Err(PolicyError::EnvironmentNotRequestable(request.id));
+                    return Err(PolicyError::EnvironmentNotRequestable(request.id.clone()));
                 }
                 // Whoever approves answers for the environment, and is not thereby the one
                 // to say which of the bastion's roles it may hold: a role names no target,
                 // and what it reaches is decided elsewhere. Which environments may hold or
                 // ask for which roles is written in the sets.
                 RequestedItem::Permission(Permission::Warpgate(_)) => {
-                    return Err(PolicyError::WarpgateRoleNotRequestable(request.id));
+                    return Err(PolicyError::WarpgateRoleNotRequestable(request.id.clone()));
                 }
                 RequestedItem::Permission(
                     Permission::Http(_)
@@ -800,9 +818,7 @@ impl Policy {
                 ) => {}
             }
         }
-        request.owner = Some(environment.owner.clone());
-        self.requests.insert(request.id.clone(), request);
-        Ok(())
+        Ok(environment)
     }
 
     /// Whether `secret` belongs to one of `environment`'s principals and is declared.
@@ -2730,6 +2746,56 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn a_submission_is_checked_without_being_recorded() {
+        let mut policy = policy();
+        let ad_hoc = || vec![RequestedItem::Permission(exact("example.com"))];
+        // What the check says is what submitting does, on a policy of its own.
+        let checked = |policy: &Policy, request: PermissionRequest| {
+            let checked = policy.check_submission(&request);
+            assert_eq!(policy.clone().submit_request(request), checked);
+            checked
+        };
+
+        // A request that would be recorded is said to be one, as often as it is asked, and
+        // is not recorded by that.
+        assert_eq!(checked(&policy, request("r1", "dev", ad_hoc())), Ok(()));
+        assert_eq!(checked(&policy, request("r1", "dev", ad_hoc())), Ok(()));
+        assert!(policy.request(&request_id("r1")).is_none());
+        assert_eq!(policy.requests().count(), 0);
+
+        // One that would be refused is refused for the same reason.
+        assert_eq!(
+            checked(&policy, request("r1", "ghost", ad_hoc())),
+            Err(PolicyError::UnknownEnvironment(env_id("ghost")))
+        );
+        for set in ["nodejs", "cloud"] {
+            let error = checked(
+                &policy,
+                request("r1", "dev", vec![RequestedItem::Set(set_id(set))]),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, PolicyError::NotRequestable { ref permission_set, .. } if *permission_set == set_id(set)),
+                "{error}"
+            );
+        }
+        let mut decided = request("r2", "dev", ad_hoc());
+        decided.expire().unwrap();
+        assert!(matches!(
+            checked(&policy, decided),
+            Err(PolicyError::Request(RequestError::NotPending(_)))
+        ));
+        policy
+            .submit_request(request("r1", "dev", ad_hoc()))
+            .unwrap();
+        assert_eq!(
+            checked(&policy, request("r1", "dev", ad_hoc())),
+            Err(PolicyError::DuplicateRequest(request_id("r1")))
+        );
+        assert_eq!(policy.requests().count(), 1);
     }
 
     /// The fixture plus users bob and carol, with `infra` having `members`.

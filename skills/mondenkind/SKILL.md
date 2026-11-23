@@ -57,7 +57,11 @@ access with the `mondenkind` command:
    `--read`, `--domain` and `--tcp` may be combined in one request.
    Pick a duration (`--for`) that covers the task; the owner may shorten it.
 
-   The reason is read by a person. Say what you are doing and why the access is needed.
+   The reason is read by a person. Say what you are doing and why the access is needed,
+   in a few sentences. The owner must be shown the whole request in one message, so one
+   that is too long is refused at once (`too long to be shown to its approvers`) and
+   nobody is asked. The message says what is too long: shorten the reason, or ask for
+   fewer items and put the rest in a second request.
 
 4. Act on the exit status of `mondenkind request --wait`:
 
