@@ -273,7 +273,10 @@ The choices, at Warpgate:
   from anywhere else that reaches it: weigh that against who logs in there with a password.
 - **Keep it, and keep the two apart**: have ProxyBox's calls to `url` reach Warpgate from
   another address than the environments' logins do. A block then stops the logins and
-  leaves the keeping of users, and so the taking of roles, at work.
+  leaves the keeping of users, and so the taking of roles, at work. The logins come from
+  ProxyBox's tailnet node where `[warpgate.ssh] host` is a name on the tailnet, and from the
+  host's network otherwise; the calls come from the node with `via_tailnet = true`, and from
+  the host's network without it. Setting both the same way puts them at one address.
 - **Keep it as it is**, and lift a block by hand when it happens (Warpgate lists the
   addresses it blocks). ProxyBox's log says that the token is not taken, and why that may be.
 
@@ -285,6 +288,7 @@ url = "https://warpgate.example.com:8888"
 token_file = "/etc/mondenkind/secrets/warpgate-token"
 ca_file = "/etc/mondenkind/warpgate-ca.pem" # optional
 user_prefix = "mk" # the default
+via_tailnet = false # the default
 
 [warpgate.ssh]
 host = "warpgate.example.com"
@@ -294,8 +298,8 @@ any_client = false # the default
 ```
 
 - `url` is Warpgate's web interface, where its API is: an `https://` address and nothing
-  after it, no path and no user. ProxyBox calls it from its own network, not through its
-  tailnet node.
+  after it, no path and no user. ProxyBox calls it from the host's network, unless
+  `via_tailnet` says otherwise.
 - `token_file` holds the token of step 2 above, and nothing else.
 - `ca_file` holds the certificates (PEM) to know Warpgate by, in place of the authorities
   the system knows, which are then not read at all: the certificate Warpgate made for
@@ -304,6 +308,16 @@ any_client = false # the default
   `warpgate.local`.
 - `user_prefix` is what the users' names begin with: lowercase letters, digits and `-`, 32
   characters at most, no dot.
+- `via_tailnet = true` calls `url` from ProxyBox's own tailnet node instead
+  ([tailscale.md](tailscale.md)), for a Warpgate that the tailnet reaches and the host's
+  network does not. The node resolves the name on the tailnet: a MagicDNS name such as
+  `warpgate.tail1234.ts.net`, a name under the tailnet's split DNS, or a tailnet address.
+  It needs `[tailscale]`, and the tailnet's ACL has to let ProxyBox's tag reach the port in
+  `url`. Nothing else changes: the certificate is checked as above, for the name in `url`,
+  and never is the host's network tried in the node's stead. The startup log says
+  `Warpgate is called from the tailnet node`. Mind the login protection above: where the
+  bastion's `host` is a name on the tailnet too, the calls and the logins come from the
+  same address.
 - `[warpgate.ssh]` says where environments log in, and has to be there with `[warpgate]`.
   `host` is the server's exact name as the environments are to reach it, which need not be
   the name in `url`. It is reached as any host is: at a public address, or over the tailnet
@@ -404,7 +418,10 @@ neither sets nor changes).
 - `Warpgate is 0.29.1, and users are kept only at 0.30.4 or later`: update Warpgate.
 - `Warpgate was asked which release it is and gave no answer to go by`: `url` is not
   reached from ProxyBox, or its certificate is not vouched for: by `ca_file` where there is
-  one, by the system's authorities otherwise, and for the very name in `url`.
+  one, by the system's authorities otherwise, and for the very name in `url`. With
+  `via_tailnet`, the words `from the tailnet node` in it say that the node could not
+  connect: the name is none the tailnet knows, or the ACL does not let ProxyBox's tag reach
+  the port.
 - An environment's `ssh` asks whether to trust the host, or cannot resolve
   `<target>.warpgate`: `mondenkind watch` is not running, has yet to look, or `~/.ssh/config`
   does not include its file (`mondenkind setup`).

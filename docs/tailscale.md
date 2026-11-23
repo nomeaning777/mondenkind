@@ -140,6 +140,10 @@ The policy applies as always: a name nobody granted is refused before anything i
 The tailnet's ACL must let ProxyBox's tag reach both the DNS servers (UDP 53) and the hosts
 they name, and the subnet router's routes must be approved.
 
+ProxyBox's own calls to a Warpgate's API go from the node too where `[warpgate]` says
+`via_tailnet = true`, whatever the name in `url`: a MagicDNS name, a split DNS one, or a
+tailnet address ([warpgate.md](warpgate.md#configuring-proxybox)).
+
 ## Environment nodes
 
 An environment can have a node of its own, so that it has a name on the tailnet:

@@ -16,8 +16,15 @@
 //! users are kept at, while the DNS server and the proxies serve as they would without it:
 //! a token of Warpgate's always has an end, and a gateway that would not start again once
 //! it has passed would take every environment's network with it.
+//!
+//! Warpgate is called from the host's network, or from ProxyBox's own tailnet node where
+//! the section says so (`via_tailnet`): [`FromNode`].
 
-use mondenkind_warpgate::{Api, ApiError, Permissions, Version};
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use mondenkind_tailnet::{Node, Target};
+use mondenkind_warpgate::{Api, ApiError, Dial, Dialed, Dialing, Permissions, Version};
 
 /// Why no users are kept at a Warpgate that answered.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -107,6 +114,35 @@ pub async fn ask(api: &Api) -> Standing {
         Err(ApiError::Unauthorized) => Standing::Unfit(Unfit::Token),
         Err(ApiError::Release(name)) => Standing::Unfit(Unfit::Nameless(name)),
         Err(error) => Standing::Silent(error),
+    }
+}
+
+/// Opens the connections to Warpgate from a tailnet node, which resolves the name on the
+/// tailnet: a MagicDNS name, or one under the tailnet's split DNS. An address is connected
+/// to as it is. Whether the node may reach Warpgate there is the tailnet's ACL to say.
+pub struct FromNode(Arc<dyn Node>);
+
+impl FromNode {
+    pub fn new(node: Arc<dyn Node>) -> Self {
+        Self(node)
+    }
+}
+
+impl Dial for FromNode {
+    fn dial<'a>(&'a self, host: &'a str, port: u16) -> Dialing<'a> {
+        Box::pin(async move {
+            let target = match host.parse::<IpAddr>() {
+                Ok(address) => Target::Address(address),
+                Err(_) => Target::Name(host.to_owned()),
+            };
+            let stream = self.0.connect(&target, port).await.map_err(|error| {
+                std::io::Error::other(format!(
+                    "from the tailnet node {}: {error}",
+                    self.0.hostname()
+                ))
+            })?;
+            Ok(Box::pin(stream) as Dialed)
+        })
     }
 }
 
@@ -217,6 +253,62 @@ mod tests {
 
     async fn asked(base: &str, token: &str) -> Standing {
         ask(&Api::new(base, token).unwrap()).await
+    }
+
+    /// A Warpgate that lives on the tailnet is called from the node, by the name it has
+    /// there, which the host's network knows nothing of.
+    #[tokio::test]
+    async fn a_warpgate_on_the_tailnet_is_called_from_the_node() {
+        use mondenkind_tailnet::fake::FakeTailnet;
+        use mondenkind_tailnet::{NodeConfig, Tailnet};
+
+        let base = warpgate("v0.30.4").await;
+        let served: std::net::SocketAddr = base.trim_start_matches("http://").parse().unwrap();
+        let tailnet = FakeTailnet::new();
+        tailnet.add_service("warpgate.tail1234.ts.net", 8888, served);
+        let peer = tailnet.add_peer("warpgate", &["tag:bastion"]);
+        tailnet.add_service("warpgate", 443, served);
+        let node = tailnet
+            .join(
+                NodeConfig {
+                    hostname: "proxybox".into(),
+                    tags: vec![],
+                    ephemeral: true,
+                    control_url: None,
+                    udp_port: None,
+                    static_endpoints: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let through = |base: String| {
+            Api::new(base, "exact")
+                .unwrap()
+                .through(Arc::new(FromNode::new(node.clone())))
+        };
+
+        // By its MagicDNS name, and by its tailnet address.
+        let at_the_name = through("http://warpgate.tail1234.ts.net:8888".to_owned());
+        let at_the_address = through(format!("http://[{}]:443", peer.ipv6));
+        for api in [at_the_name, at_the_address] {
+            let standing = ask(&api).await;
+            assert!(
+                matches!(&standing, Standing::Fit(fit) if fit.own.as_deref() == Some("mondenkind")),
+                "{standing:?}"
+            );
+        }
+
+        // A name the tailnet does not know is no verdict, and the node says why.
+        let standing = ask(&through("http://elsewhere.tail1234.ts.net:8888".to_owned())).await;
+        let Standing::Silent(error) = standing else {
+            panic!("{standing:?}");
+        };
+        let said = error.to_string();
+        assert!(
+            said.contains("from the tailnet node proxybox") && said.contains("elsewhere"),
+            "{said}"
+        );
     }
 
     #[tokio::test]

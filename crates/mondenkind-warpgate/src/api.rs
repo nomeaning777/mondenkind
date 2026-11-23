@@ -12,9 +12,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_rustls::{ConfigBuilderExt, HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use jiff::Timestamp;
 use rustls::pki_types::CertificateDer;
@@ -22,6 +21,7 @@ use rustls::pki_types::pem::PemObject;
 use serde::Deserialize;
 use tracing::warn;
 
+use crate::dial::{Connector, Dial};
 use crate::role::to_the_second;
 use crate::{
     Assignment, KeyId, Permissions, PublicKey, Role, RoleId, Target, User, UserId, Username,
@@ -70,7 +70,7 @@ pub enum ApiError {
     Answer(String),
 }
 
-type Connections = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+type Connections = Client<HttpsConnector<Connector>, Full<Bytes>>;
 
 /// What Warpgate said to a token it knows, as it said it.
 struct Heard {
@@ -95,6 +95,8 @@ pub struct Told {
 /// One Warpgate, and the token it is spoken to with. The token is never printed.
 pub struct Api {
     client: Connections,
+    /// What the client speaks TLS with, kept to make it anew over another road.
+    tls: Arc<rustls::ClientConfig>,
     base: String,
     /// As a request carries it, and marked as what is not to be shown.
     token: http::HeaderValue,
@@ -111,18 +113,21 @@ impl std::fmt::Debug for Api {
 impl Api {
     /// `base` is where Warpgate's web interface is (`https://warpgate.example.com:8888`),
     /// and `token` an API token it takes. The server is known by the system's root
-    /// certificates; [`Api::trusting`] says otherwise.
+    /// certificates; [`Api::trusting`] says otherwise. Connections are opened from the
+    /// host's network; [`Api::through`] says otherwise.
     pub fn new(base: impl Into<String>, token: impl Into<String>) -> Result<Self, ApiError> {
         let token = carried(&token.into())?;
         // The provider is named, as everywhere in the workspace: with ring and aws-lc-rs
         // both in the build, rustls refuses to guess.
-        let https = HttpsConnectorBuilder::new()
-            .with_provider_and_native_roots(rustls::crypto::ring::default_provider())
-            .map_err(ApiError::RootCertificates)?
-            .https_or_http()
-            .enable_http1()
-            .build();
-        Ok(Self::over(https, base.into(), token))
+        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| ApiError::RootCertificates(std::io::Error::other(error)))?
+        .with_native_roots()
+        .map_err(ApiError::RootCertificates)?
+        .with_no_client_auth();
+        Ok(Self::over(tls, base.into(), token))
     }
 
     /// As [`Api::new`], for a server known by the certificates in `pem` alone: a Warpgate
@@ -151,18 +156,27 @@ impl Api {
         .map_err(|error| unusable(&error))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        let https = HttpsConnectorBuilder::new()
-            .with_tls_config(tls)
-            .https_or_http()
-            .enable_http1()
-            .build();
-        Ok(Self::over(https, base.into(), token))
+        Ok(Self::over(tls, base.into(), token))
+    }
+
+    /// The same client, whose connections `dial` opens, from wherever it opens them: a
+    /// tailnet node, say, which reaches a Warpgate the host's network does not. It is handed
+    /// the host and the port of the address, and resolves the name itself. TLS is spoken
+    /// over what it opens as before, with the same certificates and for the name in the
+    /// address.
+    pub fn through(self, dial: Arc<dyn Dial>) -> Self {
+        Self {
+            client: connections(&self.tls, Connector::Through(dial)),
+            ..self
+        }
     }
 
     /// A trailing slash in the address is no part of it.
-    fn over(https: HttpsConnector<HttpConnector>, base: String, token: http::HeaderValue) -> Self {
+    fn over(tls: rustls::ClientConfig, base: String, token: http::HeaderValue) -> Self {
+        let tls = Arc::new(tls);
         Self {
-            client: Client::builder(TokioExecutor::new()).build(https),
+            client: connections(&tls, Connector::direct()),
+            tls,
             base: base.trim_end_matches('/').to_owned(),
             token,
         }
@@ -534,6 +548,17 @@ impl Api {
         }
         Ok(bytes)
     }
+}
+
+/// A client that speaks TLS with `tls` over `https` addresses, and nothing over `http` ones,
+/// on connections `connector` opens.
+fn connections(tls: &rustls::ClientConfig, connector: Connector) -> Connections {
+    let https = HttpsConnectorBuilder::new()
+        .with_tls_config(tls.clone())
+        .https_or_http()
+        .enable_http1()
+        .wrap_connector(connector);
+    Client::builder(TokioExecutor::new()).build(https)
 }
 
 /// Where a user's keys are, in the administrators' API.
@@ -1672,6 +1697,179 @@ mod tests {
             error.to_string().to_lowercase().contains("refused"),
             "{error}"
         );
+    }
+
+    /// Opens every connection at one address, whatever it is asked for, and keeps what it
+    /// was asked for: as a tailnet node does, which reaches by name what the host does not.
+    struct At {
+        address: std::net::SocketAddr,
+        asked: Mutex<Vec<(String, u16)>>,
+    }
+
+    impl At {
+        fn new(address: std::net::SocketAddr) -> Arc<Self> {
+            Arc::new(Self {
+                address,
+                asked: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn asked(&self) -> Vec<(String, u16)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl Dial for At {
+        fn dial<'a>(&'a self, host: &'a str, port: u16) -> crate::Dialing<'a> {
+            Box::pin(async move {
+                self.asked.lock().unwrap().push((host.to_owned(), port));
+                let stream = tokio::net::TcpStream::connect(self.address).await?;
+                Ok(Box::pin(stream) as crate::Dialed)
+            })
+        }
+    }
+
+    fn address_of(base: &str) -> std::net::SocketAddr {
+        base.trim_start_matches("http://").parse().unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_dial_opens_the_connections_with_the_host_and_port_of_the_address() {
+        let served = address_of(&warpgate("v0.30.4").await);
+        let at = At::new(served);
+        // A name the host's resolver knows nothing of: only the dial reaches it.
+        let api = Api::new("http://warpgate.on-the-tailnet:8888", "good")
+            .unwrap()
+            .through(at.clone());
+        assert_eq!(
+            api.version().await.unwrap(),
+            Version::parse("v0.30.4").unwrap()
+        );
+        assert_eq!(at.asked(), [("warpgate.on-the-tailnet".to_owned(), 8888)]);
+
+        // The scheme's port where the address names none, and an address without its
+        // brackets. Whether TLS comes of it is no matter here: the dial was asked first.
+        let at = At::new(served);
+        for base in [
+            "http://warpgate.on-the-tailnet",
+            "https://[fd7a:115c:a1e0::1]",
+        ] {
+            let api = Api::new(base, "good").unwrap().through(at.clone());
+            let _ = api.version().await;
+        }
+        assert_eq!(
+            at.asked(),
+            [
+                ("warpgate.on-the-tailnet".to_owned(), 80),
+                ("fd7a:115c:a1e0::1".to_owned(), 443)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dial_that_fails_is_said_on_one_line() {
+        struct Nowhere;
+        impl Dial for Nowhere {
+            fn dial<'a>(&'a self, _host: &'a str, _port: u16) -> crate::Dialing<'a> {
+                Box::pin(async {
+                    Err(std::io::Error::other(
+                        "no device answers\nFORGED: a line of its own",
+                    ))
+                })
+            }
+        }
+        let api = Api::new("https://warpgate.on-the-tailnet:8888", "good")
+            .unwrap()
+            .through(Arc::new(Nowhere));
+        let error = api.version().await.unwrap_err();
+        assert!(matches!(error, ApiError::Transport(_)), "{error}");
+        let said = error.to_string();
+        assert!(said.contains("no device answers"), "{said}");
+        assert!(!said.contains('\n') && said.contains("\\n"), "{said:?}");
+    }
+
+    /// TLS over a connection a dial opened is spoken as over any: with the certificates the
+    /// client was made with, and for the name in the address, not for wherever the dial went.
+    #[tokio::test]
+    async fn tls_over_a_dialed_connection_is_for_the_name_in_the_address() {
+        use rustls::pki_types::PrivateKeyDer;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let made =
+            rcgen::generate_simple_self_signed(vec!["warpgate.on-the-tailnet".into()]).unwrap();
+        let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![made.cert.der().clone()],
+            PrivateKeyDer::Pkcs8(made.signing_key.serialize_der().into()),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let served = listener.local_addr().unwrap();
+        // Warpgate's answer to `good`, to whoever gets through the handshake.
+        tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut request = Vec::new();
+                    let mut buffer = [0; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let read = tls.read(&mut buffer).await.unwrap();
+                        assert!(read > 0, "the request ended early");
+                        request.extend_from_slice(&buffer[..read]);
+                    }
+                    let held: BTreeMap<_, _> = ALL
+                        .iter()
+                        .map(|name| (*name, Permissions::NEEDED.contains(name)))
+                        .collect();
+                    let body = serde_json::json!({
+                        "version": "v0.30.4",
+                        "username": "mondenkind",
+                        "admin_permissions": held,
+                        "ports": {},
+                    })
+                    .to_string();
+                    let answer = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    tls.write_all(answer.as_bytes()).await.unwrap();
+                    tls.shutdown().await.unwrap();
+                });
+            }
+        });
+        let pem = made.cert.pem();
+
+        let at = At::new(served);
+        let api = Api::trusting(
+            "https://warpgate.on-the-tailnet:8888",
+            "good",
+            pem.as_bytes(),
+        )
+        .unwrap()
+        .through(at.clone());
+        assert_eq!(
+            api.version().await.unwrap(),
+            Version::parse("v0.30.4").unwrap()
+        );
+
+        // The dial goes to the same server, whose certificate is for another name.
+        let api = Api::trusting("https://warpgate.elsewhere:8888", "good", pem.as_bytes())
+            .unwrap()
+            .through(at.clone());
+        let error = api.version().await.unwrap_err();
+        assert!(matches!(error, ApiError::Transport(_)), "{error}");
+        assert!(error.to_string().contains("certificate"), "{error}");
+        assert_eq!(at.asked().len(), 2);
     }
 
     #[test]

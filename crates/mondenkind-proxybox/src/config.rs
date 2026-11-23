@@ -69,6 +69,7 @@
 //! token_file = "/etc/mondenkind/warpgate-token"   # an API token of a user of few admin rights
 //! ca_file = "/etc/mondenkind/warpgate.pem"        # optional: its own certificate, or its authority's
 //! user_prefix = "mk"                 # what ProxyBox's users there are named after: mk.user.alice.dev
+//! via_tailnet = false                # optional, with [tailscale]: call it from ProxyBox's node instead
 //!
 //! [warpgate.ssh]                     # with [warpgate]: where environments log in to it over SSH
 //! host = "warpgate.example.com"
@@ -592,6 +593,14 @@ pub struct WarpgateConfig {
     /// users' names would be the same.
     #[serde(default = "default_user_prefix")]
     pub user_prefix: String,
+    /// Call `url` from ProxyBox's own tailnet node (`[tailscale] hostname`), which resolves
+    /// its name on the tailnet, instead of from the host's network: for a Warpgate the
+    /// tailnet reaches, at a MagicDNS name, a name under the tailnet's split DNS, or a
+    /// tailnet address. Needs `[tailscale]`. TLS is as without it, for the name in `url`.
+    /// Where `[warpgate.ssh] host` is a name on the tailnet too, the environments' logins
+    /// come from the same node, and Warpgate's login protection sees the two at one address.
+    #[serde(default)]
+    pub via_tailnet: bool,
     /// Where environments log in to it over SSH (`[warpgate.ssh]`). The section has to be
     /// there with `[warpgate]`: a user ProxyBox keeps at Warpgate is one for an
     /// environment to log in as, which takes knowing where, and by which host keys.
@@ -971,6 +980,13 @@ impl Config {
         if !matches!(parsed.path(), "" | "/") || url.contains(['?', '#']) {
             return Err(wrong(
                 "must be Warpgate's address alone, such as https://warpgate.example.com:8888",
+            ));
+        }
+        // Without a tailnet, a Warpgate that is to be called over one is never called.
+        if warpgate.via_tailnet && self.tailscale.is_none() {
+            return Err(ConfigError::Warpgate(
+                "via_tailnet: ProxyBox is on no tailnet; add [tailscale], or leave via_tailnet out to call url from the host's network"
+                    .to_owned(),
             ));
         }
         let ssh = warpgate.ssh.as_ref().ok_or_else(|| {
@@ -1389,6 +1405,37 @@ ca_dir = "/tmp/ca"
     }
 
     #[test]
+    fn a_warpgate_called_over_the_tailnet_needs_proxybox_on_one() {
+        let tailscale = "[tailscale]\ntailnet = \"t.ts.net\"\noauth_client_id = \"k\"\n\
+                         oauth_client_secret_file = \"/s\"\ntag = \"tag:m\"\nkey_dir = \"/k\"\n";
+        let warpgate = warpgate_sections(
+            "https://warpgate.t.ts.net",
+            "via_tailnet = true\n",
+            &ssh_lines(),
+        );
+
+        let config = Config::parse(&format!("{tailscale}\n{warpgate}")).unwrap();
+        config.check_warpgate().unwrap();
+        assert!(config.warpgate.unwrap().via_tailnet);
+
+        let error = Config::parse(&warpgate)
+            .unwrap()
+            .check_warpgate()
+            .unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::Warpgate(message) if message.starts_with("via_tailnet: ProxyBox is on no tailnet")),
+            "{error}"
+        );
+        // Called from the host's network, as without the word, it needs no tailnet.
+        let warpgate = warpgate_sections(
+            "https://warpgate.example.com",
+            "via_tailnet = false\n",
+            &ssh_lines(),
+        );
+        Config::parse(&warpgate).unwrap().check_warpgate().unwrap();
+    }
+
+    #[test]
     fn the_warpgate_section_names_an_https_address_and_a_token() {
         // Without the section there is no Warpgate, and nothing to check.
         let config = Config::parse("").unwrap();
@@ -1407,6 +1454,7 @@ ca_dir = "/tmp/ca"
                 token_file: PathBuf::from("/etc/mondenkind/warpgate-token"),
                 ca_file: None,
                 user_prefix: "mk".to_owned(),
+                via_tailnet: false,
                 ssh: Some(WarpgateSshConfig {
                     host: "warpgate.example.com".to_owned(),
                     port: 2222,

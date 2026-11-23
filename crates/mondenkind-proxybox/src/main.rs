@@ -267,6 +267,8 @@ struct Warpgate {
     prefix: mondenkind_proxybox::warpgate_names::UserPrefix,
     /// Where the environments log in to it over SSH.
     bastion: mondenkind_proxybox::warpgate_login::Bastion,
+    /// Whether it is called from ProxyBox's tailnet node rather than the host's network.
+    via_tailnet: bool,
 }
 
 impl Warpgate {
@@ -424,6 +426,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
                 certificates,
                 prefix,
                 bastion,
+                via_tailnet: warpgate.via_tailnet,
             })
         })
         .transpose()?;
@@ -674,7 +677,8 @@ async fn run(
         return Err(Error::NoUpstream);
     }
     // The client for Warpgate, when configured: what is wrong with the files it is made of
-    // is said now, before anything is served. Warpgate itself is asked later.
+    // is said now, before anything is served. Warpgate itself is asked later, and where it
+    // is called over the tailnet, the node is put under the client once it is up.
     let warpgate = servers
         .warpgate
         .as_ref()
@@ -683,6 +687,10 @@ async fn run(
             Ok::<_, Error>((url, prefix, warpgate.bastion.clone(), warpgate.api()?))
         })
         .transpose()?;
+    let warpgate_via_tailnet = servers
+        .warpgate
+        .as_ref()
+        .is_some_and(|warpgate| warpgate.via_tailnet);
     let store = Arc::new(Store::open(&servers.state)?);
     info!(path = %servers.state.display(), "store opened");
     if let Some(file) = apply {
@@ -722,6 +730,22 @@ async fn run(
         Some(tailscale) => Some(start_tailscale(tailscale, policy.clone(), advertise_hosts).await?),
         None => None,
     };
+    // Warpgate called from the node, where the section says so: never from the host's
+    // network in its stead, where the name may be somebody else's.
+    let warpgate = warpgate.map(|(url, prefix, bastion, api)| {
+        let api = if warpgate_via_tailnet {
+            let up = tailscale
+                .as_ref()
+                .expect("the configuration's check refuses via_tailnet without [tailscale]");
+            info!(%url, node = up.node.hostname(), "Warpgate is called from the tailnet node");
+            api.through(Arc::new(mondenkind_proxybox::warpgate::FromNode::new(
+                up.node.clone(),
+            )))
+        } else {
+            api
+        };
+        (url, prefix, bastion, api)
+    });
     let private_names = match &tailscale {
         Some(up) => {
             let names = Arc::new(PrivateNames::new(up.node.clone()));
