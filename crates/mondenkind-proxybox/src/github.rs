@@ -131,8 +131,9 @@ pub enum MintError {
 }
 
 impl Minter {
-    /// Talks to the GitHubs through `origins`: the same roads ProxyBox's proxies take, so
-    /// that a GitHub Enterprise Server that lives on the tailnet is reached from the node.
+    /// Talks to the GitHubs through `origins`: the host's network for public names, as
+    /// ProxyBox's proxies take, and ProxyBox's own node for a GitHub Enterprise Server that
+    /// lives on the tailnet, the minter's calls being ProxyBox's own.
     pub fn new(origins: Arc<dyn OriginDialer>) -> Result<Self, GithubError> {
         let tls = upstream_tls_config().map_err(GithubError::Tls)?;
         Ok(Self {

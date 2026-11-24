@@ -31,6 +31,10 @@ const TCP_ADDRESS_TTL: u32 = 300;
 /// A name under the environments' domain is another environment's, and is ProxyBox's own to
 /// answer: from the address book, to environments whose grants reach that environment, and
 /// never by asking upstream.
+///
+/// A name that lives on the tailnet is answered from the address book to an environment
+/// whose definition gives it a node there, up or not (a connection is what the node is
+/// needed for), and refused to any other, whatever is asked about it.
 pub struct PolicyQueryHandler<R> {
     policy: SharedPolicy,
     resolver: R,
@@ -38,7 +42,8 @@ pub struct PolicyQueryHandler<R> {
     /// no name, so the address has to.
     tcp_addresses: Option<SharedAddressBook>,
     /// Names that live on the tailnet, whose real addresses are private and stay with
-    /// ProxyBox: answered from the address book too.
+    /// ProxyBox: answered from the address book too, to the environments that have a node
+    /// there, and to no others.
     private_names: Option<Arc<PrivateNames>>,
     /// Where what became of the environments' lookups is noted, for them to read.
     env_log: Arc<EnvLog>,
@@ -289,6 +294,22 @@ impl<R: Resolver> PolicyQueryHandler<R> {
         };
         self.env_log.record(&access.environment, event);
     }
+
+    /// Whether the name lives on the tailnet and the environment has no node there by its
+    /// definition: such a name is nothing of the environment's, whatever is asked about it.
+    async fn off_the_tailnet(&self, access: &Access) -> bool {
+        let Some(names) = &self.private_names else {
+            return false;
+        };
+        if !names.covers(&access.name).await {
+            return false;
+        }
+        let has_a_node = read(&self.policy)
+            .definitions()
+            .nodes
+            .contains_key(&access.environment);
+        !has_a_node
+    }
 }
 
 impl<R: Resolver> QueryHandler for PolicyQueryHandler<R> {
@@ -299,6 +320,19 @@ impl<R: Resolver> QueryHandler for PolicyQueryHandler<R> {
         let Ok(access) = self.authorize(&request) else {
             return refused();
         };
+        // Refused here rather than left to fall through: upstream would answer for the name
+        // as the public DNS knows it, which may be another host altogether.
+        if self.off_the_tailnet(&access).await {
+            info!(environment = %access.environment, name = %access.name, query_type = %request.query.query_type, "refused: the name lives on the tailnet, and the environment has no node there");
+            self.env_log.record(
+                &access.environment,
+                crate::tailnet::off_the_tailnet(
+                    What::Dns,
+                    Subject::host(access.name.clone(), None),
+                ),
+            );
+            return refused();
+        }
         if let Some(response) = self.answer_from_book(&request, &access).await {
             if response.rcode == ResponseCode::ServFail {
                 self.env_log.record(
@@ -370,8 +404,10 @@ mod tests {
     use hickory_proto::rr::{Name, RecordType};
     use mondenkind_dns::Transport;
 
+    use mondenkind_core::EnvironmentId;
+
     use super::*;
-    use crate::access::tests::{DEV_IP, STRANGER_IP, policy};
+    use crate::access::tests::{DEV_IP, STRANGER_IP, policy, policy_with_dev_node};
     use crate::resolve::tests::{Failed, FakeResolver, a, aaaa, answer, cname, record};
 
     fn handler(result: Result<QueryResponse, Failed>) -> PolicyQueryHandler<FakeResolver> {
@@ -497,8 +533,8 @@ mod tests {
         assert!(untold.resolver.seen.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn names_resolved_over_the_tailnet_are_answered_from_the_book() {
+    /// ProxyBox's node on a tailnet whose split DNS covers `com`, and an address book.
+    async fn on_the_tailnet() -> (Arc<PrivateNames>, SharedAddressBook) {
         use mondenkind_tailnet::fake::FakeTailnet;
         use mondenkind_tailnet::{NodeConfig, Tailnet};
 
@@ -518,13 +554,26 @@ mod tests {
             )
             .await
             .unwrap();
-        let split = Arc::new(crate::private_names::PrivateNames::new(node));
         let book = Arc::new(std::sync::Mutex::new(
             crate::addresses::AddressBook::in_memory("198.18.0.0/16".parse().unwrap()),
         ));
-        let handler = handler(Ok(answer(vec![a("www.example.com.", PUBLIC)])))
-            .with_tcp_addresses(book)
-            .with_private_names(split);
+        (Arc::new(PrivateNames::new(node)), book)
+    }
+
+    #[tokio::test]
+    async fn names_on_the_tailnet_are_answered_from_the_book_to_an_environment_with_a_node() {
+        let (split, book) = on_the_tailnet().await;
+        // `dev`'s definition gives it a node, which need not be up to be answered: the node
+        // is what a connection takes.
+        let handler = PolicyQueryHandler::new(
+            policy_with_dev_node(),
+            FakeResolver::new([(
+                RecordType::A,
+                Ok(answer(vec![a("www.example.com.", PUBLIC)])),
+            )]),
+        )
+        .with_tcp_addresses(book)
+        .with_private_names(split);
 
         // Granted (the web set) and private: the book answers, upstream is never asked, and
         // the name is not resolved either; that happens when ProxyBox connects.
@@ -542,6 +591,55 @@ mod tests {
             .handle(request(DEV_IP, "other.com.", RecordType::A))
             .await;
         assert_eq!(response, refused());
+    }
+
+    #[tokio::test]
+    async fn names_on_the_tailnet_are_refused_to_an_environment_without_a_node() {
+        use crate::env_log::{EnvLog, Outcome};
+
+        let (split, book) = on_the_tailnet().await;
+        let log = Arc::new(EnvLog::new());
+        let handler = handler(Ok(answer(vec![a("www.example.com.", PUBLIC)])))
+            .with_tcp_addresses(book)
+            .with_private_names(split)
+            .with_env_log(log.clone());
+
+        // Granted, and on the tailnet: refused whatever is asked, and upstream is not asked
+        // for what the public DNS makes of the name.
+        for query_type in [RecordType::A, RecordType::AAAA, RecordType::TXT] {
+            let response = handler
+                .handle(request(DEV_IP, "www.example.com.", query_type))
+                .await;
+            assert_eq!(response, refused(), "{query_type}");
+        }
+        assert!(handler.resolver.seen.lock().unwrap().is_empty());
+        let dev = EnvironmentId::new("dev").unwrap();
+        let entries = log.entries(&dev, None);
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].outcome, Outcome::Refused);
+        assert_eq!(entries[0].count, 3);
+        assert_eq!(
+            entries[0].reason,
+            "lives on the tailnet, and this environment has no node there"
+        );
+        assert!(
+            entries[0]
+                .advice
+                .as_deref()
+                .is_some_and(|advice| advice.starts_with("not a matter of permission")),
+            "{entries:?}"
+        );
+        // A name nobody granted is refused as that, and says nothing of the tailnet.
+        let response = handler
+            .handle(request(DEV_IP, "other.com.", RecordType::A))
+            .await;
+        assert_eq!(response, refused());
+        let other = log
+            .entries(&dev, None)
+            .into_iter()
+            .find(|entry| entry.target.starts_with("other.com"))
+            .unwrap();
+        assert_eq!(other.reason, "not granted");
     }
 
     #[tokio::test]

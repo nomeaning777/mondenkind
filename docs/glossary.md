@@ -137,11 +137,14 @@ is led into that environment, to an address its definition says. A name under th
 never a host: no grant for hosts covers one.
 
 **Private names** — Names under the tailnet's split-DNS suffixes. They resolve to private
-addresses, which environments never get: ProxyBox connects to them from its tailnet node.
+addresses, which environments never get: ProxyBox connects to them on an environment's
+behalf from the environment's own tailnet node, and an environment without one does not
+reach them at all.
 
-**Tailnet node** — ProxyBox's own presence on a Tailscale network (`[tailscale]`): where the
-user API is served, where private names are reached from, and the way approvers reach an
-environment (`forward`). Environments may get nodes of their own.
+**Tailnet node** — A presence on a Tailscale network (`[tailscale]`). ProxyBox's own node is
+where the user API is served and where ProxyBox's own calls go from. An environment's node,
+for each environment whose definition asks for one, is its name on the tailnet, the way
+approvers reach it (`forward`), and its one way to private names.
 
 **Relay** — Two things: ProxyBox relaying an **MCP server** to environments
 (`/v1/mcp/<name>`, tools checked, credentials injected); and `mondenkind relay`, the

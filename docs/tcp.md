@@ -91,3 +91,7 @@ name from the connection, so nothing changes for HTTP(S).
 - The addresses are ProxyBox-wide: every environment resolving a name gets the same address.
   An address says _what_, never _who_; the policy is checked for the connecting environment on
   every connection.
+- A name that lives on the tailnet is reached from the environment's own tailnet node, and
+  an environment without one reaches none, however it is granted: its lookups of such a
+  name are refused, and so are connections to an address it learnt elsewhere
+  ([tailscale.md](tailscale.md#names-on-the-tailnet)).

@@ -61,7 +61,9 @@ tailscale = "alice@example.com" # the login shown in the Tailscale admin console
    prints it.
 3. **Access.** Let people reach the nodes: rules such as
    `{"action": "accept", "src": ["autogroup:member"], "dst": ["tag:mondenkind:80"]}` for
-   the user API and `["tag:mondenkind-env:22"]` for the environments' SSH.
+   the user API and `["tag:mondenkind-env:22"]` for the environments' SSH. What the
+   environments are to reach on the tailnet, let `tag:mondenkind-env` reach
+   ([Names on the tailnet](#names-on-the-tailnet)).
 
 ProxyBox's node is ephemeral, like every node ProxyBox makes: nothing is left behind once it
 is gone. Its keys in `key_dir` bring it back as the same device after a restart; after a
@@ -128,25 +130,48 @@ mtu = 1100 # the tunnel's MTU; Tailscale's default, 1280, when unset
 
 Hosts that live only on the tailnet, behind a subnet router say, are not in the public DNS,
 and ProxyBox's upstream cannot resolve them. The tailnet's split DNS can (admin console, DNS,
-"Add nameserver" with "Restrict to domain"), and ProxyBox's node has those settings as every
-node does: names under a split DNS suffix are ProxyBox's private names. The environment is
-answered for them from `[tcp] addresses` (see `docs/tcp.md`), never with the real, private
-address, and ProxyBox connects on the environment's behalf from its own node, which resolves
-the name over the tailnet and reaches the host through the subnet router, HTTP(S) and raw
-TCP alike. Nothing is configured here; the suffixes are read from the tailnet and refreshed
-every half minute, and the startup log lists them.
+"Add nameserver" with "Restrict to domain"), and every node has those settings: names under
+a split DNS suffix live on the tailnet, and are ProxyBox's private names. Nothing is
+configured here; ProxyBox's node reads the suffixes from the tailnet every half minute, and
+the startup log lists them.
 
-The policy applies as always: a name nobody granted is refused before anything is resolved.
-The tailnet's ACL must let ProxyBox's tag reach both the DNS servers (UDP 53) and the hosts
+An environment reaches such names from its own node ([Environment nodes](#environment-nodes))
+and in no other way. It is answered for them from `[tcp] addresses` (see `docs/tcp.md`),
+never with the real, private address, and ProxyBox connects on its behalf from its node,
+which resolves the name over the tailnet and reaches the host through the subnet router,
+HTTP(S) and raw TCP alike. The tailnet's ACL sees the environment's node, and so does the
+host, unless a subnet router on the way puts its own address in the node's place
+(Tailscale's default for subnet routers).
+
+An environment that cannot connect to the tailnet reaches nothing there:
+
+- One whose definition gives it no node is refused such names, whatever its grants say: its
+  lookups are answered `REFUSED`, whatever they ask, and its connections `403`. Its log says
+  that no permission would help.
+- One whose node is not up (joining, failed to join, or without a UDP port) has its
+  connections to such names fail until the node is up; its lookups are answered as ever.
+
+Neither goes by ProxyBox's node instead, and such a name is never resolved through the
+public DNS either, where it may stand for another host.
+
+The policy applies as always: a name nobody granted is refused before anything is resolved,
+and nothing is said of the tailnet then. The tailnet's ACL must let the environments' tag
+(`environment_tag`, or `tag` without one) reach both the DNS servers (UDP 53) and the hosts
 they name, and the subnet router's routes must be approved.
 
-ProxyBox's own calls to a Warpgate's API go from the node too where `[warpgate]` says
-`via_tailnet = true`, whatever the name in `url`: a MagicDNS name, a split DNS one, or a
-tailnet address ([warpgate.md](warpgate.md#configuring-proxybox)).
+ProxyBox's own node is ProxyBox's alone: the user API is on it, and ProxyBox's own calls go
+from it, the token requests to a GitHub Enterprise Server whose name lives on the tailnet,
+and the calls to a Warpgate's API where `[warpgate]` says `via_tailnet = true`, whatever the
+name in `url`: a MagicDNS name, a split DNS one, or a tailnet address
+([warpgate.md](warpgate.md#configuring-proxybox)). No environment's connection goes from it,
+so that with a separate `environment_tag` the ACL can give ProxyBox's tag what ProxyBox
+needs, and the environments' tag what the environments may reach, and no more.
 
 ## Environment nodes
 
-An environment can have a node of its own, so that it has a name on the tailnet:
+An environment can have a node of its own, so that it has a name on the tailnet and reaches
+what lives there ([Names on the tailnet](#names-on-the-tailnet)); an environment without
+one reaches nothing on the tailnet:
 
 ```toml
 [environments.dev]
@@ -160,7 +185,10 @@ ProxyBox's own. The node is ephemeral and tagged `environment_tag` (or `tag`), a
 live in `key_dir` like ProxyBox's own. Nodes follow the definitions: ProxyBox brings them up
 at start, and after `apply` or `PUT /v1/definitions` an environment that gained a node gets
 one, one that lost it or changed its hostname leaves the tailnet for good. An environment
-whose node fails to join is logged and goes without; the rest are not affected.
+whose node fails to join is logged and goes without; the rest are not affected. With
+`udp_ports`, every node takes a port of the range, so the range bounds how many environments
+are on the tailnet. `forward` may be left out: a node with no ports open still carries the
+environment's connections to the tailnet.
 
 The environment API, the user API and `mondenkind status` show the node under `tailnet`,
 with its addresses once it is up.

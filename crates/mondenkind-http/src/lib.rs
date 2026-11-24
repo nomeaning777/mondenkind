@@ -162,12 +162,36 @@ pub trait RequestHandler: Send + Sync + 'static {
     }
 }
 
-/// What it takes to look inside a connection: the certificates to present, and who checks
-/// the requests.
+/// What it takes to look inside a connection: the certificates to present, who checks the
+/// requests, and which way the proxy's own connections for them go.
 #[derive(Clone)]
 pub struct Interception {
     pub tls: Arc<rustls::ServerConfig>,
     pub requests: Arc<dyn RequestHandler>,
+    /// The way the proxy's connections to the host go for this connection's requests, as
+    /// the handler named it when it allowed the connection.
+    pub route: Route,
+}
+
+/// A way to origins, named by the [`ConnectHandler`]; [`Route::default`] is its ordinary
+/// one. The proxy keeps its pooled connections to origins apart by route as well as by
+/// host, so that a connection opened one way never carries a request that was to go another,
+/// and hands the route back to [`ConnectHandler::dial`] when it needs a new one.
+///
+/// The proxy keeps the pooled clients of every route it has been given while it runs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Route(Option<Arc<str>>);
+
+impl Route {
+    /// A way of the handler's own naming.
+    pub fn named(name: impl Into<Arc<str>>) -> Self {
+        Self(Some(name.into()))
+    }
+
+    /// The name the handler gave it; none for the ordinary way.
+    pub fn name(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
 }
 
 impl std::fmt::Debug for Interception {
@@ -212,8 +236,8 @@ pub enum Connection {
     /// Move bytes between the client and `upstream` without looking at them.
     Tunnel(UpstreamStream),
     /// Terminate the client's TLS, check each request, and send the allowed ones on over the
-    /// proxy's own pooled connections to the host, opened through
-    /// [`ConnectHandler::dial`].
+    /// proxy's own pooled connections to the host, those of the interception's route, opened
+    /// through [`ConnectHandler::dial`].
     Intercept { interception: Interception },
 }
 
@@ -249,10 +273,12 @@ pub trait ConnectHandler: Send + Sync + 'static {
     -> impl Future<Output = Result<Connection, Rejection>> + Send;
 
     /// Opens a connection to `host`:`port` for the proxy's own use on intercepted hosts,
-    /// resolving the name the handler's way. No policy is applied here: it was when the
-    /// client's connection was allowed, and it is to every request.
+    /// the way `route` says: the one the handler put into the interception when it allowed
+    /// the client's connection. The name is resolved the handler's way. No policy is applied
+    /// here: it was when the client's connection was allowed, and it is to every request.
     fn dial(
         &self,
+        route: &Route,
         host: &str,
         port: u16,
     ) -> impl Future<Output = Result<UpstreamStream, Rejection>> + Send;

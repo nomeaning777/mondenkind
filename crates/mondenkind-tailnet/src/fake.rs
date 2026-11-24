@@ -31,6 +31,8 @@ struct Inner {
     minted: Vec<String>,
     joined: Vec<NodeConfig>,
     left: Vec<NodeConfig>,
+    /// The connections the nodes were asked to open: (node, name or address, port).
+    dialed: Vec<(String, String, u16)>,
     /// Where each node's (hostname, port) listener is on the loopback interface.
     listeners: HashMap<(String, u16), SocketAddr>,
     next_host: u8,
@@ -121,6 +123,12 @@ impl FakeTailnet {
 
     pub fn left(&self) -> Vec<NodeConfig> {
         self.inner.lock().unwrap().left.clone()
+    }
+
+    /// The connections the nodes were asked to open, in order, whether they were or not:
+    /// (the node's hostname, the name or address asked for, the port).
+    pub fn dialed(&self) -> Vec<(String, String, u16)> {
+        self.inner.lock().unwrap().dialed.clone()
     }
 
     /// Where a test connects to reach `port` on the node named `hostname`.
@@ -233,6 +241,15 @@ impl Node for FakeNode {
     }
 
     async fn connect(&self, target: &Target, port: u16) -> Result<Stream, TailnetError> {
+        let asked = match target {
+            Target::Name(name) => name.clone(),
+            Target::Address(address) => address.to_string(),
+        };
+        self.tailnet
+            .lock()
+            .unwrap()
+            .dialed
+            .push((self.hostname.clone(), asked, port));
         let name = match target {
             Target::Name(name) => name.clone(),
             Target::Address(address) => {
@@ -354,6 +371,14 @@ mod tests {
             node.connect(&Target::Name("nope".to_owned()), 1).await,
             Err(TailnetError::Backend(_))
         ));
+        // Both attempts are noted with the node that made them, the failed one too.
+        assert_eq!(
+            tailnet.dialed(),
+            [
+                ("env-dev".to_owned(), "db".to_owned(), 5432),
+                ("env-dev".to_owned(), "nope".to_owned(), 1),
+            ]
+        );
 
         assert_eq!(
             node.peer(laptop.ipv4.into()).await.unwrap(),

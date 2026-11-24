@@ -11,7 +11,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use mondenkind_http::{
     ConnectHandler, Connection, HttpProxy, Inspection, Interception, Rejection, RequestHandler,
-    StatusCode, Target, TransparentProxy, UpstreamStream, upstream_stream,
+    Route, StatusCode, Target, TransparentProxy, UpstreamStream, upstream_stream,
 };
 use mondenkind_tls::Authority;
 use rustls::pki_types::pem::PemObject;
@@ -121,8 +121,47 @@ impl ConnectHandler for Intercepting {
         })
     }
 
-    async fn dial(&self, _host: &str, _port: u16) -> Result<UpstreamStream, Rejection> {
+    async fn dial(
+        &self,
+        _route: &Route,
+        _host: &str,
+        _port: u16,
+    ) -> Result<UpstreamStream, Rejection> {
         self.dials.fetch_add(1, Ordering::SeqCst);
+        TcpStream::connect(self.origin)
+            .await
+            .map(upstream_stream)
+            .map_err(|e| Rejection::new(StatusCode::BAD_GATEWAY, e.to_string()))
+    }
+}
+
+/// Intercepts the connections with the routes it is given, one per connection in turn, and
+/// notes the route of every dial.
+struct Routing {
+    origin: SocketAddr,
+    interception: Interception,
+    routes: Mutex<std::collections::VecDeque<Route>>,
+    dialed: Arc<Mutex<Vec<Route>>>,
+}
+
+impl ConnectHandler for Routing {
+    async fn connect(&self, _target: Target) -> Result<Connection, Rejection> {
+        let route = self.routes.lock().unwrap().pop_front().unwrap();
+        Ok(Connection::Intercept {
+            interception: Interception {
+                route,
+                ..self.interception.clone()
+            },
+        })
+    }
+
+    async fn dial(
+        &self,
+        route: &Route,
+        _host: &str,
+        _port: u16,
+    ) -> Result<UpstreamStream, Rejection> {
+        self.dialed.lock().unwrap().push(route.clone());
         TcpStream::connect(self.origin)
             .await
             .map(upstream_stream)
@@ -298,6 +337,7 @@ async fn setup() -> Setup {
     let interception = Interception {
         tls: proxy_ca.server_config().unwrap(),
         requests: checker.clone(),
+        route: Route::default(),
     };
     Setup {
         proxy_ca,
@@ -922,4 +962,40 @@ async fn the_connection_to_the_origin_is_reused_across_requests_and_clients() {
     assert_eq!(setup.checker.seen.lock().unwrap().len(), 4);
     // All four went over one pooled connection to the origin.
     assert_eq!(setup.dials.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn connections_to_the_origin_are_kept_apart_by_route() {
+    let setup = setup().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy_address = listener.local_addr().unwrap();
+    let (a, b) = (Route::named("a"), Route::named("b"));
+    let dialed = Arc::new(Mutex::new(Vec::new()));
+    let handler = Routing {
+        origin: setup.origin,
+        interception: setup.interception.clone(),
+        routes: Mutex::new([a.clone(), b.clone(), a.clone(), Route::default()].into()),
+        dialed: dialed.clone(),
+    };
+    let proxy = TransparentProxy::new(handler, setup.upstream_tls.clone());
+    tokio::spawn(async move { proxy.serve_tls(listener).await.unwrap() });
+
+    // Four client connections, one request each: routes a, b, a again, and the ordinary one.
+    for i in 0..4 {
+        let stream = TcpStream::connect(proxy_address).await.unwrap();
+        let responses = https_over(
+            stream,
+            &setup.proxy_ca,
+            &["GET /n HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n"],
+        )
+        .await;
+        assert!(
+            responses[0].starts_with("HTTP/1.1 200 OK"),
+            "{i}: {}",
+            responses[0]
+        );
+    }
+    // A connection of its own for each route, each dialed the way of its route; the second
+    // time a came, the connection opened for a carried the request again.
+    assert_eq!(*dialed.lock().unwrap(), vec![a, b, Route::default()]);
 }

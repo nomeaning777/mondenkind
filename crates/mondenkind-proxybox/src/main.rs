@@ -724,8 +724,9 @@ async fn run(
     );
     let policy: SharedPolicy = state::share(loaded);
     let authority = Arc::new(mondenkind_tls::Authority::load_or_create(&servers.ca_dir)?);
-    // The tailnet first: names under its split DNS suffixes live there and are reached from
-    // its node.
+    // The tailnet first: names under its split DNS suffixes live there, and are reached from
+    // ProxyBox's node for ProxyBox's own calls, from an environment's own node for the
+    // environment's.
     let tailscale = match servers.tailscale {
         Some(tailscale) => Some(start_tailscale(tailscale, policy.clone(), advertise_hosts).await?),
         None => None,
@@ -749,7 +750,7 @@ async fn run(
     let private_names = match &tailscale {
         Some(up) => {
             let names = Arc::new(PrivateNames::new(up.node.clone()));
-            info!(suffixes = ?names.suffixes().await, "names under these suffixes live on the tailnet and are reached from the node");
+            info!(suffixes = ?names.suffixes().await, "names under these suffixes live on the tailnet: environments reach them from nodes of their own, and those without one do not");
             Some(names)
         }
         None => None,
@@ -794,18 +795,23 @@ async fn run(
 
     let upstream_tls = mondenkind_http::upstream_tls_config()?;
     let tls = authority.server_config()?;
-    // Every connection to an origin, the proxies' and the token minter's, takes the same
-    // roads: the host's network for public names, the node for the tailnet's.
+    // Every connection to a public name, the proxies' and the token minter's, takes the same
+    // road, the host's network. A name on the tailnet is reached from ProxyBox's node by the
+    // minter, and by an environment from its own node, or not at all.
     let mut origins = Origins::new(resolver).with_environment_names(environment_names.clone());
     if let Some(names) = &private_names {
         origins = origins.with_private(names.clone());
     }
     let origins = Arc::new(origins);
     let github = Arc::new(mondenkind_proxybox::github::Minter::new(origins.clone())?);
+    let environment_nodes = tailscale.as_ref().map(|up| up.nodes.clone());
     let connect_handler = |tls| {
         let mut handler = PolicyConnectHandler::with_origins(policy.clone(), origins.clone())
             .with_environment_names(environment_names.clone())
             .with_env_log(env_log.clone());
+        if let Some(nodes) = &environment_nodes {
+            handler = handler.with_environment_nodes(nodes.clone());
+        }
         if let Some(gcp) = &gcp {
             handler = handler.with_gcp(gcp.clone());
         }

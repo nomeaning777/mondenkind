@@ -16,11 +16,12 @@ use mondenkind_core::{
 use mondenkind_dns::Resolver;
 use mondenkind_http::{
     ConnectHandler, Connection, DialFuture, Inspection, Interception, OriginDialer, Rejection,
-    RequestHandler, StatusCode, Target, TargetKind, UpstreamFailure, UpstreamStream,
+    RequestHandler, Route, StatusCode, Target, TargetKind, UpstreamFailure, UpstreamStream,
     upstream_stream,
 };
 use mondenkind_store::github::Installation;
 use mondenkind_store::{SecretKind, SecretSpec};
+use mondenkind_tailnet::Node;
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
@@ -40,6 +41,7 @@ use crate::private_names::PrivateNames;
 use crate::resolve::{ResolveError, resolve_public};
 use crate::secrets;
 use crate::state::read;
+use crate::tailnet::{self, Nodes};
 
 /// The only port a `CONNECT` may target: the proxy carries HTTPS, not arbitrary TCP.
 pub const HTTPS_PORT: u16 = 443;
@@ -112,20 +114,26 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     /// The names environments have for one another: a connection to one is a connection
     /// into that environment, decided for it and led to where its definition says.
     environment_names: EnvironmentNames,
+    /// The environments' own tailnet nodes, the one way an environment reaches a name that
+    /// lives on the tailnet; none without a tailnet, or in tests that need none.
+    nodes: Option<Arc<Nodes>>,
 }
 
-/// How ProxyBox reaches origins by name: the safeguarded resolver and the host's network for
-/// public names, its tailnet node for the names that live there. Shared by the connect
-/// handlers and by whatever else talks to an origin on ProxyBox's behalf (the GitHub token
-/// minter), so that all of them take the same roads.
+/// How origins are reached by name: the safeguarded resolver and the host's network for
+/// public names; for the names that live on the tailnet, ProxyBox's own node when ProxyBox
+/// calls for itself (the GitHub token minter, [`dial_name`](Self::dial_name)), and never
+/// when it calls for an environment ([`dial_public`](Self::dial_public)), which reaches
+/// them from its own node or not at all. Shared by the connect handlers and the minter, so
+/// that both take the same roads to public names.
 ///
 /// An environment is no origin. Its name is refused here, and a connection into it goes
 /// to an address the policy gave, by [`dial_environment`](Self::dial_environment).
 pub struct Origins<R, D = TcpDial> {
     resolver: R,
     dial: D,
-    /// Names that live on the tailnet: connected to from ProxyBox's node, which resolves
-    /// them there, rather than from the host's network.
+    /// Names that live on the tailnet, by ProxyBox's node, which has the tailnet's DNS
+    /// settings: connected to from that node for ProxyBox's own calls, and never resolved
+    /// over the host's network.
     private: Option<Arc<PrivateNames>>,
     /// The names environments have for one another, none of which is a host to resolve.
     environment_names: EnvironmentNames,
@@ -147,7 +155,8 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
         }
     }
 
-    /// Reaches the names that live on the tailnet from its node.
+    /// Knows the names that live on the tailnet by `names`, and reaches them from its node
+    /// for ProxyBox's own calls.
     pub fn with_private(mut self, names: Arc<PrivateNames>) -> Self {
         self.private = Some(names);
         self
@@ -157,6 +166,15 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
     pub fn with_environment_names(mut self, names: EnvironmentNames) -> Self {
         self.environment_names = names;
         self
+    }
+
+    /// Whether `name` lives on the tailnet: under one of the suffixes its split DNS
+    /// resolves with servers of its own.
+    pub async fn lives_on_the_tailnet(&self, name: &DomainName) -> bool {
+        match &self.private {
+            Some(names) => names.covers(name).await,
+            None => false,
+        }
     }
 }
 
@@ -183,6 +201,11 @@ pub enum DialError {
     Unreachable,
     /// The node could not connect over the tailnet, or not in time.
     Tailnet,
+    /// The name lives on the tailnet, and the connection was to go a way that does not
+    /// reach it: an environment reaches such a name from its own node, and from nowhere else.
+    OnTheTailnet,
+    /// The environment's tailnet node, which the connection was to go from, is not up.
+    NodeNotUp,
     /// The environment the connection was for did not accept it.
     Environment,
     /// The name is another environment's, which is not reached as a host.
@@ -191,11 +214,16 @@ pub enum DialError {
 
 impl DialError {
     /// What the client is told: a bad gateway, in a few words; for an environment's name
-    /// asked for as a host, that it is not one.
+    /// asked for as a host, that it is not one; for a name on the tailnet asked for the
+    /// wrong way, that it is reached only from the environment's own node.
     pub fn rejection(&self) -> Rejection {
         match self {
             DialError::Resolution(_) => bad_gateway("name resolution failed"),
             DialError::Unreachable | DialError::Tailnet => bad_gateway("could not connect"),
+            DialError::OnTheTailnet => refused(
+                "the name lives on the tailnet, which an environment reaches only from a node of its own",
+            ),
+            DialError::NodeNotUp => bad_gateway("this environment's tailnet node is not up"),
             DialError::Environment => bad_gateway("the environment did not accept the connection"),
             DialError::EnvironmentName => {
                 forbidden("the name is another environment's, which is not reached as a host")
@@ -230,6 +258,8 @@ impl DialError {
                 Event::failed(what, subject, "could not connect over the tailnet")
                     .advice(NOT_PERMISSION)
             }
+            DialError::OnTheTailnet => tailnet::off_the_tailnet(what, subject),
+            DialError::NodeNotUp => tailnet::node_not_up(what, subject),
             DialError::Environment => Event::failed(
                 what,
                 subject,
@@ -266,13 +296,40 @@ struct Authorized {
 
 /// Which way an allowed connection goes on.
 enum Road {
-    /// To the host of the name: resolved, or reached from the tailnet's node.
+    /// To the host of the name, resolved and reached over the host's network.
     Host,
+    /// To a name that lives on the tailnet, from the environment's own node.
+    Tailnet(Arc<dyn Node>),
     /// Into another environment, to the address its definition says for the port.
     Environment {
         other: EnvironmentId,
         to: SocketAddr,
     },
+}
+
+/// Whether an environment can reach the tailnet now.
+enum Standing {
+    /// Its node is up: connections to names on the tailnet go from it.
+    Node(Arc<dyn Node>),
+    /// Its definition gives it a node, which is not up: joining, failed, or without a port.
+    NotUp,
+    /// Its definition gives it no node: nothing on the tailnet is for it.
+    NoNode,
+}
+
+/// What the routes of an environment's own tailnet node are called: this, and the
+/// environment's name.
+const TAILNET_ROUTE: &str = "the tailnet node of ";
+
+/// The route of the connections that go from `environment`'s own tailnet node.
+fn tailnet_route(environment: &EnvironmentId) -> Route {
+    Route::named(format!("{TAILNET_ROUTE}{environment}"))
+}
+
+/// The environment whose tailnet node `route` goes from; none for any other route.
+fn environment_of(route: &Route) -> Option<EnvironmentId> {
+    let environment = route.name()?.strip_prefix(TAILNET_ROUTE)?;
+    EnvironmentId::new(environment).ok()
 }
 
 impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
@@ -291,6 +348,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
             environment_names: EnvironmentNames::default(),
+            nodes: None,
         }
     }
 
@@ -301,8 +359,15 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         self
     }
 
-    /// Reaches the names that live on the tailnet from its node; for tests, where the
-    /// origins are the handler's alone.
+    /// Has the environments reach names on the tailnet from their own nodes, `nodes`. Without
+    /// it, no environment reaches anything there.
+    pub fn with_environment_nodes(mut self, nodes: Arc<Nodes>) -> Self {
+        self.nodes = Some(nodes);
+        self
+    }
+
+    /// Knows the names that live on the tailnet by `names`; for tests, where the origins
+    /// are the handler's alone.
     #[cfg(test)]
     fn with_private(mut self, names: Arc<PrivateNames>) -> Self {
         let origins = Arc::try_unwrap(self.origins)
@@ -394,6 +459,9 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 pinning: self.pinning.clone(),
                 jwt: self.jwt.clone(),
             }),
+            // The host's network; a connection to a name on the tailnet gets its
+            // environment's node's route when it is allowed.
+            route: Route::default(),
         });
         self
     }
@@ -585,8 +653,67 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         port: u16,
     ) -> Result<UpstreamStream, DialError> {
         match road {
-            Road::Host => self.origins.dial_name(name, port).await,
+            Road::Host => self.origins.dial_public(name, port).await,
+            Road::Tailnet(node) => dial_from_node(node, name, port).await,
             Road::Environment { to, .. } => self.origins.dial_environment(name, *to).await,
+        }
+    }
+
+    /// Where the policy sent a connection to a host. A name that lives on the tailnet goes
+    /// on from the environment's own node, and in no other way: refused when the
+    /// environment's definition gives it no node, failed when its node is not up. ProxyBox's
+    /// own node is never the way, nor the host's network. Every other road stays as it was.
+    async fn onto_the_tailnet(
+        &self,
+        road: Road,
+        access: &Access,
+        port: u16,
+    ) -> Result<Road, Rejection> {
+        if !matches!(road, Road::Host) || !self.origins.lives_on_the_tailnet(&access.name).await {
+            return Ok(road);
+        }
+        let (environment, name) = (&access.environment, &access.name);
+        let subject = Subject::host(name.clone(), Some(port));
+        match self.standing(environment) {
+            Standing::Node(node) => {
+                debug!(%environment, %name, port, node = node.hostname(), "on the tailnet: from the environment's node");
+                Ok(Road::Tailnet(node))
+            }
+            Standing::NoNode => {
+                info!(%environment, %name, port, "rejected: the name lives on the tailnet, and the environment has no node there");
+                self.env_log.record(
+                    environment,
+                    tailnet::off_the_tailnet(What::Connect, subject),
+                );
+                Err(refused(format!(
+                    "{name} lives on the tailnet, and this environment has no node there"
+                )))
+            }
+            Standing::NotUp => {
+                warn!(%environment, %name, port, "rejected: the name lives on the tailnet, and the environment's node is not up");
+                self.env_log
+                    .record(environment, tailnet::node_not_up(What::Connect, subject));
+                Err(DialError::NodeNotUp.rejection())
+            }
+        }
+    }
+
+    /// Whether `environment` can reach the tailnet now: by its definition, and by its node.
+    fn standing(&self, environment: &EnvironmentId) -> Standing {
+        if !read(&self.policy)
+            .definitions()
+            .nodes
+            .contains_key(environment)
+        {
+            return Standing::NoNode;
+        }
+        match self
+            .nodes
+            .as_ref()
+            .and_then(|nodes| nodes.node(environment))
+        {
+            Some(node) => Standing::Node(node),
+            None => Standing::NotUp,
         }
     }
 
@@ -716,24 +843,58 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
         }
     }
 
-    /// Resolves `name` through the safeguarded resolver and connects to the first address
-    /// that answers.
+    /// ProxyBox's own connection to `name` (the GitHub token minter's): a name that lives on
+    /// the tailnet from ProxyBox's node, which resolves it there; any other through the
+    /// safeguarded resolver, to the first address that answers. Never for an environment,
+    /// which goes by [`dial_public`](Self::dial_public).
     pub async fn dial_name(
         &self,
         name: &DomainName,
         port: u16,
     ) -> Result<UpstreamStream, DialError> {
-        // An environment is no host: whoever gets here with one's name got past the policy
-        // by a grant for hosts, and no such grant reaches an environment.
+        self.refuse_environment_names(name, port)?;
+        if let Some(names) = &self.private
+            && names.covers(name).await
+        {
+            return dial_from_node(names.node(), name, port).await;
+        }
+        self.dial_resolved(name, port).await
+    }
+
+    /// A connection on an environment's behalf to `name`, a host off the tailnet: through
+    /// the safeguarded resolver, to the first address that answers. A name that lives on the
+    /// tailnet is refused here, resolved nowhere and reached from no node: an environment
+    /// reaches it from its own node ([`dial_from_node`]), or not at all.
+    pub async fn dial_public(
+        &self,
+        name: &DomainName,
+        port: u16,
+    ) -> Result<UpstreamStream, DialError> {
+        self.refuse_environment_names(name, port)?;
+        if self.lives_on_the_tailnet(name).await {
+            warn!(%name, port, "rejected: the name lives on the tailnet, which is not reached this way");
+            return Err(DialError::OnTheTailnet);
+        }
+        self.dial_resolved(name, port).await
+    }
+
+    /// An environment is no host: whoever gets here with one's name got past the policy by
+    /// a grant for hosts, and no such grant reaches an environment.
+    fn refuse_environment_names(&self, name: &DomainName, port: u16) -> Result<(), DialError> {
         if self.environment_names.classify(name) != Named::Host {
             warn!(%name, port, "rejected: an environment's name asked for as a host");
             return Err(DialError::EnvironmentName);
         }
-        if let Some(names) = &self.private
-            && names.covers(name).await
-        {
-            return self.dial_private(names, name, port).await;
-        }
+        Ok(())
+    }
+
+    /// Resolves `name` through the safeguarded resolver and connects to the first address
+    /// that answers, over the host's network.
+    async fn dial_resolved(
+        &self,
+        name: &DomainName,
+        port: u16,
+    ) -> Result<UpstreamStream, DialError> {
         let addresses = resolve_public(&self.resolver, name)
             .await
             .map_err(|error| {
@@ -779,30 +940,30 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
         warn!(%name, port, errors = errors.join("; "), "rejected: could not connect");
         Err(DialError::Unreachable)
     }
+}
 
-    /// A name on the tailnet: connected to from ProxyBox's node, which resolves it there;
-    /// the addresses are private and stay with the node.
-    async fn dial_private(
-        &self,
-        names: &PrivateNames,
-        name: &DomainName,
-        port: u16,
-    ) -> Result<UpstreamStream, DialError> {
-        let target = mondenkind_tailnet::Target::Name(name.to_string());
-        let attempt = names.node().connect(&target, port);
-        match tokio::time::timeout(DEFAULT_DIAL_TIMEOUT, attempt).await {
-            Ok(Ok(stream)) => {
-                debug!(%name, port, "connected over the tailnet");
-                Ok(upstream_stream(stream))
-            }
-            Ok(Err(error)) => {
-                warn!(%name, port, %error, "rejected: could not connect over the tailnet");
-                Err(DialError::Tailnet)
-            }
-            Err(_elapsed) => {
-                warn!(%name, port, "rejected: connection over the tailnet timed out");
-                Err(DialError::Tailnet)
-            }
+/// A name that lives on the tailnet, connected to from `node`, which resolves it there; the
+/// addresses are private and stay with the node.
+pub async fn dial_from_node(
+    node: &Arc<dyn Node>,
+    name: &DomainName,
+    port: u16,
+) -> Result<UpstreamStream, DialError> {
+    let target = mondenkind_tailnet::Target::Name(name.to_string());
+    let attempt = node.connect(&target, port);
+    let node = node.hostname();
+    match tokio::time::timeout(DEFAULT_DIAL_TIMEOUT, attempt).await {
+        Ok(Ok(stream)) => {
+            debug!(%name, port, node, "connected over the tailnet");
+            Ok(upstream_stream(stream))
+        }
+        Ok(Err(error)) => {
+            warn!(%name, port, node, %error, "rejected: could not connect over the tailnet");
+            Err(DialError::Tailnet)
+        }
+        Err(_elapsed) => {
+            warn!(%name, port, node, "rejected: connection over the tailnet timed out");
+            Err(DialError::Tailnet)
         }
     }
 }
@@ -814,15 +975,20 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             interception,
             road,
         } = self.authorize(&target)?;
+        let road = self.onto_the_tailnet(road, &access, target.port).await?;
         let subject = match &road {
-            Road::Host => Subject::host(access.name.clone(), Some(target.port)),
+            Road::Host | Road::Tailnet(_) => Subject::host(access.name.clone(), Some(target.port)),
             Road::Environment { other, .. } => {
                 Subject::environment(other.clone(), access.name.clone(), Some(target.port))
             }
         };
         match interception {
-            // The proxy connects to intercepted hosts itself, as requests come, from its pool.
-            Some(interception) => {
+            // The proxy connects to intercepted hosts itself, as requests come, from its pool:
+            // that of the environment's node for a name on the tailnet.
+            Some(mut interception) => {
+                if let Road::Tailnet(_) = road {
+                    interception.route = tailnet_route(&access.environment);
+                }
                 self.env_log
                     .record(&access.environment, Event::allowed(What::Connect, subject));
                 Ok(Connection::Intercept { interception })
@@ -843,15 +1009,32 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
         }
     }
 
-    async fn dial(&self, host: &str, port: u16) -> Result<UpstreamStream, Rejection> {
+    async fn dial(
+        &self,
+        route: &Route,
+        host: &str,
+        port: u16,
+    ) -> Result<UpstreamStream, Rejection> {
         let name = DomainName::parse(host).map_err(|error| {
             warn!(%host, %error, "rejected: malformed name");
             bad_gateway("malformed name")
         })?;
-        self.origins
-            .dial_name(&name, port)
-            .await
-            .map_err(|error| error.rejection())
+        let dialed = match environment_of(route) {
+            // A name on the tailnet, looked into: from the environment's node, while it is up.
+            Some(environment) => match self
+                .nodes
+                .as_ref()
+                .and_then(|nodes| nodes.node(&environment))
+            {
+                Some(node) => dial_from_node(&node, &name, port).await,
+                None => {
+                    warn!(%environment, %name, port, "rejected: the environment's tailnet node is not up");
+                    Err(DialError::NodeNotUp)
+                }
+            },
+            None => self.origins.dial_public(&name, port).await,
+        };
+        dialed.map_err(|error| error.rejection())
     }
 }
 
@@ -2116,7 +2299,7 @@ mod tests {
     use base64::Engine;
 
     use super::*;
-    use crate::access::tests::{DEV_IP, STRANGER_IP, policy};
+    use crate::access::tests::{DEV_IP, STRANGER_IP, policy, policy_with_dev_node};
     use crate::resolve::tests::{Failed, FakeResolver, a, answer};
 
     #[tokio::test]
@@ -2176,6 +2359,15 @@ mod tests {
         fail: Vec<IpAddr>,
         hang: Vec<IpAddr>,
     ) -> Fixture {
+        fixture_on(policy(), a_answer, fail, hang).await
+    }
+
+    async fn fixture_on(
+        policy: SharedPolicy,
+        a_answer: Result<mondenkind_dns::QueryResponse, Failed>,
+        fail: Vec<IpAddr>,
+        hang: Vec<IpAddr>,
+    ) -> Fixture {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let dialed = Arc::new(Mutex::new(Vec::new()));
         let dial = Redirect {
@@ -2187,12 +2379,76 @@ mod tests {
         let resolver = FakeResolver::new([(RecordType::A, a_answer)]);
         let log = Arc::new(EnvLog::new());
         Fixture {
-            handler: PolicyConnectHandler::with_dial(policy(), resolver, dial)
+            handler: PolicyConnectHandler::with_dial(policy, resolver, dial)
                 .with_env_log(log.clone()),
             listener,
             dialed,
             log,
         }
+    }
+
+    /// A tailnet whose split DNS covers example.net and example.org: ProxyBox's node on it,
+    /// by which names are known to live there, and the environments' nodes, with the node of
+    /// `dev` up when `dev_node` says so. `db.example.net:5432` and `api.example.org:443` lead
+    /// to the listeners.
+    struct OnTheTailnet {
+        tailnet: Arc<mondenkind_tailnet::fake::FakeTailnet>,
+        names: Arc<PrivateNames>,
+        nodes: Arc<Nodes>,
+        db: TcpListener,
+        api: TcpListener,
+    }
+
+    async fn on_the_tailnet(policy: &SharedPolicy, dev_node: bool) -> OnTheTailnet {
+        use mondenkind_tailnet::{NodeConfig, Tailnet};
+
+        let tailnet = Arc::new(mondenkind_tailnet::fake::FakeTailnet::new());
+        tailnet.set_dns_suffixes(&["example.net", "example.org"]);
+        let db = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        tailnet.add_service("db.example.net", 5432, db.local_addr().unwrap());
+        let api = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        tailnet.add_service("api.example.org", 443, api.local_addr().unwrap());
+        let own = tailnet
+            .join(
+                NodeConfig {
+                    hostname: "proxybox".into(),
+                    tags: vec!["tag:mondenkind".into()],
+                    ephemeral: true,
+                    control_url: None,
+                    udp_port: None,
+                    static_endpoints: Vec::new(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let nodes = Arc::new(Nodes::new(
+            tailnet.clone(),
+            tailnet.clone(),
+            "tag:mondenkind-env".to_owned(),
+            "proxybox".to_owned(),
+            policy.clone(),
+        ));
+        if dev_node {
+            let wanted = Nodes::wanted(read(policy).definitions());
+            let failed = nodes.sync(wanted).await;
+            assert!(failed.is_empty(), "{failed:?}");
+        }
+        OnTheTailnet {
+            tailnet,
+            names: Arc::new(PrivateNames::new(own)),
+            nodes,
+            db,
+            api,
+        }
+    }
+
+    /// The entries of `dev`'s log with `outcome`.
+    fn dev_entries(log: &EnvLog, outcome: crate::env_log::Outcome) -> Vec<crate::env_log::Entry> {
+        log.entries(&EnvironmentId::new("dev").unwrap(), None)
+            .into_iter()
+            .filter(|entry| entry.outcome == outcome)
+            .collect()
     }
 
     fn target(peer: Ipv4Addr, host: &str, port: u16) -> Target {
@@ -2238,7 +2494,10 @@ mod tests {
         );
         // Nothing is dialled until a request needs a connection; the proxy dials then.
         assert!(f.dialed.lock().unwrap().is_empty());
-        let mut stream = handler.dial("api.example.org", 443).await.unwrap();
+        let mut stream = handler
+            .dial(&Route::default(), "api.example.org", 443)
+            .await
+            .unwrap();
         let (mut accepted, _) = f.listener.accept().await.unwrap();
         stream.write_all(b"hi").await.unwrap();
         let mut buf = [0; 2];
@@ -4951,46 +5210,218 @@ additional_groups = ["docs"]
     }
 
     #[tokio::test]
-    async fn names_on_the_tailnet_are_connected_to_from_the_node() {
-        use mondenkind_tailnet::fake::FakeTailnet;
-        use mondenkind_tailnet::{NodeConfig, Tailnet};
-
-        // The tailnet: split DNS covers example.net, and `db.example.net:5432` is reached
-        // from the node (a loopback listener here).
-        let tailnet = FakeTailnet::new();
-        tailnet.set_dns_suffixes(&["example.net"]);
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-        tailnet.add_service("db.example.net", 5432, listener.local_addr().unwrap());
-        let node = tailnet
-            .join(
-                NodeConfig {
-                    hostname: "proxybox".into(),
-                    tags: vec!["tag:mondenkind".into()],
-                    ephemeral: true,
-                    control_url: None,
-                    udp_port: None,
-                    static_endpoints: Vec::new(),
-                },
-                Some("tskey-test".into()),
-            )
-            .await
-            .unwrap();
-        let names = Arc::new(crate::private_names::PrivateNames::new(node));
-        // The host's resolver would answer, but it is never asked: the node resolves.
-        let f = fixture(Ok(answer(vec![a("db.example.net.", PUBLIC)])), vec![]).await;
-        let handler = f.handler.with_private(names);
+    async fn names_on_the_tailnet_are_reached_from_the_environments_own_node() {
+        let policy = policy_with_dev_node();
+        let t = on_the_tailnet(&policy, true).await;
+        // The host's resolver would answer, but it is never asked for a name on the tailnet:
+        // the node resolves it.
+        let f = fixture_on(
+            policy,
+            Ok(answer(vec![a("www.example.com.", PUBLIC)])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let handler = f
+            .handler
+            .with_private(t.names.clone())
+            .with_environment_nodes(t.nodes.clone());
 
         let connection = handler
             .connect(target(DEV_IP, "db.example.net", 5432))
             .await
             .unwrap();
         let mut stream = connection.tunnel().unwrap();
-        let (mut accepted, _) = listener.accept().await.unwrap();
+        let (mut accepted, _) = t.db.accept().await.unwrap();
         stream.write_all(b"select 1").await.unwrap();
         let mut buf = [0; 8];
         accepted.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"select 1");
-        // Nothing went through the host's network, and the host's resolver was not asked.
+        // From the node of `dev`, and from no other: not ProxyBox's, not the host's network.
+        assert_eq!(
+            t.tailnet.dialed(),
+            [("dev".to_owned(), "db.example.net".to_owned(), 5432)]
+        );
+        assert!(f.dialed.lock().unwrap().is_empty());
+        assert!(handler.origins.resolver.seen.lock().unwrap().is_empty());
+
+        // A host off the tailnet goes over the host's network as ever.
+        handler
+            .connect(target(DEV_IP, "www.example.com", 443))
+            .await
+            .unwrap();
+        assert_eq!(*f.dialed.lock().unwrap(), [SocketAddr::from((PUBLIC, 443))]);
+        assert_eq!(t.tailnet.dialed().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_environment_without_a_node_reaches_nothing_on_the_tailnet() {
+        // `dev` has no node in its definition, though the others' are up.
+        let policy = policy();
+        let t = on_the_tailnet(&policy, false).await;
+        let f = fixture_on(
+            policy,
+            Ok(answer(vec![a("db.example.net.", PUBLIC)])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let tls = Arc::new(mondenkind_tls::Authority::ephemeral().unwrap())
+            .server_config()
+            .unwrap();
+        let handler = f
+            .handler
+            .with_private(t.names.clone())
+            .with_environment_nodes(t.nodes.clone())
+            .with_tls(tls, minter());
+
+        // Granted, a tunnel and a host that would be looked into alike: refused.
+        for (host, port) in [("db.example.net", 5432), ("api.example.org", 443)] {
+            let rejection = handler
+                .connect(target(DEV_IP, host, port))
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{host}");
+            assert!(
+                rejection
+                    .reason
+                    .contains("lives on the tailnet, and this environment has no node there"),
+                "{}",
+                rejection.reason
+            );
+        }
+        // Nothing was asked of any node, ProxyBox's included, nor of the host's network or
+        // its resolver.
+        assert!(t.tailnet.dialed().is_empty());
+        assert!(f.dialed.lock().unwrap().is_empty());
+        assert!(handler.origins.resolver.seen.lock().unwrap().is_empty());
+        // The environment reads that no permission would help.
+        let refused = dev_entries(&f.log, crate::env_log::Outcome::Refused);
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        for entry in &refused {
+            assert_eq!(
+                entry.reason,
+                "lives on the tailnet, and this environment has no node there"
+            );
+            assert!(
+                entry
+                    .advice
+                    .as_deref()
+                    .is_some_and(|advice| advice.starts_with("not a matter of permission")),
+                "{entry:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_environment_whose_node_is_not_up_goes_no_other_way() {
+        // `dev` has a node in its definition, which has not joined.
+        let policy = policy_with_dev_node();
+        let t = on_the_tailnet(&policy, false).await;
+        let f = fixture_on(
+            policy,
+            Ok(answer(vec![a("db.example.net.", PUBLIC)])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let handler = f
+            .handler
+            .with_private(t.names.clone())
+            .with_environment_nodes(t.nodes.clone());
+
+        let rejection = handler
+            .connect(target(DEV_IP, "db.example.net", 5432))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            rejection.reason,
+            "this environment's tailnet node is not up"
+        );
+        assert!(t.tailnet.dialed().is_empty());
+        assert!(f.dialed.lock().unwrap().is_empty());
+        let failed = dev_entries(&f.log, crate::env_log::Outcome::Failed);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(
+            failed[0].reason,
+            "this environment's tailnet node is not up"
+        );
+        assert!(
+            failed[0]
+                .advice
+                .as_deref()
+                .is_some_and(|advice| advice.contains("try again later")),
+            "{failed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn names_on_the_tailnet_looked_into_go_from_the_environments_node() {
+        let policy = policy_with_dev_node();
+        let t = on_the_tailnet(&policy, true).await;
+        let f = fixture_on(
+            policy,
+            Ok(answer(vec![a("api.example.org.", PUBLIC)])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let tls = Arc::new(mondenkind_tls::Authority::ephemeral().unwrap())
+            .server_config()
+            .unwrap();
+        let handler = f
+            .handler
+            .with_private(t.names.clone())
+            .with_environment_nodes(t.nodes.clone())
+            .with_tls(tls, minter());
+
+        let connection = handler
+            .connect(target(DEV_IP, "api.example.org", 443))
+            .await
+            .unwrap();
+        let Connection::Intercept { interception } = connection else {
+            panic!("{connection:?}");
+        };
+        let dev = EnvironmentId::new("dev").unwrap();
+        assert_eq!(interception.route, tailnet_route(&dev));
+        assert_eq!(environment_of(&interception.route), Some(dev));
+        // The proxy's own connections for its requests go from the node of `dev`.
+        let mut stream = handler
+            .dial(&interception.route, "api.example.org", 443)
+            .await
+            .unwrap();
+        let (mut accepted, _) = t.api.accept().await.unwrap();
+        stream.write_all(b"hi").await.unwrap();
+        let mut buf = [0; 2];
+        accepted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(
+            t.tailnet.dialed(),
+            [("dev".to_owned(), "api.example.org".to_owned(), 443)]
+        );
+
+        // The ordinary route reaches no name on the tailnet: not from ProxyBox's node, and
+        // not resolved over the host's network either.
+        let rejection = handler
+            .dial(&Route::default(), "api.example.org", 443)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        // Nor does the route of an environment whose node is not up.
+        let rejection = handler
+            .dial(
+                &tailnet_route(&EnvironmentId::new("other").unwrap()),
+                "api.example.org",
+                443,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(t.tailnet.dialed().len(), 1);
         assert!(f.dialed.lock().unwrap().is_empty());
         assert!(handler.origins.resolver.seen.lock().unwrap().is_empty());
     }
@@ -5486,7 +5917,12 @@ additional_groups = ["docs"]
                 matches!(error, DialError::EnvironmentName),
                 "{host}: {error:?}"
             );
-            let rejection = f.handler.dial(host, 443).await.err().unwrap();
+            let rejection = f
+                .handler
+                .dial(&Route::default(), host, 443)
+                .await
+                .err()
+                .unwrap();
             assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{host}");
         }
         assert!(f.dialed.lock().unwrap().is_empty());

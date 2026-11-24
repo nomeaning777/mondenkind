@@ -369,7 +369,8 @@ pub struct TailscaleConfig {
     /// reaches them.
     pub tag: String,
     /// The tag the environments' nodes are registered with instead, so that the ACL can
-    /// tell them from ProxyBox's own node.
+    /// tell them from ProxyBox's own node. What the ACL lets it reach is the most any
+    /// environment reaches on the tailnet: their connections there go from their own nodes.
     #[serde(default)]
     pub environment_tag: Option<String>,
     /// ProxyBox's own node, where people reach the user API as `<hostname>.<tailnet>`.
@@ -597,8 +598,8 @@ pub struct WarpgateConfig {
     /// its name on the tailnet, instead of from the host's network: for a Warpgate the
     /// tailnet reaches, at a MagicDNS name, a name under the tailnet's split DNS, or a
     /// tailnet address. Needs `[tailscale]`. TLS is as without it, for the name in `url`.
-    /// Where `[warpgate.ssh] host` is a name on the tailnet too, the environments' logins
-    /// come from the same node, and Warpgate's login protection sees the two at one address.
+    /// The environments' logins never come from that node: where `[warpgate.ssh] host` is a
+    /// name on the tailnet, each environment's come from its own node.
     #[serde(default)]
     pub via_tailnet: bool,
     /// Where environments log in to it over SSH (`[warpgate.ssh]`). The section has to be

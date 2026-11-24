@@ -50,8 +50,9 @@ advertise_hosts = ["192.0.2.10"]
 # passing and large ones never arriving (docs/tailscale.md, "Packet size").
 # mtu = 1100
 # Names that exist only on the tailnet (a GitHub Enterprise Server behind a subnet router,
-# say) need no configuration here: the node has the tailnet's split DNS settings, and names
-# under those suffixes are resolved and reached from the node (docs/tailscale.md).
+# say) need no configuration here: the nodes have the tailnet's split DNS settings. A VM
+# reaches names under those suffixes from its own node (`mondenkind/hostname` or
+# `mondenkind/forward`), and a VM without one reaches none (docs/tailscale.md).
 
 # The `kubernetes` sidecar: environments come from the VMs of the namespaces the users and
 # groups claim in definitions.toml. It applies the definitions, so `run` takes no --apply.

@@ -1,9 +1,11 @@
 //! Names that live on the tailnet: the ones under the suffixes the tailnet's split DNS
 //! resolves with servers of its own, which the public DNS knows nothing about. For such a
-//! name an environment is answered from the address book (`docs/tcp.md`), and ProxyBox
-//! connects from its node, where the tailnet resolves the name; the private address never
-//! reaches the environment. The suffixes come from the node, which has them from the
-//! tailnet's DNS settings, and are asked for again now and then.
+//! name an environment with a node of its own on the tailnet is answered from the address
+//! book (`docs/tcp.md`), and its connections go from that node, where the tailnet resolves
+//! the name; the private address never reaches the environment. An environment without a
+//! node is refused the name, and nothing resolves it for it elsewhere. ProxyBox's own calls
+//! to such a name go from ProxyBox's node. The suffixes come from ProxyBox's node, which has
+//! them from the tailnet's DNS settings, and are asked for again now and then.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -29,7 +31,8 @@ impl PrivateNames {
         }
     }
 
-    /// The node the names are resolved and connected to from.
+    /// ProxyBox's node, which knows the names, and from which ProxyBox's own calls to them
+    /// go; never an environment's.
     pub fn node(&self) -> &Arc<dyn Node> {
         &self.node
     }

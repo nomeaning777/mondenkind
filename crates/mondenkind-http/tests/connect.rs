@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mondenkind_http::{
-    ConnectHandler, Connection, HttpProxy, Rejection, StatusCode, Target, TargetKind,
+    ConnectHandler, Connection, HttpProxy, Rejection, Route, StatusCode, Target, TargetKind,
     UpstreamStream, upstream_stream,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,7 +30,12 @@ impl ConnectHandler for Recording {
             .map_err(|e| Rejection::new(StatusCode::BAD_GATEWAY, e.to_string()))
     }
 
-    async fn dial(&self, _host: &str, _port: u16) -> Result<UpstreamStream, Rejection> {
+    async fn dial(
+        &self,
+        _route: &Route,
+        _host: &str,
+        _port: u16,
+    ) -> Result<UpstreamStream, Rejection> {
         let upstream = self.upstream.clone()?;
         TcpStream::connect(upstream)
             .await

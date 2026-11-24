@@ -236,10 +236,21 @@ Warpgate counts the logins that fail by the address they come from, and blocks a
 that has too many: five within fifteen minutes on a new installation. From a blocked
 address it takes no API token either.
 
-Every environment's logins reach Warpgate from ProxyBox's address. Where ProxyBox's own
-calls come from that address too, one environment that fails five logins stops every
-environment's logins and ProxyBox's keeping of the users, the taking of roles included, for
-as long as the block lasts.
+Where `[warpgate.ssh] host` is a public name, every environment's logins reach Warpgate from
+ProxyBox's address. Where ProxyBox's own calls come from that address too, one environment
+that fails five logins stops every environment's logins and ProxyBox's keeping of the users,
+the taking of roles included, for as long as the block lasts.
+
+Where `host` is a name on the tailnet, each environment's logins come from its own tailnet
+node, and an environment without one does not reach the bastion at all
+([tailscale.md](tailscale.md#names-on-the-tailnet)). A block then stops that environment's
+logins alone, and never ProxyBox's calls, which do not come from an environment's node.
+That holds where Warpgate sees the tailnet's addresses: on a device of the tailnet itself,
+or behind a subnet router that leaves the source as it is
+(`tailscale set --snat-subnet-routes=false`, with a route back to the tailnet). Behind a
+subnet router as Tailscale sets one up, every connection over the tailnet reaches Warpgate
+from the router's address: the environments' logins, and ProxyBox's calls with
+`via_tailnet`, are at one address again.
 
 And a block lasts for as long as logins go on being tried. Warpgate refuses a login from a
 blocked address and counts it all the same: each one, while five lie within the last
@@ -273,10 +284,12 @@ The choices, at Warpgate:
   from anywhere else that reaches it: weigh that against who logs in there with a password.
 - **Keep it, and keep the two apart**: have ProxyBox's calls to `url` reach Warpgate from
   another address than the environments' logins do. A block then stops the logins and
-  leaves the keeping of users, and so the taking of roles, at work. The logins come from
-  ProxyBox's tailnet node where `[warpgate.ssh] host` is a name on the tailnet, and from the
-  host's network otherwise; the calls come from the node with `via_tailnet = true`, and from
-  the host's network without it. Setting both the same way puts them at one address.
+  leaves the keeping of users, and so the taking of roles, at work. The logins come from the
+  environments' own tailnet nodes where `[warpgate.ssh] host` is a name on the tailnet, and
+  from the host's network otherwise; the calls come from ProxyBox's node with
+  `via_tailnet = true`, and from the host's network without it. Both over the host's network
+  puts them at one address; over the tailnet they are apart, unless a subnet router puts
+  them all at its own.
 - **Keep it as it is**, and lift a block by hand when it happens (Warpgate lists the
   addresses it blocks). ProxyBox's log says that the token is not taken, and why that may be.
 
@@ -315,13 +328,14 @@ any_client = false # the default
   It needs `[tailscale]`, and the tailnet's ACL has to let ProxyBox's tag reach the port in
   `url`. Nothing else changes: the certificate is checked as above, for the name in `url`,
   and never is the host's network tried in the node's stead. The startup log says
-  `Warpgate is called from the tailnet node`. Mind the login protection above: where the
-  bastion's `host` is a name on the tailnet too, the calls and the logins come from the
-  same address.
+  `Warpgate is called from the tailnet node`. The environments' logins never come from
+  that node: where the bastion's `host` is a name on the tailnet too, they come from the
+  environments' own nodes (see the login protection above).
 - `[warpgate.ssh]` says where environments log in, and has to be there with `[warpgate]`.
   `host` is the server's exact name as the environments are to reach it, which need not be
-  the name in `url`. It is reached as any host is: at a public address, or over the tailnet
-  where the name is a private one ([tailscale.md](tailscale.md)).
+  the name in `url`. It is reached as any host is: at a public address, or, where the name
+  is a private one, over the tailnet from the environment's own node, so that an
+  environment without a node does not reach the bastion ([tailscale.md](tailscale.md)).
 - `host_keys` are what the environments know the bastion by, and what a login is tied to.
 - `any_client = true` also signs for clients that do not prove which server they talk to:
   paramiko, Go's `x/crypto/ssh`, an OpenSSH before 8.9 ([ssh.md](ssh.md#what-is-checked)).
@@ -403,9 +417,10 @@ agent sign for it, over any connection the environment may open to that machine.
 reaches what the environment itself reaches and no more, for as long as it holds the roles,
 and each such login is asked of ProxyBox and is on its audit trail. But the session then
 runs between that machine and Warpgate, and not through ProxyBox. Where that matters, have
-the bastion's SSH port take connections from ProxyBox's address alone, or tell Warpgate
-which addresses these users may log in from (`allowed_ip_ranges` of a user, which ProxyBox
-neither sets nor changes).
+the bastion's SSH port take connections from ProxyBox alone (its address, or over the
+tailnet the environments' tag, by the tailnet's ACL), or tell Warpgate which addresses these
+users may log in from (`allowed_ip_ranges` of a user, which ProxyBox neither sets nor
+changes).
 
 ## Troubleshooting
 
@@ -425,6 +440,11 @@ neither sets nor changes).
 - An environment's `ssh` asks whether to trust the host, or cannot resolve
   `<target>.warpgate`: `mondenkind watch` is not running, has yet to look, or `~/.ssh/config`
   does not include its file (`mondenkind setup`).
+- An environment's `ssh` cannot reach the bastion, and `mondenkind env-log` says the name
+  `lives on the tailnet, and this environment has no node there`: the bastion's `host` is a
+  name on the tailnet, which only an environment with a node of its own reaches
+  (`tailnet = { hostname = ... }` in its definition, [tailscale.md](tailscale.md)). With a
+  node that is not up, it says so, and the login works once the node has joined.
 - `Permission denied (publickey)` although `mondenkind ssh warpgate` shows a key: a user name
   was put before the name, no role of the environment reaches that target, or Warpgate has
   locked the user after logins that failed under its name (see the login protection).

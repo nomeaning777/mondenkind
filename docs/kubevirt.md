@@ -22,7 +22,8 @@ what lets ProxyBox bind port 53.
 Each VM knows one address, ProxyBox's Service (fixed at `10.43.0.53` in the example): it is
 the VM's only name server, where its ports 80 and 443 are led, the forward proxy and the
 environment API. People get in through the environment's tailnet node (`docs/tailscale.md`),
-whose port 22 is forwarded to the VM.
+whose port 22 is forwarded to the VM; and the VM's connections to what lives on the tailnet
+go from that node, a VM without one reaching nothing there.
 
 The tailnet nodes bind fixed UDP ports that the pod opens on its host (`hostPort`) and
 announce the host's LAN address (`advertise_hosts`, with the pod pinned to that node by
@@ -132,7 +133,10 @@ virt-launcher pod, owned and shaped as its annotations say, within what the file
   ```
 - `mondenkind/forward: "22"` asks for a tailnet node and opens its port 22 to the VM's
   (`"22, 2222:8080"` opens two); `mondenkind/hostname` names the node, which is otherwise
-  named after the environment.
+  named after the environment, and asks for one by itself, with no port open. The node is
+  also the VM's one way to what lives on the tailnet (a GitHub Enterprise Server behind a
+  subnet router, say): a VM without one reaches nothing there
+  ([tailscale.md](tailscale.md#names-on-the-tailnet)).
 - `mondenkind/serve: "9900"` opens the VM's port 9900 to other environments, under the
   name `<environment>.env.mondenkind.internal` (`"9900, 80:8080"` opens two, the second
   leading to 8080 in the VM). Which environments reach it is for their permission sets to say

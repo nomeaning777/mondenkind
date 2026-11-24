@@ -156,7 +156,7 @@ pub(crate) mod tests {
     };
 
     use super::*;
-    use crate::state::shared_in_memory;
+    use crate::state::{shared_in_memory, shared_in_memory_with};
 
     pub(crate) const DEV_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
     pub(crate) const STRANGER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 6);
@@ -164,6 +164,25 @@ pub(crate) mod tests {
     /// Environment `dev` at 10.0.0.5 owned by alice, who may reach `*.example.com` and send
     /// `GET` requests under `/v1/` to `api.example.org`.
     pub(crate) fn policy() -> SharedPolicy {
+        shared_in_memory(dev_policy())
+    }
+
+    /// The same, with a tailnet node for `dev` in its definitions, hostname `dev`.
+    pub(crate) fn policy_with_dev_node() -> SharedPolicy {
+        let definitions = mondenkind_store::Definitions {
+            nodes: BTreeMap::from([(
+                EnvironmentId::new("dev").unwrap(),
+                mondenkind_store::NodeSpec {
+                    hostname: "dev".to_owned(),
+                    forwards: Vec::new(),
+                },
+            )]),
+            ..Default::default()
+        };
+        shared_in_memory_with(dev_policy(), definitions)
+    }
+
+    fn dev_policy() -> Policy {
         let alice = Principal::User(UserId::new("alice").unwrap());
         let web = PermissionSet::new(
             PermissionSetId::new("web").unwrap(),
@@ -196,7 +215,7 @@ pub(crate) mod tests {
         let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
         dev.addresses
             .insert(format!("{DEV_IP}/32").parse().unwrap());
-        let policy = Policy::new(
+        Policy::new(
             vec![web, api, db],
             BTreeMap::from([(
                 alice,
@@ -212,8 +231,7 @@ pub(crate) mod tests {
             )]),
             vec![dev],
         )
-        .unwrap();
-        shared_in_memory(policy)
+        .unwrap()
     }
 
     pub(crate) const HERMES_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 1, 1);

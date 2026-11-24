@@ -153,9 +153,11 @@ How the pieces fit:
 - Only the Socket Mode websocket (`wss-primary.slack.com`) passes whole: it carries a ticket
   from `apps.connections.open`, not a token.
 - `llm.example.com` stands for an OpenAI-compatible endpoint; its key goes in
-  `Authorization: Bearer`. A host on the tailnet works too, when ProxyBox has a node
-  (`[tailscale]`, [tailscale.md](tailscale.md)): a name under the tailnet's split DNS is
-  resolved and connected from the node, and the ACL must let the node's tag reach the host.
+  `Authorization: Bearer`. A host on the tailnet works too, when Hermes's environment has a
+  node of its own (`[tailscale]`, and `tailnet = { hostname = "hermes" }` in its definition,
+  [tailscale.md](tailscale.md#names-on-the-tailnet)): a name under the tailnet's split DNS
+  is resolved and connected from that node, and the ACL must let the environments' tag reach
+  the host. Without a node of its own, the environment reaches nothing on the tailnet.
 - The set's `env` is what Hermes reads from `~/.hermes/.env`: placeholders for the three
   tokens, which ProxyBox replaces in the requests, and the model's URL.
 

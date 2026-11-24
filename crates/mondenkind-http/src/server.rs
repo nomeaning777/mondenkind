@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, warn};
 
-use crate::intercept::{UpstreamClient, intercept_tls, upstream_client};
+use crate::intercept::{UpstreamClients, intercept_tls};
 use crate::{ConnectHandler, Connection, Rejection, Target, TargetKind};
 
 pub(crate) type Body = BoxBody<Bytes, hyper::Error>;
@@ -48,7 +48,7 @@ pub struct HttpProxy<H> {
     handler: Arc<H>,
     half_close_grace: Duration,
     /// The proxy's own pooled connections to intercepted hosts.
-    upstream: UpstreamClient<H>,
+    upstream: UpstreamClients<H>,
 }
 
 impl<H> Clone for HttpProxy<H> {
@@ -67,7 +67,7 @@ impl<H: ConnectHandler> HttpProxy<H> {
     pub fn new(handler: H, upstream_tls: Arc<rustls::ClientConfig>) -> Self {
         let handler = Arc::new(handler);
         Self {
-            upstream: upstream_client(handler.clone(), upstream_tls),
+            upstream: UpstreamClients::new(handler.clone(), upstream_tls),
             handler,
             half_close_grace: DEFAULT_HALF_CLOSE_GRACE,
         }
@@ -105,7 +105,7 @@ async fn serve_connection<H: ConnectHandler>(
     peer: SocketAddr,
     handler: Arc<H>,
     grace: Duration,
-    upstream: UpstreamClient<H>,
+    upstream: UpstreamClients<H>,
 ) -> hyper::Result<()> {
     let service = service_fn(move |request| {
         let handler = handler.clone();
@@ -125,7 +125,7 @@ async fn handle<H: ConnectHandler>(
     peer: SocketAddr,
     handler: Arc<H>,
     grace: Duration,
-    upstream: UpstreamClient<H>,
+    upstream: UpstreamClients<H>,
 ) -> Response<Body> {
     let result = if request.method() == Method::CONNECT {
         tunnel(request, peer, handler, grace, upstream).await
@@ -140,7 +140,7 @@ async fn tunnel<H: ConnectHandler>(
     peer: SocketAddr,
     handler: Arc<H>,
     grace: Duration,
-    upstream: UpstreamClient<H>,
+    upstream: UpstreamClients<H>,
 ) -> Result<Response<Body>, Rejection> {
     let target = connect_target(&request, peer)?;
     let connection = connect(&*handler, &target).await?;
@@ -319,7 +319,9 @@ pub(crate) async fn forward_to<H: ConnectHandler>(
             crate::intercept::ask_uncoded(&mut parts.headers, inspection);
             let sent = parts.clone();
             let host = target.host.clone();
-            let upstream = handler.dial(&target.host, target.port).await?;
+            let upstream = handler
+                .dial(&interception.route, &target.host, target.port)
+                .await?;
             let response =
                 forward_over(Request::from_parts(parts, body), target, peer, upstream).await?;
             crate::intercept::response_body(

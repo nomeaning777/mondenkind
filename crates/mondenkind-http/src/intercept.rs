@@ -2,11 +2,12 @@
 //! named, each request is shown to the [`RequestHandler`], and the ones it lets through are
 //! sent to the host over TLS of the proxy's own.
 
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -25,8 +26,8 @@ use tracing::{debug, info, warn};
 
 use crate::server::{Body, bad_request, reply, strip_hop_by_hop};
 use crate::{
-    ConnectHandler, Inspection, Interception, Rejection, RequestHandler, Target, UpstreamFailure,
-    UpstreamStream,
+    ConnectHandler, Inspection, Interception, Rejection, RequestHandler, Route, Target,
+    UpstreamFailure, UpstreamStream,
 };
 
 /// How long an idle pooled connection to an origin is kept.
@@ -34,11 +35,50 @@ const POOL_IDLE: Duration = Duration::from_secs(90);
 /// How many idle connections to one origin are kept.
 const POOL_MAX_IDLE_PER_HOST: usize = 8;
 
-/// A pooled client: connections are opened through the handler and kept for later requests,
-/// from any client of the proxy's.
+/// A pooled client: connections are opened through the handler, the way of one route, and
+/// kept for later requests on that route, from any client of the proxy's.
 type PooledClient<H> = Client<OriginConnector<HandlerDialer<H>>, Body>;
 
-/// The proxy's pooled clients for intercepted hosts.
+/// The proxy's pooled clients for intercepted hosts, a pair for each route, made when a route
+/// first comes. A connection opened one way is never used for a request meant to go another.
+pub(crate) struct UpstreamClients<H> {
+    handler: Arc<H>,
+    tls: Arc<rustls::ClientConfig>,
+    by_route: Arc<Mutex<HashMap<Route, UpstreamClient<H>>>>,
+}
+
+impl<H> Clone for UpstreamClients<H> {
+    fn clone(&self) -> Self {
+        Self {
+            handler: self.handler.clone(),
+            tls: self.tls.clone(),
+            by_route: self.by_route.clone(),
+        }
+    }
+}
+
+impl<H: ConnectHandler> UpstreamClients<H> {
+    /// The clients for intercepted hosts. `tls` is how the proxy speaks TLS to origins,
+    /// HTTP/2 offered where it is meant to be spoken at all.
+    pub(crate) fn new(handler: Arc<H>, tls: Arc<rustls::ClientConfig>) -> Self {
+        Self {
+            handler,
+            tls,
+            by_route: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// The clients of `route`.
+    fn for_route(&self, route: &Route) -> UpstreamClient<H> {
+        let mut by_route = self.by_route.lock().unwrap_or_else(|e| e.into_inner());
+        by_route
+            .entry(route.clone())
+            .or_insert_with(|| upstream_client(self.handler.clone(), self.tls.clone(), route))
+            .clone()
+    }
+}
+
+/// The pooled clients of one route.
 ///
 /// Requests go to origins over HTTP/1.1. Only those that cannot do without HTTP/2, gRPC's
 /// ([`needs_http2`]), go over it, where the origin agrees. A proxy has to read whatever an
@@ -88,12 +128,13 @@ fn needs_http2(headers: &http::HeaderMap) -> bool {
         })
 }
 
-/// The clients for intercepted hosts. `tls` is how the proxy speaks TLS to origins, HTTP/2
-/// offered where it is meant to be spoken at all; the client for HTTP/1.1 offers that alone,
-/// whatever an origin would also speak.
-pub(crate) fn upstream_client<H: ConnectHandler>(
+/// The clients of `route` for intercepted hosts. `tls` is how the proxy speaks TLS to
+/// origins, HTTP/2 offered where it is meant to be spoken at all; the client for HTTP/1.1
+/// offers that alone, whatever an origin would also speak.
+fn upstream_client<H: ConnectHandler>(
     handler: Arc<H>,
     tls: Arc<rustls::ClientConfig>,
+    route: &Route,
 ) -> UpstreamClient<H> {
     let mut http1_tls = (*tls).clone();
     http1_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -103,7 +144,10 @@ pub(crate) fn upstream_client<H: ConnectHandler>(
             .http1_title_case_headers(true)
             .pool_idle_timeout(POOL_IDLE)
             .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
-            .build(OriginConnector::new(HandlerDialer(handler.clone()), tls))
+            .build(OriginConnector::new(
+                HandlerDialer(handler.clone(), route.clone()),
+                tls,
+            ))
     };
     UpstreamClient {
         http1: pooled(Arc::new(http1_tls)),
@@ -129,18 +173,18 @@ impl<T: OriginDialer + ?Sized> OriginDialer for Arc<T> {
     }
 }
 
-/// A connect handler as an origin dialer.
-pub(crate) struct HandlerDialer<H>(Arc<H>);
+/// A connect handler as an origin dialer, the way of one route.
+pub(crate) struct HandlerDialer<H>(Arc<H>, Route);
 
 impl<H> Clone for HandlerDialer<H> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self(self.0.clone(), self.1.clone())
     }
 }
 
 impl<H: ConnectHandler> OriginDialer for HandlerDialer<H> {
     fn dial<'a>(&'a self, host: &'a str, port: u16) -> DialFuture<'a> {
-        Box::pin(self.0.dial(host, port))
+        Box::pin(self.0.dial(&self.1, host, port))
     }
 }
 
@@ -376,14 +420,12 @@ pub fn upstream_tls_config() -> Result<Arc<rustls::ClientConfig>, rustls::Error>
 }
 
 /// Terminates TLS on `client`, a connection to `target` that was allowed, and serves its
-/// requests.
-///
-/// `first_upstream` is the connection the handler already made; it carries the first request.
+/// requests over the pooled clients of the interception's route.
 pub(crate) async fn intercept_tls<S, H>(
     client: S,
     target: Target,
     interception: Interception,
-    upstream: UpstreamClient<H>,
+    upstreams: UpstreamClients<H>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: ConnectHandler,
@@ -391,6 +433,7 @@ pub(crate) async fn intercept_tls<S, H>(
     let Target {
         peer, host, port, ..
     } = target;
+    let upstream = upstreams.for_route(&interception.route);
     let acceptor = TlsAcceptor::from(interception.tls.clone());
     let stream = match acceptor.accept(client).await {
         Ok(stream) => stream,

@@ -29,7 +29,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, warn};
 
-use crate::intercept::{PrefixedStream, UpstreamClient, intercept_tls, upstream_client};
+use crate::intercept::{PrefixedStream, UpstreamClients, intercept_tls};
 use crate::server::{
     Body, DEFAULT_HALF_CLOSE_GRACE, bad_request, connect, forward_to, relay, reply,
     transparent_target,
@@ -57,7 +57,7 @@ enum Alert {
 pub struct TransparentProxy<H> {
     handler: Arc<H>,
     half_close_grace: Duration,
-    upstream: UpstreamClient<H>,
+    upstream: UpstreamClients<H>,
 }
 
 impl<H> Clone for TransparentProxy<H> {
@@ -75,7 +75,7 @@ impl<H: ConnectHandler> TransparentProxy<H> {
     pub fn new(handler: H, upstream_tls: Arc<rustls::ClientConfig>) -> Self {
         let handler = Arc::new(handler);
         Self {
-            upstream: upstream_client(handler.clone(), upstream_tls),
+            upstream: UpstreamClients::new(handler.clone(), upstream_tls),
             handler,
             half_close_grace: DEFAULT_HALF_CLOSE_GRACE,
         }
@@ -185,7 +185,7 @@ async fn splice_tls<H: ConnectHandler>(
     peer: SocketAddr,
     handler: Arc<H>,
     grace: Duration,
-    upstream: UpstreamClient<H>,
+    upstream: UpstreamClients<H>,
 ) {
     let hello = match tokio::time::timeout(HELLO_TIMEOUT, read_client_hello(&mut client)).await {
         Ok(Ok(hello)) => hello,

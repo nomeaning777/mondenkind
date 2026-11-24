@@ -1,6 +1,8 @@
 //! ProxyBox's nodes on the tailnet: bringing them up, keeping the environments' nodes in
 //! line with the definitions, leading approvers through them into their environments, and
-//! serving HTTP on them.
+//! serving HTTP on them. An environment's node is also the one way it reaches what lives on
+//! the tailnet: the proxies connect from it, and an environment without one reaches nothing
+//! there. ProxyBox's own node is ProxyBox's alone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
@@ -17,8 +19,27 @@ use mondenkind_tailnet::{
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::env_log::{Event, Subject, What};
 use crate::identity::{Identity, Person, Refusal};
 use crate::state::{SharedPolicy, read};
+
+/// What an environment's log says of a name that lives on the tailnet, asked for by an
+/// environment whose definition gives it no node there: no permission would help.
+pub fn off_the_tailnet(what: What, subject: Subject) -> Event {
+    Event::refused(
+        what,
+        subject,
+        "lives on the tailnet, and this environment has no node there",
+    )
+    .advice("not a matter of permission: only an environment with a tailnet node of its own reaches names on the tailnet; tell the user")
+}
+
+/// What an environment's log says of a name that lives on the tailnet when the
+/// environment's node is not up: joining, failed to join, or without a UDP port.
+pub fn node_not_up(what: What, subject: Subject) -> Event {
+    Event::failed(what, subject, "this environment's tailnet node is not up")
+        .advice("not a matter of permission: try again later, or tell the user")
+}
 
 /// Brings a node up. When the tailnet does not know it (first time, or forgotten), an auth
 /// key is minted through `mint` and the node joins with it.
@@ -49,10 +70,6 @@ pub enum JoinError {
     Join(#[source] TailnetError),
 }
 
-/// The environments' nodes: one per environment whose definition asks for one, kept in line
-/// with the definitions whenever they change. Every node is ephemeral and tagged alike.
-/// Each forward of a node is a listener that leads the environment's approvers, and nobody
-/// else, to an address inside the environment.
 /// How nodes are reached directly from outside: the UDP ports they may bind, one each, and
 /// the addresses peers are told lead to those ports (`[tailscale] udp_ports` and
 /// `advertise_hosts`, plus `run --advertise-host`).
@@ -72,6 +89,11 @@ impl Reachability {
     }
 }
 
+/// The environments' nodes: one per environment whose definition asks for one, kept in line
+/// with the definitions whenever they change. Every node is ephemeral and tagged alike.
+/// Each forward of a node is a listener that leads the environment's approvers, and nobody
+/// else, to an address inside the environment; and the node is where the environment's
+/// connections to names on the tailnet go from ([`node`](Self::node)).
 pub struct Nodes {
     tailnet: Arc<dyn Tailnet>,
     keys: Arc<dyn AuthKeys>,
@@ -306,6 +328,8 @@ impl Nodes {
             })
     }
 
+    /// The environment's node while it is up: the way its connections to names on the
+    /// tailnet go.
     pub fn node(&self, environment: &EnvironmentId) -> Option<Arc<dyn Node>> {
         self.nodes
             .lock()
