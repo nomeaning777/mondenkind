@@ -113,6 +113,8 @@ enable <name>`).
   are passed on as the client sent them; the server checks them against the arguments. One
   named like a header ProxyBox puts a credential into for the server's host is not: what
   goes there is ProxyBox's to write.
+- A server that takes `POST` alone, as a stateless server of 2026-07-28 does, answers
+  `GET` and `DELETE` with `405`; that answer reaches the client as it is, `Allow` included.
 - `input_required` (2026-07-28) needs nothing of ProxyBox: the answer and the same call
   sent again with `requestState` and `inputResponses` pass through, and the call is checked
   again.
