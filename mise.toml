@@ -1,8 +1,12 @@
 [tools]
+actionlint = "1.7.12"
 dprint = "0.50.1"
 go = "1.27.3"
 pre-commit = "4.5.1"
-rust = "1.99.1"
+# The components are named because a machine whose rustup profile is minimal, as a CI runner's
+# is, would otherwise get a toolchain without them.
+rust = { version = "1.99.1", components = "clippy,rustfmt" }
+zizmor = "1.33.1"
 
 [settings]
 pin = true
@@ -61,6 +65,13 @@ run = "go vet ./..."
 [tasks.go-check]
 description = "Vet and test the Go daemon"
 run = [{ task = "go-vet" }, "go test ./..."]
+
+# What CI checks of its own workflows. zizmor asks GitHub about the actions used (whether a
+# commit hash really belongs to the repository it is named under, for one) when GH_TOKEN is
+# set, as it is in CI, and checks only what it can offline when it is not.
+[tasks.workflow-lint]
+description = "Lint the GitHub Actions workflows"
+run = ["actionlint", "zizmor ."]
 
 # The tests marked #[ignore], which need more of the machine than the others: ssh, sshd,
 # ssh-keygen, ssh-keyscan, curl and docker (which pulls Warpgate's image). They look for the
