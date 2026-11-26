@@ -13,13 +13,13 @@ use crate::definitions::{principal_from_row, principal_row};
 use crate::{
     StoreError, corrupt, environment_from_value, environment_value, http_from_value, http_value,
     jwt_from_value, jwt_value, mcp_from_value, mcp_value, secret_from_value, secret_value,
-    tcp_from_value, tcp_value,
+    tcp_from_value, tcp_value, temporary_secret_from_value, temporary_secret_value,
 };
 
 /// One entry of a request's history: the state it entered, and when that was recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedEvent {
-    /// `submitted`, `approved`, `denied`, `expired` or `revoked`.
+    /// `submitted`, `approved`, `denied`, `expired`, `revoked` or `released`.
     pub kind: String,
     pub recorded_at: Timestamp,
     /// The deciding user, where there is one.
@@ -51,6 +51,7 @@ const ITEM_JWT: &str = "jwt";
 const ITEM_ENVIRONMENT: &str = "environment";
 /// Kept for the same sake: a role at Warpgate is not asked for by itself either.
 const ITEM_WARPGATE: &str = "warpgate";
+const ITEM_TEMPORARY_SECRET: &str = "temporary-secret";
 
 /// The row of a state: name, decider, time, expiry, denial reason.
 fn state_row(
@@ -86,6 +87,8 @@ fn state_row(
             None,
             None,
         ),
+        // Given back by the environment, which no decider stands for.
+        RequestState::Released { at } => ("released", None, Some(at.to_string()), None, None),
     }
 }
 
@@ -141,6 +144,14 @@ fn state_from_row(
             let (by, at) = decision()?;
             RequestState::Revoked { by, at }
         }
+        "released" => {
+            let at = decided_at
+                .as_deref()
+                .ok_or_else(|| corrupt("requests", "released without decided_at"))?;
+            RequestState::Released {
+                at: timestamp("requests", at)?,
+            }
+        }
         other => return Err(corrupt("requests", format!("unknown state {other:?}"))),
     })
 }
@@ -166,6 +177,14 @@ fn item_row(item: &RequestedItem) -> (&'static str, String) {
             (ITEM_ENVIRONMENT, environment_value(access))
         }
         RequestedItem::Permission(Permission::Warpgate(role)) => (ITEM_WARPGATE, role.to_string()),
+        RequestedItem::TemporarySecret {
+            secret,
+            readable,
+            inject,
+        } => (
+            ITEM_TEMPORARY_SECRET,
+            temporary_secret_value(secret, *readable, inject),
+        ),
     }
 }
 
@@ -199,6 +218,7 @@ fn item_from_row(kind: &str, value: &str) -> Result<RequestedItem, StoreError> {
             .parse::<mondenkind_core::WarpgateRole>()
             .map(|role| RequestedItem::Permission(Permission::Warpgate(role)))
             .map_err(|e| corrupt("request_items", format!("warpgate role {value:?}: {e}"))),
+        ITEM_TEMPORARY_SECRET => temporary_secret_from_value("request_items", value),
         other => Err(corrupt(
             "request_items",
             format!("unknown item kind {other:?}"),
@@ -690,6 +710,171 @@ mod tests {
                 (dev, at("2026-11-06T10:00:02Z")),
             ]
         );
+    }
+
+    /// A request from `dev` declaring `temporary-pulumi`, put into api.pulumi.com, with the
+    /// host beside it.
+    fn declaring(id: &str) -> PermissionRequest {
+        PermissionRequest::new(
+            RequestId::new(id).unwrap(),
+            EnvironmentId::new("dev").unwrap(),
+            vec![
+                RequestedItem::Permission(Permission::domain(DomainMatcher::Exact(
+                    DomainName::parse("api.pulumi.com").unwrap(),
+                ))),
+                RequestedItem::TemporarySecret {
+                    secret: mondenkind_core::SecretName::new("temporary-pulumi").unwrap(),
+                    readable: true,
+                    inject: vec![
+                        mondenkind_core::Injection::new(
+                            DomainMatcher::Exact(DomainName::parse("api.pulumi.com").unwrap()),
+                            "Authorization",
+                            "token {value}",
+                        )
+                        .unwrap()
+                        .on_methods(&["POST".to_owned()])
+                        .unwrap(),
+                    ],
+                },
+            ],
+            "pulumi up",
+            Some(SignedDuration::from_hours(2)),
+            at("2026-11-06T10:00:00Z"),
+        )
+        .unwrap()
+    }
+
+    fn sealed(request: &str) -> crate::TemporarySecret {
+        crate::TemporarySecret {
+            request: RequestId::new(request).unwrap(),
+            nonce: vec![7; 12],
+            sealed: b"sealed".to_vec(),
+            filled_at: at("2026-11-06T10:05:00Z"),
+            filled_by: alice(),
+        }
+    }
+
+    #[test]
+    fn a_declared_secret_round_trips_and_is_given_back() {
+        let store = Store::open_in_memory().unwrap();
+        let mut r = declaring("r1");
+        store
+            .record_request(&r, at("2026-11-06T10:00:00Z"))
+            .unwrap();
+        assert_eq!(store.requests().unwrap(), vec![r.clone()]);
+        let (kind, value): (String, String) = store
+            .with(|connection| {
+                Ok(connection.query_row(
+                    "SELECT kind, value FROM request_items WHERE request_id = 'r1' AND position = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(kind, "temporary-secret");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&value).unwrap(),
+            serde_json::json!({
+                "secret": "temporary-pulumi",
+                "readable": true,
+                "inject": [{
+                    "domain": "api.pulumi.com",
+                    "header": "Authorization",
+                    "format": "token {value}",
+                    "methods": ["POST"],
+                }],
+            })
+        );
+
+        // Approved as its value is given: both, or neither.
+        r.approve(
+            alice(),
+            at("2026-11-06T10:05:00Z"),
+            Some(at("2026-11-06T12:05:00Z")),
+        )
+        .unwrap();
+        store
+            .fill_temporary_secret(
+                &r,
+                at("2026-11-06T10:05:00Z"),
+                Some(crate::Via::Tailnet),
+                &sealed("r1"),
+            )
+            .unwrap();
+        assert_eq!(store.requests().unwrap(), vec![r.clone()]);
+        assert_eq!(store.temporary_secrets().unwrap(), vec![sealed("r1")]);
+        // A second value for it is refused, and the step it came with is not recorded.
+        let before = store.events(&r.id).unwrap();
+        assert!(
+            store
+                .fill_temporary_secret(&r, at("2026-11-06T10:06:00Z"), None, &sealed("r1"))
+                .is_err()
+        );
+        assert_eq!(store.events(&r.id).unwrap(), before);
+
+        // Given back: recorded, and the value forgotten with it.
+        r.release(at("2026-11-06T10:30:00Z")).unwrap();
+        assert!(
+            store
+                .record_request_forgetting_secret(
+                    &r,
+                    at("2026-11-06T10:30:00Z"),
+                    Some(crate::Via::Environment)
+                )
+                .unwrap()
+        );
+        assert_eq!(store.requests().unwrap(), vec![r.clone()]);
+        assert!(store.temporary_secrets().unwrap().is_empty());
+        let kinds: Vec<_> = store
+            .events(&r.id)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.kind, e.actor))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("submitted".to_owned(), None),
+                ("approved".to_owned(), Some("alice".to_owned())),
+                ("released".to_owned(), None),
+            ]
+        );
+        assert!(
+            !store
+                .record_request_forgetting_secret(&r, at("2026-11-06T10:31:00Z"), None)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_value_is_forgotten_by_itself_and_overwritten_where_it_was() {
+        let store = Store::open_in_memory().unwrap();
+        let secure_delete: i64 = store
+            .with(|connection| {
+                Ok(connection.query_row("PRAGMA secure_delete", [], |row| row.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(secure_delete, 1);
+        let mut r = declaring("r1");
+        store
+            .record_request(&r, at("2026-11-06T10:00:00Z"))
+            .unwrap();
+        r.approve(
+            alice(),
+            at("2026-11-06T10:05:00Z"),
+            Some(at("2026-11-06T12:05:00Z")),
+        )
+        .unwrap();
+        store
+            .fill_temporary_secret(&r, at("2026-11-06T10:05:00Z"), None, &sealed("r1"))
+            .unwrap();
+        assert!(store.delete_temporary_secret(&r.id).unwrap());
+        assert!(!store.delete_temporary_secret(&r.id).unwrap());
+        assert!(store.temporary_secrets().unwrap().is_empty());
+        // The request stays as it was.
+        assert_eq!(store.requests().unwrap(), vec![r]);
+        // What is sealed is never printed.
+        assert!(!format!("{:?}", sealed("r1")).contains("115"));
     }
 
     #[test]

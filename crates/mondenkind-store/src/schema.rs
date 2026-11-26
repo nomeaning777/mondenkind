@@ -297,6 +297,54 @@ const MIGRATIONS: &[&str] = &[
          user_id TEXT UNIQUE,
          begun_at TEXT NOT NULL
      );",
+    // 29: temporary secrets. The value a request that declares one is given, sealed with
+    // ProxyBox's key, kept while the request is in force and not after. Such a request may be
+    // given back by its environment (`released`), which a request's state can now say: the
+    // table of requests is made again to allow it, and with it the one of their items, whose
+    // rows would otherwise go with the requests they belong to
+    "CREATE TABLE request_items_kept AS SELECT request_id, position, kind, value FROM request_items;
+     DROP TABLE request_items;
+     CREATE TABLE requests_new (
+         id TEXT PRIMARY KEY,
+         environment_id TEXT NOT NULL,
+         reason TEXT NOT NULL,
+         requested_for_secs INTEGER,
+         requested_at TEXT NOT NULL,
+         state TEXT NOT NULL
+             CHECK (state IN ('pending', 'approved', 'denied', 'expired', 'revoked', 'released')),
+         decided_by TEXT,
+         decided_at TEXT,
+         expires_at TEXT,
+         denial_reason TEXT,
+         owner_kind TEXT CHECK (owner_kind IN ('user', 'group')),
+         owner_id TEXT
+     );
+     INSERT INTO requests_new
+         (id, environment_id, reason, requested_for_secs, requested_at, state, decided_by,
+          decided_at, expires_at, denial_reason, owner_kind, owner_id)
+         SELECT id, environment_id, reason, requested_for_secs, requested_at, state, decided_by,
+                decided_at, expires_at, denial_reason, owner_kind, owner_id
+         FROM requests;
+     DROP TABLE requests;
+     ALTER TABLE requests_new RENAME TO requests;
+     CREATE INDEX requests_by_environment ON requests (environment_id);
+     CREATE TABLE request_items (
+         request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+         position INTEGER NOT NULL,
+         kind TEXT NOT NULL,
+         value TEXT NOT NULL,
+         PRIMARY KEY (request_id, position)
+     );
+     INSERT INTO request_items (request_id, position, kind, value)
+         SELECT request_id, position, kind, value FROM request_items_kept;
+     DROP TABLE request_items_kept;
+     CREATE TABLE temporary_secrets (
+         request_id TEXT PRIMARY KEY REFERENCES requests(id),
+         nonce BLOB NOT NULL,
+         sealed BLOB NOT NULL,
+         filled_at TEXT NOT NULL,
+         filled_by TEXT NOT NULL
+     );",
 ];
 
 /// The schema version this build writes.
@@ -592,6 +640,123 @@ mod tests {
             .execute_batch("DELETE FROM environments; DELETE FROM users;")
             .unwrap();
         assert_eq!(count(&connection, "warpgate_users"), 4);
+    }
+
+    #[test]
+    fn requests_and_their_items_survive_the_move_to_a_table_that_takes_released_ones() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .unwrap();
+        for (index, migration) in MIGRATIONS[..28].iter().enumerate() {
+            let version = index + 1;
+            connection
+                .execute_batch(&format!(
+                    "BEGIN; {migration} PRAGMA user_version = {version}; COMMIT;"
+                ))
+                .unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO requests (id, environment_id, reason, requested_for_secs, requested_at,
+                     state, decided_by, decided_at, expires_at, denial_reason, owner_kind, owner_id)
+                     VALUES ('r1', 'dev', 'deploy', 3600, '2026-11-06T10:00:00Z', 'approved',
+                         'alice', '2026-11-06T10:05:00Z', '2026-11-06T11:05:00Z', NULL, 'user', 'alice'),
+                     ('r2', 'dev', 'look', NULL, '2026-11-06T10:01:00Z', 'denied',
+                         'alice', '2026-11-06T10:06:00Z', NULL, 'not now', NULL, NULL);
+                 INSERT INTO request_items (request_id, position, kind, value)
+                     VALUES ('r1', 0, 'set', 'prod'), ('r1', 1, 'domain', 'example.com'),
+                         ('r2', 0, 'domain', 'example.net');",
+            )
+            .unwrap();
+        migrate(&connection).unwrap();
+        // Id, state, expiry, denial reason, owner.
+        type Row = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let rows: Vec<Row> = {
+            let mut statement = connection
+                .prepare(
+                    "SELECT id, state, expires_at, denial_reason, owner_id FROM requests ORDER BY id",
+                )
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "r1".to_owned(),
+                    "approved".to_owned(),
+                    Some("2026-11-06T11:05:00Z".to_owned()),
+                    None,
+                    Some("alice".to_owned())
+                ),
+                (
+                    "r2".to_owned(),
+                    "denied".to_owned(),
+                    None,
+                    Some("not now".to_owned()),
+                    None
+                ),
+            ]
+        );
+        let items: i64 = connection
+            .query_row("SELECT COUNT(*) FROM request_items", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(items, 3);
+        // The state a request given back is in is taken, and still no other.
+        connection
+            .execute_batch("UPDATE requests SET state = 'released' WHERE id = 'r1'")
+            .unwrap();
+        assert!(
+            connection
+                .execute_batch("UPDATE requests SET state = 'lost' WHERE id = 'r1'")
+                .is_err()
+        );
+        // Items still go with nothing but a request there is.
+        assert!(
+            connection
+                .execute_batch(
+                    "INSERT INTO request_items (request_id, position, kind, value)
+                         VALUES ('r9', 0, 'set', 'prod')"
+                )
+                .is_err()
+        );
+        // A value is kept for a request there is, and once.
+        connection
+            .execute_batch(
+                "INSERT INTO temporary_secrets (request_id, nonce, sealed, filled_at, filled_by)
+                     VALUES ('r1', x'00', x'01', '2026-11-06T10:05:00Z', 'alice')",
+            )
+            .unwrap();
+        for request in ["r1", "r9"] {
+            assert!(
+                connection
+                    .execute_batch(&format!(
+                        "INSERT INTO temporary_secrets (request_id, nonce, sealed, filled_at, filled_by)
+                             VALUES ('{request}', x'00', x'01', '2026-11-06T10:05:00Z', 'alice')"
+                    ))
+                    .is_err(),
+                "{request}"
+            );
+        }
     }
 
     #[test]

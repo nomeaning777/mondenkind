@@ -20,6 +20,7 @@ mod owned;
 mod requests;
 mod schema;
 mod secrets;
+mod temporary;
 mod warpgate;
 
 pub use audit::{AuditEvent, CountKey, Via};
@@ -33,6 +34,7 @@ pub use secrets::{
     KIND_NAMES, KindError, SecretKind, SecretSource, SecretSpec, SshKey, SshKeyError,
     UnknownSecretKind,
 };
+pub use temporary::TemporarySecret;
 pub use warpgate::{WarpgateMark, WarpgateUser};
 
 #[derive(Debug, thiserror::Error)]
@@ -74,10 +76,13 @@ impl Store {
 
     fn prepare(connection: Connection) -> Result<Self, StoreError> {
         // Durability over speed: approvals must survive a crash right after they were made.
+        // What is deleted is overwritten, not left in free pages: a temporary secret's sealed
+        // value is gone when its row is.
         connection.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;",
         )?;
         schema::migrate(&connection)?;
         Ok(Self {
@@ -177,6 +182,55 @@ impl Store {
             transaction.commit()?;
             Ok(())
         })
+    }
+
+    /// The values of temporary secrets, one for each request that was given one and is
+    /// kept: the requests in force, and those whose end the store has not been told of yet.
+    pub fn temporary_secrets(&self) -> Result<Vec<TemporarySecret>, StoreError> {
+        self.with(|connection| temporary::all(connection))
+    }
+
+    /// Records `request`, approved as `secret` was given for it, and keeps `secret`, in one
+    /// transaction: neither is kept without the other.
+    pub fn fill_temporary_secret(
+        &self,
+        request: &mondenkind_core::PermissionRequest,
+        now: jiff::Timestamp,
+        via: Option<Via>,
+        secret: &TemporarySecret,
+    ) -> Result<(), StoreError> {
+        self.with(|connection| {
+            let transaction = connection.transaction()?;
+            requests::record(&transaction, request, now, via)?;
+            temporary::put(&transaction, secret)?;
+            transaction.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Records `request` as it now stands, out of force (revoked, given back), and forgets
+    /// the value of its temporary secret, in one transaction; whether there was one.
+    pub fn record_request_forgetting_secret(
+        &self,
+        request: &mondenkind_core::PermissionRequest,
+        now: jiff::Timestamp,
+        via: Option<Via>,
+    ) -> Result<bool, StoreError> {
+        self.with(|connection| {
+            let transaction = connection.transaction()?;
+            requests::record(&transaction, request, now, via)?;
+            let gone = temporary::delete(&transaction, &request.id)?;
+            transaction.commit()?;
+            Ok(gone)
+        })
+    }
+
+    /// Forgets the value of the temporary secret of `request`; whether there was one.
+    pub fn delete_temporary_secret(
+        &self,
+        request: &mondenkind_core::RequestId,
+    ) -> Result<bool, StoreError> {
+        self.with(|connection| temporary::delete(connection, request))
     }
 
     /// Stores (or replaces) a secret its owner stored, its value already sealed.
@@ -550,6 +604,46 @@ fn injection_values(injections: &[mondenkind_core::Injection]) -> Vec<InjectionV
             placeholder: injection.placeholder(),
         })
         .collect()
+}
+
+/// How a temporary secret a request declares is written in a `value` column:
+/// `{"secret": "temporary-pulumi", "readable": false, "inject": [...]}`, the injections as a
+/// set's are.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TemporarySecretValue {
+    secret: String,
+    #[serde(default)]
+    readable: bool,
+    #[serde(default)]
+    inject: Vec<InjectionValue>,
+}
+
+pub(crate) fn temporary_secret_value(
+    secret: &mondenkind_core::SecretName,
+    readable: bool,
+    inject: &[mondenkind_core::Injection],
+) -> String {
+    serde_json::to_string(&TemporarySecretValue {
+        secret: secret.to_string(),
+        readable,
+        inject: injection_values(inject),
+    })
+    .expect("plain data")
+}
+
+pub(crate) fn temporary_secret_from_value(
+    table: &'static str,
+    value: &str,
+) -> Result<mondenkind_core::RequestedItem, StoreError> {
+    let parsed: TemporarySecretValue = serde_json::from_str(value)
+        .map_err(|e| corrupt(table, format!("temporary secret {value:?}: {e}")))?;
+    let secret = mondenkind_core::SecretName::new(parsed.secret.as_str())
+        .map_err(|e| corrupt(table, format!("temporary secret {:?}: {e}", parsed.secret)))?;
+    Ok(mondenkind_core::RequestedItem::TemporarySecret {
+        secret,
+        readable: parsed.readable,
+        inject: injections_from_values(table, value, &parsed.inject)?,
+    })
 }
 
 pub(crate) fn injections_from_value(
