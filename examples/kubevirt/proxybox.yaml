@@ -80,8 +80,8 @@ spec:
           - { name: net.ipv4.ip_unprivileged_port_start, value: "0" }
       containers:
         - name: proxybox
-          # Built from the repository's Dockerfile, target `runtime`, and pushed to your registry.
-          image: harbor.hoge.cc/nomeaning/mondenkind:latest
+          # The latest release (docs/release.md); name a version, as :0.1.0, to stay on it.
+          image: ghcr.io/nomeaning777/mondenkind:latest
           # No --apply: the sidecar applies the definitions. The address peers reach the tailnet
           # nodes at is `advertise_hosts` in proxybox.toml, the LAN address of the node named
           # in nodeSelector below. Not the Downward API's status.hostIP: that is the node's
@@ -130,7 +130,7 @@ spec:
         # loopback, and keeps them in step with the file and the cluster. It needs the
         # configuration, not the secrets.
         - name: kubernetes
-          image: harbor.hoge.cc/nomeaning/mondenkind:latest
+          image: ghcr.io/nomeaning777/mondenkind:latest
           args: ["kubernetes"]
           env:
             - { name: RUST_LOG, value: info }
