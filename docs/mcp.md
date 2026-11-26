@@ -109,6 +109,10 @@ enable <name>`).
   The last three are of the Tasks extension. A name that is not plain ASCII is
   Base64-encoded, as the specification says (`=?base64?...?=`). Servers of earlier versions
   get the headers too, and ignore them as they do any header they do not know.
+- The `Mcp-Param-*` headers, the arguments a tool marks with `x-mcp-header` (2026-07-28),
+  are passed on as the client sent them; the server checks them against the arguments. One
+  named like a header ProxyBox puts a credential into for the server's host is not: what
+  goes there is ProxyBox's to write.
 - `input_required` (2026-07-28) needs nothing of ProxyBox: the answer and the same call
   sent again with `requestState` and `inputResponses` pass through, and the call is checked
   again.
