@@ -21,13 +21,17 @@ on:
         required: true
         type: string
 
-# One run on main at a time: two release-please runs at once could both act on the same
-# release pull request. A run left waiting is replaced by a newer one, which does what it
-# would have done, since release-please looks at the whole branch. A rebuild by hand waits
-# only for a rebuild of the same tag.
+# One run at a time, pushes and rebuilds by hand alike, each in the order it came. Two
+# release-please runs at once could both act on the same release pull request; and a rebuild
+# that ran beside a new release could put X.Y and latest back on its own version after the
+# new release had taken them, since each decides the tags when it starts. Runs that wait are
+# all kept (`queue: max`, up to 100), so a later run replaces neither a rebuild nor the run
+# of a merged release pull request. actionlint does not know `queue` yet; see
+# .github/actionlint.yaml.
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.tag || github.ref }}
+  group: ${{ github.workflow }}
   cancel-in-progress: false
+  queue: max
 
 permissions: {}
 
