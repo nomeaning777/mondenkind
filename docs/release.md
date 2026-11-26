@@ -46,7 +46,7 @@ written, with links to the pull request and its commit. The commits inside a pul
 not appear, however they are named.
 
 Only pull requests that the changelog shows make a release pull request: `docs:`, `ci:`,
-`build:`, `test:` and `chore:` ones alone wait for the next `feat:` or `fix:`.
+`build:`, `test:` and `chore:` ones alone wait for the next one it shows.
 
 To release under another version than the titles give, add a line `Release-As: X.Y.Z` to the
 commit message in the merge box when merging a pull request, after a blank line.
@@ -60,19 +60,27 @@ this one.
 
 ```
 BEGIN_COMMIT_OVERRIDE
-feat: what the changelog should say
+feat: what the changelog should say (#12)
 
-fix: a second line, from the same pull request
+fix: a second line, from the same pull request (#12)
 END_COMMIT_OVERRIDE
 ```
 
 What is between the markers takes the place of that pull request's commit message: each
 paragraph that starts with a type is a line of the changelog, and a type that the changelog
-leaves out, such as `chore:`, takes the pull request out of it. release-please reads it the
-next time it runs, on the next push to main; to have it read sooner, re-run the release-please
-job of the latest Release run. This works because pull requests are squash-merged, each one
-commit that release-please knows the pull request of; release-please's README says it does not
-work with merge commits.
+leaves out, such as `chore:`, takes the pull request out of it. End each line with the pull
+request's number, as `(#12)` above: the changelog links the pull request only where the number
+is, and the commit either way. release-please reads the section the next time it runs, on the
+next push to main; to have it read sooner, re-run the release-please job of the latest Release
+run that a push to main started (a rebuild by hand skips that job). This works because pull
+requests are squash-merged, each one commit that release-please knows the pull request of;
+release-please's README says it does not work with merge commits.
+
+If that takes out the last pull request the changelog shows, release-please has no release to
+propose, and it leaves the open release pull request as it was, the line taken out still in
+it. Close that pull request rather than merge it. release-please does not take a closed one up
+again: when the next pull request that the changelog shows is merged, it opens a new release
+pull request.
 
 A release already made is not written again. To change what it says, edit the GitHub Release
 and `CHANGELOG.md`, the latter in a pull request of its own.
@@ -141,11 +149,11 @@ main with `release.yml` on it; step 4 comes after the first release.
      title".
    - Allow rebase merging: off.
 
-   The changelog is then one line per pull request, its title. A merge commit would add the
-   pull request's title on top of each of its commits: its message carries the title after a
-   blank line, which release-please reads as a change of its own. A rebase merge puts every
-   commit of the pull request in the changelog. With either, `BEGIN_COMMIT_OVERRIDE` cannot
-   correct the changelog.
+   The changelog is then one line per pull request, its title. Each pull request is one
+   commit on main, so `BEGIN_COMMIT_OVERRIDE` in its description can correct its line. A merge
+   commit would add the pull request's title on top of each of its commits: its message carries
+   the title after a blank line, which release-please reads as a change of its own. A rebase
+   merge puts every commit of the pull request in the changelog.
 
 4. **Make the image public, after the first release.** GHCR makes a package private when a
    private repository first pushes it. Open `mondenkind` from the Packages tab of the
