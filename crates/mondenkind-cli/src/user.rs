@@ -90,7 +90,8 @@ pub enum SecretCommand {
         /// Whose: `user:<you>` (the default) or `group:<a group of yours>`.
         #[arg(long)]
         owner: Option<String>,
-        /// `opaque` (the default), `github-token`, `github-app` or `github-oauth-app`.
+        /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app` or
+        /// `google-oauth-client`.
         #[arg(long, default_value = "opaque")]
         kind: String,
         /// What it is, for approvers and environments.
@@ -101,7 +102,7 @@ pub enum SecretCommand {
         value_file: Option<PathBuf>,
         /// For a GitHub App: a JSON file with `app_id`, `installations` and the rest, as a
         /// definitions file has them; for the App as an OAuth client, `client_id` and, on a
-        /// GitHub Enterprise Server, `host`.
+        /// GitHub Enterprise Server, `host`; for a Google OAuth client, `client_id`.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
         /// Let environments that hold the secret read its value (`mondenkind secret get`

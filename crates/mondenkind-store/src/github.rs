@@ -155,6 +155,10 @@ pub enum ScopeError {
     )]
     NotLent,
     #[error(
+        "a google-oauth-client is for people to sign in with (mondenkind user google login); no set lends it"
+    )]
+    GoogleNotLent,
+    #[error(
         "an ssh-key only signs SSH logins, where the set's `ssh` says; it is never put into requests (`inject`) or variables (`env`)"
     )]
     SshOnly,

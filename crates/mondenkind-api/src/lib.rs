@@ -778,7 +778,8 @@ pub struct InjectionTarget {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreSecret {
-    /// `opaque` (the default), `github-token`, `github-app` or `github-oauth-app`.
+    /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app` or
+    /// `google-oauth-client`.
     #[serde(default = "default_secret_kind")]
     pub kind: String,
     /// The value: a token, or a GitHub App's private key in PEM. Never given back.
@@ -786,7 +787,8 @@ pub struct StoreSecret {
     /// What it is, for approvers and environments.
     #[serde(default)]
     pub description: String,
-    /// A GitHub App's `app_id`, `installations` and the rest, as a definitions file has them.
+    /// A GitHub App's `app_id`, `installations` and the rest, as a definitions file has them;
+    /// an OAuth client's `client_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
     /// Whether environments that hold the secret may read its value. It can be said only

@@ -16,6 +16,7 @@ use rusqlite::{Connection, OpenFlags};
 pub mod audit;
 mod definitions;
 pub mod github;
+pub mod google;
 mod owned;
 mod requests;
 mod schema;

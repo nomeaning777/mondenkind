@@ -1559,19 +1559,23 @@ impl PolicyRequestHandler {
                     relay,
                 );
                 let plan = match &spec.kind {
-                    SecretKind::GithubOauthApp(_) => {
+                    SecretKind::GithubOauthApp(_) | SecretKind::GoogleOauthClient(_) => {
                         // Refused when the definitions are applied; here only if a race let
                         // one through.
-                        warn!(%environment, %name, secret = %injected.secret, "rejected: an OAuth App's client secret is never injected");
+                        warn!(%environment, %name, secret = %injected.secret, "rejected: an OAuth client's secret is never injected");
                         self.secret_failed(
                             environment,
                             &injected.secret,
                             "secret is ProxyBox's own",
                         );
-                        return Err(bad_gateway(format!(
-                            "secret {} is unavailable: {}",
-                            injected.secret,
+                        let why = if matches!(spec.kind, SecretKind::GoogleOauthClient(_)) {
+                            mondenkind_store::github::ScopeError::GoogleNotLent
+                        } else {
                             mondenkind_store::github::ScopeError::NotLent
+                        };
+                        return Err(bad_gateway(format!(
+                            "secret {} is unavailable: {why}",
+                            injected.secret,
                         )));
                     }
                     SecretKind::SshKey(_) => {

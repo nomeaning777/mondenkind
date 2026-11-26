@@ -308,9 +308,10 @@ pub async fn resolve(
                 expires_at: Some(issued.expires_at),
             })
         }
-        SecretKind::GithubOauthApp(_) | SecretKind::GithubUser(_) | SecretKind::SshKey(_) => {
-            Err(SecretError::NotReadable(secret.clone()))
-        }
+        SecretKind::GithubOauthApp(_)
+        | SecretKind::GithubUser(_)
+        | SecretKind::GoogleOauthClient(_)
+        | SecretKind::SshKey(_) => Err(SecretError::NotReadable(secret.clone())),
     }
 }
 

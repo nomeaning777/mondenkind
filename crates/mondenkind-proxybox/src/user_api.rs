@@ -1091,9 +1091,17 @@ mod tests {
             json!({ "value": "x", "kind": "github-app" }),
             json!({ "value": "x", "kind": "github-oauth-app" }),
             json!({ "value": "x", "kind": "github-oauth-app", "config": { "client_id": "a b" } }),
+            json!({ "value": "x", "kind": "google-oauth-client" }),
+            json!({ "value": "x", "kind": "google-oauth-client", "config": { "client_id": "GOCSPX-x" } }),
+            json!({
+                "value": "x", "kind": "google-oauth-client", "readable": true,
+                "config": { "client_id": "1234-abcd.apps.googleusercontent.com" },
+            }),
         ] {
             let (status, json) = put("/v1/secrets/user:alice/other", body.clone()).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {json}");
+            // A client secret pasted where the client ID goes is not said back.
+            assert!(!json.to_string().contains("GOCSPX"), "{json}");
         }
         // A group keeps its own GitHub App for people to sign in through, on its server.
         let (status, json) = put(
@@ -1115,6 +1123,34 @@ mod tests {
                 panic!("{:?}", spec.kind);
             };
             assert_eq!(app.web_base(), "https://ghe.example.com");
+        }
+        // And a Google OAuth client, the same way.
+        let (status, json) = put(
+            "/v1/secrets/group:ops/google-login",
+            json!({
+                "kind": "google-oauth-client",
+                "value": "GOCSPX-secret\n",
+                "config": { "client_id": "1234-abcd.apps.googleusercontent.com" },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["kind"], "google-oauth-client");
+        assert_eq!(json["readable"], false);
+        {
+            let policy = read(&policy);
+            let secret: mondenkind_core::SecretRef = "group:ops/google-login".parse().unwrap();
+            let spec = crate::secrets::spec(&policy, &secret).unwrap();
+            let mondenkind_store::SecretKind::GoogleOauthClient(client) = &spec.kind else {
+                panic!("{:?}", spec.kind);
+            };
+            assert_eq!(client.client_id, "1234-abcd.apps.googleusercontent.com");
+            assert_eq!(
+                crate::secrets::read_source(&secret, &spec.source)
+                    .unwrap()
+                    .expose(),
+                "GOCSPX-secret"
+            );
         }
         // Gone once.
         let (status, _) = call(
