@@ -23,16 +23,48 @@ for image in "$@"; do
 done
 """
 
-# `mise run go-check`: what the pre-commit hooks run for the Go side (cmd/, internal/).
-[tasks.go-check]
-description = "Format check, vet and test the Go daemon"
+# The checks. CI (.github/workflows/ci.yml) and the pre-commit hooks both run these tasks, so
+# that what passes here passes there. `mise run check` is everything CI runs on every change
+# except the integration tests.
+[tasks.check]
+description = "Everything CI checks on every change, except the integration tests"
+run = [{ task = "fmt-check" }, { task = "rust-check" }, { task = "go-check" }]
+
+[tasks.fmt]
+description = "Format everything fmt-check looks at"
+run = ["dprint fmt", "gofmt -w cmd internal"]
+
+[tasks.fmt-check]
+description = "Check the formatting of Markdown, TOML, Rust and Go"
 run = """
 set -eu
+dprint check
 unformatted=$(gofmt -l cmd internal)
 if [ -n "$unformatted" ]; then
   echo "gofmt: $unformatted" >&2
   exit 1
 fi
-go vet ./...
-go test ./...
 """
+
+[tasks.clippy]
+description = "Lint the Rust workspace, warnings being errors"
+run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
+
+[tasks.rust-check]
+description = "Lint and test the Rust workspace"
+run = [{ task = "clippy" }, "cargo test --workspace --locked"]
+
+[tasks.go-vet]
+description = "Vet the Go daemon"
+run = "go vet ./..."
+
+[tasks.go-check]
+description = "Vet and test the Go daemon"
+run = [{ task = "go-vet" }, "go test ./..."]
+
+# The tests marked #[ignore], which need more of the machine than the others: ssh, sshd,
+# ssh-keygen, ssh-keyscan, curl and docker (which pulls Warpgate's image). They look for the
+# CLI at target/debug/mondenkind, hence the build.
+[tasks.integration]
+description = "Run the integration tests (#[ignore]): needs OpenSSH's client and server, and docker"
+run = ["cargo build --locked -p mondenkind-cli", "cargo test --workspace --locked -- --ignored"]
