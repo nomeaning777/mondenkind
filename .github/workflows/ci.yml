@@ -1,0 +1,177 @@
+# The checks themselves are mise tasks (mise.toml), so that a job here and the same task run
+# locally do the same thing, and the versions of the tools are those of mise.toml and
+# mise.lock. `mise run check` runs locally what fmt, rust and go run here.
+#
+# Every action is named by a commit hash, with the release it is as a comment; `zizmor`
+# (workflow-lint, configured in .github/zizmor.yml) fails the build on one that is not.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# A newer push to a pull request replaces the run of an older one. Runs on main are all kept:
+# each is a group of its own, since of a shared group GitHub keeps one run waiting at most and
+# cancels the one that waited before it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  # mise itself is the one tool mise.toml cannot pin.
+  MISE_VERSION: 2026.11.14
+
+jobs:
+  # Whether this change touches what the image is built from. A pull request that does not
+  # skips the docker job; a push to main never does. This is decided here rather than by
+  # `paths` under `on`, which would keep the whole workflow, ci-ok included, from reporting.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docker: ${{ steps.paths.outputs.docker }}
+    steps:
+      # Of a pull request, what is checked out is its merge into the base, whose first parent
+      # is the base: two commits are enough to see what the pull request changes. A renamed
+      # file is listed under both its names (--no-renames), so one moved away from a path
+      # below still counts; and the diff is not piped, so that its failing fails the job.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          docker=true
+          if [ "$EVENT" = pull_request ]; then
+            git diff --no-renames --name-only HEAD^1 HEAD > changed
+            cat changed
+            grep -qE '^(Dockerfile|\.dockerignore|Cargo\.(toml|lock)|go\.(mod|sum)|\.github/workflows/ci\.yml)$|^(crates|cmd|internal)/' changed || docker=false
+          fi
+          echo "docker=$docker" | tee -a "$GITHUB_OUTPUT"
+
+  fmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+      - run: mise run fmt-check
+
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: mise run rust-check
+
+  go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles('mise.lock', 'go.sum') }}
+          restore-keys: go-${{ runner.os }}-
+      - run: mise run go-check
+
+  # The tests marked #[ignore]: they run a real sshd and a real Warpgate (pulled from ghcr.io
+  # by docker, which the runner has). uv is left out, so the part of ssh_for_real that tries
+  # paramiko is skipped; the part that tries Go's SSH runs.
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The tests start sshd themselves, as the user they run as; the service the package
+      # starts is not wanted.
+      - name: Install sshd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openssh-server
+          sudo systemctl disable --now ssh.service ssh.socket
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: mise run integration
+
+  # That the image ProxyBox ships as still builds. Nothing is pushed.
+  docker:
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  workflow-lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+      - run: mise run workflow-lint
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  # The one check to require, should the branch ever be protected: it passes only if every
+  # job above did, so jobs can come and go without the protection being touched. A skipped
+  # job counts as failed unless it is one that is skipped on purpose.
+  ci-ok:
+    if: always()
+    needs: [changes, fmt, rust, go, integration, docker, workflow-lint]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          MAY_BE_SKIPPED: '["docker"]'
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e --argjson skippable "$MAY_BE_SKIPPED" '
+            to_entries | all(
+              .value.result == "success"
+              or (.value.result == "skipped" and (.key as $job | $skippable | index($job) != null))
+            )' > /dev/null

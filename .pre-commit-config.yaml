@@ -1,25 +1,23 @@
+# Every hook runs a mise task (mise.toml), the same ones CI runs, over the whole tree rather
+# than over the files being committed. `mise run fmt` fixes what the first one reports.
 repos:
   - repo: local
     hooks:
-      - id: dprint
-        name: dprint fmt
-        entry: dprint fmt --allow-no-files
+      - id: fmt-check
+        name: format check (dprint, gofmt)
+        entry: mise run fmt-check
         language: system
-        files: \.(md|toml|rs)$
-      - id: cargo-clippy
+        files: \.(md|toml|rs|go)$
+        pass_filenames: false
+      - id: clippy
         name: cargo clippy
-        entry: cargo clippy --workspace --all-targets --locked -- -D warnings
+        entry: mise run clippy
         language: system
         files: (\.rs|(^|/)Cargo\.(toml|lock))$
         pass_filenames: false
-      - id: gofmt
-        name: gofmt
-        entry: "sh -c 'unformatted=$(gofmt -l \"$@\"); [ -z \"$unformatted\" ] || { echo \"$unformatted\"; exit 1; }' --"
-        language: system
-        files: \.go$
       - id: go-vet
         name: go vet
-        entry: go vet ./...
+        entry: mise run go-vet
         language: system
         files: (\.go|(^|/)go\.(mod|sum))$
         pass_filenames: false

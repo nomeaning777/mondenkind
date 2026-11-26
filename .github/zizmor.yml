@@ -1,0 +1,7 @@
+# Every action is named by the hash of a commit, GitHub's own included: a tag or a branch can
+# be moved to other code, a commit cannot. zizmor's default lets `actions/*` go by tag.
+rules:
+  unpinned-uses:
+    config:
+      policies:
+        "*": hash-pin
