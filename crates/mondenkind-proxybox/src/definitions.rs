@@ -290,6 +290,12 @@ pub enum DefinitionsError {
         #[source]
         source: mondenkind_core::IdError,
     },
+    /// A principal declares a secret whose name is a temporary secret's.
+    #[error(
+        "{owner}: secret {name}: a name beginning with {prefix} is a temporary secret's, which an environment declares in a request; choose another",
+        prefix = mondenkind_core::TEMPORARY_SECRET_PREFIX
+    )]
+    TemporarySecretName { owner: String, name: String },
     #[error("{owner}: secret {name}: {source}")]
     SecretKind {
         owner: String,
@@ -1237,6 +1243,12 @@ fn secret_specs(
                 name: name.clone(),
                 source,
             })?;
+        if secret_name.is_temporary() {
+            return Err(DefinitionsError::TemporarySecretName {
+                owner: owner.to_string(),
+                name,
+            });
+        }
         let kind_name = config.kind.as_deref().unwrap_or("opaque");
         let fields_error = |detail: String| DefinitionsError::SecretFields {
             owner: owner.to_string(),
@@ -4345,6 +4357,39 @@ owner = "user:bob"
             "[permission_sets.a]\nsecrets = [\"k\"]\n[users.alice]\npermission_sets = [\"a\"]\n",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_temporary_secret_s_name_is_neither_declared_nor_named_by_a_set() {
+        for principal in ["users.alice", "groups.infra"] {
+            let error = definitions(&format!(
+                "[{principal}.secrets.temporary-pulumi]\nfile = \"/x\"\n"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(error, DefinitionsError::TemporarySecretName { ref name, .. } if name == "temporary-pulumi"),
+                "{error}"
+            );
+            assert!(
+                error.to_string().contains("a temporary secret's"),
+                "{error}"
+            );
+        }
+        let error = definitions(
+            "[permission_sets.a]\nsecrets = [\"temporary-pulumi\"]\n[users.alice]\npermission_sets = [\"a\"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                DefinitionsError::Policy(mondenkind_core::PolicyError::TemporarySecretInSet { .. })
+            ),
+            "{error}"
+        );
+        // Nor where nobody holds the set.
+        assert!(definitions("[permission_sets.a]\nsecrets = [\"temporary-x\"]\n").is_err());
+        // A name that only has the word in it is any other name.
+        definitions("[users.alice.secrets.my-temporary-token]\nfile = \"/x\"\n").unwrap();
     }
 
     #[test]

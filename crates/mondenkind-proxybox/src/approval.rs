@@ -141,6 +141,7 @@ mod tests {
         policy.set_request_limits(RequestLimits {
             pending_timeout: SignedDuration::from_hours(1),
             default_max_duration: Some(SignedDuration::from_mins(30)),
+            ..RequestLimits::default()
         });
         policy
             .submit_request(
