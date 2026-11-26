@@ -85,3 +85,5 @@ For example, set up a development agent environment like the following:
 - Allow Rust toolchain downloads and access to crates.io
 - Allow access to the context7 MCP (credentials are held by the proxy)
 - The agent can request additional internet access as needed
+
+A line to see what CI does with a change that touches nothing the image is built from.
