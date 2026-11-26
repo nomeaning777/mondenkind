@@ -120,12 +120,29 @@ pub enum SecretCommand {
         #[arg(long)]
         owner: Option<String>,
     },
-    /// Forget a secret.
+    /// Forget a secret. A temporary secret is forgotten by revoking the request that
+    /// brought it.
     Rm {
         name: String,
         /// Whose: `user:<you>` (the default) or `group:<a group of yours>`.
         #[arg(long)]
         owner: Option<String>,
+    },
+    /// Give the value of the temporary secret an environment declared in request REQUEST,
+    /// which approves the request. What it declares is shown first, before the value is
+    /// read: where the value is sent, or that the environment reads it, the reason the
+    /// environment gives, and the rest it asks for. The value is read from standard input
+    /// (or --value-file), never from the command line, and is given once.
+    Fill {
+        /// The request's id, as Slack shows it.
+        request: String,
+        /// Let the value last this long from now, when that is shorter than the request
+        /// asks, such as 30m.
+        #[arg(long = "for", value_name = "DURATION")]
+        expires_in: Option<jiff::Span>,
+        /// A file holding the value, instead of standard input.
+        #[arg(long, value_name = "FILE")]
+        value_file: Option<PathBuf>,
     },
 }
 
@@ -147,6 +164,10 @@ pub enum UserError {
     Config(PathBuf, String),
     #[error("the sign-in failed: {0}")]
     SignIn(String),
+    #[error("request {0} declares no temporary secret; approve it with what approves any other")]
+    NotDeclaring(String),
+    #[error("request {id} is {state}; a value is given only while it is pending")]
+    NotPending { id: String, state: String },
     #[error(transparent)]
     Client(#[from] ClientError),
 }
@@ -191,25 +212,7 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
             readable,
         } => {
             let owner = owner_or_me(&client, owner).await?;
-            let value = match value_file {
-                Some(path) => std::fs::read_to_string(&path).map_err(|source| UserError::Read {
-                    path: path.display().to_string(),
-                    source,
-                })?,
-                None => {
-                    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-                        eprintln!("mondenkind: paste the value, then a new line and Ctrl-D");
-                    }
-                    let mut value = String::new();
-                    std::io::stdin()
-                        .read_to_string(&mut value)
-                        .map_err(|source| UserError::Read {
-                            path: "standard input".to_owned(),
-                            source,
-                        })?;
-                    value
-                }
-            };
+            let value = read_value(value_file)?;
             let config = config
                 .map(|path| {
                     let text =
@@ -257,6 +260,43 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
                 handed_out(secret.readable)
             ))
         }
+        SecretCommand::Fill {
+            request,
+            expires_in,
+            value_file,
+        } => {
+            let declaring = client.request(&request).await?;
+            if !declaring
+                .items
+                .iter()
+                .any(|item| matches!(item, api::RequestedItem::TemporarySecret { .. }))
+            {
+                return Err(UserError::NotDeclaring(request));
+            }
+            if !matches!(declaring.state, api::RequestState::Pending) {
+                return Err(UserError::NotPending {
+                    id: request,
+                    state: crate::render_state(&declaring.state),
+                });
+            }
+            let bold = std::io::IsTerminal::is_terminal(&std::io::stderr());
+            eprint!("{}", render_declaration(&declaring, expires_in, bold));
+            let value = read_value(value_file)?;
+            let filled = client
+                .fill(&request, &api::FillSecret { value, expires_in })
+                .await?;
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&filled).expect("plain data")
+                ));
+            }
+            Ok(format!(
+                "gave the value; request {} is {}\n",
+                filled.id,
+                crate::render_state(&filled.state)
+            ))
+        }
         SecretCommand::Rm { name, owner } => {
             let owner = owner_or_me(&client, owner).await?;
             let deleted = client.delete_owned_secret(&owner, &name).await?;
@@ -269,6 +309,108 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
             Ok(forgot(&deleted))
         }
     }
+}
+
+/// A value to store, from `value_file` or standard input: never from the command line,
+/// where shells and process lists would keep it.
+fn read_value(value_file: Option<PathBuf>) -> Result<String, UserError> {
+    match value_file {
+        Some(path) => std::fs::read_to_string(&path).map_err(|source| UserError::Read {
+            path: path.display().to_string(),
+            source,
+        }),
+        None => {
+            if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+                eprintln!("mondenkind: paste the value, then a new line and Ctrl-D");
+            }
+            let mut value = String::new();
+            std::io::stdin()
+                .read_to_string(&mut value)
+                .map_err(|source| UserError::Read {
+                    path: "standard input".to_owned(),
+                    source,
+                })?;
+            Ok(value)
+        }
+    }
+}
+
+/// What a request that declares a temporary secret asks of whoever gives the value, said
+/// before the value is read. Where the value is sent stands out, in bold where `bold`: the
+/// environment chose it, and a host it controls would get the value as surely as if the
+/// value were read.
+fn render_declaration(
+    request: &api::PermissionRequest,
+    expires_in: Option<jiff::Span>,
+    bold: bool,
+) -> String {
+    let loud = |text: String| {
+        if bold {
+            format!("\x1b[1m{text}\x1b[0m")
+        } else {
+            text
+        }
+    };
+    let owner = request.owner.as_deref().unwrap_or("its owner");
+    let mut out = format!(
+        "request {} from environment {} declares a temporary secret of {owner}'s:\n",
+        request.id, request.environment
+    );
+    let mut others = Vec::new();
+    for item in &request.items {
+        let api::RequestedItem::TemporarySecret {
+            name,
+            readable,
+            inject,
+        } = item
+        else {
+            others.push(item.clone());
+            continue;
+        };
+        out.push_str(&format!("  secret:     {name}\n"));
+        for target in inject {
+            let format = target
+                .format
+                .as_ref()
+                .map(|format| format!(", as {format:?}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "  {}\n",
+                loud(format!(
+                    "SENT TO:    {} (header {}{format})",
+                    target.domain, target.header
+                ))
+            ));
+        }
+        if *readable {
+            out.push_str(&format!(
+                "  {}\n",
+                loud("READ BY:    the environment, which may keep it".to_owned())
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "  reason:     {} (the environment's words)\n",
+        request.reason
+    ));
+    let asked = request
+        .requested_for
+        .map(|span| format!("{span:#}"))
+        .unwrap_or_else(|| "?".to_owned());
+    out.push_str(&match expires_in {
+        Some(shorter) => format!("  lasts:      {shorter:#} from now (asked for {asked})\n"),
+        None => format!("  lasts:      {asked} from now\n"),
+    });
+    if !others.is_empty() {
+        out.push_str(&format!(
+            "  also asks:  {}\n",
+            crate::render_items(&others).join(", ")
+        ));
+    }
+    out.push_str(
+        "Giving the value approves all of it. Give a token that does no more than this needs, and is short-lived.\n",
+    );
+    out
 }
 
 /// Runs an `ssh-key` command; what to print: public halves, one per line.
@@ -468,6 +610,59 @@ mod tests {
              group:ops/deploy   opaque        -         2026-11-10T13:00:00Z by carol\n"
         );
         assert!(render(&[]).contains("secret put"));
+    }
+
+    #[test]
+    fn a_declaration_says_where_the_value_goes_before_it_is_read() {
+        let request = api::PermissionRequest {
+            id: "r1".into(),
+            environment: "dev".into(),
+            owner: Some("user:alice".into()),
+            items: vec![
+                api::RequestedItem::Permission(api::Permission::Domain("api.pulumi.com".into())),
+                api::RequestedItem::TemporarySecret {
+                    name: "temporary-pulumi".into(),
+                    readable: false,
+                    inject: vec![api::Injection {
+                        domain: "api.pulumi.com".into(),
+                        header: "Authorization".into(),
+                        format: Some("token {value}".into()),
+                    }],
+                },
+            ],
+            reason: "pulumi up".into(),
+            requested_for: Some("2h".parse().unwrap()),
+            requested_at: "2026-11-10T12:00:00Z".parse().unwrap(),
+            max_duration: Some("24h".parse().unwrap()),
+            state: api::RequestState::Pending,
+        };
+        assert_eq!(
+            render_declaration(&request, None, false),
+            "request r1 from environment dev declares a temporary secret of user:alice's:\n\
+             \x20 secret:     temporary-pulumi\n\
+             \x20 SENT TO:    api.pulumi.com (header Authorization, as \"token {value}\")\n\
+             \x20 reason:     pulumi up (the environment's words)\n\
+             \x20 lasts:      2h from now\n\
+             \x20 also asks:  domain api.pulumi.com\n\
+             Giving the value approves all of it. Give a token that does no more than this needs, and is short-lived.\n"
+        );
+        // In bold where it is read on a terminal; shortened where asked.
+        let mut readable = request.clone();
+        readable.items = vec![api::RequestedItem::TemporarySecret {
+            name: "temporary-db".into(),
+            readable: true,
+            inject: Vec::new(),
+        }];
+        let said = render_declaration(&readable, Some("30m".parse().unwrap()), true);
+        assert!(
+            said.contains("\x1b[1mREAD BY:    the environment, which may keep it\x1b[0m"),
+            "{said}"
+        );
+        assert!(
+            said.contains("lasts:      30m from now (asked for 2h)"),
+            "{said}"
+        );
+        assert!(!said.contains("also asks"), "{said}");
     }
 
     #[test]
