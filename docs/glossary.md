@@ -63,7 +63,8 @@ otherwise, and nothing denies.
 missing: requestable sets, single permissions, secrets, GCP roles, MCP tools, for a
 duration. The **approver** (the owner, or any member of the owning group) decides over an
 **approval channel**, Slack today, or the admin API. Approval grants at once; expiry,
-denial and revocation end it. An approved set grants only while a principal of the
+denial and revocation end it, and so does an environment giving back a request that
+declared a temporary secret. An approved set grants only while a principal of the
 environment still offers it, as requestable or selectable; an approved secret is lent only
 while its owner is still one of the environment's principals. A request is the
 environment's under the owner it had when the request was made: an environment that stops
@@ -91,6 +92,15 @@ by ProxyBox, so that the environment never sees it and tools get a **placeholder
 (`mondenkind secret get`, or to one command with `mondenkind secret exec`; recorded). An
 owner says so when storing a value, and can afterwards only take it back.
 
+**Temporary secret** (`mondenkind request --temporary-secret`) — A secret an environment
+declares in a request, under a name beginning with `temporary-`, saying where ProxyBox puts
+it into requests (`--inject`), that the environment reads it (`--readable`), or both, and for
+how long. It is the owner's and the declaring environment's alone. The owner's giving its
+value (`mondenkind user secret fill`) is what approves the request, and nothing else does;
+ProxyBox keeps the value sealed while the request is in force and deletes it when the request
+expires, is revoked, is **given back** by the environment (`mondenkind secret release`), or
+its environment is gone (`docs/secrets.md`).
+
 **Sign-in** (`mondenkind user github login`) — A person signing in to GitHub through a
 `github-oauth-app`, entering a code on GitHub. ProxyBox keeps the refresh token GitHub gives
 as the person's `github-user` secret, mints tokens acting as them from it, renews it while
@@ -116,7 +126,8 @@ ProxyBox keeps in its state (`admin.token`).
 **CLI** (`mondenkind`) — What environments run: `status`, `env-log`, `request`, `env`,
 `gitconfig`, `secret`, `mcp`, `gcp`, `jwt`, `ssh`, `skill`, `ca`, `relay`, `watch`, `setup`. `mondenkind setup`
 makes a machine an environment from one bootstrap line. People run `mondenkind user` from
-their own devices, on the user API: the secrets they keep, and signing in to GitHub.
+their own devices, on the user API: the secrets they keep, the values of temporary secrets
+they give, and signing in to GitHub.
 
 **Audit trail** — What ProxyBox keeps in its store of decisions (who, through what),
 definitions applied (what each set gained or lost), secrets read and put into requests, and

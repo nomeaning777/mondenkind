@@ -8,6 +8,9 @@ a cloud key. There are two kinds of place a value comes from:
 - **What its owner stored** through ProxyBox's user API, sealed with a key of ProxyBox's
   ([Secrets their owners store](#secrets-their-owners-store)). Nobody else, the administrator
   included, has to be asked.
+- **What its owner gave for a request**: a temporary secret an environment declared, kept
+  sealed while the request is in force and deleted when it ends
+  ([Temporary secrets](#temporary-secrets)).
 
 Either way ProxyBox reads the value only when an environment that holds a grant uses it.
 
@@ -76,6 +79,8 @@ mondenkind user secret rm github
   when a value is stored. Afterwards it can only be taken away (`conceal`), and nothing
   gives it back but storing a new value: nobody who gets at the user API later can make a
   value that was kept from the environments readable. The list shows which are readable.
+- **Names beginning with `temporary-`** are temporary secrets', and cannot be stored, made
+  (`ssh-key create`) or signed in under ([Temporary secrets](#temporary-secrets)).
 - **Names the definitions use** stay theirs: a name the definitions declare for that owner
   cannot be stored. The others may be used by any set, so a built-in set that names a secret
   (`builtin:github` names `github`) works with a secret its owner stored, without a line of
@@ -720,6 +725,120 @@ principals. Once the group is taken from the environment or from its owner, the 
 stays on record and lends nothing; and no approval follows an environment's name to another
 owner (`docs/glossary.md`, "Permission request").
 
+## Temporary secrets
+
+An environment sometimes needs a credential nobody has lent it: an agent working on a Pulumi
+stack needs a Pulumi token. It declares a **temporary secret** in a request, and the owner
+gives the value, which approves the request:
+
+```sh
+# in the environment
+mondenkind request --temporary-secret temporary-pulumi \
+  --inject 'domain=api.pulumi.com,header=Authorization,format=token {value}' \
+  --domain api.pulumi.com \
+  --reason "stack dev の pulumi up に Pulumi のトークンが必要" --for 2h --wait
+
+export PULUMI_ACCESS_TOKEN=mondenkind-injected # once approved; ProxyBox puts the real one in
+pulumi up
+```
+
+```sh
+# on the owner's device, on the tailnet (the user API)
+mondenkind user secret fill <request-id> < token.txt
+```
+
+### What is declared
+
+- **The name**, which begins with `temporary-`. That prefix is kept for temporary secrets:
+  no definitions file declares such a secret, no set names one, `mondenkind user secret put`
+  stores none, and `mondenkind request --secret` asks for none. So a temporary secret is never
+  another secret, and no set or other request takes it to another environment.
+- **How it is used**: put into requests (`--inject domain=HOST,header=NAME[,format=TEXT]`,
+  repeatable), so that the environment never sees the value; read by the environment
+  (`--readable`, for `mondenkind secret get` and `exec`); or both. The format says what the
+  header carries, `{value}` standing for the secret, and is the value alone when left out.
+  The kind is always `opaque`.
+- **How long** (`--for`), which is needed, and at most `temporary_secret_max_duration`:
+
+  ```toml
+  # proxybox.toml
+  [requests]
+  temporary_secret_max_duration = "24h" # the default
+  ```
+
+- **What else the request asks for**: domains and HTTP access (`--domain`, `--read`) and
+  nothing more, since giving the value approves the whole request. An injection widens no
+  access, as a set's does not: the host is reached by a grant of its own, which is why the
+  example asks for `--domain api.pulumi.com` too.
+
+A declaration is refused when it is made, and nobody is asked, if the name does not begin
+with `temporary-`, or another request of the same owner still pending or in force uses it
+(the name is the owner's once); if it says neither `--inject` nor `--readable`; if `--for` is
+missing or longer than the limit; if it injects into a host not named in full (`*.` and
+`regex:` are refused) or into a header of a host that the environment has a value put into
+already, by a set or by a declaration it waits on; if the request declares two temporary
+secrets, or asks for anything but domains beside one; and if ProxyBox has no
+`[secrets] key_file` to seal the value with.
+
+### Giving the value
+
+The value is given with `mondenkind user secret fill <request-id>`, from standard input or
+`--value-file`, never from the command line, and never through Slack. Whoever approves for
+the environment gives it: the owner, or a member of the group that owns it. One write seals
+and stores the value and approves the request.
+
+Before it reads the value, `fill` shows what the request declares: the environment, the
+secret, where the value is sent (`SENT TO:` the host and the header, in bold on a terminal)
+or that the environment reads it (`READ BY:`), the reason, how long, and what else the
+request asks for. `--for` makes it last less than asked, never longer; it counts from when
+the value is given. A value is given once: a wrong one is taken back by revoking the request,
+and the environment declares again. A declaration nobody fills expires after
+`pending_timeout`, as any request does.
+
+Nothing else approves such a request. The user API's and the admin API's `approve` answer
+`409 value_required` with the command to run, and Slack shows no button that approves it,
+only the command and **Deny…** (`docs/slack.md`).
+
+### Whose it is, and where it is used
+
+The secret is the environment owner's (`user:alice/temporary-pulumi`), and the declaring
+environment's alone: another environment, of the same owner too, neither uses it nor gets it
+by asking. In the declaring environment it is used as any other secret: `secret list` shows
+it as `temporary`, with the time it ends; ProxyBox puts it into requests as declared; and
+`secret get` and `exec` hand it out only where it was declared readable
+(`secret_not_readable` otherwise).
+
+### When it is gone
+
+ProxyBox keeps the value while the request is in force, and deletes it when the request
+stops being so:
+
+| What happens                                                                 | When the value goes                                                                  |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| The request expires                                                          | The grant ends at once; the value goes at ProxyBox's next sweep (every 30s) or start |
+| The request is revoked (`revoke` on the user API or the admin API)           | In the same write                                                                    |
+| The owner removes it (`mondenkind user secret rm temporary-pulumi`)          | The request is revoked, in the same write                                            |
+| The environment gives it back (`mondenkind secret release temporary-pulumi`) | In the same write; the request is `released`                                         |
+| The environment is gone, or is another owner's                               | When the definitions are applied; the approval stays on record                       |
+
+The store overwrites what it deletes (`PRAGMA secure_delete`), so a deleted value is not left
+behind in the database file. The audit trail has `secret.stored` and `secret.deleted`, with
+the request and why (`docs/audit.md`).
+
+### Before giving a value
+
+- **Where it goes is the environment's choice.** An injection sends the value to the host the
+  environment named, and a host the agent controls would get the value as surely as if the
+  value were read: a declaration that injects is, at worst, as strong as one that reads.
+  Look at the host `fill` shows before giving the value. Since `*.` and `regex:` are refused,
+  the host shown is the only one it goes to.
+- **The reason is the environment's words.** It is shown as text, and may say anything. Give a
+  token that does no more than the work needs, and is short-lived.
+- **What was read may stay.** A value the environment read can outlive the request, as any
+  value handed out can. Deleting it guarantees that ProxyBox hands it out no more and keeps it
+  no longer, not that the environment has forgotten it. Injection, where it will do, leaves
+  nothing to forget; the agent skill says to prefer it.
+
 ## What ProxyBox records
 
 Every value handed out is recorded in the store (`secret_events`: environment, secret,
@@ -731,7 +850,7 @@ appear in logs; the type that carries them prints as `Secret(redacted)`.
 ## Limits worth knowing
 
 - A value handed out stays with the environment after the grant expires; expiry stops
-  further reads, not use. Short-lived derived tokens are the answer to that, and the reason
+  further reads, not use. That is as true of a temporary secret declared readable. Short-lived derived tokens are the answer to that, and the reason
   the design keeps value resolution inside ProxyBox.
 - Intercepted connections speak HTTP/2 or HTTP/1.1, as the client prefers. The origin is
   spoken to over HTTP/1.1, whatever the client speaks; only gRPC calls (`content-type:

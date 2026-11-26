@@ -68,7 +68,7 @@ access with the `mondenkind` command:
    | exit | meaning                                | what to do                                                                                            |
    | ---- | -------------------------------------- | ----------------------------------------------------------------------------------------------------- |
    | 0    | approved                               | retry the command that failed; a variable the grant adds needs `eval "$(mondenkind env)"` first       |
-   | 3    | denied or revoked                      | read the reason in the output, do not ask again for the same thing; find another way or tell the user |
+   | 3    | denied, revoked or given back          | read the reason in the output, do not ask again for the same thing; find another way or tell the user |
    | 4    | expired undecided                      | nobody answered in time; tell the user                                                                |
    | 5    | still pending when `--timeout` ran out | the request is still open; check later with `mondenkind requests`                                     |
    | 1    | error                                  | read the message; `not_requestable` means that set is not available to this environment               |
@@ -140,6 +140,35 @@ directly with `--secret NAME`, where a bare name means the environment owner's. 
 groups provide a secret of the same name, use the full name shown by `secret list`, such as
 `group:infra/aws-key`. Treat values as secrets: do not print them, write them to files,
 or put them in commands that end up in logs.
+
+When the task needs a credential nobody has lent you (a Pulumi token, an API key for a
+service the user works with), do not ask the user to paste it into the conversation, and do
+not ask for a secret by a name you make up. Declare a **temporary secret** and let the owner
+give the value through ProxyBox:
+
+```sh
+mondenkind request --temporary-secret temporary-pulumi \
+  --inject 'domain=api.pulumi.com,header=Authorization,format=token {value}' \
+  --domain api.pulumi.com \
+  --reason "pulumi up on stack dev needs a Pulumi token" --for 2h --wait
+export PULUMI_ACCESS_TOKEN=mondenkind-injected   # once approved
+```
+
+- The name begins with `temporary-` and is yours to choose; `--for` is needed, a day at most.
+- **Prefer `--inject`**: ProxyBox puts the value into requests to that host and header, and
+  you never see it; give tools the placeholder `mondenkind-injected` in its place. Name the
+  host in full (no `*.` or `regex:`), and ask for it beside (`--domain` or `--read`), since
+  injection reaches nothing by itself. Find the header and format the tool sends (Pulumi:
+  `Authorization: token <token>`).
+- Use `--readable` (then `mondenkind secret exec --env NAME=temporary-... -- <command>`) only
+  when no request can carry it, as for a tool that signs with it or a database password: a
+  value you read may stay after the request ends.
+- Beside it, ask only for `--domain` and `--read`, in the same request; nothing else is taken
+  with a temporary secret.
+- The owner approves by giving the value, on their own device; `--wait` returns once they
+  have. Then `mondenkind secret list` shows it as `temporary`, with the time it ends.
+- When the work is done, give it back: `mondenkind secret release temporary-pulumi`. It is
+  gone at the end of `--for` anyway.
 
 Keep requests specific: one task's worth of access, not everything you might ever need.
 Approvals expire; if a host stops working after a while, check `mondenkind requests` and ask
