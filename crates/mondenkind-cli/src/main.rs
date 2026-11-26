@@ -15,6 +15,7 @@ mod ca;
 mod client;
 mod dotenv;
 mod endpoint;
+mod google_login;
 mod jks;
 mod mcp_setup;
 mod relay;

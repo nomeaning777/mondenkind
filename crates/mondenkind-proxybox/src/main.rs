@@ -221,6 +221,8 @@ enum Error {
     UpstreamTls(#[from] rustls::Error),
     #[error("GitHub client: {0}")]
     Github(#[from] mondenkind_proxybox::github::GithubError),
+    #[error("Google client: {0}")]
+    Google(#[from] mondenkind_proxybox::google::GoogleError),
     #[error("MCP relay: {0}")]
     Mcp(#[from] mondenkind_proxybox::mcp::RelayError),
     #[error("cannot set up the Warpgate client: {0}")]
@@ -804,6 +806,7 @@ async fn run(
     }
     let origins = Arc::new(origins);
     let github = Arc::new(mondenkind_proxybox::github::Minter::new(origins.clone())?);
+    let google = Arc::new(mondenkind_proxybox::google::Google::new(origins.clone())?);
     let environment_nodes = tailscale.as_ref().map(|up| up.nodes.clone());
     let connect_handler = |tls| {
         let mut handler = PolicyConnectHandler::with_origins(policy.clone(), origins.clone())
@@ -1090,6 +1093,10 @@ async fn run(
                 github_logins: Arc::new(mondenkind_proxybox::github_login::Logins::new(
                     policy.clone(),
                     github.clone(),
+                )),
+                google_logins: Arc::new(mondenkind_proxybox::google_login::Logins::new(
+                    policy.clone(),
+                    google.clone(),
                 )),
                 environment_names: environment_names.clone(),
             })

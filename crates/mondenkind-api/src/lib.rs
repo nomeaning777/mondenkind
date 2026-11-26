@@ -915,6 +915,77 @@ pub struct GithubLogin {
     pub replaced: Option<SignInEnd>,
 }
 
+/// Signing in to Google, from `POST /v1/google/logins` on the user API: through which
+/// `google-oauth-client`, for what, where Google is to send the person back, and the name
+/// the resulting `google-user` secret is stored under.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartGoogleLogin {
+    /// `owner/name` of a `google-oauth-client` the person keeps or a group of theirs keeps.
+    pub client: String,
+    /// The secret's name; `google` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The scopes to ask for, as `gmail.readonly` (short for
+    /// `https://www.googleapis.com/auth/gmail.readonly`) or written out. `openid` and
+    /// `email` are always asked for besides.
+    pub scopes: Vec<String>,
+    /// Where Google sends the person back: `http://127.0.0.1:<port>/<path>` or
+    /// `http://[::1]:<port>/<path>`, where the CLI waits.
+    pub redirect_uri: String,
+}
+
+/// Where a sign-in to Google is: waiting for the code Google gives the person, trading it
+/// for tokens, done, or failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GoogleLoginState {
+    Waiting,
+    Exchanging,
+    Done,
+    Failed,
+}
+
+/// A sign-in to Google, from `POST /v1/google/logins`, `GET /v1/google/logins/{id}` and
+/// `POST /v1/google/logins/{id}/code`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoogleLogin {
+    pub id: String,
+    pub state: GoogleLoginState,
+    /// Where the person signs in, with everything Google needs to know.
+    pub authorization_url: String,
+    /// Where Google sends them back, as the sign-in was started with.
+    pub redirect_uri: String,
+    /// When the sign-in stops waiting for its code.
+    pub expires_at: Timestamp,
+    /// `user:<you>/<name>`, where the sign-in is stored.
+    pub secret: String,
+    /// Who signed in, once done: their address, or the ID Google has for them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// What Google allowed, once done, in short names where they have one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// What was asked for and not allowed, once done: left out on the consent screen.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// Why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Body of `POST /v1/google/logins/{id}/code`: what Google sent the person back with.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct GoogleLoginCode {
+    pub code: String,
+    pub state: String,
+}
+
+impl std::fmt::Debug for GoogleLoginCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GoogleLoginCode").finish_non_exhaustive()
+    }
+}
+
 /// A secret's value, from `GET /v1/secrets/{name}`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SecretValue {

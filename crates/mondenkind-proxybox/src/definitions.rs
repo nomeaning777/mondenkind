@@ -1293,6 +1293,11 @@ fn secret_specs(
                     "a github-user comes from its owner signing in (mondenkind user github login), not from definitions".to_owned(),
                 ));
             }
+            "google-user" => {
+                return Err(fields_error(
+                    "a google-user comes from its owner signing in (mondenkind user google login), not from definitions".to_owned(),
+                ));
+            }
             "google-oauth-client" => {
                 if has_app_fields || config.host.is_some() {
                     return Err(fields_error(
@@ -3764,6 +3769,14 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
         // A secret pasted where the ID goes is not repeated.
         assert!(!pasted.contains("GOCSPX"), "{pasted}");
         assert!(client(&format!("{ID}readable = true\n")).contains("is never handed out"));
+        // Only signing in makes a sign-in.
+        let error =
+            definitions("[users.alice.secrets.google]\nkind = \"google-user\"\nfile = \"/s\"\n")
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("mondenkind user google login"),
+            "{error}"
+        );
 
         // No set lends it, not even without a scope.
         let error = definitions(&format!(

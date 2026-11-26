@@ -1,10 +1,16 @@
+//! Google sign-ins.
+//!
 //! The `google-oauth-client` kind: an OAuth client people sign in to Google through, so that
 //! ProxyBox gets tokens acting as them. The value is the client's secret. It is ProxyBox's
 //! own: no set lends it to an environment, and it is never handed out.
 //!
 //! The client is a Desktop app: the person's CLI takes the redirect on loopback, and
 //! ProxyBox trades the code for tokens with the client secret.
+//!
+//! The `google-user` kind: a person signed in through such a client. The value is the
+//! refresh token; only the sign-in makes one.
 
+use mondenkind_core::SecretRef;
 use serde::{Deserialize, Serialize};
 
 /// What every Google OAuth client ID ends with.
@@ -32,6 +38,10 @@ pub enum GoogleError {
     )]
     /// What was given is not said: it may be the client secret, pasted in the wrong place.
     ClientId,
+    #[error("client {0:?} is not a secret, written owner/name")]
+    SignedInThrough(String),
+    #[error("sub is empty: Google names everyone it signs in")]
+    Sub,
 }
 
 impl GoogleOauthClient {
@@ -46,6 +56,88 @@ impl GoogleOauthClient {
         GoogleOauthClientConfig {
             client_id: self.client_id.clone(),
         }
+    }
+}
+
+/// The `google-user` kind: a person signed in to Google through a `google-oauth-client`. The
+/// value is the refresh token Google gave at sign-in; ProxyBox makes access tokens from it.
+/// Only the sign-in makes one, and only for the person who signed in.
+///
+/// The client is named by its secret, which anyone keeping it may replace, and pinned by its
+/// client ID: the person's tokens are made and sent only while the secret is still that
+/// client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoogleUser {
+    /// The `google-oauth-client` secret signed in through.
+    pub client: SecretRef,
+    /// Its client ID at sign-in.
+    pub client_id: String,
+    /// Who signed in, as Google names them for good (the ID token's `sub`).
+    pub sub: String,
+    /// Their address, if Google said it; only for people to read.
+    pub email: Option<String>,
+    /// What Google allowed at sign-in, the most the sign-in's tokens can do: short names
+    /// (`gmail.readonly`) for Google's own scopes, as given for the others (`openid`,
+    /// `https://mail.google.com/`).
+    pub scopes: Vec<String>,
+}
+
+/// A `google-user` as stored as JSON.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoogleUserConfig {
+    pub client: String,
+    pub client_id: String,
+    pub sub: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+impl GoogleUser {
+    pub fn from_config(config: GoogleUserConfig) -> Result<Self, GoogleError> {
+        let client = config
+            .client
+            .parse()
+            .map_err(|_| GoogleError::SignedInThrough(config.client.clone()))?;
+        if config.sub.trim().is_empty() {
+            return Err(GoogleError::Sub);
+        }
+        Ok(Self {
+            client,
+            client_id: parse_client_id(&config.client_id)?,
+            sub: config.sub,
+            email: config.email,
+            scopes: config.scopes,
+        })
+    }
+
+    pub fn to_config(&self) -> GoogleUserConfig {
+        GoogleUserConfig {
+            client: self.client.to_string(),
+            client_id: self.client_id.clone(),
+            sub: self.sub.clone(),
+            email: self.email.clone(),
+            scopes: self.scopes.clone(),
+        }
+    }
+
+    /// Whether `client` is the client this person signed in through: the same client ID.
+    /// Nothing of theirs goes to a client that is not.
+    pub fn signed_in_through(&self, client: &GoogleOauthClient) -> bool {
+        self.client_id == client.client_id
+    }
+
+    /// Whether `other` is a sign-in of the same Google account through the same client.
+    /// Google keeps one grant for the two together, which ending either ends.
+    pub fn same_grant(&self, other: &GoogleUser) -> bool {
+        self.sub == other.sub && self.client_id == other.client_id
+    }
+
+    /// Who signed in, for people: their address, else the `sub` Google names them by.
+    pub fn who(&self) -> &str {
+        self.email.as_deref().unwrap_or(&self.sub)
     }
 }
 
@@ -69,6 +161,59 @@ fn parse_client_id(text: &str) -> Result<String, GoogleError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_user_is_pinned_to_the_client_it_signed_in_through() {
+        let user = GoogleUser::from_config(GoogleUserConfig {
+            client: "group:staff/google-login".into(),
+            client_id: "1234-abcd.apps.googleusercontent.com".into(),
+            sub: "1078".into(),
+            email: Some("alice@example.com".into()),
+            scopes: vec!["openid".into(), "gmail.readonly".into()],
+        })
+        .unwrap();
+        assert_eq!(GoogleUser::from_config(user.to_config()).unwrap(), user);
+        assert_eq!(user.who(), "alice@example.com");
+        let client = |client_id: &str| GoogleOauthClient {
+            client_id: client_id.into(),
+        };
+        assert!(user.signed_in_through(&client("1234-abcd.apps.googleusercontent.com")));
+        assert!(!user.signed_in_through(&client("5678-efgh.apps.googleusercontent.com")));
+
+        let other = GoogleUser {
+            client: "user:alice/mine".parse().unwrap(),
+            email: None,
+            ..user.clone()
+        };
+        assert!(user.same_grant(&other));
+        assert_eq!(other.who(), "1078");
+        assert!(!user.same_grant(&GoogleUser {
+            sub: "2000".into(),
+            ..other.clone()
+        }));
+        assert!(!user.same_grant(&GoogleUser {
+            client_id: "5678-efgh.apps.googleusercontent.com".into(),
+            ..other
+        }));
+
+        let config = user.to_config();
+        assert_eq!(
+            GoogleUser::from_config(GoogleUserConfig {
+                client: "google-login".into(),
+                ..config.clone()
+            })
+            .unwrap_err(),
+            GoogleError::SignedInThrough("google-login".into())
+        );
+        assert_eq!(
+            GoogleUser::from_config(GoogleUserConfig {
+                sub: " ".into(),
+                ..config
+            })
+            .unwrap_err(),
+            GoogleError::Sub
+        );
+    }
 
     #[test]
     fn a_client_is_a_client_id_google_wrote() {

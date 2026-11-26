@@ -243,6 +243,35 @@ impl Client {
             .await
     }
 
+    /// Starts signing in to Google on the user API.
+    pub async fn start_google_login(
+        &self,
+        body: &api::StartGoogleLogin,
+    ) -> Result<api::GoogleLogin, ClientError> {
+        self.call(Method::POST, "/google/logins", Some(body)).await
+    }
+
+    /// Where a sign-in to Google is, on the user API.
+    pub async fn google_login(&self, id: &str) -> Result<api::GoogleLogin, ClientError> {
+        self.call(Method::GET, &format!("/google/logins/{id}"), None::<&()>)
+            .await
+    }
+
+    /// Hands the code Google sent the browser back with to a sign-in, on the user API; the
+    /// sign-in as it ended.
+    pub async fn google_login_code(
+        &self,
+        id: &str,
+        body: &api::GoogleLoginCode,
+    ) -> Result<api::GoogleLogin, ClientError> {
+        self.call(
+            Method::POST,
+            &format!("/google/logins/{id}/code"),
+            Some(body),
+        )
+        .await
+    }
+
     /// Makes a secret of `owner`'s one that is not handed out, on the user API.
     pub async fn conceal_owned_secret(
         &self,

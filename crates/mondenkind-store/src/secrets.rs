@@ -13,7 +13,9 @@ use crate::github::{
     GithubApp, GithubAppConfig, GithubAppError, GithubOauthApp, GithubOauthAppConfig, GithubUser,
     GithubUserConfig, ScopeError,
 };
-use crate::google::{GoogleError, GoogleOauthClient, GoogleOauthClientConfig};
+use crate::google::{
+    GoogleError, GoogleOauthClient, GoogleOauthClientConfig, GoogleUser, GoogleUserConfig,
+};
 
 /// What a secret is, which tells how it is used: how it is injected into requests, the
 /// environment variable it is usually handed over in, and what a scope means for it.
@@ -35,6 +37,9 @@ pub enum SecretKind {
     /// A Google OAuth client, whose client secret is the value: people sign in to Google
     /// through it. ProxyBox's own; never lent.
     GoogleOauthClient(GoogleOauthClient),
+    /// A person signed in to Google through a `google-oauth-client`, whose refresh token is
+    /// the value; access tokens are made from it. Only the sign-in makes one.
+    GoogleUser(GoogleUser),
     /// An SSH key ProxyBox made and alone holds: the private key is the value, and never
     /// leaves; ProxyBox signs SSH logins with it. Only its public half is shown.
     SshKey(SshKey),
@@ -84,13 +89,14 @@ impl SshKey {
 }
 
 /// The kinds, as written in definitions.
-pub const KIND_NAMES: [&str; 7] = [
+pub const KIND_NAMES: [&str; 8] = [
     "opaque",
     "github-token",
     "github-app",
     "github-oauth-app",
     "github-user",
     "google-oauth-client",
+    "google-user",
     "ssh-key",
 ];
 
@@ -104,6 +110,7 @@ impl SecretKind {
             SecretKind::GithubOauthApp(_) => "github-oauth-app",
             SecretKind::GithubUser(_) => "github-user",
             SecretKind::GoogleOauthClient(_) => "google-oauth-client",
+            SecretKind::GoogleUser(_) => "google-user",
             SecretKind::SshKey(_) => "ssh-key",
         }
     }
@@ -142,6 +149,13 @@ impl SecretKind {
                     GoogleOauthClient::from_config(config).map_err(KindError::GoogleOauthClient)?,
                 ))
             }
+            "google-user" => {
+                let config: GoogleUserConfig =
+                    serde_json::from_str(config).map_err(config_error)?;
+                Ok(SecretKind::GoogleUser(
+                    GoogleUser::from_config(config).map_err(KindError::GoogleUser)?,
+                ))
+            }
             "ssh-key" => {
                 let config: SshKeyConfig = serde_json::from_str(config).map_err(config_error)?;
                 Ok(SecretKind::SshKey(SshKey::new(&config.public_key)?))
@@ -166,6 +180,9 @@ impl SecretKind {
             SecretKind::GoogleOauthClient(client) => {
                 serde_json::to_string(&client.to_config()).expect("plain data")
             }
+            SecretKind::GoogleUser(user) => {
+                serde_json::to_string(&user.to_config()).expect("plain data")
+            }
             SecretKind::SshKey(key) => serde_json::to_string(&SshKeyConfig {
                 public_key: key.public_key.clone(),
             })
@@ -189,6 +206,15 @@ impl SecretKind {
             SecretKind::GithubOauthApp(_) => Err(ScopeError::NotLent),
             SecretKind::GithubUser(user) => user.narrow(scope).map(|_| ()),
             SecretKind::GoogleOauthClient(_) => Err(ScopeError::GoogleNotLent),
+            // The scopes the person allowed at sign-in are the most it does; a set narrows
+            // within them by its `http` and its `mcp` tools, not by a scope.
+            SecretKind::GoogleUser(_) => {
+                if scope.is_empty() {
+                    Ok(())
+                } else {
+                    Err(ScopeError::NotScopable)
+                }
+            }
             // The whole key or nothing: where it logs in is the set's `ssh` to say.
             SecretKind::SshKey(_) => {
                 if scope.is_empty() {
@@ -228,15 +254,18 @@ pub enum KindError {
     GithubUser(GithubAppError),
     #[error("google-oauth-client: {0}")]
     GoogleOauthClient(GoogleError),
+    #[error("google-user: {0}")]
+    GoogleUser(GoogleError),
     #[error("ssh-key: {0}")]
     SshKey(#[from] SshKeyError),
 }
 
 impl SecretKind {
-    /// Whether only ProxyBox makes secrets of this kind: a `github-user` comes from a
-    /// person signing in, never from a definitions file or a value someone sends.
+    /// Whether only ProxyBox makes secrets of this kind: a `github-user` or a `google-user`
+    /// comes from a person signing in, never from a definitions file or a value someone
+    /// sends.
     pub fn is_made_by_sign_in(&self) -> bool {
-        matches!(self, SecretKind::GithubUser(_))
+        matches!(self, SecretKind::GithubUser(_) | SecretKind::GoogleUser(_))
     }
 
     /// Whether only ProxyBox makes the value: an `ssh-key` is generated, so that the
@@ -253,18 +282,20 @@ impl SecretKind {
                 | SecretKind::GithubOauthApp(_)
                 | SecretKind::GithubUser(_)
                 | SecretKind::GoogleOauthClient(_)
+                | SecretKind::GoogleUser(_)
         )
     }
 
     /// Whether a secret of this kind may be readable at all. An OAuth client's secret is
-    /// ProxyBox's own, a sign-in reaches whatever its person does on GitHub, and an SSH key
-    /// is made so as never to leave: none is ever handed out.
+    /// ProxyBox's own, a sign-in reaches whatever its person does on GitHub or Google, and an
+    /// SSH key is made so as never to leave: none is ever handed out.
     pub fn may_be_readable(&self) -> bool {
         !matches!(
             self,
             SecretKind::GithubOauthApp(_)
                 | SecretKind::GithubUser(_)
                 | SecretKind::GoogleOauthClient(_)
+                | SecretKind::GoogleUser(_)
                 | SecretKind::SshKey(_)
         )
     }
@@ -313,6 +344,9 @@ mod tests {
                     r#"{"app":"group:infra/login","client_id":"Iv1.x","login":"alice-gh","user_id":7}"#
                 }
                 "google-oauth-client" => r#"{"client_id":"1234-abcd.apps.googleusercontent.com"}"#,
+                "google-user" => {
+                    r#"{"client":"group:staff/google-login","client_id":"1234-abcd.apps.googleusercontent.com","sub":"1078","email":"alice@example.com","scopes":["openid","gmail.readonly"]}"#
+                }
                 "ssh-key" => r#"{"public_key":"ssh-ed25519 AAAAC3Nz user:alice/warpgate"}"#,
                 _ => "{}",
             };
@@ -325,7 +359,7 @@ mod tests {
         let error = SecretKind::from_parts("aws", "{}").unwrap_err();
         assert_eq!(
             error.to_string(),
-            "unknown secret kind \"aws\"; known kinds: opaque, github-token, github-app, github-oauth-app, github-user, google-oauth-client, ssh-key"
+            "unknown secret kind \"aws\"; known kinds: opaque, github-token, github-app, github-oauth-app, github-user, google-oauth-client, google-user, ssh-key"
         );
         assert!(matches!(
             SecretKind::from_parts("github-app", r#"{"app_id":1}"#).unwrap_err(),

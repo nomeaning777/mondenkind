@@ -1578,6 +1578,18 @@ impl PolicyRequestHandler {
                             injected.secret,
                         )));
                     }
+                    SecretKind::GoogleUser(_) => {
+                        warn!(%environment, %name, secret = %injected.secret, "rejected: tokens of a Google sign-in are not made yet");
+                        self.secret_failed(
+                            environment,
+                            &injected.secret,
+                            "token could not be made",
+                        );
+                        return Err(bad_gateway(format!(
+                            "secret {} is unavailable: this ProxyBox makes no tokens of Google sign-ins",
+                            injected.secret,
+                        )));
+                    }
                     SecretKind::SshKey(_) => {
                         // Refused when the definitions are applied, as above.
                         warn!(%environment, %name, secret = %injected.secret, "rejected: an SSH key is never injected");
