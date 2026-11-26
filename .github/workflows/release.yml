@@ -1,7 +1,7 @@
 # Releases (docs/release.md). On every push to main, release-please opens or updates the
 # release pull request; the push that merges it makes the tag vX.Y.Z and the GitHub Release
 # instead. Then, and only then, the jobs after it build the image once, push it to GHCR and
-# attach the CLI from the same build to the release.
+# attach to the release the CLI taken out of the image pushed.
 #
 # A release can be built again by hand (Actions, "Run workflow", with its tag): every job
 # after release-please does the same for the same tag, so running it twice leaves what one
@@ -165,25 +165,21 @@ jobs:
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=registry,ref=${{ env.CACHE }}:${{ matrix.arch }}
           cache-to: type=registry,ref=${{ env.CACHE }}:${{ matrix.arch }},mode=max,ignore-error=true
-      # The CLI from the build just done: the builder's own cache has every stage the dist
-      # target needs, so nothing is built again and the binary is the image's to the byte.
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          target: dist
-          platforms: ${{ matrix.platform }}
-          provenance: false
-          outputs: type=local,dest=${{ runner.temp }}/dist
-      - name: Collect the CLI and the digest
+      # The CLI is taken out of the image just pushed, by its digest, from where ProxyBox hands
+      # it to environments: the file a release attaches is that one, with nothing built again.
+      - name: Take the CLI out of the image
         env:
+          PLATFORM: ${{ matrix.platform }}
           ARCH: ${{ matrix.arch }}
           DIGEST: ${{ steps.image.outputs.digest }}
           OUT: ${{ runner.temp }}/out
-          DIST: ${{ runner.temp }}/dist
         run: |
           set -eu
           mkdir -p "$OUT/cli" "$OUT/digest"
-          cp "$DIST/linux-$ARCH/mondenkind" "$OUT/cli/mondenkind-linux-$ARCH"
+          container=$(docker create --platform "$PLATFORM" "$IMAGE@$DIGEST")
+          docker cp "$container:/usr/share/mondenkind/dist/linux-$ARCH/mondenkind" \
+            "$OUT/cli/mondenkind-linux-$ARCH"
+          docker rm "$container" > /dev/null
           echo "$DIGEST" > "$OUT/digest/$ARCH"
           sha256sum "$OUT/cli/mondenkind-linux-$ARCH"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
