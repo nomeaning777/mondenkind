@@ -24,6 +24,32 @@ env:
   MISE_VERSION: 2026.11.14
 
 jobs:
+  # Whether this change touches what the image is built from. A pull request that does not
+  # skips the docker job; a push to main never does. This is decided here rather than by
+  # `paths` under `on`, which would keep the whole workflow, ci-ok included, from reporting.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      docker: ${{ steps.paths.outputs.docker }}
+    steps:
+      # Of a pull request, what is checked out is its merge into the base, whose first parent
+      # is the base: two commits are enough to see what the pull request changes.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          docker=true
+          if [ "$EVENT" = pull_request ]; then
+            git diff --name-only HEAD^1 HEAD | tee changed
+            grep -qE '^(Dockerfile|\.dockerignore|Cargo\.(toml|lock)|go\.(mod|sum)|\.github/workflows/ci\.yml)$|^(crates|cmd|internal)/' changed || docker=false
+          fi
+          echo "docker=$docker" | tee -a "$GITHUB_OUTPUT"
+
   fmt:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -91,6 +117,25 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: mise run integration
 
+  # That the image ProxyBox ships as still builds. Nothing is pushed.
+  docker:
+    needs: changes
+    if: needs.changes.outputs.docker == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runtime
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   workflow-lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -110,14 +155,14 @@ jobs:
   # job counts as failed unless it is one that is skipped on purpose.
   ci-ok:
     if: always()
-    needs: [fmt, rust, go, integration, workflow-lint]
+    needs: [changes, fmt, rust, go, integration, docker, workflow-lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Every job succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
-          MAY_BE_SKIPPED: "[]"
+          MAY_BE_SKIPPED: '["docker"]'
         run: |
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$NEEDS" | jq -e --argjson skippable "$MAY_BE_SKIPPED" '
