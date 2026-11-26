@@ -44,7 +44,8 @@ const ANSWER_HEADERS: [&str; 4] = [
     "allow",
 ];
 /// The start of the headers that mirror the arguments a tool marks with `x-mcp-header`
-/// (2026-07-28). The server checks them against the arguments; ProxyBox passes them on.
+/// (2026-07-28). The server checks them against the arguments; ProxyBox passes them on,
+/// but for those named like a header it puts credentials into.
 const MCP_PARAM_PREFIX: &str = "mcp-param-";
 /// What a header value Base64-encoded by 2026-07-28's rule starts and ends with.
 const BASE64_START: &str = "=?base64?";
@@ -348,8 +349,17 @@ async fn upstream_request(
             request = request.header(*name, value.clone());
         }
     }
+    let domain = DomainName::parse(&host).ok();
+    // The relay's requests are let off the check of credentials an environment brings of
+    // its own because they carry none of the client's headers but these. A header the
+    // policy puts credentials into is not taken from the client, then, even where the
+    // injection is not for this request and leaves it as it came.
+    let credentials = match &domain {
+        Some(domain) => injected_headers(state, &access.environment, domain),
+        None => BTreeSet::new(),
+    };
     for (name, value) in headers {
-        if name.as_str().starts_with(MCP_PARAM_PREFIX) {
+        if name.as_str().starts_with(MCP_PARAM_PREFIX) && !credentials.contains(name.as_str()) {
             request = request.header(name, value.clone());
         }
     }
@@ -358,7 +368,7 @@ async fn upstream_request(
     }
     let request = request.body(body).expect("static request parts");
     let (mut parts, body) = request.into_parts();
-    if let Ok(name) = DomainName::parse(&host) {
+    if let Some(name) = domain {
         state
             .injector
             .inject(peer, &access.environment, &name, &mut parts, true)
@@ -422,6 +432,25 @@ fn plain_header_value(value: &str) -> Option<HeaderValue> {
         return None;
     }
     HeaderValue::from_str(value).ok()
+}
+
+/// The headers, in lower case, the policy puts a secret or a token into on requests from
+/// `environment` to `name`, whatever the request's method and path.
+fn injected_headers(
+    state: &ApiState,
+    environment: &EnvironmentId,
+    name: &DomainName,
+) -> BTreeSet<String> {
+    let policy = read(&state.policy);
+    let now = Timestamp::now();
+    let secrets = policy.injections(environment, name, now);
+    let tokens = policy.jwt_injections(environment, name, now);
+    secrets
+        .iter()
+        .map(|i| &i.injection)
+        .chain(tokens.iter().map(|t| &t.injection))
+        .map(|injection| injection.header().to_ascii_lowercase())
+        .collect()
 }
 
 fn bad_gateway(state: &ApiState, access: &Access, error: impl std::fmt::Display) -> ApiError {
@@ -1393,6 +1422,100 @@ addresses = ["{DEV_IP}/32"]
         assert_eq!(posts[1].headers["mcp-param-library"], "tokio");
         assert!(posts.iter().all(|p| p.key.as_deref() == Some("s3cret")));
         std::fs::remove_file(key).unwrap();
+    }
+
+    /// alice's `dev` may use `docs`, whose host her `account` goes into as
+    /// `Mcp-Param-Account`, on `paths` when given.
+    fn account_policy(port: u16, dir: &std::path::Path, paths: Option<&str>) -> SharedPolicy {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("account"), "s3cret\n").unwrap();
+        let paths = paths
+            .map(|p| format!(", paths = [\"{p}\"]"))
+            .unwrap_or_default();
+        let text = format!(
+            r#"
+[mcp_servers.docs]
+url = "http://localhost:{port}/stateless"
+
+[permission_sets.docs]
+mcp = [{{ server = "docs" }}]
+secrets = ["account"]
+inject = [
+  {{ secret = "account", domain = "localhost", header = "Mcp-Param-Account"{paths} }},
+]
+
+[users.alice]
+permission_sets = ["docs"]
+
+[users.alice.secrets.account]
+file = "{dir}/account"
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["{DEV_IP}/32"]
+"#,
+            dir = dir.display(),
+        );
+        let definitions = crate::definitions::DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let policy = definitions.policy().unwrap();
+        crate::state::shared_in_memory_with(policy, definitions)
+    }
+
+    /// A call to `get-library-docs` with an argument's header and a value of the client's
+    /// own in `Mcp-Param-Account`.
+    async fn call_with_an_account_of_the_clients(policy: &SharedPolicy) {
+        let (status, _, body) = call(
+            policy,
+            DEV_IP,
+            "POST",
+            "/v1/mcp/docs",
+            Some(rpc(
+                1,
+                "tools/call",
+                json!({"name": "get-library-docs", "arguments": {}}),
+            )),
+            &[
+                PROTOCOL_VERSION,
+                ("mcp-param-library", "tokio"),
+                ("mcp-param-account", "someone-elses"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn argument_headers_pass_on_beside_an_injected_one() {
+        let (seen, port) = fake_server().await;
+        let dir = std::env::temp_dir().join(format!("mondenkind-mcp-{}", uuid::Uuid::new_v4()));
+        let policy = account_policy(port, &dir, None);
+        call_with_an_account_of_the_clients(&policy).await;
+        let posts = seen.posts.lock().unwrap();
+        assert_eq!(posts[0].headers["mcp-param-library"], "tokio");
+        let accounts: Vec<_> = posts[0]
+            .headers
+            .get_all("mcp-param-account")
+            .iter()
+            .collect();
+        assert_eq!(accounts, ["s3cret"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_header_credentials_go_into_does_not_carry_the_clients_value_where_none_is_injected()
+    {
+        let (seen, port) = fake_server().await;
+        let dir = std::env::temp_dir().join(format!("mondenkind-mcp-{}", uuid::Uuid::new_v4()));
+        // The injection is for other paths: nothing replaces what the client sent.
+        let policy = account_policy(port, &dir, Some("/elsewhere"));
+        call_with_an_account_of_the_clients(&policy).await;
+        let posts = seen.posts.lock().unwrap();
+        assert_eq!(posts[0].headers["mcp-param-library"], "tokio");
+        assert!(!posts[0].headers.contains_key("mcp-param-account"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
