@@ -1034,11 +1034,19 @@ impl Policy {
     }
 
     /// Whether `request`, which declares a temporary secret, keeps its name from others at
-    /// `now`: while it waits for its value, and while it is in force.
+    /// `now`: while it waits for its value, from an environment it is still of; and while
+    /// it is in force ([`in_force`](Self::in_force)), which is when its value is used. Once
+    /// it is not, the name is free: its value goes to no grant, and is about to be deleted.
     fn holds_name(&self, request: &PermissionRequest, now: Timestamp) -> bool {
         match &request.state {
-            RequestState::Pending => !request.is_overdue_at(now, self.limits.pending_timeout),
-            RequestState::Approved { expires_at, .. } => expires_at.is_none_or(|end| now < end),
+            RequestState::Pending => {
+                !request.is_overdue_at(now, self.limits.pending_timeout)
+                    && self
+                        .environments
+                        .get(&request.environment)
+                        .is_some_and(|environment| self.is_request_of(environment, request))
+            }
+            RequestState::Approved { .. } => self.in_force(request, now),
             RequestState::Denied { .. }
             | RequestState::Expired
             | RequestState::Revoked { .. }
@@ -6167,6 +6175,25 @@ mod tests {
         moved.restore_request(request.clone()).unwrap();
         assert!(!moved.in_force(&request, now()));
         assert!(temporary_grants(&moved, "dev", now()).is_empty());
+        // Its name is free again for alice, whose secret it was: nothing uses the old value.
+        let mut kept_by_alice = Policy::new(
+            vec![suffix_set("nodejs", &["npmjs.org"])],
+            declared(),
+            vec![
+                environment("dev", user("bob"), &[]),
+                environment("dev2", user("alice"), &[]),
+            ],
+        )
+        .unwrap();
+        kept_by_alice.restore_request(request.clone()).unwrap();
+        kept_by_alice
+            .check_submission(&declaration(
+                "r2",
+                "dev2",
+                vec![temporary("temporary-pulumi", true, vec![])],
+                Some(SignedDuration::from_hours(1)),
+            ))
+            .unwrap();
         // `dev` is no more.
         let mut gone = Policy::new(Vec::new(), declared(), Vec::new()).unwrap();
         gone.restore_request(request.clone()).unwrap();

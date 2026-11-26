@@ -378,6 +378,11 @@ impl PersistentPolicy {
     /// and takes away the ones it no longer keeps. They are not declared to the policy,
     /// which knows them by the requests that bring them, and they are looked up as any
     /// other secret (`secret list`, `get`, `exec`, injection).
+    ///
+    /// Only the values of requests in force are put there ([`Policy::in_force`]): as long as
+    /// a request keeps its name from others, and no longer. A request that ended frees its
+    /// name at once, and its value is not deleted until the next sweep; the owner's secret of
+    /// that name is then the value of whatever request has the name now, and never the old.
     fn refresh_temporary_secrets(&mut self) {
         let kept = match self.store.temporary_secrets() {
             Ok(kept) => kept,
@@ -389,17 +394,12 @@ impl PersistentPolicy {
         for secrets in self.definitions.secrets.values_mut() {
             secrets.retain(|name, _| !name.is_temporary());
         }
+        let now = Timestamp::now();
         for secret in kept {
             let Some(request) = self.policy.request(&secret.request) else {
                 continue;
             };
-            // Only while the request is approved, for an environment it is: the value of one
-            // that ended is kept no longer than until it is noticed, and used by no grant.
-            let theirs = self
-                .policy
-                .environment(&request.environment)
-                .is_some_and(|environment| self.policy.is_request_of(environment, request));
-            if !theirs || !matches!(request.state, RequestState::Approved { .. }) {
+            if !self.policy.in_force(request, now) {
                 continue;
             }
             let (Some(secret_ref), Some(declared)) = (

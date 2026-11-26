@@ -962,6 +962,8 @@ async fn the_value_goes_when_its_environment_does_and_the_approval_stays_on_reco
         .unwrap()
         .clone();
     assert!(matches!(request.state, RequestState::Approved { .. }));
+    // Its name is free again: alice's other environment may declare it.
+    world.declare(DEV2, pulumi()).await;
 
     // The environment is bob's now.
     let world = proxybox().await;
@@ -1031,4 +1033,62 @@ async fn a_temporary_name_is_stored_by_no_owner() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn a_name_declared_again_before_the_old_value_is_deleted_brings_the_new_value_alone() {
+    let world = proxybox().await;
+    // `dev`'s request, injected and not readable, ends a second after its value is given.
+    let old = world.declare(DEV, pulumi()).await;
+    let (status, json) = world
+        .person(
+            ALICES_LAPTOP,
+            "POST",
+            &format!("/v1/requests/{old}/fill"),
+            Some(json!({ "value": "pul-old", "expires_in": "1s" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+
+    // Ended, it frees its name at once, though no sweep has deleted its value yet: `dev2`
+    // declares the name again, readable this time, and is given another value.
+    let new = world
+        .declare(
+            DEV2,
+            json!({
+                "items": [{ "temporary_secret": { "name": "temporary-pulumi", "readable": true } }],
+                "reason": "the same name, another value",
+                "requested_for": "1h",
+            }),
+        )
+        .await;
+    world.fill(&new, "pul-new").await;
+    let mut kept = world.kept();
+    kept.sort();
+    let mut both = vec![old.clone(), new.clone()];
+    both.sort();
+    assert_eq!(kept, both);
+
+    // The owner's secret of that name is the new value, readable as the new request says,
+    // whichever request's value comes first in the store.
+    for _ in 0..3 {
+        let (status, json) = world
+            .env(DEV2, "GET", "/v1/secrets/temporary-pulumi", None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["value"], "pul-new");
+        // Rebuilt from the store again, as storing any secret does.
+        write(&world.policy).forget_ended_temporary_secrets(Timestamp::UNIX_EPOCH);
+    }
+    // Nothing of the old request is used where it was.
+    let (status, _) = world
+        .env(DEV, "GET", "/v1/secrets/temporary-pulumi", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(world.authorization(DEV, "api.pulumi.com").await.is_err());
+    // The sweep deletes the old value, and the new one stays.
+    write(&world.policy).forget_ended_temporary_secrets(Timestamp::now());
+    assert_eq!(world.kept(), vec![new]);
+    forgotten(&world, &old, "expired", None);
 }
