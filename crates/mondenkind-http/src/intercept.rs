@@ -512,6 +512,9 @@ impl<H: ConnectHandler> Session<H> {
                 "the Host header must name the host the connection was made to",
             ));
         }
+        // Before the handler looks: a header `Connection` names would otherwise go after it
+        // has written it or decided by it.
+        strip_hop_by_hop(&mut parts.headers);
         let inspection = self
             .interception
             .requests
@@ -547,7 +550,6 @@ impl<H: ConnectHandler> Session<H> {
         parts.uri = format!("https://{authority}{path}")
             .parse()
             .map_err(|_| bad_request("the request path cannot be sent on"))?;
-        strip_hop_by_hop(&mut parts.headers);
         parts.headers.remove(header::HOST);
         // The client it goes through decides the version, by what its connection to the
         // origin agreed to; a request that came in over HTTP/2 must not insist on it.

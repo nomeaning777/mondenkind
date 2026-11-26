@@ -400,7 +400,10 @@ impl Logins {
             name: secret.name.clone(),
             spec: SecretSpec {
                 kind: SecretKind::GoogleUser(user.clone()),
-                source: SecretSource::Stored { nonce, sealed },
+                source: SecretSource::Stored {
+                    nonce: nonce.clone(),
+                    sealed,
+                },
                 description: description(&user),
                 readable: false,
             },
@@ -439,6 +442,10 @@ impl Logins {
         policy
             .put_owned_secret(owned)
             .map_err(|e| format!("the sign-in could not be stored: {e}"))?;
+        drop(policy);
+        // The access token the sign-in came with serves first.
+        self.google
+            .seed(secret, &user, nonce, tokens.access_token, tokens.expires_in);
         Ok(Done { user, missing })
     }
 }
@@ -779,10 +786,20 @@ pub(crate) mod tests {
         pub(crate) challenges: Mutex<HashMap<String, String>>,
         /// Codes handed out so far.
         pub(crate) codes: Mutex<u32>,
+        /// Access tokens made from refresh tokens so far.
+        pub(crate) renewals: Mutex<u32>,
+        /// Refresh tokens are refused, as when the person revoked the sign-in.
+        pub(crate) refuse_refresh: Mutex<bool>,
+        /// Renewals give a new refresh token.
+        pub(crate) rotate: Mutex<bool>,
+        /// Done while a renewal is under way, before Google answers it.
+        pub(crate) during_renewal: Mutex<Option<Hook>>,
         /// How a code is answered, by code, instead of `answer`.
         pub(crate) answers: Mutex<HashMap<String, Answer>>,
         /// The codes whose answer is held until the test lets it go.
         pub(crate) gates: Mutex<HashMap<String, Gate>>,
+        /// The next renewal's answer, held until the test lets it go.
+        pub(crate) renewal_gate: Mutex<Option<Gate>>,
         /// Done while a code is traded, before Google answers.
         pub(crate) during_exchange: Mutex<Option<Hook>>,
     }
@@ -805,15 +822,40 @@ pub(crate) mod tests {
         let form = form(&body);
         fake.calls.lock().unwrap().push(form.clone());
         if form["grant_type"] == "refresh_token" {
-            return (
-                http::StatusCode::OK,
-                Json(json!({
-                    "access_token": format!("ya29.from-{}", form["refresh_token"]),
-                    "expires_in": 3599,
-                    "token_type": "Bearer",
-                    "scope": "openid",
-                })),
-            );
+            assert_eq!(form["client_secret"], "GOCSPX-secret");
+            if *fake.refuse_refresh.lock().unwrap() {
+                return (
+                    http::StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "invalid_grant",
+                        "error_description": "Token has been expired or revoked.",
+                    })),
+                );
+            }
+            let gate = fake.renewal_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
+            let during = fake.during_renewal.lock().unwrap().take();
+            if let Some(during) = during {
+                during();
+            }
+            let n = {
+                let mut renewals = fake.renewals.lock().unwrap();
+                *renewals += 1;
+                *renewals
+            };
+            let mut answer = json!({
+                "access_token": format!("ya29.{n}-from-{}", form["refresh_token"]),
+                "expires_in": 3599,
+                "token_type": "Bearer",
+                "scope": "openid",
+            });
+            if *fake.rotate.lock().unwrap() {
+                answer["refresh_token"] = json!(format!("1//rotated-{n}"));
+            }
+            return (http::StatusCode::OK, Json(answer));
         }
         assert_eq!(form["grant_type"], "authorization_code");
         // PKCE: the verifier is the one the challenge in the authorization URL was made of.

@@ -822,6 +822,7 @@ async fn run(
             handler = handler.with_jwt(jwt.clone());
         }
         handler
+            .with_google(google.clone())
             .with_tls(tls, github.clone())
             .with_tcp_addresses(tcp_addresses.clone())
     };
@@ -931,7 +932,8 @@ async fn run(
                 policy.clone(),
                 github.clone(),
             )
-            .with_env_log(env_log.clone());
+            .with_env_log(env_log.clone())
+            .with_google(google.clone());
             match &jwt {
                 Some(jwt) => injector.with_jwt(jwt.clone()),
                 None => injector,

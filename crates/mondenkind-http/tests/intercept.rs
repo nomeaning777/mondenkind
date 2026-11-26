@@ -829,6 +829,42 @@ async fn connect_tunnels_are_intercepted_checked_and_forwarded_over_tls() {
 }
 
 #[tokio::test]
+async fn what_the_handler_writes_goes_on_whatever_connection_names() {
+    let setup = setup().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy_address = listener.local_addr().unwrap();
+    let proxy = HttpProxy::new(setup.handler(), setup.upstream_tls.clone());
+    tokio::spawn(async move { proxy.serve(listener).await.unwrap() });
+    let mut stream = TcpStream::connect(proxy_address).await.unwrap();
+    stream
+        .write_all(b"CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        timeout(IO_TIMEOUT, stream.read_exact(&mut byte))
+            .await
+            .expect("no CONNECT response")
+            .unwrap();
+        head.push(byte[0]);
+    }
+    // The client names the header the handler writes as hop-by-hop: it goes, and what the
+    // handler wrote in its place goes on.
+    let responses = https_over(
+        stream,
+        &setup.proxy_ca,
+        &["GET /hop HTTP/1.1\r\nHost: origin.test\r\nAuthorization: Bearer mine\r\nConnection: close, authorization\r\n\r\n"],
+    )
+    .await;
+    assert!(
+        responses[0].contains("GET /hop host=origin.test auth=Bearer injected "),
+        "{}",
+        responses[0]
+    );
+}
+
+#[tokio::test]
 async fn redirected_tls_connections_are_intercepted_the_same_way() {
     let setup = setup().await;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();

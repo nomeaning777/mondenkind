@@ -31,6 +31,7 @@ use crate::access::{
 };
 use crate::addresses::{self, SharedAddressBook};
 use crate::github::Minter;
+use crate::google::Google;
 use mondenkind_dns::ResponseCode;
 
 use crate::env_log::{EnvLog, Event, Subject, What};
@@ -111,6 +112,9 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     pinning: Arc<Pinning>,
     /// Signs the tokens `jwt` grants put into requests; none when ProxyBox issues none.
     jwt: Option<Arc<Jwt>>,
+    /// Makes the access tokens of Google sign-ins that are injected; none in tests that
+    /// inject none.
+    google: Option<Arc<Google>>,
     /// The names environments have for one another: a connection to one is a connection
     /// into that environment, decided for it and led to where its definition says.
     environment_names: EnvironmentNames,
@@ -347,6 +351,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
+            google: None,
             environment_names: EnvironmentNames::default(),
             nodes: None,
         }
@@ -399,6 +404,13 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     /// [`with_tls`](Self::with_tls), which is where requests are looked into.
     pub fn with_jwt(mut self, jwt: Arc<Jwt>) -> Self {
         self.jwt = Some(jwt);
+        self
+    }
+
+    /// Has `google` make the access tokens of Google sign-ins that are injected. Before
+    /// [`with_tls`](Self::with_tls).
+    pub fn with_google(mut self, google: Arc<Google>) -> Self {
+        self.google = Some(google);
         self
     }
 
@@ -458,6 +470,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 env_log: self.env_log.clone(),
                 pinning: self.pinning.clone(),
                 jwt: self.jwt.clone(),
+                google: self.google.clone(),
             }),
             // The host's network; a connection to a name on the tailnet gets its
             // environment's node's route when it is allowed.
@@ -1052,6 +1065,8 @@ pub struct PolicyRequestHandler {
     pinning: Arc<Pinning>,
     /// Signs the tokens `jwt` grants put into requests; none when ProxyBox issues none.
     jwt: Option<Arc<Jwt>>,
+    /// Makes the access tokens of Google sign-ins that are injected.
+    google: Option<Arc<Google>>,
 }
 
 /// How one injected secret's value is to be obtained for a request: decided under the
@@ -1070,6 +1085,95 @@ enum Plan {
     User {
         user: mondenkind_store::github::GithubUser,
     },
+    /// An access token acting as the person signed in to Google.
+    Google {
+        user: mondenkind_store::google::GoogleUser,
+    },
+    /// A stored value read already, for the pinning to judge it: put in as it is.
+    Ready(crate::secrets::Secret),
+}
+
+/// Who writes a header, as planned.
+enum Writer {
+    /// A stored value, the secret at this place in [`Planned::secrets`]: read from its file
+    /// or its sealed value, so it may be anything, a credential the pinning knows included.
+    Stored(usize),
+    /// A token made for the request (GitHub's, Google's, a JWT): never one the pinning
+    /// learnt from Google's answers.
+    Minted,
+}
+
+/// A request's uses, held back from the audit trail until the body the pinning watches is
+/// judged too: a request refused for its body is not counted as having gone.
+#[derive(Clone)]
+struct Uncounted {
+    used: Vec<String>,
+}
+
+/// The reason given where `Authorization` is not to take what ProxyBox would put in.
+const NEEDS_RECOGNIZED: &str =
+    "the request requires a GCP credential that ProxyBox recognizes for this environment";
+
+/// What [`PolicyRequestHandler::inject`] puts into a request, as decided: one secret or
+/// token for each header it fills, and the headers it is to replace.
+pub(crate) struct Planned {
+    /// When it was decided; the tokens made are made as of then.
+    now: Timestamp,
+    /// The secret chosen for each header, and those it was chosen over.
+    secrets: Vec<(Injected, Plan, Vec<String>)>,
+    /// The token chosen for each header no secret fills.
+    tokens: Vec<(JwtInjected, JwtIdentity)>,
+    /// The headers that carry something and that an injection is to replace.
+    expected: Vec<String>,
+}
+
+impl Planned {
+    fn nothing(now: Timestamp) -> Self {
+        Self {
+            now,
+            secrets: Vec::new(),
+            tokens: Vec::new(),
+            expected: Vec::new(),
+        }
+    }
+
+    /// Who is to write `header`, if anyone.
+    fn writer(&self, header: &str) -> Option<Writer> {
+        if let Some(index) = self
+            .secrets
+            .iter()
+            .position(|(injected, _, _)| injected.injection.header().eq_ignore_ascii_case(header))
+        {
+            return Some(match self.secrets[index].1 {
+                Plan::File(_) | Plan::Ready(_) => Writer::Stored(index),
+                Plan::App { .. } | Plan::User { .. } | Plan::Google { .. } => Writer::Minted,
+            });
+        }
+        self.tokens
+            .iter()
+            .any(|(token, _)| token.injection.header().eq_ignore_ascii_case(header))
+            .then_some(Writer::Minted)
+    }
+
+    /// Whether what `header` carries is to be replaced, or taken out where nothing is
+    /// written after all.
+    fn replaces(&self, header: &str) -> bool {
+        self.expected
+            .iter()
+            .any(|expected| expected.eq_ignore_ascii_case(header))
+    }
+
+    /// Whether what goes into `Authorization` is a person's Google sign-in: the secret
+    /// chosen for it, over every other secret and token that wanted it.
+    fn fills_authorization_with_google(&self) -> bool {
+        self.secrets.iter().any(|(injected, plan, _)| {
+            matches!(plan, Plan::Google { .. })
+                && injected
+                    .injection
+                    .header()
+                    .eq_ignore_ascii_case(http::header::AUTHORIZATION.as_str())
+        })
+    }
 }
 
 impl PolicyRequestHandler {
@@ -1095,6 +1199,7 @@ impl PolicyRequestHandler {
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
+            google: None,
         }
     }
 
@@ -1113,6 +1218,12 @@ impl PolicyRequestHandler {
     /// Has `jwt` sign the tokens that `jwt` grants put into requests.
     pub fn with_jwt(mut self, jwt: Arc<Jwt>) -> Self {
         self.jwt = Some(jwt);
+        self
+    }
+
+    /// Has `google` make the access tokens of Google sign-ins that are injected.
+    pub fn with_google(mut self, google: Arc<Google>) -> Self {
+        self.google = Some(google);
         self
     }
 
@@ -1332,13 +1443,166 @@ impl PolicyRequestHandler {
         request: &mut http::request::Parts,
         relay: bool,
     ) -> Result<Vec<String>, Rejection> {
-        // Decided under the lock, without IO; the lock is not held while GitHub is asked.
+        let planned = self.plan(peer, environment, name, request, relay, false)?;
+        let used = self.put(peer, environment, name, request, planned).await?;
+        self.count_used(environment, name, &used);
+        Ok(used)
+    }
+
+    /// Puts on the audit trail, counted, what went into a request to `name`, once it is to
+    /// go there; a secret in two headers of one request is one use.
+    fn count_used(&self, environment: &EnvironmentId, name: &DomainName, used: &[String]) {
+        if used.is_empty() {
+            return;
+        }
+        let audit = read(&self.policy).audit().clone();
+        let host = name.to_string();
+        let once: std::collections::BTreeSet<&String> = used.iter().collect();
+        for what in once {
+            if what.starts_with("jwt:") {
+                audit.token_issued(environment, what, &host);
+            } else {
+                audit.secret_injected(environment, what, &host);
+            }
+        }
+    }
+
+    /// Judges a request to a pinned host by what [`plan`](Self::plan) decided, before any
+    /// token is minted or made for it: what the pinning will say of it as it is sent.
+    /// `Authorization` goes on as it came, or is taken out, and is judged so; or ProxyBox
+    /// writes it. A token made for the request is none the pinning knows, which knows only
+    /// those made from the environment's own tokens: refused. A stored value may be one: it
+    /// is read now, judged as it will be sent, and kept for [`put`](Self::put) to put in.
+    fn prejudge(
+        &self,
+        peer: SocketAddr,
+        access: &Access,
+        request: &http::request::Parts,
+        planned: &mut Planned,
+    ) -> Result<(), Rejection> {
+        let (environment, name) = (&access.environment, &access.name);
+        let (method, path) = (request.method.as_str(), request.uri.path());
+        let authorization = http::header::AUTHORIZATION;
+        let advice = injection_advice(name);
+        let refused = |refusal| self.pin_refused(environment, name, method, path, refusal);
+        let mut sent = http::Request::builder()
+            .method(request.method.clone())
+            .uri(request.uri.clone())
+            .body(())
+            .expect("parts of a request")
+            .into_parts()
+            .0;
+        match planned.writer(authorization.as_str()) {
+            Some(Writer::Minted) => Err(refused(crate::gcp::PinRefusal {
+                reason: NEEDS_RECOGNIZED,
+                advice,
+            })),
+            Some(Writer::Stored(index)) => {
+                let (injected, plan, _) = &mut planned.secrets[index];
+                let value = match plan {
+                    Plan::File(spec) => {
+                        secrets::read_value(&injected.secret, spec).map_err(|e| {
+                            self.unavailable(
+                                peer,
+                                environment,
+                                name,
+                                &injected.secret,
+                                e.to_string(),
+                                "secret is unavailable",
+                            )
+                        })?
+                    }
+                    Plan::Ready(value) => value.clone(),
+                    _ => unreachable!("a stored value"),
+                };
+                sent.headers.insert(
+                    &authorization,
+                    self.header_value(environment, name, injected, &value)?,
+                );
+                // Why the pinning refuses it, said to whoever can change what is put in.
+                self.pinning
+                    .check(environment, name.as_str(), &sent, Timestamp::now())
+                    .map_err(|refusal| {
+                        refused(crate::gcp::PinRefusal {
+                            reason: refusal.reason,
+                            advice,
+                        })
+                    })?;
+                *plan = Plan::Ready(value);
+                Ok(())
+            }
+            None => {
+                if !planned.replaces(authorization.as_str()) {
+                    for value in request.headers.get_all(&authorization) {
+                        sent.headers.append(&authorization, value.clone());
+                    }
+                }
+                self.pinning
+                    .check(environment, name.as_str(), &sent, Timestamp::now())
+                    .map(|_| ())
+                    .map_err(refused)
+            }
+        }
+    }
+
+    /// Refuses a request because `secret`'s value could not be had, noting why for the
+    /// environment.
+    fn unavailable(
+        &self,
+        peer: SocketAddr,
+        environment: &EnvironmentId,
+        name: &DomainName,
+        secret: &SecretRef,
+        error: String,
+        reason: &str,
+    ) -> Rejection {
+        warn!(%environment, %peer, %name, %secret, %error, "rejected: an injected secret is unavailable");
+        self.secret_failed(environment, secret, reason);
+        bad_gateway(format!("secret {secret} is unavailable: {error}"))
+    }
+
+    /// The value of the header `injected` fills, with `value` put in.
+    fn header_value(
+        &self,
+        environment: &EnvironmentId,
+        name: &DomainName,
+        injected: &Injected,
+        value: &crate::secrets::Secret,
+    ) -> Result<HeaderValue, Rejection> {
+        let mut header = HeaderValue::from_str(&injected.injection.render(value.expose()))
+            .map_err(|_| {
+                warn!(%environment, %name, secret = %injected.secret, "rejected: the secret's value cannot be sent as a header");
+                self.secret_failed(environment, &injected.secret, "secret cannot be sent as a header");
+                bad_gateway(format!(
+                    "secret {} cannot be sent as a header value",
+                    injected.secret
+                ))
+            })?;
+        header.set_sensitive(true);
+        Ok(header)
+    }
+
+    /// Decides what [`inject`](Self::inject) puts into `request`, under the policy's lock and
+    /// without IO: which secret or token fills each header, and which headers that carry
+    /// something are to be replaced. A request carrying what nothing here answers is
+    /// refused now. Where `pinned` says Google's credentials are pinned on the host, a
+    /// credential of the environment's own in `Authorization` that nothing fills is left to
+    /// the pinning.
+    fn plan(
+        &self,
+        peer: SocketAddr,
+        environment: &EnvironmentId,
+        name: &DomainName,
+        request: &http::request::Parts,
+        relay: bool,
+        pinned: bool,
+    ) -> Result<Planned, Rejection> {
         let now = Timestamp::now();
         // The headers that carry something and that some injection is to replace.
         let mut expected: Vec<String> = Vec::new();
         type Secrets = Vec<(Injected, Plan, Vec<String>)>;
         type Tokens = Vec<(JwtInjected, JwtIdentity)>;
-        let (chosen, tokens): (Secrets, Tokens) = {
+        let (secrets, tokens): (Secrets, Tokens) = {
             let policy = self
                 .policy
                 .read()
@@ -1373,35 +1637,11 @@ impl PolicyRequestHandler {
                         ));
                     }
                 }
-                return Ok(Vec::new());
+                return Ok(Planned::nothing(now));
             }
-            // Every header ProxyBox fills here, with a secret or with a token; and of each
-            // secret whether it is one of GitHub's, which read a name after the placeholder
-            // that is nobody's as the account.
-            let reads_account = |secret: &SecretRef| {
-                policy
-                    .definitions()
-                    .secret(&secret.owner, &secret.name)
-                    .is_some_and(|spec| {
-                        matches!(
-                            spec.kind,
-                            SecretKind::GithubApp(_)
-                                | SecretKind::GithubUser(_)
-                                | SecretKind::GithubToken
-                        )
-                    })
-            };
-            let every: Vec<Held> = all
-                .iter()
-                .map(|injected| Held {
-                    injection: &injected.injection,
-                    reads_account: reads_account(&injected.secret),
-                })
-                .chain(all_tokens.iter().map(|token| Held {
-                    injection: &token.injection,
-                    reads_account: false,
-                }))
-                .collect();
+            // Every header ProxyBox fills here, with a secret or with a token.
+            let reads_account = |secret: &SecretRef| reads_account(&policy, secret);
+            let every = held(&policy, &all, &all_tokens);
             // A host ProxyBox holds credentials for is used with those and no others. A
             // header that carries credentials goes on only as ProxyBox wrote it: replaced
             // whole by the injection that is for the request and answers what the header
@@ -1475,6 +1715,13 @@ impl PolicyRequestHandler {
                         }
                         Carried::Own | Carried::Nothing => {}
                     }
+                    // Where Google's credentials are pinned, the pinning judges them: it lets
+                    // through those made from the environment's own tokens, and nothing else.
+                    // A path no injection is for (Cloud Storage beside Drive on
+                    // www.googleapis.com) is used with those, as anywhere else pinned.
+                    if pinned && header.eq_ignore_ascii_case(http::header::AUTHORIZATION.as_str()) {
+                        continue;
+                    }
                     // HTTP Basic is not looked into, so a placeholder a client put inside it
                     // was not read. Said apart: "send the placeholder" is no help to a client
                     // that did, as far as it knows.
@@ -1527,7 +1774,7 @@ impl PolicyRequestHandler {
                 .cloned()
                 .collect();
             if found.is_empty() && found_tokens.is_empty() {
-                return Ok(Vec::new());
+                return Ok(Planned::nothing(now));
             }
             let owner = policy.environment(environment).map(|env| env.owner.clone());
             let mut applicable = Vec::new();
@@ -1578,18 +1825,9 @@ impl PolicyRequestHandler {
                             injected.secret,
                         )));
                     }
-                    SecretKind::GoogleUser(_) => {
-                        warn!(%environment, %name, secret = %injected.secret, "rejected: tokens of a Google sign-in are not made yet");
-                        self.secret_failed(
-                            environment,
-                            &injected.secret,
-                            "token could not be made",
-                        );
-                        return Err(bad_gateway(format!(
-                            "secret {} is unavailable: this ProxyBox makes no tokens of Google sign-ins",
-                            injected.secret,
-                        )));
-                    }
+                    // The sign-in's access token, for every request: what it may do is
+                    // what the person allowed, narrowed by the set's `http`.
+                    SecretKind::GoogleUser(user) => Plan::Google { user: user.clone() },
                     SecretKind::SshKey(_) => {
                         // Refused when the definitions are applied, as above.
                         warn!(%environment, %name, secret = %injected.secret, "rejected: an SSH key is never injected");
@@ -1724,6 +1962,32 @@ impl PolicyRequestHandler {
             }
             (secrets, tokens)
         };
+        Ok(Planned {
+            now,
+            secrets,
+            tokens,
+            expected,
+        })
+    }
+
+    /// Carries out what [`plan`](Self::plan) decided for `request`: values read, tokens
+    /// minted and made, headers written. The lock is not held while GitHub or Google is
+    /// asked. Names what was used, for [`count_used`](Self::count_used) once the request is
+    /// to go.
+    async fn put(
+        &self,
+        peer: SocketAddr,
+        environment: &EnvironmentId,
+        name: &DomainName,
+        request: &mut http::request::Parts,
+        planned: Planned,
+    ) -> Result<Vec<String>, Rejection> {
+        let Planned {
+            now,
+            secrets: chosen,
+            tokens,
+            expected,
+        } = planned;
         let mut used = Vec::new();
         let mut written: Vec<String> = Vec::new();
         for (injected, plan, others) in chosen {
@@ -1738,14 +2002,10 @@ impl PolicyRequestHandler {
                 );
             }
             let unavailable = |error: String, reason: &str| {
-                warn!(%environment, %peer, %name, secret = %injected.secret, %error, "rejected: an injected secret is unavailable");
-                self.secret_failed(environment, &injected.secret, reason);
-                bad_gateway(format!(
-                    "secret {} is unavailable: {error}",
-                    injected.secret
-                ))
+                self.unavailable(peer, environment, name, &injected.secret, error, reason)
             };
             let value = match plan {
+                Plan::Ready(value) => value,
                 Plan::File(spec) => secrets::read_value(&injected.secret, &spec)
                     .map_err(|e| unavailable(e.to_string(), "secret is unavailable"))?,
                 Plan::App { spec, installation } => {
@@ -1771,19 +2031,23 @@ impl PolicyRequestHandler {
                         .map_err(|e| unavailable(e.to_string(), "token could not be minted"))?
                         .token
                 }
+                Plan::Google { user } => {
+                    let Some(google) = &self.google else {
+                        return Err(unavailable(
+                            "this ProxyBox makes no Google access tokens".to_owned(),
+                            "token could not be made",
+                        ));
+                    };
+                    google
+                        .access_token(&self.policy, &injected.secret, &user)
+                        .await
+                        .map_err(|e| unavailable(e.to_string(), "token could not be made"))?
+                        .token
+                }
             };
             let header = HeaderName::from_bytes(injected.injection.header().as_bytes())
                 .map_err(|_| bad_gateway(format!("{}: invalid header name", injected.injection)))?;
-            let mut value = HeaderValue::from_str(&injected.injection.render(value.expose()))
-                .map_err(|_| {
-                    warn!(%environment, %name, secret = %injected.secret, "rejected: the secret's value cannot be sent as a header");
-                    self.secret_failed(environment, &injected.secret, "secret cannot be sent as a header");
-                    bad_gateway(format!(
-                        "secret {} cannot be sent as a header value",
-                        injected.secret
-                    ))
-                })?;
-            value.set_sensitive(true);
+            let value = self.header_value(environment, name, &injected, &value)?;
             if request.headers.insert(header, value).is_some() {
                 debug!(%environment, %name, header = injected.injection.header(), "replaced the client's header");
             }
@@ -1819,20 +2083,6 @@ impl PolicyRequestHandler {
             written.push(token.injection.header().to_owned());
             used.push(format!("jwt:{audience}"));
         }
-        // On the audit trail, counted: what went into this request, and to where; a secret
-        // in two headers of one request is one use.
-        if !used.is_empty() {
-            let audit = read(&self.policy).audit().clone();
-            let host = name.to_string();
-            let once: std::collections::BTreeSet<&String> = used.iter().collect();
-            for what in once {
-                if what.starts_with("jwt:") {
-                    audit.token_issued(environment, what, &host);
-                } else {
-                    audit.secret_injected(environment, what, &host);
-                }
-            }
-        }
         // A header that carried something and that an injection was to replace goes on only
         // as ProxyBox wrote it. Where nothing was put in after all (no installation of an App
         // is for the request), it is taken out, whatever it carried: the request goes on
@@ -1851,6 +2101,49 @@ impl PolicyRequestHandler {
         }
         Ok(used)
     }
+}
+
+/// What to do where `Authorization` on the pinned host `name` is not to take what ProxyBox
+/// would put in. A google-user is named only where it would be let past the pinning.
+fn injection_advice(name: &DomainName) -> &'static str {
+    if crate::gcp::always_pinned(name.as_str()) {
+        "ask the permission set owner to check the Authorization injection rule for this host; only this environment's GCP credentials may go there"
+    } else {
+        "ask the permission set owner to check the Authorization injection rule for this host; only this environment's GCP credentials, or a google-user, may go there"
+    }
+}
+
+/// Whether `secret` is one of GitHub's, which read a name after the placeholder that is
+/// nobody's as the account.
+fn reads_account(policy: &crate::state::PersistentPolicy, secret: &SecretRef) -> bool {
+    policy
+        .definitions()
+        .secret(&secret.owner, &secret.name)
+        .is_some_and(|spec| {
+            matches!(
+                spec.kind,
+                SecretKind::GithubApp(_) | SecretKind::GithubUser(_) | SecretKind::GithubToken
+            )
+        })
+}
+
+/// What the environment holds for a host: the injections of its secrets, `all`, and of its
+/// tokens, `all_tokens`.
+fn held<'a>(
+    policy: &crate::state::PersistentPolicy,
+    all: &'a [mondenkind_core::Injected],
+    all_tokens: &'a [JwtInjected],
+) -> Vec<Held<'a>> {
+    all.iter()
+        .map(|injected| Held {
+            injection: &injected.injection,
+            reads_account: reads_account(policy, &injected.secret),
+        })
+        .chain(all_tokens.iter().map(|token| Held {
+            injection: &token.injection,
+            reads_account: false,
+        }))
+        .collect()
 }
 
 /// Headers that carry a credential whatever the host, besides the ones injections name:
@@ -2136,10 +2429,55 @@ impl RequestHandler for PolicyRequestHandler {
                 let now = Timestamp::now();
                 let pinned =
                     read(&self.policy).pins_gcp_credentials(&access.environment, &access.name, now);
-                let inspection = if pinned {
+                // What goes on, as it will: the secret or token chosen for each header.
+                let planned = self.plan(
+                    peer,
+                    &access.environment,
+                    &access.name,
+                    request,
+                    false,
+                    pinned,
+                )?;
+                // A person's Google sign-in that ProxyBox itself puts into `Authorization`
+                // is no credential brought in from elsewhere: the request is not held to the
+                // pinning, except where Google's credentials are made. Whatever the request
+                // carried there is replaced by it.
+                let signed_in = pinned
+                    && !crate::gcp::always_pinned(access.name.as_str())
+                    && planned.fills_authorization_with_google();
+                let held = pinned && !signed_in;
+                let mut planned = planned;
+                // Any other request to a pinned host is judged before any token is made for
+                // it, as far as what was decided tells...
+                if held {
+                    self.prejudge(peer, &access, request, &mut planned)?;
+                }
+                let written_by_proxybox = planned
+                    .writer(http::header::AUTHORIZATION.as_str())
+                    .is_some();
+                let injected = self
+                    .put(peer, &access.environment, &access.name, request, planned)
+                    .await?;
+                // ...and as it goes on, by what it sends, as of now. What the judgement
+                // watches (an exchange's body, the answer that makes a credential) is
+                // watched.
+                let inspection = if held {
                     self.pinning
-                        .check(&access.environment, access.name.as_str(), request, now)
+                        .check(
+                            &access.environment,
+                            access.name.as_str(),
+                            request,
+                            Timestamp::now(),
+                        )
                         .map_err(|refusal| {
+                            let refusal = if written_by_proxybox {
+                                crate::gcp::PinRefusal {
+                                    reason: refusal.reason,
+                                    advice: injection_advice(&access.name),
+                                }
+                            } else {
+                                refusal
+                            };
                             self.pin_refused(
                                 &access.environment,
                                 &access.name,
@@ -2151,9 +2489,14 @@ impl RequestHandler for PolicyRequestHandler {
                 } else {
                     Inspection::none()
                 };
-                let injected = self
-                    .inject(peer, &access.environment, &access.name, request, false)
-                    .await?;
+                // Counted once it is to go: after its body is judged, where it is to be.
+                if inspection.request_body.is_some() {
+                    request.extensions.insert(Uncounted {
+                        used: injected.clone(),
+                    });
+                } else {
+                    self.count_used(&access.environment, &access.name, &injected);
+                }
                 self.env_log.record(
                     &access.environment,
                     Event::allowed(What::Http, Subject::host(access.name.clone(), None)),
@@ -2220,7 +2563,11 @@ impl RequestHandler for PolicyRequestHandler {
                     request.uri.path(),
                     refusal,
                 )
-            })
+            })?;
+        if let Some(uncounted) = request.extensions.get::<Uncounted>() {
+            self.count_used(&environment, &name, &uncounted.used);
+        }
+        Ok(())
     }
 
     /// The answer of an exchange: the credential it carries is remembered as the
@@ -2751,6 +3098,7 @@ mod tests {
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
+            google: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -3807,6 +4155,7 @@ addresses = ["{DEV_IP}/32"]
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
+            google: None,
         };
         let graphql = |credential: &str| {
             let mut request = parts("POST", "/graphql");
@@ -4170,6 +4519,7 @@ additional_groups = ["docs"]
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
+            google: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -4404,6 +4754,7 @@ additional_groups = ["docs"]
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
+            google: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -4595,8 +4946,906 @@ additional_groups = ["docs"]
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
+            google: None,
         };
         (handler, fake)
+    }
+
+    /// alice signed in to Google as `user:alice/google`, with Google's hosts pinned
+    /// (`gcp_hosts = ["*.googleapis.com"]`); the sign-in is injected into Drive on
+    /// www.googleapis.com on the placeholder, and into gmail.googleapis.com, STS and IAM
+    /// Credentials on every request, and into `X-Person` for Tasks on every request. Her
+    /// `upload` key is injected into the same header for
+    /// `POST /drive/v3/upload/**`, more narrowly than the sign-in, and for `/calendar/**` on
+    /// every request.
+    async fn google_handler() -> (PolicyRequestHandler, Arc<crate::google_login::tests::Fake>) {
+        use mondenkind_core::{
+            Attachment, DomainMatcher, Injection, IsolatedEnvironment, Permission, PermissionSet,
+            PermissionSetId, SecretName, SecretParameter, UserId,
+        };
+        use mondenkind_store::Definitions;
+
+        crate::secrets::test_vault();
+        let (fake, base) = crate::google_login::tests::fake_google().await;
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        let google: DomainMatcher = "*.googleapis.com".parse().unwrap();
+        let mut set = PermissionSet::new(
+            PermissionSetId::new("google").unwrap(),
+            vec![Permission::GcpHost(google)],
+        );
+        let bearer = Some("Bearer {value}");
+        set.secrets.push(SecretParameter {
+            name: SecretName::new("google").unwrap(),
+            scope: mondenkind_core::Scope::new(),
+            inject: vec![
+                Injection::from_parts_on(
+                    "www.googleapis.com",
+                    "Authorization",
+                    bearer,
+                    Some(&["/drive/**".to_owned()]),
+                    None,
+                )
+                .unwrap(),
+                Injection::from_parts("gmail.googleapis.com", "Authorization", bearer)
+                    .map(Injection::always)
+                    .unwrap(),
+                Injection::from_parts("sts.googleapis.com", "Authorization", bearer)
+                    .map(Injection::always)
+                    .unwrap(),
+                Injection::from_parts("iamcredentials.googleapis.com", "Authorization", bearer)
+                    .map(Injection::always)
+                    .unwrap(),
+                Injection::from_parts_on(
+                    "www.googleapis.com",
+                    "X-Person",
+                    bearer,
+                    Some(&["/tasks/**".to_owned()]),
+                    None,
+                )
+                .map(Injection::always)
+                .unwrap(),
+            ],
+            ssh: Vec::new(),
+        });
+        set.secrets.push(SecretParameter {
+            name: SecretName::new("upload").unwrap(),
+            scope: mondenkind_core::Scope::new(),
+            inject: vec![
+                Injection::from_parts_on(
+                    "www.googleapis.com",
+                    "Authorization",
+                    bearer,
+                    Some(&["/drive/v3/upload/**".to_owned()]),
+                    Some(&["POST".to_owned()]),
+                )
+                .unwrap(),
+                Injection::from_parts_on(
+                    "www.googleapis.com",
+                    "Authorization",
+                    bearer,
+                    Some(&["/calendar/**".to_owned()]),
+                    None,
+                )
+                .map(Injection::always)
+                .unwrap(),
+            ],
+            ssh: Vec::new(),
+        });
+        let mut dev = IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
+        dev.addresses
+            .insert(format!("{DEV_IP}/32").parse().unwrap());
+        let definitions = Definitions {
+            permission_sets: vec![set],
+            attachments: BTreeMap::from([(
+                alice,
+                Attachment {
+                    granted: vec![PermissionSetId::new("google").unwrap()],
+                    requestable: Vec::new(),
+                    selectable: Vec::new(),
+                },
+            )]),
+            environments: vec![dev],
+            ..Definitions::default()
+        };
+        let policy = crate::google::tests::signed_in(definitions);
+        crate::google::tests::store(
+            &policy,
+            &"user:alice/upload".parse().unwrap(),
+            mondenkind_store::SecretKind::Opaque,
+            "upload-key",
+        );
+        let handler = PolicyRequestHandler {
+            policy,
+            github: Arc::new(crate::github::tests::test_minter()),
+            env_log: Arc::new(EnvLog::new()),
+            pinning: Arc::new(Pinning::new(None)),
+            jwt: None,
+            google: Some(Arc::new(crate::google::tests::test_google(base))),
+        };
+        (handler, fake)
+    }
+
+    #[tokio::test]
+    async fn a_google_sign_in_put_in_by_proxybox_is_let_past_the_pinning() {
+        let (handler, fake) = google_handler().await;
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let authorization = |request: &http::request::Parts| {
+            request
+                .headers
+                .get("authorization")
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+        let request = |method: &str, path: &str, credential: Option<&str>| {
+            let mut request = parts(method, path);
+            if let Some(credential) = credential {
+                request
+                    .headers
+                    .insert("authorization", credential.parse().unwrap());
+            }
+            request
+        };
+        const TOKEN: &str = "Bearer ya29.1-from-1//refresh-0";
+        let placeholder = Some("Bearer mondenkind-injected");
+
+        // Drive asks by the placeholder: the person's token goes in, writes included.
+        for method in ["GET", "POST"] {
+            let mut drive = request(method, "/drive/v3/files", placeholder);
+            handler
+                .inspect(peer, "www.googleapis.com", &mut drive)
+                .await
+                .unwrap();
+            assert_eq!(authorization(&drive).as_deref(), Some(TOKEN), "{method}");
+        }
+        // A write that does not ask is held to the pinning: no credential, refused.
+        let mut bare = request("POST", "/drive/v3/files", None);
+        let refused = handler
+            .inspect(peer, "www.googleapis.com", &mut bare)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.reason.contains("written to without a credential"),
+            "{}",
+            refused.reason
+        );
+        // Cloud Storage shares the host and is not the injection's: pinned as ever. A
+        // credential made from the environment's own tokens goes on as it is...
+        let dev = EnvironmentId::new("dev").unwrap();
+        handler.pinning.remember(
+            &dev,
+            "ya29.known",
+            Timestamp::now() + jiff::SignedDuration::from_hours(1),
+            Timestamp::now(),
+        );
+        let mut storage = request("POST", "/storage/v1/b/x/o", Some("Bearer ya29.known"));
+        handler
+            .inspect(peer, "www.googleapis.com", &mut storage)
+            .await
+            .unwrap();
+        assert_eq!(
+            authorization(&storage).as_deref(),
+            Some("Bearer ya29.known")
+        );
+        // ...one from elsewhere does not...
+        let mut foreign = request("POST", "/storage/v1/b/x/o", Some("Bearer ya29.elsewhere"));
+        let refused = handler
+            .inspect(peer, "www.googleapis.com", &mut foreign)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .reason
+                .contains("ProxyBox does not recognize this credential for this environment"),
+            "{}",
+            refused.reason
+        );
+        // ...nor does the placeholder, which nothing answers there...
+        let mut asking = request("POST", "/storage/v1/b/x/o", placeholder);
+        let refused = handler
+            .inspect(peer, "www.googleapis.com", &mut asking)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .reason
+                .contains("has no credential for Authorization on this request"),
+            "{}",
+            refused.reason
+        );
+        // ...and reads without one go, with nothing put in.
+        let mut read_storage = request("GET", "/storage/v1/b/x/o", None);
+        handler
+            .inspect(peer, "www.googleapis.com", &mut read_storage)
+            .await
+            .unwrap();
+        assert_eq!(authorization(&read_storage), None);
+
+        // For every request on Gmail: in it goes, and a credential the environment brought
+        // is taken out for it.
+        for credential in [None, Some("Bearer ya29.from-elsewhere")] {
+            let mut send = request("POST", "/gmail/v1/users/me/messages/send", credential);
+            handler
+                .inspect(peer, "gmail.googleapis.com", &mut send)
+                .await
+                .unwrap();
+            assert_eq!(
+                authorization(&send).as_deref(),
+                Some(TOKEN),
+                "{credential:?}"
+            );
+        }
+
+        // The MCP relay's own requests get it the same way.
+        let mut relayed = request("POST", "/mcp/v1", None);
+        let used = handler
+            .inject(
+                peer,
+                &EnvironmentId::new("dev").unwrap(),
+                &DomainName::parse("gmail.googleapis.com").unwrap(),
+                &mut relayed,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(used, ["user:alice/google"]);
+        assert_eq!(authorization(&relayed).as_deref(), Some(TOKEN));
+
+        // Where another secret wins `Authorization`, the request is held to the pinning: the
+        // key ProxyBox would put in is none of Google's credentials.
+        let mut upload = request("POST", "/drive/v3/upload/files", placeholder);
+        let refused = handler
+            .inspect(peer, "www.googleapis.com", &mut upload)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .reason
+                .contains("ProxyBox does not recognize this credential for this environment"),
+            "{}",
+            refused.reason
+        );
+
+        // Where Google's credentials are made, the pinning holds whatever is injected: a
+        // credential it knows does not let the sign-in be sent in its place.
+        let mut generate = request(
+            "POST",
+            "/v1/projects/-/serviceAccounts/x@p.iam.gserviceaccount.com:generateAccessToken",
+            Some("Bearer ya29.known"),
+        );
+        let refused = handler
+            .inspect(peer, "iamcredentials.googleapis.com", &mut generate)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .reason
+                .contains("the request requires a GCP credential that ProxyBox recognizes for this environment"),
+            "{}",
+            refused.reason
+        );
+        let mut exchange = request("POST", "/v1/token", None);
+        assert!(
+            handler
+                .inspect(peer, "sts.googleapis.com", &mut exchange)
+                .await
+                .is_err()
+        );
+        let mut other = request("POST", "/v1/whatever", None);
+        let refused = handler
+            .inspect(peer, "sts.googleapis.com", &mut other)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .reason
+                .contains("the request requires a GCP credential that ProxyBox recognizes for this environment"),
+            "{}",
+            refused.reason
+        );
+        // Elsewhere too, the pinning judges what is sent: a credential it knows, replaced by
+        // another secret for every request, does not go.
+        let mut calendar = request(
+            "POST",
+            "/calendar/v3/calendars/primary/events",
+            Some("Bearer ya29.known"),
+        );
+        let refused = handler
+            .inspect(peer, "www.googleapis.com", &mut calendar)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .reason
+                .contains("ProxyBox does not recognize this credential for this environment"),
+            "{}",
+            refused.reason
+        );
+        // One token for all of it, made once.
+        assert_eq!(*fake.renewals.lock().unwrap(), 1);
+    }
+
+    /// GCP tokens issued, as in `[gcp]`: STS exchanges are let through to be watched.
+    fn gcp_issuing() -> Pinning {
+        let key = std::env::temp_dir()
+            .join(format!("mondenkind-http-gcp-{}", uuid::Uuid::new_v4()))
+            .join("issuer.p8");
+        Pinning::new(Some(Arc::new(crate::gcp::Gcp::new(
+            Arc::new(crate::oidc::Issuer::open(&key, "https://proxybox.example").unwrap()),
+            "aud".into(),
+            jiff::SignedDuration::from_mins(10),
+        ))))
+    }
+
+    #[tokio::test]
+    async fn an_exchange_at_sts_takes_no_credential_but_its_own() {
+        use mondenkind_core::{
+            Attachment, DomainMatcher, IsolatedEnvironment, Permission, PermissionSet,
+            PermissionSetId, UserId,
+        };
+        use mondenkind_store::Definitions;
+
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let dev = EnvironmentId::new("dev").unwrap();
+        let exchange = |authorization: Option<&str>| {
+            let mut request = parts("POST", "/v1/token");
+            if let Some(value) = authorization {
+                request
+                    .headers
+                    .insert("authorization", value.parse().unwrap());
+            }
+            request
+        };
+        let watched = Inspection {
+            request_body: Some(crate::gcp::EXCHANGE_BODY_LIMIT),
+            response_body: Some(crate::gcp::EXCHANGE_BODY_LIMIT),
+        };
+
+        // Google's hosts pinned, nothing injected: an exchange without a credential is
+        // watched, with one is held to the rule.
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        let google: DomainMatcher = "*.googleapis.com".parse().unwrap();
+        let set = PermissionSet::new(
+            PermissionSetId::new("gcp").unwrap(),
+            vec![Permission::GcpHost(google)],
+        );
+        let mut environment =
+            IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
+        environment
+            .addresses
+            .insert(format!("{DEV_IP}/32").parse().unwrap());
+        let definitions = Definitions {
+            permission_sets: vec![set],
+            attachments: BTreeMap::from([(
+                alice,
+                Attachment {
+                    granted: vec![PermissionSetId::new("gcp").unwrap()],
+                    requestable: Vec::new(),
+                    selectable: Vec::new(),
+                },
+            )]),
+            environments: vec![environment],
+            ..Definitions::default()
+        };
+        let plain = PolicyRequestHandler {
+            policy: crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions),
+            github: Arc::new(crate::github::tests::test_minter()),
+            env_log: Arc::new(EnvLog::new()),
+            pinning: Arc::new(gcp_issuing()),
+            jwt: None,
+            google: None,
+        };
+        let mut bare = exchange(None);
+        assert_eq!(
+            plain
+                .inspect(peer, "sts.googleapis.com", &mut bare)
+                .await
+                .unwrap(),
+            watched
+        );
+        let mut foreign = exchange(Some("Bearer ya29.elsewhere"));
+        let refused = plain
+            .inspect(peer, "sts.googleapis.com", &mut foreign)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .reason
+                .contains("ProxyBox does not recognize this credential for this environment"),
+            "{}",
+            refused.reason
+        );
+        plain.pinning.remember(
+            &dev,
+            "ya29.known",
+            Timestamp::now() + jiff::SignedDuration::from_hours(1),
+            Timestamp::now(),
+        );
+        let mut known = exchange(Some("Bearer ya29.known"));
+        assert_eq!(
+            plain
+                .inspect(peer, "sts.googleapis.com", &mut known)
+                .await
+                .unwrap(),
+            watched
+        );
+
+        // A Google sign-in injected into STS on every request does not ride along with an
+        // exchange.
+        let (mut signed_in, _fake) = google_handler().await;
+        signed_in.pinning = Arc::new(gcp_issuing());
+        let mut bare = exchange(None);
+        let refused = signed_in
+            .inspect(peer, "sts.googleapis.com", &mut bare)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .reason
+                .contains("the request requires a GCP credential that ProxyBox recognizes for this environment"),
+            "{}",
+            refused.reason
+        );
+    }
+
+    /// What the audit trail counts of `kind` (`secret.injected`, `token.issued`) for `host`,
+    /// by what was put in.
+    fn counted(policy: &SharedPolicy, kind: &str, host: &str) -> BTreeMap<String, u64> {
+        let (audit, store) = {
+            let policy = read(policy);
+            (policy.audit().clone(), policy.store().clone())
+        };
+        audit.flush().unwrap();
+        let key = if kind == "token.issued" { "to" } else { "host" };
+        let mut counted = BTreeMap::new();
+        for event in store
+            .audit_since(Timestamp::now() - jiff::SignedDuration::from_hours(1), None)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == kind && event.detail[key] == host)
+        {
+            *counted.entry(event.subject.clone().unwrap()).or_default() += event.count;
+        }
+        counted
+    }
+
+    #[tokio::test]
+    async fn a_request_the_pinning_refuses_gets_nothing_made_or_counted() {
+        let (handler, fake) = google_handler().await;
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let dev = EnvironmentId::new("dev").unwrap();
+        handler.pinning.remember(
+            &dev,
+            "ya29.known",
+            Timestamp::now() + jiff::SignedDuration::from_hours(1),
+            Timestamp::now(),
+        );
+        let request = |method: &str, path: &str, credential: Option<&str>| {
+            let mut request = parts(method, path);
+            if let Some(credential) = credential {
+                request
+                    .headers
+                    .insert("authorization", credential.parse().unwrap());
+            }
+            request
+        };
+        // Each would get a credential ProxyBox puts into `Authorization`: the sign-in, which
+        // is not let past the pinning there, or the `upload` key, which is not one Google
+        // made for the environment. Refused before any token is made: Google is not asked
+        // for one, and nothing is counted as put in.
+        for (host, mut refused, reason) in [
+            (
+                "iamcredentials.googleapis.com",
+                request(
+                    "POST",
+                    "/v1/projects/-/serviceAccounts/x@p.iam.gserviceaccount.com:generateAccessToken",
+                    Some("Bearer ya29.known"),
+                ),
+                NEEDS_RECOGNIZED,
+            ),
+            (
+                "sts.googleapis.com",
+                request("POST", "/v1/token", None),
+                NEEDS_RECOGNIZED,
+            ),
+            (
+                "www.googleapis.com",
+                request(
+                    "POST",
+                    "/calendar/v3/calendars/primary/events",
+                    Some("Bearer ya29.known"),
+                ),
+                "ProxyBox does not recognize this credential for this environment",
+            ),
+        ] {
+            let rejection = handler.inspect(peer, host, &mut refused).await.unwrap_err();
+            assert!(
+                rejection.reason.contains(reason),
+                "{host}: {}",
+                rejection.reason
+            );
+            assert_eq!(
+                counted(&handler.policy, "secret.injected", host),
+                BTreeMap::new(),
+                "{host}"
+            );
+        }
+        assert_eq!(*fake.renewals.lock().unwrap(), 0);
+        assert!(fake.calls.lock().unwrap().is_empty());
+
+        // What goes on is counted once it is to go.
+        let mut drive = request("GET", "/drive/v3/files", Some("Bearer mondenkind-injected"));
+        handler
+            .inspect(peer, "www.googleapis.com", &mut drive)
+            .await
+            .unwrap();
+        assert_eq!(*fake.renewals.lock().unwrap(), 1);
+        assert_eq!(
+            counted(&handler.policy, "secret.injected", "www.googleapis.com"),
+            BTreeMap::from([("user:alice/google".to_owned(), 1)])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_for_a_request_the_pinning_refuses_is_not_made() {
+        let dir =
+            std::env::temp_dir().join(format!("mondenkind-pinned-jwt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!(
+            r#"
+[permission_sets.both]
+gcp_hosts = ["*.googleapis.com"]
+http = [{{ domain = "notes.example.org" }}]
+jwt = [{{ audience = "uploads", inject = [
+  {{ domain = "storage.googleapis.com", header = "Authorization", format = "Bearer {{value}}", when = "always" }},
+  {{ domain = "notes.example.org", header = "Authorization", format = "Bearer {{value}}", when = "always" }},
+] }}]
+
+[users.alice]
+permission_sets = ["both"]
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["{DEV_IP}/32"]
+"#
+        );
+        let definitions = crate::definitions::DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let handler =
+            PolicyRequestHandler::new(policy.clone(), minter()).with_jwt(token_issuer(&dir));
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        // Pinned: the token would go into `Authorization`, so it is not made.
+        let mut upload = parts("POST", "/upload/storage/v1/b/x/o");
+        let rejection = handler
+            .inspect(peer, "storage.googleapis.com", &mut upload)
+            .await
+            .unwrap_err();
+        assert!(
+            rejection
+                .reason
+                .contains("the request requires a GCP credential that ProxyBox recognizes for this environment"),
+            "{}",
+            rejection.reason
+        );
+        assert_eq!(
+            counted(&policy, "token.issued", "storage.googleapis.com"),
+            BTreeMap::new()
+        );
+        // Not pinned: made, and counted.
+        let mut notes = parts("POST", "/notes");
+        handler
+            .inspect(peer, "notes.example.org", &mut notes)
+            .await
+            .unwrap();
+        assert_eq!(
+            counted(&policy, "token.issued", "notes.example.org"),
+            BTreeMap::from([("jwt:uploads".to_owned(), 1)])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_credential_that_lapses_while_the_request_waits_does_not_go() {
+        let (handler, fake) = google_handler().await;
+        let handler = Arc::new(handler);
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        // A known credential that lapses shortly, in `Authorization`; the sign-in goes into
+        // another header, and Google is slow to make its token.
+        handler.pinning.remember(
+            &EnvironmentId::new("dev").unwrap(),
+            "ya29.brief",
+            Timestamp::now() + jiff::SignedDuration::from_millis(200),
+            Timestamp::now(),
+        );
+        let held = crate::google_login::tests::Gate::default();
+        *fake.renewal_gate.lock().unwrap() = Some(held.clone());
+        let waiting = {
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let mut tasks = parts("POST", "/tasks/v1/users/@me/lists");
+                tasks
+                    .headers
+                    .insert("authorization", "Bearer ya29.brief".parse().unwrap());
+                handler
+                    .inspect(peer, "www.googleapis.com", &mut tasks)
+                    .await
+            })
+        };
+        // Judged good before the token is made; it lapses meanwhile.
+        held.started.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        held.release.notify_one();
+        let rejection = waiting.await.unwrap().unwrap_err();
+        assert!(
+            rejection
+                .reason
+                .contains("this environment's GCP credential has expired"),
+            "{}",
+            rejection.reason
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_credential_is_judged_by_its_value() {
+        let dir = std::env::temp_dir().join(format!("mondenkind-stored-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("gcs");
+        let text = format!(
+            r#"
+[permission_sets.calendar]
+gcp_hosts = ["*.googleapis.com"]
+secrets = ["gcs"]
+inject = [
+  {{ secret = "gcs", domain = "www.googleapis.com", header = "Authorization", format = "Bearer {{value}}", when = "always", paths = ["/calendar/**"] }},
+  {{ secret = "gcs", domain = "www.googleapis.com", header = "Authorization", format = "Token {{value}}", when = "always", paths = ["/tasks/**"] }},
+  {{ secret = "gcs", domain = "iamcredentials.googleapis.com", header = "Authorization", format = "Bearer {{value}}", when = "always" }},
+]
+
+[users.alice]
+permission_sets = ["calendar"]
+
+[users.alice.secrets.gcs]
+file = "{key}"
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["{DEV_IP}/32"]
+"#,
+            key = key.display(),
+        );
+        let definitions = crate::definitions::DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let env_log = Arc::new(EnvLog::new());
+        let handler =
+            PolicyRequestHandler::new(policy.clone(), minter()).with_env_log(env_log.clone());
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let dev = EnvironmentId::new("dev").unwrap();
+        let now = Timestamp::now();
+        // A token the environment's own exchange gave, kept as an opaque secret too.
+        handler.pinning.learn(
+            &dev,
+            StatusCode::OK,
+            br#"{"access_token":"ya29.learned","expires_in":3600}"#,
+            now,
+        );
+        handler.pinning.remember(
+            &dev,
+            "ya29.lapsed",
+            now - jiff::SignedDuration::from_secs(1),
+            now,
+        );
+        let calendar = || parts("GET", "/calendar/v3/users/me/calendarList");
+
+        // Put in, as it is known: it goes, once read, and is counted.
+        std::fs::write(&key, "ya29.learned\n").unwrap();
+        let mut request = calendar();
+        handler
+            .inspect(peer, "www.googleapis.com", &mut request)
+            .await
+            .unwrap();
+        assert_eq!(
+            request.headers.get("authorization").unwrap(),
+            "Bearer ya29.learned"
+        );
+        assert_eq!(
+            counted(&policy, "secret.injected", "www.googleapis.com"),
+            BTreeMap::from([("user:alice/gcs".to_owned(), 1)])
+        );
+
+        // Otherwise, refused for what the pinning finds of it: never seen made, expired, or
+        // of a kind it does not know.
+        for (value, path, reason) in [
+            (
+                "ya29.never",
+                "/calendar/v3/users/me/calendarList",
+                "ProxyBox does not recognize this credential for this environment",
+            ),
+            (
+                "ya29.lapsed",
+                "/calendar/v3/users/me/calendarList",
+                "this environment's GCP credential has expired",
+            ),
+            (
+                "ya29.learned",
+                "/tasks/v1/users/@me/lists",
+                "a credential of an unknown kind",
+            ),
+        ] {
+            std::fs::write(&key, value).unwrap();
+            let mut request = parts("GET", path);
+            let rejection = handler
+                .inspect(peer, "www.googleapis.com", &mut request)
+                .await
+                .unwrap_err();
+            assert!(
+                rejection
+                    .reason
+                    .contains(&format!("is not allowed: {reason} (")),
+                "{value} {path}: {}",
+                rejection.reason
+            );
+        }
+        assert_eq!(
+            counted(&policy, "secret.injected", "www.googleapis.com"),
+            BTreeMap::from([("user:alice/gcs".to_owned(), 1)])
+        );
+        // What to do is the set owner's, and a google-user is named only where one would
+        // be let past the pinning.
+        let advice = |host: &str| {
+            env_log
+                .entries(&dev, None)
+                .into_iter()
+                .find(|entry| entry.target.starts_with(host))
+                .and_then(|entry| entry.advice)
+                .unwrap()
+        };
+        let www = advice("www.googleapis.com");
+        assert!(www.starts_with("ask the permission set owner to check the Authorization injection rule for this host"), "{www}");
+        assert!(www.contains("or a google-user"), "{www}");
+        std::fs::write(&key, "ya29.never").unwrap();
+        let mut generate = parts(
+            "POST",
+            "/v1/projects/-/serviceAccounts/x@p.iam.gserviceaccount.com:generateAccessToken",
+        );
+        handler
+            .inspect(peer, "iamcredentials.googleapis.com", &mut generate)
+            .await
+            .unwrap_err();
+        let iam = advice("iamcredentials.googleapis.com");
+        assert!(iam.starts_with("ask the permission set owner"), "{iam}");
+        assert!(!iam.contains("google-user"), "{iam}");
+    }
+
+    #[tokio::test]
+    async fn an_exchange_refused_for_its_body_is_not_counted() {
+        let dir =
+            std::env::temp_dir().join(format!("mondenkind-sts-count-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("project");
+        std::fs::write(&key, "my-project").unwrap();
+        let text = format!(
+            r#"
+[permission_sets.gcp]
+gcp_hosts = ["*.googleapis.com"]
+secrets = ["project"]
+inject = [{{ secret = "project", domain = "sts.googleapis.com", header = "X-Goog-User-Project", when = "always" }}]
+
+[users.alice]
+permission_sets = ["gcp"]
+
+[users.alice.secrets.project]
+file = "{key}"
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["{DEV_IP}/32"]
+"#,
+            key = key.display(),
+        );
+        let definitions = crate::definitions::DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let gcp = Arc::new(crate::gcp::Gcp::new(
+            Arc::new(
+                crate::oidc::Issuer::open(&dir.join("issuer.p8"), "https://proxybox.example")
+                    .unwrap(),
+            ),
+            "aud".into(),
+            jiff::SignedDuration::from_mins(10),
+        ));
+        let handler = PolicyRequestHandler::new(policy.clone(), minter()).with_gcp(gcp.clone());
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let form = |token: &str| {
+            form_urlencoded::Serializer::new(String::new())
+                .append_pair(
+                    "grant_type",
+                    "urn:ietf:params:oauth:grant-type:token-exchange",
+                )
+                .append_pair("subject_token", token)
+                .finish()
+                .into_bytes()
+        };
+        // The exchange of a token ProxyBox did not issue: let through for its body to be
+        // judged, refused then, and not counted.
+        let mut foreign = parts("POST", "/v1/token");
+        let inspection = handler
+            .inspect(peer, "sts.googleapis.com", &mut foreign)
+            .await
+            .unwrap();
+        assert!(inspection.request_body.is_some());
+        assert_eq!(
+            foreign.headers.get("x-goog-user-project").unwrap(),
+            "my-project"
+        );
+        assert!(
+            handler
+                .inspect_body(
+                    peer,
+                    "sts.googleapis.com",
+                    &foreign,
+                    &form("eyJ.foreign.token")
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            counted(&policy, "secret.injected", "sts.googleapis.com"),
+            BTreeMap::new()
+        );
+        // Its own token's: counted once the body passes.
+        let environment = read(&policy)
+            .environment(&EnvironmentId::new("dev").unwrap())
+            .unwrap()
+            .clone();
+        let own = gcp
+            .token(
+                &environment,
+                &mondenkind_core::GcpRole::new("reader").unwrap(),
+                Timestamp::now(),
+            )
+            .unwrap()
+            .token;
+        let mut exchange = parts("POST", "/v1/token");
+        handler
+            .inspect(peer, "sts.googleapis.com", &mut exchange)
+            .await
+            .unwrap();
+        handler
+            .inspect_body(peer, "sts.googleapis.com", &exchange, &form(&own))
+            .await
+            .unwrap();
+        assert_eq!(
+            counted(&policy, "secret.injected", "sts.googleapis.com"),
+            BTreeMap::from([("user:alice/project".to_owned(), 1)])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_google_sign_in_that_cannot_serve_is_said() {
+        let (handler, fake) = google_handler().await;
+        *fake.refuse_refresh.lock().unwrap() = true;
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let mut send = parts("POST", "/gmail/v1/users/me/messages/send");
+        let refused = handler
+            .inspect(peer, "gmail.googleapis.com", &mut send)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status, StatusCode::BAD_GATEWAY);
+        assert!(
+            refused.reason.contains(
+                "expired or was revoked on Google; sign in again: mondenkind user google login"
+            ),
+            "{}",
+            refused.reason
+        );
     }
 
     #[tokio::test]
@@ -4613,6 +5862,7 @@ additional_groups = ["docs"]
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
+            google: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -4688,6 +5938,7 @@ additional_groups = ["docs"]
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
+            google: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -4735,6 +5986,7 @@ additional_groups = ["docs"]
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
+            google: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         handler

@@ -102,7 +102,9 @@ impl Inspection {
 ///
 /// The handler sees the request head, and the bodies it asks for. It may reject the request,
 /// which the client gets as the response, or edit its headers, which is how credentials are
-/// added.
+/// added. The head is as it goes on: the hop-by-hop headers, and those `Connection` names,
+/// are gone already, so that what the handler writes or decides by is not taken out after
+/// it.
 #[async_trait::async_trait]
 pub trait RequestHandler: Send + Sync + 'static {
     async fn inspect(

@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mondenkind_http::{
-    ConnectHandler, Connection, Rejection, Route, StatusCode, Target, TargetKind, TransparentProxy,
-    UpstreamStream, upstream_stream,
+    ConnectHandler, Connection, Inspection, Interception, Rejection, RequestHandler, Route,
+    StatusCode, Target, TargetKind, TransparentProxy, UpstreamStream, upstream_stream,
 };
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
@@ -165,6 +165,11 @@ async fn start_origin() -> SocketAddr {
                         .get("host")
                         .map(|h| h.to_str().unwrap().to_owned())
                         .unwrap_or_default();
+                    let auth = request
+                        .headers()
+                        .get("authorization")
+                        .map(|h| h.to_str().unwrap().to_owned())
+                        .unwrap_or_else(|| "none".to_owned());
                     let body = request.into_body().collect().await.unwrap().to_bytes();
                     let text = format!(
                         "{method} {uri} host={host} body={}",
@@ -173,6 +178,7 @@ async fn start_origin() -> SocketAddr {
                     Ok::<_, std::convert::Infallible>(
                         hyper::Response::builder()
                             .header("x-origin", "yes")
+                            .header("x-auth", auth)
                             .header("connection", "close")
                             .body(Full::new(bytes::Bytes::from(text)))
                             .unwrap(),
@@ -371,6 +377,84 @@ async fn http_requests_are_forwarded_to_the_host_header() {
     assert_eq!(
         (seen[2].host.as_str(), seen[2].port),
         ("other.example.com", 80)
+    );
+}
+
+/// Writes `Authorization` into every request it is shown.
+struct Authorizing;
+
+#[async_trait::async_trait]
+impl RequestHandler for Authorizing {
+    async fn inspect(
+        &self,
+        _peer: SocketAddr,
+        _host: &str,
+        request: &mut http::request::Parts,
+    ) -> Result<Inspection, Rejection> {
+        request
+            .headers
+            .insert("authorization", "Bearer injected".parse().unwrap());
+        Ok(Inspection::none())
+    }
+}
+
+/// Intercepts every plain HTTP request with [`Authorizing`], and dials `origin`.
+struct InterceptingHttp {
+    origin: SocketAddr,
+    interception: Interception,
+}
+
+impl ConnectHandler for InterceptingHttp {
+    async fn connect(&self, _target: Target) -> Result<Connection, Rejection> {
+        Ok(Connection::Intercept {
+            interception: self.interception.clone(),
+        })
+    }
+
+    async fn dial(
+        &self,
+        _route: &Route,
+        _host: &str,
+        _port: u16,
+    ) -> Result<UpstreamStream, Rejection> {
+        TcpStream::connect(self.origin)
+            .await
+            .map(upstream_stream)
+            .map_err(|e| Rejection::new(StatusCode::BAD_GATEWAY, e.to_string()))
+    }
+}
+
+#[tokio::test]
+async fn an_intercepted_http_request_keeps_what_the_handler_wrote() {
+    let origin = start_origin().await;
+    let authority = Arc::new(mondenkind_tls::Authority::ephemeral().unwrap());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let proxy = TransparentProxy::new(
+        InterceptingHttp {
+            origin,
+            interception: Interception {
+                tls: authority.server_config().unwrap(),
+                requests: Arc::new(Authorizing),
+                route: Route::default(),
+            },
+        },
+        no_upstream_tls(),
+    );
+    tokio::spawn(async move { proxy.serve_http(listener).await.unwrap() });
+    // The client names the header the handler writes as hop-by-hop: it goes, and what the
+    // handler wrote in its place goes on.
+    let response = http(
+        address,
+        "GET /x HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer mine\r\nConnection: close, authorization\r\n\r\n",
+    )
+    .await;
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert!(
+        response
+            .to_ascii_lowercase()
+            .contains("x-auth: bearer injected"),
+        "{response}"
     );
 }
 
