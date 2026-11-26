@@ -94,6 +94,15 @@ enable <name>`).
 - Everything else, `initialize`, notifications, resources, prompts, the server's own event
   stream (`GET`) and session termination (`DELETE`), is passed through, with
   `Mcp-Session-Id` and `MCP-Protocol-Version` in both directions.
+- `Mcp-Method` and `Mcp-Name`, which a server of protocol version 2026-07-28 wants on every
+  request and checks against the body (`-32020` otherwise), are made by ProxyBox from the
+  message it read, whatever the client sent: the server hears of the tool, resource or
+  prompt ProxyBox checked. A name that is not plain ASCII is Base64-encoded, as the
+  specification says (`=?base64?...?=`). Servers of earlier versions get them too, and
+  ignore them as they do any header they do not know.
+- `input_required` (2026-07-28) needs nothing of ProxyBox: the answer and the same call
+  sent again with `requestState` and `inputResponses` pass through, and the call is checked
+  again.
 - Every tool call, allowed or refused, is logged at `info` with the environment, the
   server, the tool and the grant: this is the access log. Nothing is kept in the store.
 - One JSON-RPC message per request; batches (removed from the protocol in 2025-06-18) are
