@@ -962,8 +962,18 @@ async fn the_value_goes_when_its_environment_does_and_the_approval_stays_on_reco
         .unwrap()
         .clone();
     assert!(matches!(request.state, RequestState::Approved { .. }));
-    // Its name is free again: alice's other environment may declare it.
-    world.declare(DEV2, pulumi()).await;
+    // Its name stays taken until the approval expires: `dev` may come back before then.
+    let (status, json) = world
+        .env(DEV2, "POST", "/v1/requests", Some(pulumi()))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert!(
+        json["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("in use, by request {id}")),
+        "{json}"
+    );
 
     // The environment is bob's now.
     let world = proxybox().await;
@@ -1035,52 +1045,103 @@ async fn a_temporary_name_is_stored_by_no_owner() {
     );
 }
 
+/// Takes `id`, alice's request from `environment` declaring `temporary-pulumi`, readable or
+/// put into api.pulumi.com, made at `at`, and gives it `value`, to last from `at` to `until`,
+/// straight through the state: so that its id is the one chosen, and its times too.
+fn fill_as(
+    world: &World,
+    id: &str,
+    environment: &str,
+    readable: bool,
+    value: &str,
+    (at, until): (Timestamp, Timestamp),
+) {
+    let inject = if readable {
+        Vec::new()
+    } else {
+        vec![
+            mondenkind_core::Injection::from_parts(
+                "api.pulumi.com",
+                "Authorization",
+                Some("token {value}"),
+            )
+            .unwrap(),
+        ]
+    };
+    let mut items = vec![RequestedItem::TemporarySecret {
+        secret: SecretName::new("temporary-pulumi").unwrap(),
+        readable,
+        inject,
+    }];
+    if !readable {
+        items.insert(
+            0,
+            RequestedItem::Permission(mondenkind_core::Permission::domain(
+                "api.pulumi.com".parse().unwrap(),
+            )),
+        );
+    }
+    let request = PermissionRequest::new(
+        RequestId::new(id).unwrap(),
+        EnvironmentId::new(environment).unwrap(),
+        items,
+        "pulumi up",
+        Some(until.duration_since(at)),
+        at,
+    )
+    .unwrap();
+    let mut policy = write(&world.policy);
+    policy.submit_request(request).unwrap();
+    let secret = SecretRef::new(user("alice"), SecretName::new("temporary-pulumi").unwrap());
+    let sealed = crate::secrets::test_vault().seal(&secret, value);
+    policy
+        .fill_temporary_secret(
+            &RequestId::new(id).unwrap(),
+            &alice(),
+            at,
+            until,
+            sealed,
+            Via::Tailnet,
+        )
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_name_declared_again_before_the_old_value_is_deleted_brings_the_new_value_alone() {
     let world = proxybox().await;
-    // `dev`'s request, injected and not readable, ends a second after its value is given.
-    let old = world.declare(DEV, pulumi()).await;
+    let now = Timestamp::now();
+    // `dev`'s request `r2`, put into api.pulumi.com, ended a minute ago; no sweep has
+    // deleted its value. Its id comes after the new one's, so that its value is the one
+    // the store gives last.
+    fill_as(
+        &world,
+        "r2",
+        "dev",
+        false,
+        "pul-old",
+        (
+            now - SignedDuration::from_hours(1),
+            now - SignedDuration::from_mins(1),
+        ),
+    );
+    // Ended, it freed its name at once: `dev2`'s request `r1` declares it again, readable
+    // this time, and is given another value.
+    fill_as(
+        &world,
+        "r1",
+        "dev2",
+        true,
+        "pul-new",
+        (now, now + SignedDuration::from_hours(1)),
+    );
+    assert_eq!(world.kept(), vec!["r1".to_owned(), "r2".to_owned()]);
+
+    // The owner's secret of that name is the new value, readable as the new request says.
     let (status, json) = world
-        .person(
-            ALICES_LAPTOP,
-            "POST",
-            &format!("/v1/requests/{old}/fill"),
-            Some(json!({ "value": "pul-old", "expires_in": "1s" })),
-        )
+        .env(DEV2, "GET", "/v1/secrets/temporary-pulumi", None)
         .await;
     assert_eq!(status, StatusCode::OK, "{json}");
-    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
-
-    // Ended, it frees its name at once, though no sweep has deleted its value yet: `dev2`
-    // declares the name again, readable this time, and is given another value.
-    let new = world
-        .declare(
-            DEV2,
-            json!({
-                "items": [{ "temporary_secret": { "name": "temporary-pulumi", "readable": true } }],
-                "reason": "the same name, another value",
-                "requested_for": "1h",
-            }),
-        )
-        .await;
-    world.fill(&new, "pul-new").await;
-    let mut kept = world.kept();
-    kept.sort();
-    let mut both = vec![old.clone(), new.clone()];
-    both.sort();
-    assert_eq!(kept, both);
-
-    // The owner's secret of that name is the new value, readable as the new request says,
-    // whichever request's value comes first in the store.
-    for _ in 0..3 {
-        let (status, json) = world
-            .env(DEV2, "GET", "/v1/secrets/temporary-pulumi", None)
-            .await;
-        assert_eq!(status, StatusCode::OK, "{json}");
-        assert_eq!(json["value"], "pul-new");
-        // Rebuilt from the store again, as storing any secret does.
-        write(&world.policy).forget_ended_temporary_secrets(Timestamp::UNIX_EPOCH);
-    }
+    assert_eq!(json["value"], "pul-new");
     // Nothing of the old request is used where it was.
     let (status, _) = world
         .env(DEV, "GET", "/v1/secrets/temporary-pulumi", None)
@@ -1089,6 +1150,92 @@ async fn a_name_declared_again_before_the_old_value_is_deleted_brings_the_new_va
     assert!(world.authorization(DEV, "api.pulumi.com").await.is_err());
     // The sweep deletes the old value, and the new one stays.
     write(&world.policy).forget_ended_temporary_secrets(Timestamp::now());
-    assert_eq!(world.kept(), vec![new]);
-    forgotten(&world, &old, "expired", None);
+    assert_eq!(world.kept(), vec!["r1".to_owned()]);
+    forgotten(&world, "r2", "expired", None);
+}
+
+#[tokio::test]
+async fn an_environment_that_comes_back_takes_no_other_environment_s_value() {
+    // Its request approved: the value goes with the environment, and the name stays the
+    // request's until it expires, so that nothing else's value is there for it to take.
+    let world = proxybox().await;
+    let id = filled(&world).await;
+    write(&world.policy)
+        .replace_definitions(definitions(false, false), Via::AdminApi, None)
+        .unwrap();
+    assert!(world.kept().is_empty());
+    let (status, json) = world
+        .env(DEV2, "POST", "/v1/requests", Some(readable_pulumi()))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert!(
+        json["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("in use, by request {id}")),
+        "{json}"
+    );
+    write(&world.policy)
+        .replace_definitions(definitions(true, false), Via::AdminApi, None)
+        .unwrap();
+    // Back, `dev` holds its approval again, and has no value from it nor from anywhere.
+    assert!(!world.holds("user:alice", "temporary-pulumi"));
+    let (_, listed) = world.env(DEV, "GET", "/v1/secrets", None).await;
+    assert_eq!(listed, json!([]));
+    let (status, _) = world
+        .env(DEV, "GET", "/v1/secrets/temporary-pulumi", None)
+        .await;
+    assert_ne!(status, StatusCode::OK);
+    assert!(!matches!(
+        world.authorization(DEV, "api.pulumi.com").await,
+        Ok(Some(ref value)) if value.starts_with("token pul")
+    ));
+    let (_, listed) = world.env(DEV2, "GET", "/v1/secrets", None).await;
+    assert_eq!(listed, json!([]));
+
+    // Its request waiting: the name stays the request's while it waits, and the value given
+    // once the environment is back is its own, for it alone.
+    let world = proxybox().await;
+    let id = world.declare(DEV, pulumi()).await;
+    write(&world.policy)
+        .replace_definitions(definitions(false, false), Via::AdminApi, None)
+        .unwrap();
+    let (status, json) = world
+        .env(DEV2, "POST", "/v1/requests", Some(readable_pulumi()))
+        .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+    assert!(
+        json["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("in use, by request {id}")),
+        "{json}"
+    );
+    write(&world.policy)
+        .replace_definitions(definitions(true, false), Via::AdminApi, None)
+        .unwrap();
+    world.fill(&id, "pul-dev").await;
+    assert_eq!(
+        world
+            .authorization(DEV, "api.pulumi.com")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("token pul-dev")
+    );
+    let (_, listed) = world.env(DEV2, "GET", "/v1/secrets", None).await;
+    assert_eq!(listed, json!([]));
+    let (status, _) = world
+        .env(DEV2, "GET", "/v1/secrets/temporary-pulumi", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// `temporary-pulumi`, read by the environment, for 1h.
+fn readable_pulumi() -> Value {
+    json!({
+        "items": [{ "temporary_secret": { "name": "temporary-pulumi", "readable": true } }],
+        "reason": "mine now",
+        "requested_for": "1h",
+    })
 }

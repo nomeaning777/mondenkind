@@ -1034,19 +1034,14 @@ impl Policy {
     }
 
     /// Whether `request`, which declares a temporary secret, keeps its name from others at
-    /// `now`: while it waits for its value, from an environment it is still of; and while
-    /// it is in force ([`in_force`](Self::in_force)), which is when its value is used. Once
-    /// it is not, the name is free: its value goes to no grant, and is about to be deleted.
+    /// `now`: while it waits for its value, and, approved, until it expires. That holds when
+    /// its environment is gone, or is someone else's now: the environment may come back as
+    /// its owner's before then, and the approval with it, and the grant it gives would then
+    /// take the value of whatever else had the name. Its own value was deleted when it went.
     fn holds_name(&self, request: &PermissionRequest, now: Timestamp) -> bool {
         match &request.state {
-            RequestState::Pending => {
-                !request.is_overdue_at(now, self.limits.pending_timeout)
-                    && self
-                        .environments
-                        .get(&request.environment)
-                        .is_some_and(|environment| self.is_request_of(environment, request))
-            }
-            RequestState::Approved { .. } => self.in_force(request, now),
+            RequestState::Pending => !request.is_overdue_at(now, self.limits.pending_timeout),
+            RequestState::Approved { expires_at, .. } => expires_at.is_none_or(|end| now < end),
             RequestState::Denied { .. }
             | RequestState::Expired
             | RequestState::Revoked { .. }
@@ -1218,8 +1213,31 @@ impl Policy {
             .requests
             .get(id)
             .ok_or_else(|| PolicyError::UnknownRequest(id.clone()))?;
-        if request.temporary_secret().is_none() {
+        let Some(declared) = request.temporary_secret() else {
             return Err(PolicyError::NoTemporarySecret(id.clone()));
+        };
+        // The name was the owner's once when the request was made; it is checked again, so
+        // that no two requests in force bring a value under one name, whatever came between.
+        if let Some(owner) = self.owner_of(request) {
+            let secret = SecretRef::new(owner.clone(), declared.secret.clone());
+            let filled = self.requests.values().find(|other| {
+                other.id != *id
+                    && other
+                        .temporary_secret()
+                        .is_some_and(|d| *d.secret == secret.name)
+                    && self.owner_of(other) == Some(&secret.owner)
+                    && matches!(other.state, RequestState::Approved { .. })
+                    && self.holds_name(other, at)
+            });
+            if let Some(other) = filled {
+                return Err(PolicyError::TemporarySecret {
+                    request: id.clone(),
+                    problem: TemporarySecretProblem::Taken {
+                        secret,
+                        request: other.id.clone(),
+                    },
+                });
+            }
         }
         self.approve(id, by, at, expires_at)
     }
@@ -6175,7 +6193,8 @@ mod tests {
         moved.restore_request(request.clone()).unwrap();
         assert!(!moved.in_force(&request, now()));
         assert!(temporary_grants(&moved, "dev", now()).is_empty());
-        // Its name is free again for alice, whose secret it was: nothing uses the old value.
+        // Its name stays alice's until the approval expires: should `dev` be hers again
+        // before then, its grant would take the value of whatever else had the name.
         let mut kept_by_alice = Policy::new(
             vec![suffix_set("nodejs", &["npmjs.org"])],
             declared(),
@@ -6186,17 +6205,79 @@ mod tests {
         )
         .unwrap();
         kept_by_alice.restore_request(request.clone()).unwrap();
-        kept_by_alice
-            .check_submission(&declaration(
-                "r2",
-                "dev2",
-                vec![temporary("temporary-pulumi", true, vec![])],
-                Some(SignedDuration::from_hours(1)),
-            ))
-            .unwrap();
+        let mut again = declaration(
+            "r2",
+            "dev2",
+            vec![temporary("temporary-pulumi", true, vec![])],
+            Some(SignedDuration::from_hours(1)),
+        );
+        assert_eq!(
+            problem(&kept_by_alice, &again),
+            TemporarySecretProblem::Taken {
+                secret: secret("user:alice/temporary-pulumi"),
+                request: request_id("r1"),
+            }
+        );
+        again.requested_at = now() + SignedDuration::from_hours(2);
+        kept_by_alice.check_submission(&again).unwrap();
         // `dev` is no more.
         let mut gone = Policy::new(Vec::new(), declared(), Vec::new()).unwrap();
         gone.restore_request(request.clone()).unwrap();
         assert!(!gone.in_force(&request, now()));
+    }
+
+    #[test]
+    fn a_value_is_given_only_where_no_other_request_in_force_has_the_name() {
+        // Two requests of alice's under one name, as no declaration made now would let
+        // there be: one approved, and one waiting.
+        let mut policy = temporary_policy();
+        let mut approved = pulumi("r1", "dev");
+        approved.owner = Some(user("alice"));
+        approved
+            .approve(alice(), now(), Some(now() + SignedDuration::from_hours(2)))
+            .unwrap();
+        policy.restore_request(approved).unwrap();
+        let mut waiting = declaration(
+            "r2",
+            "dev2",
+            vec![temporary("temporary-pulumi", true, vec![])],
+            Some(SignedDuration::from_hours(1)),
+        );
+        waiting.owner = Some(user("alice"));
+        policy.restore_request(waiting).unwrap();
+        let taken = PolicyError::TemporarySecret {
+            request: request_id("r2"),
+            problem: TemporarySecretProblem::Taken {
+                secret: secret("user:alice/temporary-pulumi"),
+                request: request_id("r1"),
+            },
+        };
+        let fill = |policy: &mut Policy, at: Timestamp| {
+            policy.approve_with_value(
+                &request_id("r2"),
+                &alice(),
+                at,
+                Some(at + SignedDuration::from_mins(30)),
+            )
+        };
+        assert_eq!(fill(&mut policy, now()), Err(taken.clone()));
+        assert!(policy.request(&request_id("r2")).unwrap().is_pending());
+        // Once the other is over, the name is free.
+        let mut revoked = policy.clone();
+        revoked
+            .revoke_request(&request_id("r1"), &alice(), now())
+            .unwrap();
+        fill(&mut revoked, now()).unwrap();
+        // A request given its value does not stand in its own way.
+        let mut alone = temporary_policy();
+        alone.submit_request(pulumi("r3", "dev")).unwrap();
+        alone
+            .approve_with_value(
+                &request_id("r3"),
+                &alice(),
+                now(),
+                Some(now() + SignedDuration::from_hours(1)),
+            )
+            .unwrap();
     }
 }
