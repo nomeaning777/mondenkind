@@ -38,9 +38,10 @@ env:
   CACHE: ghcr.io/nomeaning777/mondenkind-buildcache
 
 jobs:
-  # The token is a fine-grained PAT, not GITHUB_TOKEN, because GitHub starts no workflow for
-  # what GITHUB_TOKEN does: CI would not run on the release pull request. It is a secret of the
-  # release environment, which only main may deploy to.
+  # The token is a fine-grained PAT, not GITHUB_TOKEN, so that CI runs on the release pull
+  # request without anyone approving it: the runs of a pull request GITHUB_TOKEN opens or
+  # updates wait for approval. It is a secret of the release environment, which only main may
+  # deploy to.
   release-please:
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
@@ -92,13 +93,16 @@ jobs:
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName > /dev/null
           version=${TAG#v}
           minor=${version%.*}
-          # The versions released, this one among them even if the list does not show it yet.
+          # The releases, fetched on their own: in a pipeline, gh failing would go unnoticed and
+          # the tags would be decided on a list without the later releases.
+          releases=$(
+            gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 \
+              --json tagName --jq '.[].tagName'
+          )
+          # Their versions, this one among them even if the list does not show it yet.
           versions=$(
-            {
-              gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1000 \
-                --json tagName --jq '.[].tagName'
-              echo "$TAG"
-            } | sed -n 's/^v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' | sort -V
+            printf '%s\n%s\n' "$releases" "$TAG" \
+              | sed -n 's/^v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' | sort -V
           )
           tags=$version
           if [ "$(printf '%s\n' "$versions" | awk -F. -v m="$minor" '($1 "." $2) == m' | tail -n 1)" = "$version" ]; then
