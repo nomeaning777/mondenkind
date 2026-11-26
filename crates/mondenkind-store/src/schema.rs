@@ -378,8 +378,9 @@ pub fn migrate(connection: &Connection) -> Result<(), StoreError> {
 }
 
 /// Where a store from before temporary secrets uses a name beginning with `temporary-`, as
-/// things stand at `now`: a secret the definitions declare, a secret a set names, a secret an
-/// owner stored, and a request for such a secret pending or in force. Each would otherwise
+/// things stand at `now`: a secret the definitions declare, a secret a set names (by name,
+/// or in full among its permissions), a secret an owner stored, and a request for such a
+/// secret pending or in force. Each would otherwise
 /// be taken for a temporary secret, or lend one to an environment that did not declare it:
 /// the store is not to be upgraded while there is one. Nothing is changed.
 fn temporary_names_in_use(
@@ -408,6 +409,23 @@ fn temporary_names_in_use(
          ORDER BY set_id, position",
     )? {
         used.push(format!("permission set {set}, which names secret {name}"));
+    }
+    // A set may also hold a secret of a principal's named in full, among its permissions.
+    let mut statement = connection.prepare(
+        "SELECT set_id, value FROM permissions WHERE kind = 'secret' ORDER BY set_id, position",
+    )?;
+    let named = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (set, value) in named {
+        if let Ok(mondenkind_core::Permission::Secret { secret, .. }) =
+            crate::secret_from_value("permissions", &value)
+            && secret.name.is_temporary()
+        {
+            used.push(format!("permission set {set}, which names secret {secret}"));
+        }
     }
     for (kind, owner, name) in rows(
         "SELECT owner_kind, owner_id, name FROM owned_secrets WHERE name LIKE ?1
@@ -870,7 +888,7 @@ mod tests {
 
     /// What a store at schema 28 may hold under a name beginning with `temporary-`, each with
     /// what the migration says of it.
-    const IN_USE: [(&str, &str); 5] = [
+    const IN_USE: [(&str, &str); 6] = [
         (
             "INSERT INTO secrets (owner_kind, owner_id, name, kind, source_kind, source, description)
                  VALUES ('user', 'alice', 'temporary-a', 'opaque', 'file', '/x', '');",
@@ -881,6 +899,13 @@ mod tests {
              INSERT INTO permission_set_secrets (set_id, position, name, scope)
                  VALUES ('web', 0, 'temporary-b', '{}');",
             "permission set web, which names secret temporary-b",
+        ),
+        (
+            "INSERT INTO permission_sets (id, description) VALUES ('vault', '');
+             INSERT INTO permissions (set_id, position, kind, value)
+                 VALUES ('vault', 0, 'domain', 'vault.example.com'),
+                        ('vault', 1, 'secret', '{\"secret\":\"group:infra/temporary-h\"}');",
+            "permission set vault, which names secret group:infra/temporary-h",
         ),
         (
             "INSERT INTO owned_secrets (owner_kind, owner_id, name, kind, nonce, sealed, updated_at, updated_by)
@@ -908,6 +933,9 @@ mod tests {
     const NOT_IN_USE: &str = "
         INSERT INTO secrets (owner_kind, owner_id, name, kind, source_kind, source, description)
             VALUES ('user', 'alice', 'my-temporary-token', 'opaque', 'file', '/x', '');
+        INSERT INTO permission_sets (id, description) VALUES ('deploy', '');
+        INSERT INTO permissions (set_id, position, kind, value)
+            VALUES ('deploy', 0, 'secret', '{\"secret\":\"group:infra/deploy-key\"}');
         INSERT INTO requests (id, environment_id, reason, requested_at, state, decided_by, decided_at, expires_at)
             VALUES ('r3', 'dev', '', '2000-01-01T00:00:00Z', 'approved', 'alice', '2000-01-01T00:00:00Z', '2000-01-01T01:00:00Z'),
                    ('r4', 'dev', '', '2000-01-01T00:00:00Z', 'revoked', 'alice', '2000-01-01T00:30:00Z', NULL);
@@ -938,7 +966,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("Rename the secrets, and revoke or deny the requests"),
+                .contains("Rename the secrets, and revoke or deny the requests, with a version that uses schema 28"),
             "{error}"
         );
         // Left as it was.
@@ -966,6 +994,7 @@ mod tests {
             .execute_batch(
                 "UPDATE secrets SET name = 'pulumi-a' WHERE name = 'temporary-a';
                  UPDATE permission_set_secrets SET name = 'pulumi-b' WHERE name = 'temporary-b';
+                 UPDATE permissions SET value = '{\"secret\":\"group:infra/pulumi-h\"}' WHERE set_id = 'vault' AND kind = 'secret';
                  UPDATE owned_secrets SET name = 'pulumi-c' WHERE name = 'temporary-c';
                  UPDATE requests SET state = 'revoked', decided_at = '2026-11-06T10:10:00Z' WHERE id = 'r1';
                  UPDATE requests SET state = 'denied', decided_by = 'alice', decided_at = '2026-11-06T10:10:00Z' WHERE id = 'r2';",
@@ -973,6 +1002,29 @@ mod tests {
             .unwrap();
         migrate(&connection).unwrap();
         assert_eq!(version(&connection), CURRENT_VERSION);
+    }
+
+    #[test]
+    fn a_store_from_before_schema_28_that_uses_temporary_names_is_left_at_28() {
+        // What a version that uses schema 28 opens, and the error says to use one.
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .unwrap();
+        for (index, migration) in MIGRATIONS[..27].iter().enumerate() {
+            let version = index + 1;
+            connection
+                .execute_batch(&format!(
+                    "BEGIN; {migration} PRAGMA user_version = {version}; COMMIT;"
+                ))
+                .unwrap();
+        }
+        connection.execute_batch(IN_USE[0].0).unwrap();
+        assert!(matches!(
+            migrate(&connection),
+            Err(StoreError::TemporaryNames(_))
+        ));
+        assert_eq!(version(&connection), 28);
     }
 
     #[test]
