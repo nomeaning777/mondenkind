@@ -3,7 +3,7 @@
 ProxyBox and the CLI are released together, under one version for the whole workspace
 (`[workspace.package] version` in `Cargo.toml`). A release is a tag `vX.Y.Z` and its GitHub
 Release, made by [release-please](https://github.com/googleapis/release-please) from the
-commit messages. Each release brings:
+titles of the pull requests merged since the last release. Each release brings:
 
 - `CHANGELOG.md`, with a section for the release; the GitHub Release has the same text.
 - The ProxyBox image (the `runtime` target, `linux/amd64`) at `ghcr.io/nomeaning777/mondenkind`,
@@ -18,8 +18,10 @@ commit messages. Each release brings:
 
 ## Making a release
 
-1. Merge into main as usual. On every push to main, release-please opens a pull request
-   titled `chore(main): release X.Y.Z`, or updates the one that is open. It sets the version
+1. Merge pull requests into main as usual. They are squash-merged: each becomes one commit
+   on main, whose message is the pull request's title and number (`feat: ... (#12)`) and
+   nothing else. On every push to main, release-please opens a pull request titled
+   `chore(main): release X.Y.Z`, or updates the one that is open. It sets the version
    in `Cargo.toml` and `Cargo.lock` and adds the release's section to `CHANGELOG.md`. CI runs
    on it like on any other pull request.
 2. Merge the release pull request when the release should be made. The push that merges it
@@ -27,10 +29,10 @@ commit messages. Each release brings:
    the CLI. The GitHub Release appears first; the image and the CLI follow when the build
    ends.
 
-The commits decide the version and what the changelog says, by the type at the start of their
-subject:
+The titles of the pull requests decide the version and what the changelog says, by the type
+at their start, so a title is written as a conventional commit (`feat: ...`, `fix: ...`):
 
-| Commit              | Next version (while below 1.0.0) | Changelog                      |
+| Title               | Next version (while below 1.0.0) | Changelog                      |
 | ------------------- | -------------------------------- | ------------------------------ |
 | `feat:`             | 0.X+1.0                          | under "Features"               |
 | `fix:`              | 0.X.Y+1                          | under "Bug Fixes"              |
@@ -39,20 +41,41 @@ subject:
 | `docs:`, `ci:`, ... | 0.X.Y+1                          | left out                       |
 
 A breaking change raises the minor version rather than the major one until 1.0.0
-(`bump-minor-pre-major`). The subject is what the changelog shows, as it was written; a pull
-request merged with a merge commit contributes each of its commits.
+(`bump-minor-pre-major`). Each pull request is one line of the changelog: its title, as it was
+written, with links to the pull request and its commit. The commits inside a pull request do
+not appear, however they are named.
 
-Only commits that the changelog shows make a release pull request: one made of `docs:`,
-`ci:`, `build:`, `test:` and `chore:` alone waits for the next `feat:` or `fix:`.
+Only pull requests that the changelog shows make a release pull request: `docs:`, `ci:`,
+`build:`, `test:` and `chore:` ones alone wait for the next `feat:` or `fix:`.
 
-To release under another version than the commits give, put `Release-As: X.Y.Z` on a line of
-its own at the end of a commit's message.
+To release under another version than the titles give, add a line `Release-As: X.Y.Z` to the
+commit message in the merge box when merging a pull request, after a blank line.
 
 ### Changing the changelog
 
 release-please writes the release pull request anew whenever main moves, so an edit pushed
-to its branch does not last. To change what a release says, edit the GitHub Release and
-`CHANGELOG.md` after it is made, the latter in a pull request of its own.
+to its branch does not last. What a release is going to say is changed at the pull requests
+it is made of instead: edit the description of a merged pull request and add a section like
+this one.
+
+```
+BEGIN_COMMIT_OVERRIDE
+feat: what the changelog should say
+
+fix: a second line, from the same pull request
+END_COMMIT_OVERRIDE
+```
+
+What is between the markers takes the place of that pull request's commit message: each
+paragraph that starts with a type is a line of the changelog, and a type that the changelog
+leaves out, such as `chore:`, takes the pull request out of it. release-please reads it the
+next time it runs, on the next push to main; to have it read sooner, re-run the release-please
+job of the latest Release run. This works because pull requests are squash-merged, each one
+commit that release-please knows the pull request of; release-please's README says it does not
+work with merge commits.
+
+A release already made is not written again. To change what it says, edit the GitHub Release
+and `CHANGELOG.md`, the latter in a pull request of its own.
 
 ## Building a release again
 
@@ -71,8 +94,8 @@ sha256sum -c SHA256SUMS
 
 ## Setting it up
 
-Once, by someone who administers the repository. Steps 1 and 2 come before the first push to
-main with `release.yml` on it; step 3 comes after the first release.
+Once, by someone who administers the repository. Steps 1 to 3 come before the first push to
+main with `release.yml` on it; step 4 comes after the first release.
 
 1. **Create the token.** On GitHub: Settings → Developer settings → Personal access tokens →
    Fine-grained tokens → Generate new token. Fill in these fields and leave the others as
@@ -111,7 +134,20 @@ main with `release.yml` on it; step 3 comes after the first release.
    no secret. If main received `release.yml` before this step, configure that environment as
    above, then re-run the failed release-please job.
 
-3. **Make the image public, after the first release.** GHCR makes a package private when a
+3. **Merge pull requests by squashing only.** In the repository: Settings → General → Pull
+   Requests:
+   - Allow merge commits: off.
+   - Allow squash merging: on, with the default commit message "Default to pull request
+     title".
+   - Allow rebase merging: off.
+
+   The changelog is then one line per pull request, its title. A merge commit would add the
+   pull request's title on top of each of its commits: its message carries the title after a
+   blank line, which release-please reads as a change of its own. A rebase merge puts every
+   commit of the pull request in the changelog. With either, `BEGIN_COMMIT_OVERRIDE` cannot
+   correct the changelog.
+
+4. **Make the image public, after the first release.** GHCR makes a package private when a
    private repository first pushes it. Open `mondenkind` from the Packages tab of the
    `nomeaning777` profile, then Package settings → Danger Zone → Change visibility → Public,
    and type `mondenkind` to confirm. A public package cannot be made private again. Leave
