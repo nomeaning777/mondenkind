@@ -4736,17 +4736,20 @@ func main() {
         let mut python = Command::new(&uv);
         python.args(["run", "--no-project", "--with", "paramiko", "python"]);
         python.arg(dir.join("trial.py"));
-        if output(Command::new(&uv).args([
-            "run",
-            "--no-project",
-            "--with",
-            "paramiko",
-            "python",
-            "-c",
-            "import paramiko",
-        ]))
-        .0
-        {
+        // A machine without uv at all skips paramiko as one whose uv cannot fetch it does.
+        let provided = Command::new(&uv)
+            .args([
+                "run",
+                "--no-project",
+                "--with",
+                "paramiko",
+                "python",
+                "-c",
+                "import paramiko",
+            ])
+            .stdin(Stdio::null())
+            .output();
+        if provided.is_ok_and(|output| output.status.success()) {
             others.push(("paramiko", python));
         } else {
             println!("paramiko: skipped, uv could not provide it");
