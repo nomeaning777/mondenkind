@@ -350,6 +350,9 @@ const MIGRATIONS: &[&str] = &[
 /// The schema version this build writes.
 pub const CURRENT_VERSION: i32 = MIGRATIONS.len() as i32;
 
+/// The version from which names beginning with `temporary-` are temporary secrets'.
+const TEMPORARY_SECRETS: i32 = 29;
+
 pub fn migrate(connection: &Connection) -> Result<(), StoreError> {
     let found: i32 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if found > CURRENT_VERSION {
@@ -360,12 +363,103 @@ pub fn migrate(connection: &Connection) -> Result<(), StoreError> {
     }
     for (index, migration) in MIGRATIONS.iter().enumerate().skip(found as usize) {
         let version = index as i32 + 1;
+        if version == TEMPORARY_SECRETS {
+            let used = temporary_names_in_use(connection, jiff::Timestamp::now())?;
+            if !used.is_empty() {
+                return Err(StoreError::TemporaryNames(used));
+            }
+        }
         connection.execute_batch(&format!(
             "BEGIN; {migration} PRAGMA user_version = {version}; COMMIT;"
         ))?;
         info!(version, "store schema upgraded");
     }
     Ok(())
+}
+
+/// Where a store from before temporary secrets uses a name beginning with `temporary-`, as
+/// things stand at `now`: a secret the definitions declare, a secret a set names, a secret an
+/// owner stored, and a request for such a secret pending or in force. Each would otherwise
+/// be taken for a temporary secret, or lend one to an environment that did not declare it:
+/// the store is not to be upgraded while there is one. Nothing is changed.
+fn temporary_names_in_use(
+    connection: &Connection,
+    now: jiff::Timestamp,
+) -> Result<Vec<String>, StoreError> {
+    let prefix = format!("{}%", mondenkind_core::TEMPORARY_SECRET_PREFIX);
+    let mut used = Vec::new();
+    let rows = |sql: &str| -> Result<Vec<(String, String, String)>, StoreError> {
+        let mut statement = connection.prepare(sql)?;
+        let rows = statement
+            .query_map([&prefix], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    };
+    for (kind, owner, name) in rows(
+        "SELECT owner_kind, owner_id, name FROM secrets WHERE name LIKE ?1
+         ORDER BY owner_kind, owner_id, name",
+    )? {
+        used.push(format!(
+            "secret {kind}:{owner}/{name}, which the definitions declare"
+        ));
+    }
+    for (set, _, name) in rows(
+        "SELECT set_id, '', name FROM permission_set_secrets WHERE name LIKE ?1
+         ORDER BY set_id, position",
+    )? {
+        used.push(format!("permission set {set}, which names secret {name}"));
+    }
+    for (kind, owner, name) in rows(
+        "SELECT owner_kind, owner_id, name FROM owned_secrets WHERE name LIKE ?1
+         ORDER BY owner_kind, owner_id, name",
+    )? {
+        used.push(format!(
+            "secret {kind}:{owner}/{name}, which its owner stored"
+        ));
+    }
+    let mut statement = connection.prepare(
+        "SELECT r.id, r.environment_id, r.state, r.expires_at, i.value
+         FROM requests r JOIN request_items i ON i.request_id = r.id
+         WHERE i.kind = 'secret' AND r.state IN ('pending', 'approved')
+         ORDER BY r.requested_at, r.id, i.position",
+    )?;
+    let requests = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (id, environment, state, expires_at, value) in requests {
+        let Ok(mondenkind_core::Permission::Secret { secret, .. }) =
+            crate::secret_from_value("request_items", &value)
+        else {
+            continue;
+        };
+        if !secret.name.is_temporary() {
+            continue;
+        }
+        let ended = match expires_at {
+            Some(end) => crate::requests::timestamp("requests", &end)? <= now,
+            None => false,
+        };
+        if state == "approved" && ended {
+            continue;
+        }
+        let how = if state == "pending" {
+            "waiting for a decision on"
+        } else {
+            "approved for"
+        };
+        used.push(format!(
+            "request {id} of environment {environment}, {how} secret {secret}"
+        ));
+    }
+    Ok(used)
 }
 
 #[cfg(test)]
@@ -757,6 +851,151 @@ mod tests {
                 "{request}"
             );
         }
+    }
+
+    /// A store at schema 28, as a version from before temporary secrets left it.
+    fn at_28(connection: &Connection) {
+        connection
+            .execute_batch("PRAGMA foreign_keys = ON")
+            .unwrap();
+        for (index, migration) in MIGRATIONS[..28].iter().enumerate() {
+            let version = index + 1;
+            connection
+                .execute_batch(&format!(
+                    "BEGIN; {migration} PRAGMA user_version = {version}; COMMIT;"
+                ))
+                .unwrap();
+        }
+    }
+
+    /// What a store at schema 28 may hold under a name beginning with `temporary-`, each with
+    /// what the migration says of it.
+    const IN_USE: [(&str, &str); 5] = [
+        (
+            "INSERT INTO secrets (owner_kind, owner_id, name, kind, source_kind, source, description)
+                 VALUES ('user', 'alice', 'temporary-a', 'opaque', 'file', '/x', '');",
+            "secret user:alice/temporary-a, which the definitions declare",
+        ),
+        (
+            "INSERT INTO permission_sets (id, description) VALUES ('web', '');
+             INSERT INTO permission_set_secrets (set_id, position, name, scope)
+                 VALUES ('web', 0, 'temporary-b', '{}');",
+            "permission set web, which names secret temporary-b",
+        ),
+        (
+            "INSERT INTO owned_secrets (owner_kind, owner_id, name, kind, nonce, sealed, updated_at, updated_by)
+                 VALUES ('group', 'infra', 'temporary-c', 'opaque', x'00', x'00', '2026-11-06T10:00:00Z', 'alice');",
+            "secret group:infra/temporary-c, which its owner stored",
+        ),
+        (
+            "INSERT INTO requests (id, environment_id, reason, requested_at, state, decided_by, decided_at)
+                 VALUES ('r1', 'dev', '', '2026-11-06T10:00:00Z', 'approved', 'alice', '2026-11-06T10:05:00Z');
+             INSERT INTO request_items (request_id, position, kind, value)
+                 VALUES ('r1', 0, 'secret', '{\"secret\":\"user:alice/temporary-d\"}');",
+            "request r1 of environment dev, approved for secret user:alice/temporary-d",
+        ),
+        (
+            "INSERT INTO requests (id, environment_id, reason, requested_at, state)
+                 VALUES ('r2', 'dev', '', '2026-11-06T10:01:00Z', 'pending');
+             INSERT INTO request_items (request_id, position, kind, value)
+                 VALUES ('r2', 0, 'secret', '{\"secret\":\"group:infra/temporary-e\"}');",
+            "request r2 of environment dev, waiting for a decision on secret group:infra/temporary-e",
+        ),
+    ];
+
+    /// What may stay: a name that only has the word in it, and requests for a temporary
+    /// name that are over.
+    const NOT_IN_USE: &str = "
+        INSERT INTO secrets (owner_kind, owner_id, name, kind, source_kind, source, description)
+            VALUES ('user', 'alice', 'my-temporary-token', 'opaque', 'file', '/x', '');
+        INSERT INTO requests (id, environment_id, reason, requested_at, state, decided_by, decided_at, expires_at)
+            VALUES ('r3', 'dev', '', '2000-01-01T00:00:00Z', 'approved', 'alice', '2000-01-01T00:00:00Z', '2000-01-01T01:00:00Z'),
+                   ('r4', 'dev', '', '2000-01-01T00:00:00Z', 'revoked', 'alice', '2000-01-01T00:30:00Z', NULL);
+        INSERT INTO request_items (request_id, position, kind, value)
+            VALUES ('r3', 0, 'secret', '{\"secret\":\"user:alice/temporary-f\"}'),
+                   ('r4', 0, 'secret', '{\"secret\":\"user:alice/temporary-g\"}');";
+
+    fn version(connection: &Connection) -> i32 {
+        connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_store_that_uses_temporary_names_is_not_brought_up_and_says_where() {
+        // Every one of them, together.
+        let connection = Connection::open_in_memory().unwrap();
+        at_28(&connection);
+        connection.execute_batch(NOT_IN_USE).unwrap();
+        for (rows, _) in IN_USE {
+            connection.execute_batch(rows).unwrap();
+        }
+        let error = migrate(&connection).unwrap_err();
+        let StoreError::TemporaryNames(used) = &error else {
+            panic!("not a refusal for temporary names: {error}");
+        };
+        assert_eq!(used, &IN_USE.map(|(_, said)| said.to_owned()).to_vec());
+        assert!(
+            error
+                .to_string()
+                .contains("Rename the secrets, and revoke or deny the requests"),
+            "{error}"
+        );
+        // Left as it was.
+        assert_eq!(version(&connection), 28);
+        assert!(
+            connection
+                .execute_batch("SELECT 1 FROM temporary_secrets")
+                .is_err()
+        );
+
+        // Each by itself.
+        for (rows, said) in IN_USE {
+            let connection = Connection::open_in_memory().unwrap();
+            at_28(&connection);
+            connection.execute_batch(rows).unwrap();
+            match migrate(&connection) {
+                Err(StoreError::TemporaryNames(used)) => assert_eq!(used, vec![said.to_owned()]),
+                other => panic!("{said}: {other:?}"),
+            }
+            assert_eq!(version(&connection), 28);
+        }
+
+        // Renamed, revoked and denied with the version before, the store is brought up.
+        connection
+            .execute_batch(
+                "UPDATE secrets SET name = 'pulumi-a' WHERE name = 'temporary-a';
+                 UPDATE permission_set_secrets SET name = 'pulumi-b' WHERE name = 'temporary-b';
+                 UPDATE owned_secrets SET name = 'pulumi-c' WHERE name = 'temporary-c';
+                 UPDATE requests SET state = 'revoked', decided_at = '2026-11-06T10:10:00Z' WHERE id = 'r1';
+                 UPDATE requests SET state = 'denied', decided_by = 'alice', decided_at = '2026-11-06T10:10:00Z' WHERE id = 'r2';",
+            )
+            .unwrap();
+        migrate(&connection).unwrap();
+        assert_eq!(version(&connection), CURRENT_VERSION);
+    }
+
+    #[test]
+    fn a_store_file_that_uses_temporary_names_is_refused_when_opened() {
+        let dir = std::env::temp_dir().join(format!("mondenkind-schema-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v28.db");
+        let _ = std::fs::remove_file(&path);
+        {
+            let connection = Connection::open(&path).unwrap();
+            at_28(&connection);
+            connection.execute_batch(IN_USE[2].0).unwrap();
+        }
+        let error = match crate::Store::open(&path) {
+            Ok(_) => panic!("the store was opened"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, StoreError::TemporaryNames(ref used) if used.len() == 1),
+            "{error}"
+        );
+        assert_eq!(version(&Connection::open(&path).unwrap()), 28);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

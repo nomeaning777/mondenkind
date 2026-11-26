@@ -52,6 +52,13 @@ pub enum StoreError {
         "the store was written by a newer version (schema {found}, this version knows {known})"
     )]
     TooNew { found: i32, known: i32 },
+    /// A store from before temporary secrets uses names beginning with `temporary-`, which
+    /// are theirs from schema 29 on: each place, with the name. The store is left as it was.
+    #[error(
+        "the store cannot be brought up to schema 29, which keeps names beginning with `temporary-` for temporary secrets, and these use such names: {}. Rename the secrets, and revoke or deny the requests, with the version that wrote the store; then start this one (docs/secrets.md)",
+        .0.join("; ")
+    )]
+    TemporaryNames(Vec<String>),
 }
 
 /// A handle to the store. Cheap to share by reference; one connection, used in turn.
