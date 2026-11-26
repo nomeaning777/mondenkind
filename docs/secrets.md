@@ -758,12 +758,16 @@ mondenkind user secret fill <request-id> < token.txt
   (`--readable`, for `mondenkind secret get` and `exec`); or both. The format says what the
   header carries, `{value}` standing for the secret, and is the value alone when left out.
   The kind is always `opaque`.
-- **How long** (`--for`), which is needed, and at most `temporary_secret_max_duration`:
+- **How long** (`--for`), which is needed. It is at most the shorter of two limits:
+  `temporary_secret_max_duration` for the secret, and `default_max_duration` for the domains
+  asked for beside it, where that is set. A declaration for longer is refused when it is made,
+  even though `fill --for` could have shortened it.
 
   ```toml
   # proxybox.toml
   [requests]
   temporary_secret_max_duration = "24h" # the default
+  default_max_duration = "2h" # with this, a declaration with a domain lasts 2h at most
   ```
 
 - **What else the request asks for**: domains and HTTP access (`--domain`, `--read`) and
@@ -774,7 +778,7 @@ mondenkind user secret fill <request-id> < token.txt
 A declaration is refused when it is made, and nobody is asked, if the name does not begin
 with `temporary-`, or another request of the same owner still pending or in force uses it
 (the name is the owner's once); if it says neither `--inject` nor `--readable`; if `--for` is
-missing or longer than the limit; if it injects into a host not named in full (`*.` and
+missing or longer than the limits above; if it injects into a host not named in full (`*.` and
 `regex:` are refused) or into a header of a host that the environment has a value put into
 already, by a set or by a declaration it waits on; if the request declares two temporary
 secrets, or asks for anything but domains beside one; and if ProxyBox has no
@@ -813,17 +817,32 @@ it as `temporary`, with the time it ends; ProxyBox puts it into requests as decl
 ProxyBox keeps the value while the request is in force, and deletes it when the request
 stops being so:
 
-| What happens                                                                 | When the value goes                                                                  |
-| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
-| The request expires                                                          | The grant ends at once; the value goes at ProxyBox's next sweep (every 30s) or start |
-| The request is revoked (`revoke` on the user API or the admin API)           | In the same write                                                                    |
-| The owner removes it (`mondenkind user secret rm temporary-pulumi`)          | The request is revoked, in the same write                                            |
-| The environment gives it back (`mondenkind secret release temporary-pulumi`) | In the same write; the request is `released`                                         |
-| The environment is gone, or is another owner's                               | When the definitions are applied; the approval stays on record                       |
+| What happens                                                                     | When the value goes                                                                  |
+| -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
+| The request expires                                                              | The grant ends at once; the value goes at ProxyBox's next sweep (every 30s) or start |
+| The request is revoked (`revoke` on the user API or the admin API, not in Slack) | In the same write                                                                    |
+| The owner removes it (`mondenkind user secret rm temporary-pulumi`)              | The request is revoked, in the same write                                            |
+| The environment gives it back (`mondenkind secret release temporary-pulumi`)     | In the same write; the request is `released`                                         |
+| The environment is gone, or is another owner's                                   | When the definitions are applied; the approval stays on record                       |
 
-The store overwrites what it deletes (`PRAGMA secure_delete`), so a deleted value is not left
-behind in the database file. The audit trail has `secret.stored` and `secret.deleted`, with
-the request and why (`docs/audit.md`).
+Slack offers no way to revoke: a request is revoked over the user API or the admin API, or by
+removing the secret as above.
+
+Deleting the row and overwriting where it was are two steps. The store has SQLite overwrite
+what it deletes (`PRAGMA secure_delete`), but it writes ahead to a log (WAL): until the next
+checkpoint, which SQLite makes on its own as the log grows, the database file may still hold
+the page as it was before the deletion. The value there is sealed, as everywhere in the store.
+The audit trail has `secret.stored` and `secret.deleted`, with the request and why
+(`docs/audit.md`).
+
+### Upgrading a ProxyBox from before temporary secrets
+
+Names beginning with `temporary-` are temporary secrets' from schema 29 on. A store written by
+an earlier version that uses one is not upgraded: ProxyBox does not start, and says where each
+is. That is a secret the definitions declare, a secret a permission set names, a secret an
+owner stored, and a request for such a secret that is pending or in force. With the version in
+use, rename the secrets (and the sets and variables that name them), and revoke or deny the
+requests; then start the new version.
 
 ### Before giving a value
 

@@ -99,6 +99,9 @@ value would be sent (`sent to` the host, in the header) or that the environment 
 for the approver to look at before giving the value. Once the value is given, the message
 says the request is approved, as any other; given back by the environment, it says so.
 
+Slack has no button that revokes an approval, for any request: it is revoked over the user
+API or the admin API.
+
 After a decision the message is rewritten with the outcome. Decisions made elsewhere, such
 as over the admin API, or a request expiring undecided, update the message too.
 
