@@ -9,9 +9,9 @@ titles of the pull requests merged since the last release. Each release brings:
 - The ProxyBox image (the `runtime` target, `linux/amd64`) at `ghcr.io/nomeaning777/mondenkind`,
   tagged `X.Y.Z`, `X.Y` and `latest`.
 - The CLI as a static musl binary, `mondenkind-linux-x86_64`, attached to the GitHub Release
-  with `SHA256SUMS`. It comes out of the same build as the image, so it is the same file as
-  the one ProxyBox hands to environments, and `mondenkind setup` does not replace one with the
-  other.
+  with `SHA256SUMS`. It is taken out of the image after the image is pushed, from where
+  ProxyBox hands it to environments, so it is the same file, and `mondenkind setup` does not
+  replace one with the other.
 
 `.github/workflows/release.yml` does all of it; `release-please-config.json` and
 `.release-please-manifest.json` are release-please's settings and the version last released.
