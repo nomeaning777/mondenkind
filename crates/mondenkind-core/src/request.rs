@@ -2,7 +2,9 @@
 
 use jiff::{SignedDuration, Timestamp};
 
-use crate::{EnvironmentId, Permission, PermissionSetId, Principal, RequestId, UserId};
+use crate::{
+    EnvironmentId, Injection, Permission, PermissionSetId, Principal, RequestId, SecretName, UserId,
+};
 
 /// One thing a request asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -11,6 +13,25 @@ pub enum RequestedItem {
     Set(PermissionSetId),
     /// A single permission, proposed by the requester.
     Permission(Permission),
+    /// A secret the environment declares and its owner fills in: it is the owner's, under
+    /// `secret` (a name beginning with [`crate::TEMPORARY_SECRET_PREFIX`]), and is the
+    /// environment's alone. Giving its value is what approves the request; there is no
+    /// approving it without one. ProxyBox puts the value into requests as `inject` says, and
+    /// hands it out when `readable`; at least one of the two is declared.
+    TemporarySecret {
+        secret: SecretName,
+        readable: bool,
+        inject: Vec<Injection>,
+    },
+}
+
+/// The temporary secret a request declares: its name, whether it is handed out, and where it
+/// is put into requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeclaredSecret<'a> {
+    pub secret: &'a SecretName,
+    pub readable: bool,
+    pub inject: &'a [Injection],
 }
 
 /// What became of a request.
@@ -34,6 +55,10 @@ pub enum RequestState {
     Expired,
     /// Approved, then withdrawn before the grants expired.
     Revoked { by: UserId, at: Timestamp },
+    /// Approved, then given back by the environment that asked, before the grants expired:
+    /// what it asked for is done with. Only a request that declares a temporary secret is
+    /// given back.
+    Released { at: Timestamp },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -104,6 +129,23 @@ impl PermissionRequest {
         self.state == RequestState::Pending
     }
 
+    /// The temporary secret the request declares, if it declares one. A request declares
+    /// one at most.
+    pub fn temporary_secret(&self) -> Option<DeclaredSecret<'_>> {
+        self.items.iter().find_map(|item| match item {
+            RequestedItem::TemporarySecret {
+                secret,
+                readable,
+                inject,
+            } => Some(DeclaredSecret {
+                secret,
+                readable: *readable,
+                inject,
+            }),
+            RequestedItem::Set(_) | RequestedItem::Permission(_) => None,
+        })
+    }
+
     /// Whether a pending request has waited longer than `timeout` at `now`.
     pub fn is_overdue_at(&self, now: Timestamp, timeout: SignedDuration) -> bool {
         self.is_pending() && now.duration_since(self.requested_at) >= timeout
@@ -136,6 +178,15 @@ impl PermissionRequest {
             return Err(RequestError::NotApproved(self.id.clone()));
         }
         self.state = RequestState::Revoked { by, at };
+        Ok(())
+    }
+
+    /// Gives an approved request back, for the environment that made it.
+    pub fn release(&mut self, at: Timestamp) -> Result<(), RequestError> {
+        if !matches!(self.state, RequestState::Approved { .. }) {
+            return Err(RequestError::NotApproved(self.id.clone()));
+        }
+        self.state = RequestState::Released { at };
         Ok(())
     }
 
@@ -296,5 +347,66 @@ mod tests {
             }
         );
         assert!(request.revoke(alice(), at("2026-11-05T10:31:00Z")).is_err());
+    }
+
+    #[test]
+    fn only_approved_requests_are_given_back() {
+        let mut request = request();
+        assert_eq!(
+            request.release(at("2026-11-05T10:05:00Z")),
+            Err(RequestError::NotApproved(request.id.clone()))
+        );
+        request
+            .approve(alice(), at("2026-11-05T10:05:00Z"), None)
+            .unwrap();
+        request.release(at("2026-11-05T10:30:00Z")).unwrap();
+        assert_eq!(
+            request.state,
+            RequestState::Released {
+                at: at("2026-11-05T10:30:00Z")
+            }
+        );
+        assert!(request.release(at("2026-11-05T10:31:00Z")).is_err());
+        assert!(request.revoke(alice(), at("2026-11-05T10:31:00Z")).is_err());
+    }
+
+    #[test]
+    fn the_temporary_secret_a_request_declares_is_found_among_its_items() {
+        assert_eq!(request().temporary_secret(), None);
+        let name = SecretName::new("temporary-pulumi").unwrap();
+        let inject = vec![
+            Injection::new(
+                DomainMatcher::Exact(DomainName::parse("api.pulumi.com").unwrap()),
+                "Authorization",
+                "token {value}",
+            )
+            .unwrap(),
+        ];
+        let declaring = PermissionRequest::new(
+            RequestId::new("r2").unwrap(),
+            EnvironmentId::new("dev").unwrap(),
+            vec![
+                RequestedItem::Permission(Permission::domain(DomainMatcher::Exact(
+                    DomainName::parse("api.pulumi.com").unwrap(),
+                ))),
+                RequestedItem::TemporarySecret {
+                    secret: name.clone(),
+                    readable: false,
+                    inject: inject.clone(),
+                },
+            ],
+            "pulumi up",
+            Some(SignedDuration::from_hours(2)),
+            at("2026-11-05T10:00:00Z"),
+        )
+        .unwrap();
+        assert_eq!(
+            declaring.temporary_secret(),
+            Some(DeclaredSecret {
+                secret: &name,
+                readable: false,
+                inject: &inject,
+            })
+        );
     }
 }

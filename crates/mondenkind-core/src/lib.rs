@@ -34,7 +34,7 @@ pub use http::{
 };
 pub use id::{
     BUILTIN_PREFIX, EnvironmentId, GcpRole, GroupId, IdError, MAX_ID_LEN, McpServerId,
-    PermissionSetId, RequestId, SecretName, UserId,
+    PermissionSetId, RequestId, SecretName, TEMPORARY_SECRET_PREFIX, UserId,
 };
 pub use jwt::{
     ClaimValue, Claims, JwtAccess, JwtAudience, JwtError, MAX_AUDIENCE_LEN, MAX_CLAIM_NAME_LEN,
@@ -44,12 +44,12 @@ pub use mcp::{MAX_TOOL_LEN, McpAccess, McpError, ToolName, Tools};
 pub use permission::Permission;
 pub use permission_set::{EnvValue, PermissionSet};
 pub use policy::{
-    AccessMode, Attachment, Decision, DenyReason, EnvironmentDecision, EnvironmentDenied, Injected,
-    JwtDenied, JwtIdentity, JwtInjected, Policy, PolicyError, ReachedEnvironment, RequestLimits,
-    SecretLookupError,
+    AccessMode, Attachment, DEFAULT_TEMPORARY_SECRET_MAX_DURATION, Decision, DenyReason,
+    EnvironmentDecision, EnvironmentDenied, Injected, JwtDenied, JwtIdentity, JwtInjected, Policy,
+    PolicyError, ReachedEnvironment, RequestLimits, SecretLookupError, TemporarySecretProblem,
 };
 pub use principal::{Principal, PrincipalError};
-pub use request::{PermissionRequest, RequestError, RequestState, RequestedItem};
+pub use request::{DeclaredSecret, PermissionRequest, RequestError, RequestState, RequestedItem};
 pub use secret::{
     Asked, FormatError, InjectWhen, Injection, InjectionError, InjectionParts,
     MAX_PLACEHOLDER_NAME_LEN, Narrowness, PLACEHOLDER, Scope, SecretParameter, SecretRef,
