@@ -73,9 +73,10 @@ sha256sum -c SHA256SUMS
 
 Once, by someone who administers the repository:
 
-- **The token.** release-please acts with a fine-grained personal access token, because
-  GitHub starts no workflow for what `GITHUB_TOKEN` does, CI on the release pull request
-  included. Its repository access is this repository alone; its permissions are Contents,
+- **The token.** release-please acts with a fine-grained personal access token, so that CI
+  runs on the release pull request without anyone approving it: the runs of a pull request
+  that `GITHUB_TOKEN` opens or updates wait for someone with write access to approve them.
+  Its repository access is this repository alone; its permissions are Contents,
   Pull requests and Issues, read and write (Issues for the labels release-please puts on its
   pull requests). Every other job uses `GITHUB_TOKEN`.
 - **The environment.** Create the environment `release`, limit its deployment branches to
