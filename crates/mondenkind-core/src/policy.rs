@@ -7,10 +7,11 @@ use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::{
-    BastionAddress, Claims, DomainName, EnvironmentAccess, EnvironmentId, GcpRole, Grant, GroupId,
-    Injection, IsolatedEnvironment, JwtAudience, McpServerId, Permission, PermissionRequest,
-    PermissionSet, PermissionSetId, Principal, Provenance, RequestError, RequestId, RequestState,
-    RequestedItem, Scope, SecretName, SecretRef, Tools, UserId, WarpgateRole, merge_claims,
+    BastionAddress, Claims, DomainMatcher, DomainName, EnvironmentAccess, EnvironmentId, GcpRole,
+    Grant, GroupId, Injection, IsolatedEnvironment, JwtAudience, McpServerId, Permission,
+    PermissionRequest, PermissionSet, PermissionSetId, Principal, Provenance, RequestError,
+    RequestId, RequestState, RequestedItem, Scope, SecretName, SecretRef, TEMPORARY_SECRET_PREFIX,
+    Tools, UserId, WarpgateRole, merge_claims,
 };
 
 /// The permission sets a principal uses.
@@ -33,13 +34,20 @@ pub struct RequestLimits {
     /// Longest approval of a single permission proposed by the requester, which has no
     /// permission set to carry its own limit. `None` allows approvals without expiry.
     pub default_max_duration: Option<SignedDuration>,
+    /// Longest a temporary secret may be declared for, and so lasts: a request that declares
+    /// one asks for no longer, and is approved for no longer.
+    pub temporary_secret_max_duration: SignedDuration,
 }
+
+/// How long a temporary secret may last unless the configuration says.
+pub const DEFAULT_TEMPORARY_SECRET_MAX_DURATION: SignedDuration = SignedDuration::from_hours(24);
 
 impl Default for RequestLimits {
     fn default() -> Self {
         Self {
             pending_timeout: SignedDuration::from_hours(1),
             default_max_duration: None,
+            temporary_secret_max_duration: DEFAULT_TEMPORARY_SECRET_MAX_DURATION,
         }
     }
 }
@@ -176,6 +184,72 @@ pub enum PolicyError {
         "request {0}: a role at Warpgate comes with a permission set and is not asked for by itself"
     )]
     WarpgateRoleNotRequestable(RequestId),
+    /// A request asks for a secret whose name is a temporary secret's: such a secret is
+    /// declared with the request that brings it, and is that environment's alone.
+    #[error(
+        "request {request}: secret {secret}: a name beginning with {TEMPORARY_SECRET_PREFIX} is a temporary secret's, which is declared (mondenkind request --temporary-secret) and not asked for"
+    )]
+    TemporarySecretRequested {
+        request: RequestId,
+        secret: SecretRef,
+    },
+    /// A permission set names a secret whose name is a temporary secret's.
+    #[error(
+        "permission set {permission_set}: secret {secret}: a name beginning with {TEMPORARY_SECRET_PREFIX} is a temporary secret's, which no set names"
+    )]
+    TemporarySecretInSet {
+        permission_set: PermissionSetId,
+        secret: SecretName,
+    },
+    /// A request that declares a temporary secret is not as it must be.
+    #[error("request {request}: temporary secret: {problem}")]
+    TemporarySecret {
+        request: RequestId,
+        problem: TemporarySecretProblem,
+    },
+    /// A request that declares a temporary secret is approved only by giving the value.
+    #[error(
+        "request {0} declares a temporary secret, and only giving its value approves it: mondenkind user secret fill {0}"
+    )]
+    ValueRequired(RequestId),
+    /// A value was given for a request that declares no temporary secret.
+    #[error("request {0} declares no temporary secret; it is approved as any other")]
+    NoTemporarySecret(RequestId),
+}
+
+/// What is wrong with a request that declares a temporary secret.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TemporarySecretProblem {
+    #[error("{0}: the name of a temporary secret begins with {TEMPORARY_SECRET_PREFIX}")]
+    Name(SecretName),
+    /// The owner has the name in use, in another request still pending or in force.
+    #[error("{secret} is in use, by request {request}; choose another name")]
+    Taken {
+        secret: SecretRef,
+        request: RequestId,
+    },
+    #[error(
+        "it is neither put into requests nor readable; declare where it goes (--inject), that the environment reads it (--readable), or both"
+    )]
+    NoUse,
+    #[error("a temporary secret is declared for a time (--for)")]
+    NoDuration,
+    #[error("it is declared for longer than a temporary secret may last, {max:#}")]
+    TooLong { max: SignedDuration },
+    #[error("inject {0}: a temporary secret goes to a host named in full, not to `*.` or `regex:`")]
+    NotExactHost(DomainMatcher),
+    /// The environment has a value put into that header of that host already, or the
+    /// request declares that twice.
+    #[error("inject {host} {header}: the environment has a value put into it already")]
+    HeaderTaken { host: DomainName, header: String },
+    #[error("a request declares one temporary secret at most")]
+    Several,
+    /// Beside a temporary secret, a request asks for domains and HTTP access only: giving
+    /// the value approves the whole request.
+    #[error(
+        "beside a temporary secret a request asks for domains (--domain, --read) only, not for {0}"
+    )]
+    OtherItem(String),
 }
 
 /// Why a request was denied.
@@ -362,6 +436,19 @@ impl Policy {
                 return Err(PolicyError::UnknownPermissionSet {
                     principal: principal.clone(),
                     permission_set: unknown.clone(),
+                });
+            }
+        }
+        // A temporary secret is the environment's that declared it, and no set's to lend.
+        for set in policy.permission_sets.values() {
+            if let Some(parameter) = set
+                .secrets
+                .iter()
+                .find(|parameter| parameter.name.is_temporary())
+            {
+                return Err(PolicyError::TemporarySecretInSet {
+                    permission_set: set.id.clone(),
+                    secret: parameter.name.clone(),
                 });
             }
         }
@@ -788,6 +875,12 @@ impl Policy {
                     }
                 }
                 RequestedItem::Permission(Permission::Secret { secret, .. }) => {
+                    if secret.name.is_temporary() {
+                        return Err(PolicyError::TemporarySecretRequested {
+                            request: request.id.clone(),
+                            secret: secret.clone(),
+                        });
+                    }
                     if !self.secret_available_to(environment, secret) {
                         return Err(PolicyError::SecretNotAvailable {
                             request: request.id.clone(),
@@ -816,9 +909,161 @@ impl Policy {
                     | Permission::GcpHost(_)
                     | Permission::Jwt(_),
                 ) => {}
+                RequestedItem::TemporarySecret { .. } => {}
             }
         }
+        if request.temporary_secret().is_some() {
+            self.check_declaration(environment, request)
+                .map_err(|problem| PolicyError::TemporarySecret {
+                    request: request.id.clone(),
+                    problem,
+                })?;
+        }
         Ok(environment)
+    }
+
+    /// Whether `request`, which declares a temporary secret, may be taken from
+    /// `environment`, as things stand when it is made. The secret has a temporary secret's
+    /// name, which no other request of the owner's still pending or in force uses; it is
+    /// put into requests or readable, or both, and goes only to hosts named in full, into
+    /// headers that the environment has nothing put into yet; it lasts a time, within the
+    /// limit; and it is the only one the request declares, which asks for domains and HTTP
+    /// access beside it and for nothing else.
+    fn check_declaration(
+        &self,
+        environment: &IsolatedEnvironment,
+        request: &PermissionRequest,
+    ) -> Result<(), TemporarySecretProblem> {
+        let now = request.requested_at;
+        let declared = request.temporary_secret().expect("checked by the caller");
+        let mut declarations = 0;
+        for item in &request.items {
+            match item {
+                RequestedItem::TemporarySecret { .. } => declarations += 1,
+                RequestedItem::Permission(Permission::Http(_)) => {}
+                RequestedItem::Set(id) => {
+                    return Err(TemporarySecretProblem::OtherItem(format!(
+                        "permission set {id}"
+                    )));
+                }
+                RequestedItem::Permission(permission) => {
+                    return Err(TemporarySecretProblem::OtherItem(
+                        permission_kind(permission).to_owned(),
+                    ));
+                }
+            }
+        }
+        if declarations > 1 {
+            return Err(TemporarySecretProblem::Several);
+        }
+        if !declared.secret.is_temporary() {
+            return Err(TemporarySecretProblem::Name(declared.secret.clone()));
+        }
+        if !declared.readable && declared.inject.is_empty() {
+            return Err(TemporarySecretProblem::NoUse);
+        }
+        let Some(asked) = request.requested_for else {
+            return Err(TemporarySecretProblem::NoDuration);
+        };
+        if let Some(max) = self.max_approval_duration(request)
+            && asked > max
+        {
+            return Err(TemporarySecretProblem::TooLong { max });
+        }
+        // The headers the environment has values put into, and the ones of declarations it
+        // waits on: two values for one header would leave which one goes to a rule.
+        let held: Vec<Injection> = self
+            .effective_grants(environment, now)
+            .flat_map(|grant| grant.permission.injections().to_vec())
+            .chain(
+                self.requests_of(environment)
+                    .filter(|other| {
+                        other.is_pending() && !other.is_overdue_at(now, self.limits.pending_timeout)
+                    })
+                    .filter_map(|other| other.temporary_secret())
+                    .flat_map(|other| other.inject.to_vec()),
+            )
+            .collect();
+        let mut declared_here: Vec<(&DomainName, &str)> = Vec::new();
+        for injection in declared.inject {
+            let DomainMatcher::Exact(host) = &injection.domain else {
+                return Err(TemporarySecretProblem::NotExactHost(
+                    injection.domain.clone(),
+                ));
+            };
+            let taken = held.iter().any(|other| {
+                other.covers_host(host) && other.header().eq_ignore_ascii_case(injection.header())
+            }) || declared_here.iter().any(|(other, header)| {
+                *other == host && header.eq_ignore_ascii_case(injection.header())
+            });
+            if taken {
+                return Err(TemporarySecretProblem::HeaderTaken {
+                    host: host.clone(),
+                    header: injection.header().to_owned(),
+                });
+            }
+            declared_here.push((host, injection.header()));
+        }
+        let secret = SecretRef::new(environment.owner.clone(), declared.secret.clone());
+        if let Some(other) = self.requests.values().find(|other| {
+            other
+                .temporary_secret()
+                .is_some_and(|d| d.secret == declared.secret)
+                && self
+                    .owner_of(other)
+                    .is_some_and(|owner| *owner == secret.owner)
+                && self.holds_name(other, now)
+        }) {
+            return Err(TemporarySecretProblem::Taken {
+                secret,
+                request: other.id.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Whose environment `request` was made from: the owner recorded with it, or, for one
+    /// recorded before owners were kept, the owner of the environment of its name, if there
+    /// is one.
+    fn owner_of<'a>(&'a self, request: &'a PermissionRequest) -> Option<&'a Principal> {
+        request.owner.as_ref().or_else(|| {
+            self.environments
+                .get(&request.environment)
+                .map(|environment| &environment.owner)
+        })
+    }
+
+    /// Whether `request`, which declares a temporary secret, keeps its name from others at
+    /// `now`: while it waits for its value, and, approved, until it expires. That holds when
+    /// its environment is gone, or is someone else's now: the environment may come back as
+    /// its owner's before then, and the approval with it, and the grant it gives would then
+    /// take the value of whatever else had the name. Its own value was deleted when it went.
+    fn holds_name(&self, request: &PermissionRequest, now: Timestamp) -> bool {
+        match &request.state {
+            RequestState::Pending => !request.is_overdue_at(now, self.limits.pending_timeout),
+            RequestState::Approved { expires_at, .. } => expires_at.is_none_or(|end| now < end),
+            RequestState::Denied { .. }
+            | RequestState::Expired
+            | RequestState::Revoked { .. }
+            | RequestState::Released { .. } => false,
+        }
+    }
+
+    /// Whether `request` is in force at `now`: approved, and not yet expired, for an
+    /// environment that is there and is the one it was made from, under an approval that
+    /// still stands. What a temporary secret's value is kept for.
+    pub fn in_force(&self, request: &PermissionRequest, now: Timestamp) -> bool {
+        let RequestState::Approved { expires_at, .. } = &request.state else {
+            return false;
+        };
+        expires_at.is_none_or(|end| now < end)
+            && self
+                .environments
+                .get(&request.environment)
+                .is_some_and(|environment| {
+                    self.is_request_of(environment, request)
+                        && self.approval_stands(environment, request)
+                })
     }
 
     /// Whether `secret` belongs to one of `environment`'s principals and is declared.
@@ -927,12 +1172,77 @@ impl Policy {
                     }
                 }
                 RequestedItem::Permission(_) => self.limits.default_max_duration,
+                RequestedItem::TemporarySecret { .. } => {
+                    Some(self.limits.temporary_secret_max_duration)
+                }
             })
             .min()
     }
 
     /// Approves `request` so that its grants last until `expires_at`, or forever when `None`.
+    /// A request that declares a temporary secret is not approved so: only its value does
+    /// that ([`approve_with_value`](Self::approve_with_value)).
     pub fn approve_request(
+        &mut self,
+        id: &RequestId,
+        by: &UserId,
+        at: Timestamp,
+        expires_at: Option<Timestamp>,
+    ) -> Result<(), PolicyError> {
+        let request = self
+            .requests
+            .get(id)
+            .ok_or_else(|| PolicyError::UnknownRequest(id.clone()))?;
+        if request.temporary_secret().is_some() {
+            return Err(PolicyError::ValueRequired(id.clone()));
+        }
+        self.approve(id, by, at, expires_at)
+    }
+
+    /// Approves `request`, which declares a temporary secret, as its value is given: whoever
+    /// gives it keeps it where the policy does not see. Otherwise as
+    /// [`approve_request`](Self::approve_request).
+    pub fn approve_with_value(
+        &mut self,
+        id: &RequestId,
+        by: &UserId,
+        at: Timestamp,
+        expires_at: Option<Timestamp>,
+    ) -> Result<(), PolicyError> {
+        let request = self
+            .requests
+            .get(id)
+            .ok_or_else(|| PolicyError::UnknownRequest(id.clone()))?;
+        let Some(declared) = request.temporary_secret() else {
+            return Err(PolicyError::NoTemporarySecret(id.clone()));
+        };
+        // The name was the owner's once when the request was made; it is checked again, so
+        // that no two requests in force bring a value under one name, whatever came between.
+        if let Some(owner) = self.owner_of(request) {
+            let secret = SecretRef::new(owner.clone(), declared.secret.clone());
+            let filled = self.requests.values().find(|other| {
+                other.id != *id
+                    && other
+                        .temporary_secret()
+                        .is_some_and(|d| *d.secret == secret.name)
+                    && self.owner_of(other) == Some(&secret.owner)
+                    && matches!(other.state, RequestState::Approved { .. })
+                    && self.holds_name(other, at)
+            });
+            if let Some(other) = filled {
+                return Err(PolicyError::TemporarySecret {
+                    request: id.clone(),
+                    problem: TemporarySecretProblem::Taken {
+                        secret,
+                        request: other.id.clone(),
+                    },
+                });
+            }
+        }
+        self.approve(id, by, at, expires_at)
+    }
+
+    fn approve(
         &mut self,
         id: &RequestId,
         by: &UserId,
@@ -987,6 +1297,34 @@ impl Policy {
         self.check_approver(request, by)?;
         let request = self.requests.get_mut(id).expect("checked above");
         request.revoke(by.clone(), at)?;
+        Ok(())
+    }
+
+    /// Gives back an approved request, for the environment that made it; its grants stop
+    /// applying at once. Only a request that declares a temporary secret is given back, and
+    /// only by an environment it is: the one of its name, while that is still its owner's.
+    pub fn release_request(
+        &mut self,
+        id: &RequestId,
+        environment: &EnvironmentId,
+        at: Timestamp,
+    ) -> Result<(), PolicyError> {
+        let request = self
+            .requests
+            .get(id)
+            .ok_or_else(|| PolicyError::UnknownRequest(id.clone()))?;
+        let theirs = self
+            .environments
+            .get(environment)
+            .is_some_and(|environment| self.is_request_of(environment, request));
+        if !theirs {
+            return Err(PolicyError::UnknownRequest(id.clone()));
+        }
+        if request.temporary_secret().is_none() {
+            return Err(PolicyError::NoTemporarySecret(id.clone()));
+        }
+        let request = self.requests.get_mut(id).expect("checked above");
+        request.release(at)?;
         Ok(())
     }
 
@@ -1131,6 +1469,22 @@ impl Policy {
                                     provenance: provenance(Some(id.clone())),
                                 })
                                 .collect::<Vec<_>>()
+                        }
+                        // The owner's, under the name declared, for this environment alone:
+                        // the request is the environment's only while it is that owner's.
+                        RequestedItem::TemporarySecret { secret, inject, .. } => {
+                            vec![Grant {
+                                permission: Permission::Secret {
+                                    secret: SecretRef::new(
+                                        environment.owner.clone(),
+                                        secret.clone(),
+                                    ),
+                                    scope: Scope::new(),
+                                    inject: inject.clone(),
+                                    ssh: Vec::new(),
+                                },
+                                provenance: provenance(None),
+                            }]
                         }
                         RequestedItem::Permission(permission) => {
                             // A secret is its owner's to lend, and only to environments
@@ -1744,6 +2098,21 @@ impl Policy {
 /// What each principal reaches by following `named` all the way: the groups it names, the
 /// ones they name, and so on. A group that so reaches itself is refused: nothing would come
 /// of it, and it is a mistake more likely than a meaning.
+/// What kind of permission `permission` is, in a request's words.
+fn permission_kind(permission: &Permission) -> &'static str {
+    match permission {
+        Permission::Http(_) => "domain",
+        Permission::Secret { .. } => "a secret",
+        Permission::Mcp(_) => "an MCP server",
+        Permission::Tcp(_) => "raw TCP",
+        Permission::Gcp(_) => "a GCP role",
+        Permission::GcpHost(_) => "a GCP host",
+        Permission::Jwt(_) => "a jwt audience",
+        Permission::Environment(_) => "other environments",
+        Permission::Warpgate(_) => "a Warpgate role",
+    }
+}
+
 fn reached(
     named: &BTreeMap<Principal, BTreeSet<GroupId>>,
 ) -> Result<BTreeMap<Principal, BTreeSet<GroupId>>, PolicyError> {
@@ -2976,6 +3345,7 @@ mod tests {
         policy.set_request_limits(RequestLimits {
             pending_timeout: SignedDuration::from_hours(1),
             default_max_duration: Some(SignedDuration::from_mins(30)),
+            ..RequestLimits::default()
         });
 
         let lab_only = request("lab", "dev", vec![RequestedItem::Set(set_id("lab"))]);
@@ -5282,5 +5652,632 @@ mod tests {
             error.to_string(),
             "permission set ask-research: group:reserach, whose environments it reaches, is not a declared user or group"
         );
+    }
+
+    // ---- temporary secrets ----
+
+    fn pulumi_injection() -> Injection {
+        Injection::new(
+            DomainMatcher::Exact(name("api.pulumi.com")),
+            "Authorization",
+            "token {value}",
+        )
+        .unwrap()
+    }
+
+    fn temporary(secret: &str, readable: bool, inject: Vec<Injection>) -> RequestedItem {
+        RequestedItem::TemporarySecret {
+            secret: SecretName::new(secret).unwrap(),
+            readable,
+            inject,
+        }
+    }
+
+    fn domain_item(domain: &str) -> RequestedItem {
+        RequestedItem::Permission(exact(domain))
+    }
+
+    fn declaration(
+        id: &str,
+        env: &str,
+        items: Vec<RequestedItem>,
+        requested_for: Option<SignedDuration>,
+    ) -> PermissionRequest {
+        PermissionRequest::new(
+            request_id(id),
+            env_id(env),
+            items,
+            "pulumi up on stack dev",
+            requested_for,
+            now(),
+        )
+        .unwrap()
+    }
+
+    /// `temporary-pulumi`, put into `api.pulumi.com`'s `Authorization` for 2h, with the host.
+    fn pulumi(id: &str, env: &str) -> PermissionRequest {
+        declaration(
+            id,
+            env,
+            vec![
+                domain_item("api.pulumi.com"),
+                temporary("temporary-pulumi", false, vec![pulumi_injection()]),
+            ],
+            Some(SignedDuration::from_hours(2)),
+        )
+    }
+
+    /// alice owns `dev` and `dev2`, bob owns `other`. `dev2` is given alice's `pulumi-org`,
+    /// which puts her `org-token` into the `Authorization` of every host under pulumi.com.
+    /// alice may request `nodejs`.
+    fn temporary_policy() -> Policy {
+        let mut org = PermissionSet::new(set_id("pulumi-org"), Vec::new());
+        let mut token = crate::SecretParameter::new(SecretName::new("org-token").unwrap());
+        token.inject.push(
+            Injection::new(
+                DomainMatcher::Suffix(name("pulumi.com")),
+                "authorization",
+                "token {value}",
+            )
+            .unwrap(),
+        );
+        org.secrets.push(token);
+        let mut dev2 = environment("dev2", user("alice"), &[]);
+        dev2.permission_sets.push(set_id("pulumi-org"));
+        Policy::new(
+            vec![suffix_set("nodejs", &["npmjs.org"]), org],
+            BTreeMap::from([
+                (
+                    user("alice"),
+                    Attachment {
+                        granted: Vec::new(),
+                        requestable: vec![set_id("nodejs")],
+                        selectable: vec![set_id("pulumi-org")],
+                    },
+                ),
+                (user("bob"), Attachment::default()),
+            ]),
+            vec![
+                environment("dev", user("alice"), &[]),
+                dev2,
+                environment("other", user("bob"), &[]),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn problem(policy: &Policy, request: &PermissionRequest) -> TemporarySecretProblem {
+        match policy.check_submission(request).unwrap_err() {
+            PolicyError::TemporarySecret {
+                request: id,
+                problem,
+            } => {
+                assert_eq!(id, request.id);
+                problem
+            }
+            other => panic!("not a problem of the declaration: {other}"),
+        }
+    }
+
+    fn temporary_grants(policy: &Policy, env: &str, at: Timestamp) -> Vec<Grant> {
+        policy
+            .effective_grants(policy.environment(&env_id(env)).unwrap(), at)
+            .filter(|grant| {
+                grant
+                    .permission
+                    .secret()
+                    .is_some_and(|(secret, _)| secret.name.is_temporary())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_temporary_secret_is_approved_by_its_value_alone_and_granted_to_its_environment() {
+        let mut policy = temporary_policy();
+        policy.submit_request(pulumi("r1", "dev")).unwrap();
+        let id = request_id("r1");
+        let approved_at = at("2026-11-05T12:10:00Z");
+        let expires_at = at("2026-11-05T14:10:00Z");
+
+        // No approving it without the value, whoever asks and however.
+        for expiry in [Some(expires_at), None] {
+            assert_eq!(
+                policy.approve_request(&id, &alice(), approved_at, expiry),
+                Err(PolicyError::ValueRequired(id.clone()))
+            );
+        }
+        assert_eq!(
+            PolicyError::ValueRequired(id.clone()).to_string(),
+            "request r1 declares a temporary secret, and only giving its value approves it: mondenkind user secret fill r1"
+        );
+        assert!(policy.request(&id).unwrap().is_pending());
+        // A value is for a request that declares a secret.
+        policy
+            .submit_request(request(
+                "r2",
+                "dev",
+                vec![RequestedItem::Set(set_id("nodejs"))],
+            ))
+            .unwrap();
+        assert_eq!(
+            policy.approve_with_value(&request_id("r2"), &alice(), approved_at, None),
+            Err(PolicyError::NoTemporarySecret(request_id("r2")))
+        );
+        // Only who approves for the environment gives the value, and for no longer than a
+        // temporary secret lasts.
+        assert!(matches!(
+            policy.approve_with_value(
+                &id,
+                &UserId::new("bob").unwrap(),
+                approved_at,
+                Some(expires_at)
+            ),
+            Err(PolicyError::NotAnApprover { .. })
+        ));
+        assert_eq!(
+            policy.approve_with_value(
+                &id,
+                &alice(),
+                approved_at,
+                Some(approved_at + SignedDuration::from_hours(25))
+            ),
+            Err(PolicyError::ApprovalTooLong {
+                request: id.clone(),
+                max: DEFAULT_TEMPORARY_SECRET_MAX_DURATION,
+            })
+        );
+        policy
+            .approve_with_value(&id, &alice(), approved_at, Some(expires_at))
+            .unwrap();
+
+        // The owner's secret, put into the declared header, for `dev` and no other of
+        // alice's environments; until it expires.
+        let grants = temporary_grants(&policy, "dev", approved_at);
+        assert_eq!(grants.len(), 1);
+        assert_eq!(
+            grants[0].permission,
+            Permission::Secret {
+                secret: secret("user:alice/temporary-pulumi"),
+                scope: Scope::new(),
+                inject: vec![pulumi_injection()],
+                ssh: Vec::new(),
+            }
+        );
+        let injected = policy.injections(&env_id("dev"), &name("api.pulumi.com"), approved_at);
+        assert_eq!(injected.len(), 1);
+        assert_eq!(injected[0].secret, secret("user:alice/temporary-pulumi"));
+        assert!(
+            policy
+                .check_domain(&env_id("dev"), &name("api.pulumi.com"), approved_at)
+                .is_allowed()
+        );
+        assert!(temporary_grants(&policy, "dev2", approved_at).is_empty());
+        assert!(temporary_grants(&policy, "other", approved_at).is_empty());
+        assert!(temporary_grants(&policy, "dev", expires_at).is_empty());
+        let request = policy.request(&id).unwrap();
+        assert!(policy.in_force(request, approved_at));
+        assert!(!policy.in_force(request, expires_at));
+    }
+
+    #[test]
+    fn a_declaration_is_taken_only_as_it_must_be() {
+        let policy = temporary_policy();
+        let two_hours = Some(SignedDuration::from_hours(2));
+        let declare = |items: Vec<RequestedItem>, requested_for| {
+            declaration("r9", "dev", items, requested_for)
+        };
+        policy.check_submission(&pulumi("r1", "dev")).unwrap();
+        // Read by the environment, without going anywhere: as good.
+        policy
+            .check_submission(&declare(
+                vec![temporary("temporary-db", true, vec![])],
+                two_hours,
+            ))
+            .unwrap();
+
+        // The name is a temporary secret's.
+        assert_eq!(
+            problem(
+                &policy,
+                &declare(vec![temporary("pulumi", true, vec![])], two_hours)
+            ),
+            TemporarySecretProblem::Name(SecretName::new("pulumi").unwrap())
+        );
+        // It goes somewhere, or is read.
+        assert_eq!(
+            problem(
+                &policy,
+                &declare(
+                    vec![temporary("temporary-pulumi", false, vec![])],
+                    two_hours
+                )
+            ),
+            TemporarySecretProblem::NoUse
+        );
+        // It lasts a time, within the limit.
+        assert_eq!(
+            problem(
+                &policy,
+                &declare(vec![temporary("temporary-pulumi", true, vec![])], None)
+            ),
+            TemporarySecretProblem::NoDuration
+        );
+        assert_eq!(
+            problem(
+                &policy,
+                &declare(
+                    vec![temporary("temporary-pulumi", true, vec![])],
+                    Some(SignedDuration::from_hours(25))
+                )
+            ),
+            TemporarySecretProblem::TooLong {
+                max: DEFAULT_TEMPORARY_SECRET_MAX_DURATION
+            }
+        );
+        let mut short = temporary_policy();
+        short.set_request_limits(RequestLimits {
+            temporary_secret_max_duration: SignedDuration::from_hours(1),
+            ..RequestLimits::default()
+        });
+        assert_eq!(
+            problem(&short, &pulumi("r1", "dev")),
+            TemporarySecretProblem::TooLong {
+                max: SignedDuration::from_hours(1)
+            }
+        );
+        // The limit of the domains beside it counts as well.
+        let mut domains = temporary_policy();
+        domains.set_request_limits(RequestLimits {
+            default_max_duration: Some(SignedDuration::from_mins(30)),
+            ..RequestLimits::default()
+        });
+        assert_eq!(
+            problem(&domains, &pulumi("r1", "dev")),
+            TemporarySecretProblem::TooLong {
+                max: SignedDuration::from_mins(30)
+            }
+        );
+        // To hosts named in full.
+        for written in ["*.pulumi.com", "regex:^api\\.pulumi\\.com$"] {
+            let matcher: DomainMatcher = written.parse().unwrap();
+            let injection =
+                Injection::new(matcher.clone(), "Authorization", "token {value}").unwrap();
+            assert_eq!(
+                problem(
+                    &policy,
+                    &declare(
+                        vec![temporary("temporary-pulumi", false, vec![injection])],
+                        two_hours
+                    )
+                ),
+                TemporarySecretProblem::NotExactHost(matcher),
+                "{written}"
+            );
+        }
+        // Into a header nothing is put into yet: `dev2` has the org's token there.
+        let taken = TemporarySecretProblem::HeaderTaken {
+            host: name("api.pulumi.com"),
+            header: "Authorization".to_owned(),
+        };
+        assert_eq!(problem(&policy, &pulumi("r9", "dev2")), taken);
+        // Nor twice in one declaration.
+        assert_eq!(
+            problem(
+                &policy,
+                &declare(
+                    vec![temporary(
+                        "temporary-pulumi",
+                        false,
+                        vec![pulumi_injection(), pulumi_injection()]
+                    )],
+                    two_hours
+                )
+            ),
+            taken
+        );
+        // One temporary secret, and beside it domains only.
+        assert_eq!(
+            problem(
+                &policy,
+                &declare(
+                    vec![
+                        temporary("temporary-a", true, vec![]),
+                        temporary("temporary-b", true, vec![])
+                    ],
+                    two_hours
+                )
+            ),
+            TemporarySecretProblem::Several
+        );
+        let limited = RequestedItem::Permission(Permission::Http(
+            crate::HttpAccess::from_parts("api.pulumi.com", Some(&["GET".to_owned()]), None)
+                .unwrap(),
+        ));
+        policy
+            .check_submission(&declare(
+                vec![limited, temporary("temporary-pulumi", true, vec![])],
+                two_hours,
+            ))
+            .unwrap();
+        for (other, said) in [
+            (
+                RequestedItem::Set(set_id("nodejs")),
+                "permission set nodejs",
+            ),
+            (
+                RequestedItem::Permission(Permission::Tcp(
+                    crate::TcpAccess::from_parts("db.example.com", &["5432".to_owned()]).unwrap(),
+                )),
+                "raw TCP",
+            ),
+            (
+                RequestedItem::Permission(Permission::Gcp(crate::GcpRole::new("deploy").unwrap())),
+                "a GCP role",
+            ),
+        ] {
+            assert_eq!(
+                problem(
+                    &policy,
+                    &declare(
+                        vec![other, temporary("temporary-pulumi", true, vec![])],
+                        two_hours
+                    )
+                ),
+                TemporarySecretProblem::OtherItem(said.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn a_temporary_secret_s_name_is_its_owner_s_once_and_asked_for_by_nobody() {
+        let mut policy = temporary_policy();
+        policy.submit_request(pulumi("r1", "dev")).unwrap();
+        // Not by another environment of the owner's while it waits for its value...
+        let elsewhere = declaration(
+            "r2",
+            "dev2",
+            vec![temporary("temporary-pulumi", true, vec![])],
+            Some(SignedDuration::from_hours(2)),
+        );
+        assert_eq!(
+            problem(&policy, &elsewhere),
+            TemporarySecretProblem::Taken {
+                secret: secret("user:alice/temporary-pulumi"),
+                request: request_id("r1"),
+            }
+        );
+        // ...nor by the same one, into the same header again.
+        assert_eq!(
+            problem(&policy, &pulumi("r3", "dev")),
+            TemporarySecretProblem::HeaderTaken {
+                host: name("api.pulumi.com"),
+                header: "Authorization".to_owned(),
+            }
+        );
+        // Another owner names their own.
+        let mut bobs = pulumi("r4", "other");
+        bobs.items[1] = temporary("temporary-pulumi", true, vec![]);
+        policy.check_submission(&bobs).unwrap();
+        // In force, it keeps the name.
+        policy
+            .approve_with_value(
+                &request_id("r1"),
+                &alice(),
+                now(),
+                Some(now() + SignedDuration::from_hours(2)),
+            )
+            .unwrap();
+        assert!(matches!(
+            problem(&policy, &elsewhere),
+            TemporarySecretProblem::Taken { .. }
+        ));
+        // Expired, it leaves the name, and the header.
+        let later = |mut request: PermissionRequest| {
+            request.requested_at = now() + SignedDuration::from_hours(2);
+            request
+        };
+        policy.check_submission(&later(elsewhere.clone())).unwrap();
+        policy
+            .check_submission(&later(pulumi("r3", "dev")))
+            .unwrap();
+
+        // A temporary secret is asked for by nobody, by its name or in full.
+        for name in ["temporary-pulumi", "temporary-other"] {
+            let asking = request(
+                "r5",
+                "dev2",
+                vec![RequestedItem::Permission(Permission::Secret {
+                    secret: secret(&format!("user:alice/{name}")),
+                    scope: Scope::new(),
+                    inject: Vec::new(),
+                    ssh: Vec::new(),
+                })],
+            );
+            assert_eq!(
+                policy.check_submission(&asking),
+                Err(PolicyError::TemporarySecretRequested {
+                    request: request_id("r5"),
+                    secret: secret(&format!("user:alice/{name}")),
+                })
+            );
+        }
+        // Nor does a set name one.
+        let error = Policy::new(
+            vec![secret_set("sneaky", "temporary-pulumi")],
+            BTreeMap::from([(user("alice"), granted(&["sneaky"]))]),
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            PolicyError::TemporarySecretInSet {
+                permission_set: set_id("sneaky"),
+                secret: SecretName::new("temporary-pulumi").unwrap(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_request_that_declares_a_secret_is_given_back_by_its_environment_alone() {
+        let mut policy = temporary_policy();
+        policy.submit_request(pulumi("r1", "dev")).unwrap();
+        let id = request_id("r1");
+        let released_at = now() + SignedDuration::from_mins(30);
+        // Not before it is approved.
+        assert_eq!(
+            policy.release_request(&id, &env_id("dev"), released_at),
+            Err(RequestError::NotApproved(id.clone()).into())
+        );
+        policy
+            .approve_with_value(
+                &id,
+                &alice(),
+                now(),
+                Some(now() + SignedDuration::from_hours(2)),
+            )
+            .unwrap();
+        // Not by another environment, of the owner's or not.
+        for other in ["dev2", "other", "gone"] {
+            assert_eq!(
+                policy.release_request(&id, &env_id(other), released_at),
+                Err(PolicyError::UnknownRequest(id.clone())),
+                "{other}"
+            );
+        }
+        policy
+            .release_request(&id, &env_id("dev"), released_at)
+            .unwrap();
+        assert_eq!(
+            policy.request(&id).unwrap().state,
+            RequestState::Released { at: released_at }
+        );
+        assert!(temporary_grants(&policy, "dev", released_at).is_empty());
+        assert!(!policy.in_force(policy.request(&id).unwrap(), released_at));
+        // Only a request that declares a secret is given back.
+        policy
+            .submit_request(request(
+                "r2",
+                "dev",
+                vec![RequestedItem::Set(set_id("nodejs"))],
+            ))
+            .unwrap();
+        policy
+            .approve_request(&request_id("r2"), &alice(), now(), None)
+            .unwrap();
+        assert_eq!(
+            policy.release_request(&request_id("r2"), &env_id("dev"), released_at),
+            Err(PolicyError::NoTemporarySecret(request_id("r2")))
+        );
+    }
+
+    #[test]
+    fn a_temporary_secret_is_not_in_force_where_its_environment_is_another_owner_s() {
+        let mut policy = temporary_policy();
+        policy.submit_request(pulumi("r1", "dev")).unwrap();
+        policy
+            .approve_with_value(
+                &request_id("r1"),
+                &alice(),
+                now(),
+                Some(now() + SignedDuration::from_hours(2)),
+            )
+            .unwrap();
+        let request = policy.request(&request_id("r1")).unwrap().clone();
+        // `dev` is bob's now.
+        let mut moved = Policy::new(
+            vec![suffix_set("nodejs", &["npmjs.org"])],
+            declared(),
+            vec![environment("dev", user("bob"), &[])],
+        )
+        .unwrap();
+        moved.restore_request(request.clone()).unwrap();
+        assert!(!moved.in_force(&request, now()));
+        assert!(temporary_grants(&moved, "dev", now()).is_empty());
+        // Its name stays alice's until the approval expires: should `dev` be hers again
+        // before then, its grant would take the value of whatever else had the name.
+        let mut kept_by_alice = Policy::new(
+            vec![suffix_set("nodejs", &["npmjs.org"])],
+            declared(),
+            vec![
+                environment("dev", user("bob"), &[]),
+                environment("dev2", user("alice"), &[]),
+            ],
+        )
+        .unwrap();
+        kept_by_alice.restore_request(request.clone()).unwrap();
+        let mut again = declaration(
+            "r2",
+            "dev2",
+            vec![temporary("temporary-pulumi", true, vec![])],
+            Some(SignedDuration::from_hours(1)),
+        );
+        assert_eq!(
+            problem(&kept_by_alice, &again),
+            TemporarySecretProblem::Taken {
+                secret: secret("user:alice/temporary-pulumi"),
+                request: request_id("r1"),
+            }
+        );
+        again.requested_at = now() + SignedDuration::from_hours(2);
+        kept_by_alice.check_submission(&again).unwrap();
+        // `dev` is no more.
+        let mut gone = Policy::new(Vec::new(), declared(), Vec::new()).unwrap();
+        gone.restore_request(request.clone()).unwrap();
+        assert!(!gone.in_force(&request, now()));
+    }
+
+    #[test]
+    fn a_value_is_given_only_where_no_other_request_in_force_has_the_name() {
+        // Two requests of alice's under one name, as no declaration made now would let
+        // there be: one approved, and one waiting.
+        let mut policy = temporary_policy();
+        let mut approved = pulumi("r1", "dev");
+        approved.owner = Some(user("alice"));
+        approved
+            .approve(alice(), now(), Some(now() + SignedDuration::from_hours(2)))
+            .unwrap();
+        policy.restore_request(approved).unwrap();
+        let mut waiting = declaration(
+            "r2",
+            "dev2",
+            vec![temporary("temporary-pulumi", true, vec![])],
+            Some(SignedDuration::from_hours(1)),
+        );
+        waiting.owner = Some(user("alice"));
+        policy.restore_request(waiting).unwrap();
+        let taken = PolicyError::TemporarySecret {
+            request: request_id("r2"),
+            problem: TemporarySecretProblem::Taken {
+                secret: secret("user:alice/temporary-pulumi"),
+                request: request_id("r1"),
+            },
+        };
+        let fill = |policy: &mut Policy, at: Timestamp| {
+            policy.approve_with_value(
+                &request_id("r2"),
+                &alice(),
+                at,
+                Some(at + SignedDuration::from_mins(30)),
+            )
+        };
+        assert_eq!(fill(&mut policy, now()), Err(taken.clone()));
+        assert!(policy.request(&request_id("r2")).unwrap().is_pending());
+        // Once the other is over, the name is free.
+        let mut revoked = policy.clone();
+        revoked
+            .revoke_request(&request_id("r1"), &alice(), now())
+            .unwrap();
+        fill(&mut revoked, now()).unwrap();
+        // A request given its value does not stand in its own way.
+        let mut alone = temporary_policy();
+        alone.submit_request(pulumi("r3", "dev")).unwrap();
+        alone
+            .approve_with_value(
+                &request_id("r3"),
+                &alice(),
+                now(),
+                Some(now() + SignedDuration::from_hours(1)),
+            )
+            .unwrap();
     }
 }
