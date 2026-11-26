@@ -60,3 +60,11 @@ pub use ssh::{
 };
 pub use tcp::{Ports, TcpAccess, TcpError};
 pub use warpgate::{BastionAddress, MAX_WARPGATE_ROLE_LEN, WarpgateRole, WarpgateRoleError};
+
+#[cfg(test)]
+mod probe {
+    #[test]
+    fn a_test_that_fails_to_see_ci_fail() {
+        assert_eq!(1 + 1, 3);
+    }
+}
