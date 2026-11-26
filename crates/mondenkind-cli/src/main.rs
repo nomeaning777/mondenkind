@@ -108,11 +108,12 @@ enum Command {
         #[command(subcommand)]
         command: Option<CaCommand>,
     },
-    /// Ask the environment's owner for more access.
+    /// Ask the environment's owner for more access, or for a secret they are to give the
+    /// value of (--temporary-secret).
     ///
-    /// Exit status: 0 once approved (or submitted, without --wait), 3 when denied or revoked,
-    /// 4 when the request expired undecided, 5 when --wait ran out of time, 1 on any other
-    /// error (2 is left to usage errors).
+    /// Exit status: 0 once approved (or submitted, without --wait), 3 when denied, revoked or
+    /// given back, 4 when the request expired undecided, 5 when --wait ran out of time, 1 on
+    /// any other error (2 is left to usage errors).
     Request(Box<RequestArgs>),
     /// Relay redirected raw TCP connections through ProxyBox's forward proxy. Runs until
     /// stopped; for environments whose network cannot lead such connections to ProxyBox
@@ -173,6 +174,33 @@ struct RequestArgs {
     /// the secret's kind, such as `repositories` for a GitHub App.
     #[arg(long = "scope", value_name = "KEY=VALUE", requires = "secrets")]
     scope: Vec<String>,
+    /// A temporary secret to declare, for the owner to give the value of
+    /// (`mondenkind user secret fill <id>`), which approves the request. Named
+    /// `temporary-<something>`, it is the owner's and this environment's alone, and is gone
+    /// when the request ends. Say where ProxyBox puts it into requests (--inject), that this
+    /// environment reads it (--readable), or both; --for is needed. Beside it a request asks
+    /// for --domain and --read, and nothing else.
+    #[arg(
+        long = "temporary-secret",
+        value_name = "NAME",
+        group = "items",
+        requires = "requested_for"
+    )]
+    temporary_secret: Option<String>,
+    /// Where ProxyBox puts the temporary secret into requests: the host, named in full, the
+    /// header, and what the header carries, with `{value}` where the secret goes (the value
+    /// alone when left out); repeatable. Tools send the placeholder `mondenkind-injected` in
+    /// its place, as `token mondenkind-injected` for that format.
+    #[arg(
+        long = "inject",
+        value_name = "domain=HOST,header=NAME[,format=TEXT]",
+        requires = "temporary_secret"
+    )]
+    inject: Vec<String>,
+    /// Let this environment read the temporary secret (`mondenkind secret get`, `exec`).
+    /// Prefer --inject where it will do: what was read may stay here after the request ends.
+    #[arg(long, requires = "temporary_secret")]
+    readable: bool,
     /// Why the access is needed. Shown to the approver.
     #[arg(long)]
     reason: String,
@@ -206,6 +234,13 @@ enum SecretCommand {
         /// The command and its arguments, after `--`.
         #[arg(last = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
+    },
+    /// Give back a temporary secret this environment holds, once the work it was for is
+    /// done: the request that brought it ends, as if revoked, and ProxyBox forgets the
+    /// value. What was read of it is not taken back by this.
+    Release {
+        /// Its name, as `secret list` shows it or bare.
+        name: String,
     },
 }
 
@@ -416,6 +451,10 @@ enum Error {
     Scope(String),
     #[error("--tcp {0:?} is not host:ports, such as db.example.com:5432")]
     Tcp(String),
+    #[error(
+        "--inject {0:?} is not domain=HOST,header=NAME[,format=TEXT], such as domain=api.pulumi.com,header=Authorization,format=token {{value}}"
+    )]
+    Inject(String),
     #[error(
         "this environment does not hold the GCP role {role:?}; it holds {held:?}. Ask with `mondenkind request --gcp {role}`"
     )]
@@ -1113,6 +1152,18 @@ async fn secret(client: &Client, command: SecretCommand, json: bool) -> Result<E
             );
             return Ok(ExitCode::from(code));
         }
+        SecretCommand::Release { name } => {
+            let request = client.release_secret(&name).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&request)?);
+            } else {
+                println!(
+                    "gave {name} back; request {} is {}",
+                    request.id,
+                    render_state(&request.state)
+                );
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1208,7 +1259,7 @@ fn render_secret_grants(grants: &[api::SecretGrant]) -> String {
         .iter()
         .map(|grant| {
             let mut line = format!(
-                "{:width$}  {}  {}  from {}",
+                "{:width$}  {}  {}{}  from {}",
                 grant.name,
                 grant.kind,
                 if grant.readable {
@@ -1216,6 +1267,7 @@ fn render_secret_grants(grants: &[api::SecretGrant]) -> String {
                 } else {
                     "not handed out"
                 },
+                if grant.temporary { "  temporary" } else { "" },
                 grant.source
             );
             if let Some(expires_at) = grant.expires_at {
@@ -1315,6 +1367,11 @@ fn submission(args: &RequestArgs) -> Result<api::SubmitRequest, Error> {
             })
         })
         .collect::<Result<Vec<_>, Error>>()?;
+    let inject = args
+        .inject
+        .iter()
+        .map(|spec| injection(spec))
+        .collect::<Result<Vec<_>, Error>>()?;
     let items =
         args.sets
             .iter()
@@ -1354,6 +1411,15 @@ fn submission(args: &RequestArgs) -> Result<api::SubmitRequest, Error> {
                     audience: audience.clone(),
                 })
             }))
+            .chain(
+                args.temporary_secret
+                    .iter()
+                    .map(|name| api::RequestedItem::TemporarySecret {
+                        name: name.clone(),
+                        readable: args.readable,
+                        inject: inject.clone(),
+                    }),
+            )
             .collect();
     Ok(api::SubmitRequest {
         items,
@@ -1362,14 +1428,57 @@ fn submission(args: &RequestArgs) -> Result<api::SubmitRequest, Error> {
     })
 }
 
+/// What `--inject` says: `domain=HOST,header=NAME[,format=TEXT]`, in any order. A comma
+/// that starts no key of the three belongs to the value before it: a format may hold one.
+fn injection(spec: &str) -> Result<api::Injection, Error> {
+    let bad = || Error::Inject(spec.to_owned());
+    let mut fields: Vec<(&str, String)> = Vec::new();
+    for part in spec.split(',') {
+        let key = part
+            .split_once('=')
+            .map(|(key, _)| key)
+            .filter(|key| ["domain", "header", "format"].contains(key));
+        match (key, fields.last_mut()) {
+            (Some(key), _) => {
+                if fields.iter().any(|(seen, _)| *seen == key) {
+                    return Err(bad());
+                }
+                fields.push((key, part[key.len() + 1..].to_owned()));
+            }
+            (None, Some((_, value))) => {
+                value.push(',');
+                value.push_str(part);
+            }
+            (None, None) => return Err(bad()),
+        }
+    }
+    let field = |name: &str| {
+        fields
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.clone())
+    };
+    let (Some(domain), Some(header)) = (field("domain"), field("header")) else {
+        return Err(bad());
+    };
+    if domain.is_empty() || header.is_empty() {
+        return Err(bad());
+    }
+    Ok(api::Injection {
+        domain,
+        header,
+        format: field("format"),
+    })
+}
+
 /// The exit status for a request in `state`, after `waited` or not.
 fn exit_code(state: &api::RequestState, waited: bool) -> ExitCode {
     match state {
         api::RequestState::Pending if waited => ExitCode::from(EXIT_WAIT_TIMEOUT),
         api::RequestState::Pending | api::RequestState::Approved { .. } => ExitCode::SUCCESS,
-        api::RequestState::Denied { .. } | api::RequestState::Revoked { .. } => {
-            ExitCode::from(EXIT_DENIED)
-        }
+        api::RequestState::Denied { .. }
+        | api::RequestState::Revoked { .. }
+        | api::RequestState::Released { .. } => ExitCode::from(EXIT_DENIED),
         api::RequestState::Expired => ExitCode::from(EXIT_EXPIRED),
     }
 }
@@ -1597,6 +1706,28 @@ fn render_items(items: &[api::RequestedItem]) -> Vec<String> {
             api::RequestedItem::Permission(api::Permission::Warpgate { role }) => {
                 format!("warpgate role {role:?}")
             }
+            api::RequestedItem::TemporarySecret {
+                name,
+                readable,
+                inject,
+            } => {
+                let mut uses: Vec<String> = inject
+                    .iter()
+                    .map(|target| match &target.format {
+                        Some(format) => {
+                            format!(
+                                "sent to {} in {} as {format:?}",
+                                target.domain, target.header
+                            )
+                        }
+                        None => format!("sent to {} in {}", target.domain, target.header),
+                    })
+                    .collect();
+                if *readable {
+                    uses.push("readable".to_owned());
+                }
+                format!("temporary secret {name} ({})", uses.join("; "))
+            }
         })
         .collect()
 }
@@ -1658,6 +1789,9 @@ fn render_state(state: &api::RequestState) -> String {
         },
         api::RequestState::Expired => "expired without a decision".to_owned(),
         api::RequestState::Revoked { by, .. } => format!("revoked by {by}"),
+        api::RequestState::Released { at } => {
+            format!("given back by the environment at {}", time(*at))
+        }
     }
 }
 
@@ -2073,6 +2207,9 @@ mod tests {
             gcp: vec![],
             jwt: vec![],
             scope: vec!["repositories=nomeaning777/tot".into()],
+            temporary_secret: None,
+            inject: Vec::new(),
+            readable: false,
             reason: "deploy".into(),
             requested_for: Some("2h".parse().unwrap()),
             wait: false,
@@ -2130,6 +2267,7 @@ mod tests {
                     },
                 ],
                 readable: false,
+                temporary: false,
             },
             api::SecretGrant {
                 name: "group:infra/app".into(),
@@ -2143,13 +2281,163 @@ mod tests {
                 expires_at: Some("2026-11-06T05:00:00Z".parse().unwrap()),
                 inject: Vec::new(),
                 readable: true,
+                temporary: false,
+            },
+            api::SecretGrant {
+                name: "user:alice/temporary-pulumi".into(),
+                kind: "opaque".into(),
+                description: String::new(),
+                scope: std::collections::BTreeMap::new(),
+                source: "request:r2".into(),
+                expires_at: Some("2026-11-06T07:00:00Z".parse().unwrap()),
+                inject: vec![api::InjectionTarget {
+                    domain: "api.pulumi.com".into(),
+                    header: "Authorization".into(),
+                    paths: None,
+                    methods: None,
+                    always: false,
+                    placeholder: None,
+                }],
+                readable: false,
+                temporary: true,
             },
         ];
         assert_eq!(
             render_secret_grants(&grants),
-            "user:alice/github-token  github-token  not handed out  from set:github  -> api.github.com Authorization as mondenkind-injected:bot, uploads.github.com Authorization POST,PUT /repos/** always  PAT\n\
-             group:infra/app          opaque  readable  from request:r1 until 2026-11-06T05:00:00Z  {repositories=x/*}\n"
+            "user:alice/github-token      github-token  not handed out  from set:github  -> api.github.com Authorization as mondenkind-injected:bot, uploads.github.com Authorization POST,PUT /repos/** always  PAT\n\
+             group:infra/app              opaque  readable  from request:r1 until 2026-11-06T05:00:00Z  {repositories=x/*}\n\
+             user:alice/temporary-pulumi  opaque  not handed out  temporary  from request:r2 until 2026-11-06T07:00:00Z  -> api.pulumi.com Authorization\n"
         );
+    }
+
+    #[test]
+    fn a_temporary_secret_is_declared_with_where_it_goes_and_for_how_long() {
+        let cli = Cli::try_parse_from([
+            "mondenkind",
+            "request",
+            "--temporary-secret",
+            "temporary-pulumi",
+            "--inject",
+            "domain=api.pulumi.com,header=Authorization,format=token {value}",
+            "--domain",
+            "api.pulumi.com",
+            "--reason",
+            "pulumi up",
+            "--for",
+            "2h",
+        ])
+        .unwrap();
+        let Command::Request(args) = cli.command else {
+            panic!("not request: {:?}", cli.command);
+        };
+        let body = submission(&args).unwrap();
+        assert_eq!(
+            serde_json::to_value(&body).unwrap(),
+            serde_json::json!({
+                "items": [
+                    {"permission": {"domain": "api.pulumi.com"}},
+                    {"temporary_secret": {
+                        "name": "temporary-pulumi",
+                        "inject": [{"domain": "api.pulumi.com", "header": "Authorization", "format": "token {value}"}],
+                    }},
+                ],
+                "reason": "pulumi up",
+                "requested_for": "PT2H",
+            })
+        );
+        assert_eq!(
+            render_items(&body.items),
+            [
+                "domain api.pulumi.com",
+                "temporary secret temporary-pulumi (sent to api.pulumi.com in Authorization as \"token {value}\")"
+            ]
+        );
+        // Read, by itself.
+        let cli = Cli::try_parse_from([
+            "mondenkind",
+            "request",
+            "--temporary-secret",
+            "temporary-db",
+            "--readable",
+            "--reason",
+            "migrate",
+            "--for",
+            "1h",
+        ])
+        .unwrap();
+        let Command::Request(args) = cli.command else {
+            panic!("not request");
+        };
+        assert_eq!(
+            render_items(&submission(&args).unwrap().items),
+            ["temporary secret temporary-db (readable)"]
+        );
+        // --for is needed, and --inject and --readable go with a temporary secret only.
+        for line in [
+            &[
+                "mondenkind",
+                "request",
+                "--temporary-secret",
+                "temporary-db",
+                "--readable",
+                "--reason",
+                "r",
+            ][..],
+            &[
+                "mondenkind",
+                "request",
+                "--domain",
+                "a.example",
+                "--readable",
+                "--reason",
+                "r",
+            ][..],
+            &[
+                "mondenkind",
+                "request",
+                "--domain",
+                "a.example",
+                "--inject",
+                "domain=a.example,header=X",
+                "--reason",
+                "r",
+            ][..],
+        ] {
+            assert!(Cli::try_parse_from(line).is_err(), "{line:?}");
+        }
+        let cli = Cli::try_parse_from(["mondenkind", "secret", "release", "temporary-db"]).unwrap();
+        assert!(
+            matches!(cli.command, Command::Secret(SecretCommand::Release { ref name }) if name == "temporary-db")
+        );
+    }
+
+    #[test]
+    fn an_injection_is_written_as_keys_and_values() {
+        let read = |spec: &str| injection(spec).map(|i| (i.domain, i.header, i.format));
+        assert_eq!(
+            read("domain=api.pulumi.com,header=Authorization").unwrap(),
+            ("api.pulumi.com".into(), "Authorization".into(), None)
+        );
+        // In any order, and a format may hold commas and `=`.
+        assert_eq!(
+            read("format=Basic {basic:me},x=1,domain=h.example,header=X-Key").unwrap(),
+            (
+                "h.example".into(),
+                "X-Key".into(),
+                Some("Basic {basic:me},x=1".into())
+            )
+        );
+        for bad in [
+            "",
+            "api.pulumi.com",
+            "domain=api.pulumi.com",
+            "header=Authorization",
+            "domain=,header=X",
+            "domain=a.example,header=X,domain=b.example",
+            "host=a.example,header=X",
+        ] {
+            assert!(matches!(injection(bad), Err(Error::Inject(_))), "{bad}");
+        }
     }
 
     #[test]
@@ -2251,6 +2539,9 @@ mod tests {
             gcp: vec![],
             jwt: vec![],
             scope: vec![],
+            temporary_secret: None,
+            inject: Vec::new(),
+            readable: false,
             reason: "docs".into(),
             requested_for: None,
             wait: false,
@@ -2295,6 +2586,14 @@ mod tests {
         assert_eq!(exit_code(&approved, true), ExitCode::SUCCESS);
         assert_eq!(exit_code(&denied, true), ExitCode::from(EXIT_DENIED));
         assert_eq!(exit_code(&revoked, false), ExitCode::from(EXIT_DENIED));
+        assert_eq!(
+            exit_code(&api::RequestState::Released { at }, false),
+            ExitCode::from(EXIT_DENIED)
+        );
+        assert_eq!(
+            render_state(&api::RequestState::Released { at }),
+            "given back by the environment at 1970-01-01T00:00:00Z"
+        );
         assert_eq!(
             exit_code(&api::RequestState::Expired, true),
             ExitCode::from(EXIT_EXPIRED)
