@@ -387,9 +387,9 @@ async fn upstream_request(
 /// `Mcp-Method` and `Mcp-Name` for a message, made from its body. A server of 2026-07-28
 /// refuses a request that lacks them or whose headers say something else than its body
 /// (`-32020`); made from what ProxyBox read, whatever the client sent, they name what
-/// ProxyBox checked. A response has neither; `Mcp-Name` is for the three methods that act
-/// on something named. Servers of earlier versions ignore both, as they do any header they
-/// do not know.
+/// ProxyBox checked. A response has neither; `Mcp-Name` is for the methods that act on
+/// something named: a tool, a resource or a prompt, and a task of the Tasks extension.
+/// Servers of earlier versions ignore both, as they do any header they do not know.
 fn mirrored_headers(message: &Value) -> Vec<(&'static str, HeaderValue)> {
     let Some(method) = message["method"].as_str() else {
         return Vec::new();
@@ -403,6 +403,7 @@ fn mirrored_headers(message: &Value) -> Vec<(&'static str, HeaderValue)> {
     let name = match method {
         "tools/call" | "prompts/get" => message["params"]["name"].as_str(),
         "resources/read" => message["params"]["uri"].as_str(),
+        "tasks/get" | "tasks/update" | "tasks/cancel" => message["params"]["taskId"].as_str(),
         _ => None,
     };
     if let Some(name) = name {
@@ -805,6 +806,7 @@ pub(crate) mod tests {
         let name = match method {
             "tools/call" | "prompts/get" => &message["params"]["name"],
             "resources/read" => &message["params"]["uri"],
+            "tasks/get" | "tasks/update" | "tasks/cancel" => &message["params"]["taskId"],
             _ => return Ok(()),
         };
         if decode_header_value(&one("mcp-name")?) != name.as_str().unwrap() {
@@ -1366,6 +1368,18 @@ addresses = ["{DEV_IP}/32"]
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");
 
+        // A task of the Tasks extension is named by its id.
+        let (status, _, body) = call(
+            &policy,
+            DEV_IP,
+            "POST",
+            "/v1/mcp/docs",
+            Some(rpc(6, "tasks/get", json!({"taskId": "task-7"}))),
+            &[PROTOCOL_VERSION],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
         // A notification has its method said too.
         let (status, _, body) = call(
             &policy,
@@ -1413,6 +1427,7 @@ addresses = ["{DEV_IP}/32"]
                 ("tools/call", Some("get-library-docs")),
                 ("resources/read", Some("file:///projects/myapp/config.json")),
                 ("prompts/get", Some("=?base64?6KaB57SE?=")),
+                ("tasks/get", Some("task-7")),
                 ("notifications/initialized", None),
             ]
         );
@@ -1671,7 +1686,17 @@ addresses = ["{DEV_IP}/32"]
             headers(rpc(1, "tools/call", json!({"name": 7}))),
             [("mcp-method", "tools/call".to_owned())]
         );
-        // Only the three methods have a name said.
+        // A task is named by its id.
+        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
+            assert_eq!(
+                headers(rpc(1, method, json!({"taskId": "task-7"}))),
+                [
+                    ("mcp-method", method.to_owned()),
+                    ("mcp-name", "task-7".to_owned()),
+                ]
+            );
+        }
+        // Other methods have no name said.
         assert_eq!(
             headers(rpc(1, "completion/complete", json!({"name": "x"}))),
             [("mcp-method", "completion/complete".to_owned())]

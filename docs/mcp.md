@@ -94,12 +94,21 @@ enable <name>`).
 - Everything else, `initialize`, notifications, resources, prompts, the server's own event
   stream (`GET`) and session termination (`DELETE`), is passed through, with
   `Mcp-Session-Id` and `MCP-Protocol-Version` in both directions.
-- `Mcp-Method` and `Mcp-Name`, which a server of protocol version 2026-07-28 wants on every
-  request and checks against the body (`-32020` otherwise), are made by ProxyBox from the
-  message it read, whatever the client sent: the server hears of the tool, resource or
-  prompt ProxyBox checked. A name that is not plain ASCII is Base64-encoded, as the
-  specification says (`=?base64?...?=`). Servers of earlier versions get them too, and
-  ignore them as they do any header they do not know.
+- `Mcp-Method` and `Mcp-Name` are made by ProxyBox from the message it read, whatever the
+  client sent: the server hears of the tool, resource or prompt ProxyBox checked. A server
+  of protocol version 2026-07-28 checks them against the body, and refuses a request that
+  lacks one it wants (`-32020`). `Mcp-Method` goes with every request, and says its
+  `method`. `Mcp-Name` goes with these, and says:
+
+  | Method                                      | `Mcp-Name`      |
+  | ------------------------------------------- | --------------- |
+  | `tools/call`, `prompts/get`                 | `params.name`   |
+  | `resources/read`                            | `params.uri`    |
+  | `tasks/get`, `tasks/update`, `tasks/cancel` | `params.taskId` |
+
+  The last three are of the Tasks extension. A name that is not plain ASCII is
+  Base64-encoded, as the specification says (`=?base64?...?=`). Servers of earlier versions
+  get the headers too, and ignore them as they do any header they do not know.
 - The `Mcp-Param-*` headers, the arguments a tool marks with `x-mcp-header` (2026-07-28),
   are passed on as the client sent them; the server checks them against the arguments. One
   named like a header ProxyBox puts a credential into for the server's host is not: what
