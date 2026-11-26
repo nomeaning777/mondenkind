@@ -1297,16 +1297,23 @@ fn start_slack(
     ))
 }
 
-/// How often pending requests are checked against the pending timeout.
+/// How often pending requests are checked against the pending timeout, and the values of
+/// temporary secrets against the end of their requests.
 const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Expires overdue permission requests, forever.
+/// Expires overdue permission requests, and forgets the values of temporary secrets whose
+/// requests ended, forever.
 async fn expire_overdue_requests(policy: SharedPolicy, notifications: Notifications) {
     let mut ticks = tokio::time::interval(SWEEP_INTERVAL);
     loop {
         ticks.tick().await;
-        let (expired, saved) =
-            state::write(&policy).expire_overdue_requests(jiff::Timestamp::now());
+        let now = jiff::Timestamp::now();
+        let (expired, saved) = {
+            let mut policy = state::write(&policy);
+            let expired = policy.expire_overdue_requests(now);
+            policy.forget_ended_temporary_secrets(now);
+            expired
+        };
         if let Err(error) = saved {
             error!(%error, "expiry not saved");
         }

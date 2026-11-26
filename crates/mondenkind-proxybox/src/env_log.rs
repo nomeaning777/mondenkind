@@ -524,6 +524,13 @@ pub fn judge(
             set.permissions.iter().any(covers) || ssh_covers(set, &entry.subject)
         }),
         RequestedItem::Permission(permission) => covers(permission),
+        // What it would grant once its value is given.
+        RequestedItem::TemporarySecret { secret, inject, .. } => covers(&Permission::Secret {
+            secret: mondenkind_core::SecretRef::new(environment.owner.clone(), secret.clone()),
+            scope: Default::default(),
+            inject: inject.clone(),
+            ssh: Vec::new(),
+        }),
     };
     if let Some(request) = policy
         .requests_of(environment)

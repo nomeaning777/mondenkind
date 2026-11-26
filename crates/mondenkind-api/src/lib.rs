@@ -87,6 +87,30 @@ pub enum RequestedItem {
     Set(String),
     /// A single permission proposed by the requester.
     Permission(Permission),
+    /// A temporary secret the environment declares, for its owner to give the value of
+    /// (`POST /v1/requests/{id}/fill` on the user API), which is what approves the request.
+    /// It is the owner's, and the environment's alone; ProxyBox puts it into requests as
+    /// `inject` says, and hands it out when `readable`. A request declares one at most,
+    /// beside domains and HTTP access and nothing else.
+    TemporarySecret {
+        /// Begins with `temporary-`; unique among the owner's requests pending or in force.
+        name: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        readable: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        inject: Vec<Injection>,
+    },
+}
+
+/// Where a temporary secret's value goes: a header on requests to one host, named in full.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Injection {
+    pub domain: String,
+    pub header: String,
+    /// The header's value, with `{value}` (or `{basic:<user>}`) where the secret goes; the
+    /// value itself when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
 
 /// Body of `POST /v1/requests`.
@@ -121,6 +145,11 @@ pub enum RequestState {
     Expired,
     Revoked {
         by: String,
+        at: Timestamp,
+    },
+    /// Given back by the environment that asked: only a request that declares a temporary
+    /// secret is.
+    Released {
         at: Timestamp,
     },
 }
@@ -565,6 +594,10 @@ pub struct SecretGrant {
     /// Whether `GET /v1/secrets/{name}` hands the value out; otherwise it is only injected.
     #[serde(default)]
     pub readable: bool,
+    /// Whether it is a temporary secret: one the environment declared, gone when the request
+    /// that brought it ends (`expires_at`), or is given back (`POST /v1/secrets/{name}/release`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporary: bool,
 }
 
 /// One SSH key ProxyBox holds that an environment may log in with, from `GET /v1/ssh`.
@@ -972,6 +1005,28 @@ pub struct Approval {
     pub expires_in: Option<Span>,
 }
 
+/// Body of `POST /v1/requests/{id}/fill` on the user API: the value of the temporary secret
+/// the request declares, which approves it. Given once; there is no giving another.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FillSecret {
+    /// The value. Never given back but to the environment, and only where it was declared
+    /// readable.
+    pub value: String,
+    /// How long it lasts from now, when shorter than the request asks; as long as it asks
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in: Option<Span>,
+}
+
+impl std::fmt::Debug for FillSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FillSecret")
+            .field("expires_in", &self.expires_in)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Body of `POST /v1/requests/{id}/deny` on the user API; see [`Approval`] about `by`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1022,6 +1077,9 @@ pub enum ErrorCode {
     SecretExists,
     /// ProxyBox does not sign this with the SSH key: not a login, or not one a set allows.
     SshRefused,
+    /// The request declares a temporary secret, and is approved only by giving its value
+    /// (`POST /v1/requests/{id}/fill` on the user API).
+    ValueRequired,
     Internal,
     #[serde(other)]
     Unknown,
@@ -1107,6 +1165,59 @@ mod tests {
                 "name": "user:alice/github-app",
                 "scope": {"repositories": "nomeaning777/tot"}
             }}})
+        );
+    }
+
+    #[test]
+    fn a_temporary_secret_is_declared_with_what_it_says_only() {
+        let declared = RequestedItem::TemporarySecret {
+            name: "temporary-pulumi".into(),
+            readable: false,
+            inject: vec![Injection {
+                domain: "api.pulumi.com".into(),
+                header: "Authorization".into(),
+                format: Some("token {value}".into()),
+            }],
+        };
+        assert_eq!(
+            roundtrip(&declared),
+            json!({"temporary_secret": {
+                "name": "temporary-pulumi",
+                "inject": [{"domain": "api.pulumi.com", "header": "Authorization", "format": "token {value}"}],
+            }})
+        );
+        let read: RequestedItem = serde_json::from_value(
+            json!({"temporary_secret": {"name": "temporary-db", "readable": true}}),
+        )
+        .unwrap();
+        assert_eq!(
+            read,
+            RequestedItem::TemporarySecret {
+                name: "temporary-db".into(),
+                readable: true,
+                inject: Vec::new(),
+            }
+        );
+        assert_eq!(
+            roundtrip(&RequestState::Released {
+                at: "2026-11-05T10:30:00Z".parse().unwrap()
+            }),
+            json!({"state": "released", "at": "2026-11-05T10:30:00Z"})
+        );
+    }
+
+    #[test]
+    fn a_value_is_given_with_a_time_at_most_and_never_printed() {
+        let fill: FillSecret =
+            serde_json::from_value(json!({"value": "pul-abc", "expires_in": "1h"})).unwrap();
+        assert_eq!(fill.value, "pul-abc");
+        assert!(!format!("{fill:?}").contains("pul-abc"));
+        assert!(
+            serde_json::from_value::<FillSecret>(json!({"value": "x", "by": "alice"})).is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorCode::ValueRequired).unwrap(),
+            json!("value_required")
         );
     }
 

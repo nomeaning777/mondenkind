@@ -14,10 +14,13 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use jiff::Timestamp;
 use mondenkind_core::SecretRef;
 use mondenkind_core::{
-    BastionAddress, GroupId, PermissionRequest, Policy, PolicyError, RequestId, RequestLimits,
-    UserId,
+    BastionAddress, GroupId, IsolatedEnvironment, PermissionRequest, Policy, PolicyError,
+    Principal, RequestId, RequestLimits, RequestState, SecretName, TEMPORARY_SECRET_PREFIX, UserId,
 };
-use mondenkind_store::{AuditEvent, Definitions, OwnedSecret, Store, StoreError, Via};
+use mondenkind_store::{
+    AuditEvent, Definitions, OwnedSecret, SecretKind, SecretSource, SecretSpec, Store, StoreError,
+    TemporarySecret, Via,
+};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
@@ -96,9 +99,41 @@ pub enum WriteError {
     /// happened.
     #[error(transparent)]
     Variable(#[from] Box<mondenkind_store::UnreadableVariable>),
+    /// An owner's secret would take a name that is a temporary secret's; nothing happened.
+    #[error(
+        "{name}: a name beginning with {TEMPORARY_SECRET_PREFIX} is a temporary secret's, which an environment declares and its owner fills in (mondenkind user secret fill)"
+    )]
+    Reserved { name: SecretName },
     /// The change took effect but was not recorded.
     #[error("the change took effect but could not be saved and will be lost on restart: {0}")]
     Store(#[from] StoreError),
+    /// The change could not be recorded, and was not made.
+    #[error("nothing changed: it could not be saved: {0}")]
+    NotSaved(StoreError),
+}
+
+/// Why the value of a temporary secret was forgotten, as the audit trail says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Forgotten {
+    /// The request that brought it expired.
+    Expired,
+    /// The request was revoked; or, for the owner, the secret removed.
+    Revoked,
+    /// The environment gave the request back.
+    Released,
+    /// The environment is gone, or is another owner's now.
+    EnvironmentGone,
+}
+
+impl Forgotten {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Forgotten::Expired => "expired",
+            Forgotten::Revoked => "revoked",
+            Forgotten::Released => "released",
+            Forgotten::EnvironmentGone => "environment-gone",
+        }
+    }
 }
 
 /// A policy whose changes are written to the store. Reads go straight to the policy.
@@ -181,6 +216,9 @@ impl PersistentPolicy {
         );
         let mut loaded = Self::new(policy, definitions, store);
         loaded.applied = applied;
+        // What ended while ProxyBox was not running, or since a definitions file was applied
+        // without it, goes now; the rest is put beside the owners' secrets.
+        loaded.forget_ended_temporary_secrets(Timestamp::now());
         Ok(loaded)
     }
 
@@ -205,6 +243,11 @@ impl PersistentPolicy {
     /// and rebuilds the policy with it. A name the definitions declare for that owner is the
     /// definitions', and refused.
     pub fn put_owned_secret(&mut self, secret: OwnedSecret) -> Result<(), WriteError> {
+        if secret.name.is_temporary() {
+            return Err(WriteError::Reserved {
+                name: secret.name.clone(),
+            });
+        }
         if self.applied.secret(&secret.owner, &secret.name).is_some() {
             return Err(WriteError::Declared {
                 owner: secret.owner.clone(),
@@ -328,6 +371,272 @@ impl PersistentPolicy {
         let (limits, bastion) = (self.policy.request_limits(), self.policy.bastion().cloned());
         self.policy = build(&definitions, limits, bastion, requests);
         self.definitions = definitions;
+        self.refresh_temporary_secrets();
+    }
+
+    /// Puts the values of the temporary secrets the store keeps beside the owners' secrets,
+    /// and takes away the ones it no longer keeps. They are not declared to the policy,
+    /// which knows them by the requests that bring them, and they are looked up as any
+    /// other secret (`secret list`, `get`, `exec`, injection).
+    fn refresh_temporary_secrets(&mut self) {
+        let kept = match self.store.temporary_secrets() {
+            Ok(kept) => kept,
+            Err(error) => {
+                error!(%error, "could not read the temporary secrets; none is used until they are read");
+                Vec::new()
+            }
+        };
+        for secrets in self.definitions.secrets.values_mut() {
+            secrets.retain(|name, _| !name.is_temporary());
+        }
+        for secret in kept {
+            let Some(request) = self.policy.request(&secret.request) else {
+                continue;
+            };
+            // Only while the request is approved, for an environment it is: the value of one
+            // that ended is kept no longer than until it is noticed, and used by no grant.
+            let theirs = self
+                .policy
+                .environment(&request.environment)
+                .is_some_and(|environment| self.policy.is_request_of(environment, request));
+            if !theirs || !matches!(request.state, RequestState::Approved { .. }) {
+                continue;
+            }
+            let (Some(secret_ref), Some(declared)) = (
+                temporary_ref(&self.policy, request),
+                request.temporary_secret(),
+            ) else {
+                continue;
+            };
+            self.definitions
+                .secrets
+                .entry(secret_ref.owner)
+                .or_default()
+                .insert(
+                    secret_ref.name,
+                    SecretSpec {
+                        kind: SecretKind::Opaque,
+                        source: SecretSource::Stored {
+                            nonce: secret.nonce,
+                            sealed: secret.sealed,
+                        },
+                        description: String::new(),
+                        readable: declared.readable,
+                    },
+                );
+        }
+    }
+
+    /// Approves request `id`, which declares a temporary secret, as `by` gives its value
+    /// through `via`, to last until `expires_at`. The value comes sealed already, for the
+    /// secret it is ([`temporary_ref`]). The approval and the value are recorded together:
+    /// when they cannot be, neither is made.
+    pub fn fill_temporary_secret(
+        &mut self,
+        id: &RequestId,
+        by: &UserId,
+        at: Timestamp,
+        expires_at: Timestamp,
+        (nonce, sealed): (Vec<u8>, Vec<u8>),
+        via: Via,
+    ) -> Result<(), WriteError> {
+        let before = self.policy.clone();
+        self.policy
+            .approve_with_value(id, by, at, Some(expires_at))?;
+        let request = self.policy.request(id).expect("approved just now");
+        let secret = TemporarySecret {
+            request: id.clone(),
+            nonce,
+            sealed,
+            filled_at: at,
+            filled_by: by.clone(),
+        };
+        if let Err(error) = self
+            .store
+            .fill_temporary_secret(request, at, Some(via), &secret)
+        {
+            error!(request = %id, %error, "could not keep a temporary secret; the request stays pending");
+            self.policy = before;
+            return Err(WriteError::NotSaved(error));
+        }
+        let request = request.clone();
+        self.refresh_temporary_secrets();
+        self.changed();
+        let declared = request.temporary_secret().expect("approved with a value");
+        let mut event = AuditEvent::new("secret.stored", at)
+            .actor(by)
+            .via(via)
+            .environment(&request.environment)
+            .detail(serde_json::json!({
+                "request": request.id.as_str(),
+                "kind": "opaque",
+                "temporary": true,
+                "readable": declared.readable,
+                "inject": declared.inject.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                "expires_at": expires_at,
+            }));
+        if let Some(secret) = temporary_ref(&self.policy, &request) {
+            event = event.subject(secret);
+        }
+        if let Err(error) = self.store.record_audit(&event) {
+            error!(%error, "could not put a temporary secret on the audit trail");
+        }
+        Ok(())
+    }
+
+    /// Gives back, for `environment`, the request in force that brought its temporary
+    /// secret `name`, and forgets the value with it. The request given back; none when no
+    /// request of the environment's in force declares such a secret.
+    pub fn release_temporary_secret(
+        &mut self,
+        environment: &IsolatedEnvironment,
+        name: &SecretName,
+        at: Timestamp,
+    ) -> Result<Option<RequestId>, WriteError> {
+        let Some(id) = self
+            .policy
+            .requests_of(environment)
+            .find(|request| {
+                request
+                    .temporary_secret()
+                    .is_some_and(|declared| declared.secret == name)
+                    && self.policy.in_force(request, at)
+            })
+            .map(|request| request.id.clone())
+        else {
+            return Ok(None);
+        };
+        self.policy.release_request(&id, &environment.id, at)?;
+        self.changed();
+        self.record_ending(&id, at, Via::Environment, Forgotten::Released, None)?;
+        Ok(Some(id))
+    }
+
+    /// The request in force at `now` that brought `owner`'s temporary secret `name`, if any.
+    pub fn temporary_secret_request(
+        &self,
+        owner: &Principal,
+        name: &SecretName,
+        now: Timestamp,
+    ) -> Option<&PermissionRequest> {
+        self.policy.requests().find(|request| {
+            request
+                .temporary_secret()
+                .is_some_and(|declared| declared.secret == name)
+                && temporary_ref(&self.policy, request).is_some_and(|secret| secret.owner == *owner)
+                && self.policy.in_force(request, now)
+        })
+    }
+
+    /// Forgets the values of the temporary secrets whose requests are not in force at `now`:
+    /// expired, or for an environment that is gone or someone else's now; or revoked or
+    /// given back where forgetting it then failed. Each is put on the audit trail. The
+    /// requests whose values went.
+    pub fn forget_ended_temporary_secrets(&mut self, now: Timestamp) -> Vec<RequestId> {
+        let kept = match self.store.temporary_secrets() {
+            Ok(kept) => kept,
+            Err(error) => {
+                error!(%error, "could not read the temporary secrets to forget the ones that ended");
+                return Vec::new();
+            }
+        };
+        let mut forgotten = Vec::new();
+        for secret in kept {
+            let Some(reason) = self.why_ended(&secret.request, now) else {
+                continue;
+            };
+            match self.store.delete_temporary_secret(&secret.request) {
+                Ok(_) => {
+                    info!(request = %secret.request, reason = reason.as_str(), "temporary secret forgotten");
+                    self.audit_forgotten(&secret.request, reason, None, Via::System, now);
+                    forgotten.push(secret.request);
+                }
+                Err(error) => {
+                    error!(request = %secret.request, %error, "could not forget a temporary secret that ended");
+                }
+            }
+        }
+        self.refresh_temporary_secrets();
+        forgotten
+    }
+
+    /// Why the value of `id`'s temporary secret is no longer to be kept at `now`, if it is
+    /// not.
+    fn why_ended(&self, id: &RequestId, now: Timestamp) -> Option<Forgotten> {
+        // The store keeps no value without its request, and every request is put back.
+        let Some(request) = self.policy.request(id) else {
+            return Some(Forgotten::EnvironmentGone);
+        };
+        let ended = match &request.state {
+            RequestState::Approved { expires_at, .. } => expires_at
+                .is_some_and(|end| end <= now)
+                .then_some(Forgotten::Expired),
+            RequestState::Released { .. } => Some(Forgotten::Released),
+            RequestState::Expired => Some(Forgotten::Expired),
+            RequestState::Pending | RequestState::Denied { .. } | RequestState::Revoked { .. } => {
+                Some(Forgotten::Revoked)
+            }
+        };
+        ended
+            .or_else(|| (!self.policy.in_force(request, now)).then_some(Forgotten::EnvironmentGone))
+    }
+
+    /// Records the request `id` as it now stands, out of force, and forgets its temporary
+    /// secret's value in the same write. A value that could not be forgotten then goes with
+    /// the next sweep.
+    fn record_ending(
+        &mut self,
+        id: &RequestId,
+        at: Timestamp,
+        via: Via,
+        reason: Forgotten,
+        actor: Option<&UserId>,
+    ) -> Result<(), WriteError> {
+        let request = self
+            .policy
+            .request(id)
+            .expect("recorded right after a change");
+        let forgot = self
+            .store
+            .record_request_forgetting_secret(request, at, Some(via))
+            .map_err(|e| {
+                error!(request = %id, error = %e, "could not save the request");
+                WriteError::Store(e)
+            });
+        self.refresh_temporary_secrets();
+        if forgot? {
+            self.audit_forgotten(id, reason, actor, via, at);
+        }
+        Ok(())
+    }
+
+    /// Puts the forgetting of `id`'s temporary secret on the audit trail.
+    fn audit_forgotten(
+        &self,
+        id: &RequestId,
+        reason: Forgotten,
+        actor: Option<&UserId>,
+        via: Via,
+        at: Timestamp,
+    ) {
+        let mut event = AuditEvent::new("secret.deleted", at)
+            .via(via)
+            .detail(serde_json::json!({
+                "request": id.as_str(),
+                "reason": reason.as_str(),
+            }));
+        if let Some(actor) = actor {
+            event = event.actor(actor);
+        }
+        if let Some(request) = self.policy.request(id) {
+            event = event.environment(&request.environment);
+            if let Some(secret) = temporary_ref(&self.policy, request) {
+                event = event.subject(secret);
+            }
+        }
+        if let Err(error) = self.store.record_audit(&event) {
+            error!(%error, "could not put a forgotten temporary secret on the audit trail");
+        }
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -396,6 +705,8 @@ impl PersistentPolicy {
         );
         self.applied = definitions;
         self.rebuild(merged);
+        // The values of environments that are gone, or another owner's now, go with them.
+        self.forget_ended_temporary_secrets(Timestamp::now());
         self.changed();
         info!(
             permission_sets = self.definitions.permission_sets.len(),
@@ -462,6 +773,13 @@ impl PersistentPolicy {
     ) -> Result<(), WriteError> {
         self.policy.revoke_request(id, by, at)?;
         self.changed();
+        if self
+            .policy
+            .request(id)
+            .is_some_and(|request| request.temporary_secret().is_some())
+        {
+            return self.record_ending(id, at, via, Forgotten::Revoked, Some(by));
+        }
         self.record(id, at, via)
     }
 
@@ -497,6 +815,19 @@ pub fn with_owned(applied: &Definitions, owned: &[OwnedSecret]) -> Definitions {
             .or_insert_with(|| secret.spec.clone());
     }
     definitions
+}
+
+/// The temporary secret `request` declares, as the secret it is: the owner's of the
+/// environment it was made from, under the name it declares. None for a request that
+/// declares none, or whose owner is not known.
+pub fn temporary_ref(policy: &Policy, request: &PermissionRequest) -> Option<SecretRef> {
+    let declared = request.temporary_secret()?;
+    let owner = request.owner.clone().or_else(|| {
+        policy
+            .environment(&request.environment)
+            .map(|environment| environment.owner.clone())
+    })?;
+    Some(SecretRef::new(owner, declared.secret.clone()))
 }
 
 /// Puts an application of the definitions on the audit trail: how many of what, and what
@@ -606,6 +937,7 @@ mod tests {
         policy.set_request_limits(RequestLimits {
             pending_timeout: SignedDuration::from_mins(10),
             default_max_duration: None,
+            ..RequestLimits::default()
         });
         policy
     }

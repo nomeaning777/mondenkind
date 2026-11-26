@@ -102,6 +102,7 @@ pub fn environment_router(state: ApiState) -> Router {
         .route("/v1/requests/{id}", get(get_own_request))
         .route("/v1/secrets", get(list_secrets))
         .route("/v1/secrets/{name}", get(get_secret))
+        .route("/v1/secrets/{name}/release", post(release_secret))
         .route("/v1/ssh", get(list_ssh_keys))
         .route("/v1/ssh/sign", post(sign_ssh))
         .route("/v1/warpgate", get(warpgate_status))
@@ -223,7 +224,12 @@ impl From<PolicyError> for ApiError {
             PolicyError::NotRequestable { .. }
             | PolicyError::SecretNotAvailable { .. }
             | PolicyError::EnvironmentNotRequestable(_)
-            | PolicyError::WarpgateRoleNotRequestable(_) => (S::FORBIDDEN, Code::NotRequestable),
+            | PolicyError::WarpgateRoleNotRequestable(_)
+            | PolicyError::TemporarySecretRequested { .. } => (S::FORBIDDEN, Code::NotRequestable),
+            PolicyError::TemporarySecret { .. } | PolicyError::NoTemporarySecret(_) => {
+                (S::UNPROCESSABLE_ENTITY, Code::InvalidRequest)
+            }
+            PolicyError::ValueRequired(_) => (S::CONFLICT, Code::ValueRequired),
             PolicyError::NoApprover(_) => (S::CONFLICT, Code::NoApprover),
             PolicyError::NotAnApprover { .. } | PolicyError::RequestOfAnotherOwner { .. } => {
                 (S::FORBIDDEN, Code::NotAnApprover)
@@ -249,7 +255,8 @@ impl From<PolicyError> for ApiError {
             | PolicyError::OverlappingAddresses { .. }
             | PolicyError::ServePort { .. }
             | PolicyError::ServeTarget { .. }
-            | PolicyError::UnknownEnvironmentOwner { .. } => {
+            | PolicyError::UnknownEnvironmentOwner { .. }
+            | PolicyError::TemporarySecretInSet { .. } => {
                 warn!(%error, "unexpected policy error in the API");
                 (S::INTERNAL_SERVER_ERROR, Code::Internal)
             }
@@ -287,7 +294,12 @@ impl From<WriteError> for ApiError {
                 api::ErrorCode::SecretExists,
                 error.to_string(),
             ),
-            WriteError::Store(_) => {
+            WriteError::Reserved { .. } => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                api::ErrorCode::InvalidRequest,
+                error.to_string(),
+            ),
+            WriteError::Store(_) | WriteError::NotSaved(_) => {
                 Self::new(S_INTERNAL, api::ErrorCode::Internal, error.to_string())
             }
         }
@@ -1598,10 +1610,74 @@ async fn list_secrets(
                     .map(injection_target)
                     .collect(),
                 readable: spec.readable && spec.kind.may_be_readable(),
+                temporary: secret.name.is_temporary(),
             })
         })
         .collect();
     Ok(Json(grants))
+}
+
+/// Gives back a temporary secret the environment holds, by its bare name or in full: the
+/// request that brought it ends, as if revoked, and ProxyBox forgets the value. The request
+/// as it now stands.
+async fn release_secret(
+    State(ApiState {
+        policy,
+        notifications,
+        ..
+    }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(name): Path<String>,
+) -> ApiResult<api::PermissionRequest> {
+    let now = Timestamp::now();
+    let mut policy = write(&policy);
+    let environment = identify(&policy, peer.ip())?.clone();
+    let not_held = || {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            api::ErrorCode::UnknownSecret,
+            format!("this environment holds no temporary secret {name}"),
+        )
+    };
+    let secret = if name.contains('/') {
+        let secret = name
+            .parse::<SecretRef>()
+            .map_err(|e| ApiError::invalid(format!("secret {name:?}: {e}")))?;
+        if secret.owner != environment.owner {
+            return Err(not_held());
+        }
+        secret.name
+    } else {
+        mondenkind_core::SecretName::new(name.as_str())
+            .map_err(|e| ApiError::invalid(format!("secret {name:?}: {e}")))?
+    };
+    if !secret.is_temporary() {
+        return Err(ApiError::invalid(format!(
+            "{name} is no temporary secret; only those are given back"
+        )));
+    }
+    let id = policy
+        .release_temporary_secret(&environment, &secret, now)?
+        .ok_or_else(not_held)?;
+    info!(environment = %environment.id, request = %id, %peer, secret = %secret, "temporary secret given back");
+    notifications.changed(&id);
+    Ok(Json(request_view(
+        &policy,
+        policy.request(&id).expect("given back just now"),
+    )))
+}
+
+/// Whether ProxyBox can keep the value of a temporary secret declared now: only with a key
+/// to seal it with (`[secrets] key_file`), and `vault` is that key, if there is one.
+pub(crate) fn keeps_temporary_secrets(
+    vault: Option<&crate::secrets::Vault>,
+) -> Result<(), ApiError> {
+    match vault {
+        Some(_) => Ok(()),
+        None => Err(ApiError::invalid(
+            "this ProxyBox keeps no secrets ([secrets] key_file is not configured), so the value of a temporary secret could not be kept; ask the owner for a permission set",
+        )),
+    }
 }
 
 /// The value of one secret, by qualified reference or bare name.
@@ -1737,6 +1813,12 @@ async fn submit_request(
             .iter()
             .map(|item| requested_item(item, &policy, environment))
             .collect::<Result<Vec<_>, _>>()?;
+        if items
+            .iter()
+            .any(|item| matches!(item, RequestedItem::TemporarySecret { .. }))
+        {
+            keeps_temporary_secrets(secrets::vault())?;
+        }
         (environment.id.clone(), items)
     };
     let request = PermissionRequest::new(
@@ -2083,6 +2165,21 @@ fn requested_item(
             RequestedItem::Permission(Permission::Http(access))
         }
         api::RequestedItem::Permission(api::Permission::Secret { name, scope }) => {
+            // A temporary secret is declared with the request that brings it, and is the
+            // environment's that declared it: never asked for, however written.
+            let bare = name
+                .rsplit_once('/')
+                .map_or(name.as_str(), |(_, bare)| bare);
+            if bare.starts_with(mondenkind_core::TEMPORARY_SECRET_PREFIX) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    api::ErrorCode::NotRequestable,
+                    format!(
+                        "secret {name}: a name beginning with {} is a temporary secret's, which is declared (mondenkind request --temporary-secret) and not asked for",
+                        mondenkind_core::TEMPORARY_SECRET_PREFIX
+                    ),
+                ));
+            }
             let secret = if name.contains('/') {
                 name.parse::<mondenkind_core::SecretRef>()
                     .map_err(|e| ApiError::invalid(format!("secret {name:?}: {e}")))?
@@ -2163,6 +2260,36 @@ fn requested_item(
                 .map_err(|e| ApiError::invalid(format!("warpgate: {e}")))?;
             RequestedItem::Permission(Permission::Warpgate(role))
         }
+        // Read as written; what makes a declaration one to take is the policy's to say.
+        api::RequestedItem::TemporarySecret {
+            name,
+            readable,
+            inject,
+        } => {
+            let secret = mondenkind_core::SecretName::new(name.as_str())
+                .map_err(|e| ApiError::invalid(format!("temporary secret {name:?}: {e}")))?;
+            let inject = inject
+                .iter()
+                .map(|target| {
+                    mondenkind_core::Injection::from_parts(
+                        &target.domain,
+                        &target.header,
+                        target.format.as_deref(),
+                    )
+                    .map_err(|e| {
+                        ApiError::invalid(format!(
+                            "temporary secret {name}: inject {} {}: {e}",
+                            target.domain, target.header
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            RequestedItem::TemporarySecret {
+                secret,
+                readable: *readable,
+                inject,
+            }
+        }
     })
 }
 
@@ -2223,6 +2350,22 @@ fn item_view(item: &RequestedItem) -> api::RequestedItem {
                 role: role.to_string(),
             })
         }
+        RequestedItem::TemporarySecret {
+            secret,
+            readable,
+            inject,
+        } => api::RequestedItem::TemporarySecret {
+            name: secret.to_string(),
+            readable: *readable,
+            inject: inject
+                .iter()
+                .map(|injection| api::Injection {
+                    domain: injection.domain.to_string(),
+                    header: injection.header().to_owned(),
+                    format: Some(injection.format()),
+                })
+                .collect(),
+        },
     }
 }
 
@@ -2244,6 +2387,7 @@ fn state_view(state: &RequestState) -> api::RequestState {
             by: by.to_string(),
             at: *at,
         },
+        RequestState::Released { at } => api::RequestState::Released { at: *at },
     }
 }
 
@@ -2254,6 +2398,7 @@ pub(crate) fn state_name(state: &RequestState) -> &'static str {
         RequestState::Denied { .. } => "denied",
         RequestState::Expired => "expired",
         RequestState::Revoked { .. } => "revoked",
+        RequestState::Released { .. } => "released",
     }
 }
 
@@ -2336,6 +2481,7 @@ mod tests {
         policy.set_request_limits(RequestLimits {
             pending_timeout: SignedDuration::from_hours(1),
             default_max_duration: Some(SignedDuration::from_mins(30)),
+            ..RequestLimits::default()
         });
         crate::state::shared_in_memory(policy)
     }

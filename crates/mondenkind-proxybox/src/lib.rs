@@ -36,6 +36,8 @@ pub mod skills;
 pub mod ssh;
 pub mod state;
 pub mod tailnet;
+#[cfg(test)]
+mod temporary_tests;
 pub mod user_api;
 pub mod warpgate;
 pub mod warpgate_login;
