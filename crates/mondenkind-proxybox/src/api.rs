@@ -4695,12 +4695,16 @@ addresses = ["10.0.0.7/32"]
                 .unwrap(),
         );
         // Until sshd has bound its port, `ssh` is refused; the watcher below can be ready
-        // before then. So wait for the port to take a connection, and should sshd end
-        // instead, say what it wrote.
+        // before then. sshd writes its PID file once it listens, and ends without writing
+        // it when it cannot listen, as when another program has taken the port: a
+        // connection to the port would then reach that program. So wait for the file to
+        // hold sshd's PID (it may be read half written), and should sshd end instead, say
+        // what it wrote.
         let sshd_log = || std::fs::read_to_string(dir.join("sshd.log")).unwrap_or_default();
         let mut listening = false;
         for _ in 0..100 {
-            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            let pid = std::fs::read_to_string(dir.join("sshd.pid")).unwrap_or_default();
+            if pid.trim().parse::<u32>().ok() == Some(sshd.0.id()) {
                 listening = true;
                 break;
             }
