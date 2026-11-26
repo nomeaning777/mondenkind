@@ -4686,7 +4686,7 @@ addresses = ["10.0.0.7/32"]
                 let _ = self.0.wait();
             }
         }
-        let _sshd = Stopped(
+        let mut sshd = Stopped(
             Command::new("/usr/sbin/sshd")
                 .args(["-D", "-e", "-f", &at("sshd_config")])
                 .stdin(Stdio::null())
@@ -4694,6 +4694,22 @@ addresses = ["10.0.0.7/32"]
                 .spawn()
                 .unwrap(),
         );
+        // Until sshd has bound its port, `ssh` is refused; the watcher below can be ready
+        // before then. So wait for the port to take a connection, and should sshd end
+        // instead, say what it wrote.
+        let sshd_log = || std::fs::read_to_string(dir.join("sshd.log")).unwrap_or_default();
+        let mut listening = false;
+        for _ in 0..100 {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                listening = true;
+                break;
+            }
+            if let Some(status) = sshd.0.try_wait().unwrap() {
+                panic!("sshd ended ({status}): {}", sshd_log());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(listening, "sshd is not listening: {}", sshd_log());
 
         // ProxyBox's API for the environment, and the watcher: the agent and the files.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
