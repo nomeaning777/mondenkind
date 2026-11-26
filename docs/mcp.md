@@ -100,6 +100,8 @@ enable <name>`).
   prompt ProxyBox checked. A name that is not plain ASCII is Base64-encoded, as the
   specification says (`=?base64?...?=`). Servers of earlier versions get them too, and
   ignore them as they do any header they do not know.
+- The `Mcp-Param-*` headers, the arguments a tool marks with `x-mcp-header` (2026-07-28),
+  are passed on as the client sent them; the server checks them against the arguments.
 - `input_required` (2026-07-28) needs nothing of ProxyBox: the answer and the same call
   sent again with `requestState` and `inputResponses` pass through, and the call is checked
   again.

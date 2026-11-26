@@ -35,6 +35,9 @@ use crate::state::read;
 pub const TOOL_NOT_ALLOWED: i64 = -32001;
 /// Headers that belong to the MCP exchange and travel both ways.
 const MCP_HEADERS: [&str; 2] = ["mcp-session-id", "mcp-protocol-version"];
+/// The start of the headers that mirror the arguments a tool marks with `x-mcp-header`
+/// (2026-07-28). The server checks them against the arguments; ProxyBox passes them on.
+const MCP_PARAM_PREFIX: &str = "mcp-param-";
 /// What a header value Base64-encoded by 2026-07-28's rule starts and ends with.
 const BASE64_START: &str = "=?base64?";
 const BASE64_END: &str = "?=";
@@ -335,6 +338,11 @@ async fn upstream_request(
     for name in MCP_HEADERS.iter().chain([&"last-event-id"]) {
         if let Some(value) = headers.get(*name) {
             request = request.header(*name, value.clone());
+        }
+    }
+    for (name, value) in headers {
+        if name.as_str().starts_with(MCP_PARAM_PREFIX) {
+            request = request.header(name, value.clone());
         }
     }
     for (name, value) in mirrored {
@@ -1270,6 +1278,7 @@ addresses = ["{DEV_IP}/32"]
                 PROTOCOL_VERSION,
                 ("mcp-method", "tools/list"),
                 ("mcp-name", "delete-everything"),
+                ("mcp-param-library", "tokio"),
             ],
         )
         .await;
@@ -1358,6 +1367,8 @@ addresses = ["{DEV_IP}/32"]
         );
         assert_eq!(posts[0].message["params"]["_meta"], meta);
         assert_eq!(posts[1].message["params"]["_meta"], meta);
+        // An argument's header is the server's to check; it goes as the client sent it.
+        assert_eq!(posts[1].headers["mcp-param-library"], "tokio");
         assert!(posts.iter().all(|p| p.key.as_deref() == Some("s3cret")));
         std::fs::remove_file(key).unwrap();
     }
