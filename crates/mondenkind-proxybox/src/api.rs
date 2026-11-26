@@ -4731,12 +4731,18 @@ func main() {
         let known_hosts_text = known_hosts.display().to_string();
         let arguments = [known_hosts_text.as_str(), port_text.as_str(), me.as_str()];
         let mut others: Vec<(&str, Command)> = Vec::new();
+        // Whether a program ran and succeeded; one that is not installed did not, which is
+        // what lets a machine without `uv` or `go` skip that client.
+        let ran = |command: &mut Command| {
+            let output = command.stdin(Stdio::null()).output();
+            output.is_ok_and(|output| output.status.success())
+        };
         // `UV` names the program where the one on PATH is a shim that does not run here.
         let uv = std::env::var("UV").unwrap_or_else(|_| "uv".to_owned());
         let mut python = Command::new(&uv);
         python.args(["run", "--no-project", "--with", "paramiko", "python"]);
         python.arg(dir.join("trial.py"));
-        if output(Command::new(&uv).args([
+        if ran(Command::new(&uv).args([
             "run",
             "--no-project",
             "--with",
@@ -4744,24 +4750,17 @@ func main() {
             "python",
             "-c",
             "import paramiko",
-        ]))
-        .0
-        {
+        ])) {
             others.push(("paramiko", python));
         } else {
             println!("paramiko: skipped, uv could not provide it");
         }
-        if output(
-            Command::new("go")
-                .args(["mod", "tidy"])
-                .current_dir(dir.join("go")),
-        )
-        .0 && output(
-            Command::new("go")
+        if ran(Command::new("go")
+            .args(["mod", "tidy"])
+            .current_dir(dir.join("go")))
+            && ran(Command::new("go")
                 .args(["build", "-o", "trial", "."])
-                .current_dir(dir.join("go")),
-        )
-        .0
+                .current_dir(dir.join("go")))
         {
             others.push(("go", Command::new(dir.join("go/trial"))));
         } else {
