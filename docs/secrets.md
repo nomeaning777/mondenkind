@@ -776,8 +776,10 @@ mondenkind user secret fill <request-id> < token.txt
   example asks for `--domain api.pulumi.com` too.
 
 A declaration is refused when it is made, and nobody is asked, if the name does not begin
-with `temporary-`, or another request of the same owner still pending or in force uses it
-(the name is the owner's once); if it says neither `--inject` nor `--readable`; if `--for` is
+with `temporary-`, or another request of the same owner uses it that is still pending, or
+approved and not expired (the name is the owner's once; an approval keeps it until it expires,
+even while its environment is gone, since the environment may come back with the approval);
+if it says neither `--inject` nor `--readable`; if `--for` is
 missing or longer than the limits above; if it injects into a host not named in full (`*.` and
 `regex:` are refused) or into a header of a host that the environment has a value put into
 already, by a set or by a declaration it waits on; if the request declares two temporary
@@ -789,7 +791,8 @@ secrets, or asks for anything but domains beside one; and if ProxyBox has no
 The value is given with `mondenkind user secret fill <request-id>`, from standard input or
 `--value-file`, never from the command line, and never through Slack. Whoever approves for
 the environment gives it: the owner, or a member of the group that owns it. One write seals
-and stores the value and approves the request.
+and stores the value and approves the request. The name is checked again then: a value is not
+given while another request of the owner's, approved and not expired, has the name.
 
 Before it reads the value, `fill` shows what the request declares: the environment, the
 secret, where the value is sent (`SENT TO:` the host and the header, in bold on a terminal)
@@ -839,10 +842,16 @@ The audit trail has `secret.stored` and `secret.deleted`, with the request and w
 
 Names beginning with `temporary-` are temporary secrets' from schema 29 on. A store written by
 an earlier version that uses one is not upgraded: ProxyBox does not start, and says where each
-is. That is a secret the definitions declare, a secret a permission set names, a secret an
-owner stored, and a request for such a secret that is pending or in force. With the version in
-use, rename the secrets (and the sets and variables that name them), and revoke or deny the
-requests; then start the new version.
+is. That is a secret the definitions declare, a secret a permission set names (by name, or in
+full among its permissions), a secret an owner stored, and a request for such a secret that is
+pending or in force.
+
+The store is then left at schema 28, whichever version wrote it: the upgrades before that one
+are made, and a version older than the one that uses schema 28 no longer opens it. With the
+version that uses schema 28, the last before temporary secrets, rename the secrets (and the
+sets and variables that name them), and revoke or deny the requests; then start the new
+version. To be spared that step, look for such names with the version in use before
+upgrading.
 
 ### Before giving a value
 
