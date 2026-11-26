@@ -15,6 +15,7 @@
 //! [requests]
 //! pending_timeout = "1h"
 //! default_max_duration = "1d"
+//! temporary_secret_max_duration = "24h"  # longest a temporary secret is declared for (the default)
 //!
 //! [api]
 //! listen = ["0.0.0.0:8080"]          # for environments
@@ -510,10 +511,18 @@ pub struct RequestsConfig {
     /// approvals without expiry.
     #[serde(default)]
     pub default_max_duration: Option<Span>,
+    /// Longest an environment may declare a temporary secret for, and so the longest one
+    /// lasts (`docs/secrets.md`); 24 hours unless said.
+    #[serde(default = "default_temporary_secret_max_duration")]
+    pub temporary_secret_max_duration: Span,
 }
 
 fn default_pending_timeout() -> Span {
     Span::new().hours(1)
+}
+
+fn default_temporary_secret_max_duration() -> Span {
+    Span::new().hours(24)
 }
 
 impl Default for RequestsConfig {
@@ -521,6 +530,7 @@ impl Default for RequestsConfig {
         Self {
             pending_timeout: default_pending_timeout(),
             default_max_duration: None,
+            temporary_secret_max_duration: default_temporary_secret_max_duration(),
         }
     }
 }
@@ -1014,6 +1024,10 @@ impl Config {
                 .default_max_duration
                 .map(|span| duration("requests: default_max_duration", span))
                 .transpose()?,
+            temporary_secret_max_duration: duration(
+                "requests: temporary_secret_max_duration",
+                self.requests.temporary_secret_max_duration,
+            )?,
         })
     }
 }
@@ -1045,6 +1059,7 @@ transparent_http_listen = ["127.0.0.1:3080"]
 [requests]
 pending_timeout = "30m"
 default_max_duration = "1d"
+temporary_secret_max_duration = "8h"
 
 [api]
 listen = ["127.0.0.1:8080"]
@@ -1101,6 +1116,7 @@ ca_dir = "/tmp/ca"
             RequestLimits {
                 pending_timeout: SignedDuration::from_mins(30),
                 default_max_duration: Some(SignedDuration::from_hours(24)),
+                temporary_secret_max_duration: SignedDuration::from_hours(8),
             }
         );
     }

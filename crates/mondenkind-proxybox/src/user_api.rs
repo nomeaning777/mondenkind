@@ -59,6 +59,7 @@ pub fn user_router(state: UserApiState) -> Router {
         .route("/v1/requests/{id}/approve", post(approve))
         .route("/v1/requests/{id}/deny", post(deny))
         .route("/v1/requests/{id}/revoke", post(revoke))
+        .route("/v1/requests/{id}/fill", post(fill))
         .route("/v1/secrets", get(list_owned_secrets))
         .route(
             "/v1/secrets/{owner}/{name}",
@@ -459,17 +460,45 @@ async fn conceal_owned_secret(
     Ok(Json(owned_view(secret)))
 }
 
-/// Forgets a secret of `owner`'s, as `person`; a sign-in is ended on GitHub too.
+/// Forgets a secret of `owner`'s, as `person`; a sign-in is ended on GitHub too. A temporary
+/// secret is forgotten by revoking the request that brought it.
 async fn delete_owned_secret(
     State(UserApiState {
         policy,
         github_logins,
+        notifications,
         ..
     }): State<UserApiState>,
     person: Person,
     Path((owner, name)): Path<(String, String)>,
 ) -> ApiResult<api::DeletedSecret> {
     let (owner, name) = kept(&read(&policy), &person, &owner, &name)?;
+    if name.is_temporary() {
+        let now = Timestamp::now();
+        let mut policy = write(&policy);
+        let id = policy
+            .temporary_secret_request(&owner, &name, now)
+            .map(|request| request.id.clone())
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    api::ErrorCode::UnknownSecret,
+                    format!("{owner} has no temporary secret {name} in force"),
+                )
+            })?;
+        policy.revoke_request(&id, &person.user, now, Via::Tailnet)?;
+        info!(
+            request = %id, secret = %mondenkind_core::SecretRef::new(owner.clone(), name.clone()),
+            by = %person.user, login = %person.login, device = %person.device,
+            "temporary secret removed: permission request revoked"
+        );
+        notifications.changed(&id);
+        return Ok(Json(api::DeletedSecret {
+            owner: owner.to_string(),
+            name: name.to_string(),
+            sign_in: None,
+        }));
+    }
     let secret = mondenkind_core::SecretRef::new(owner.clone(), name.clone());
     let github = github_logins.github();
     // A sign-in is not renewed while it is forgotten: a renewal would store a refresh token
@@ -559,6 +588,9 @@ async fn start_github_login(
             .map_err(|e| ApiError::invalid(format!("name {name:?}: {e}")))?;
         let owner = Principal::User(person.user.clone());
         // Refused now rather than once the person has signed in.
+        if name.is_temporary() {
+            return Err(crate::state::WriteError::Reserved { name }.into());
+        }
         if policy.declares(&owner, &name) {
             return Err(crate::state::WriteError::Declared { owner, name }.into());
         }
@@ -674,6 +706,9 @@ async fn start_google_login(
             .map_err(|e| ApiError::invalid(format!("name {name:?}: {e}")))?;
         let owner = Principal::User(person.user.clone());
         // Refused now rather than once the person has signed in.
+        if name.is_temporary() {
+            return Err(crate::state::WriteError::Reserved { name }.into());
+        }
         if policy.declares(&owner, &name) {
             return Err(crate::state::WriteError::Declared { owner, name }.into());
         }
@@ -750,6 +785,69 @@ async fn google_login_code(
         })?;
     info!(by = %person.user, login = %person.login, device = %person.device, sign_in = %done.id, state = ?done.state, "Google sign-in code handed over");
     Ok(Json(done))
+}
+
+/// Gives the value of the temporary secret that request `id` declares, as `person`, which
+/// approves the request: from now, for as long as it asks or for less. A value is given
+/// once: there is no giving another, and none for a request that declares no secret.
+async fn fill(
+    State(UserApiState {
+        policy,
+        notifications,
+        ..
+    }): State<UserApiState>,
+    person: Person,
+    Path(id): Path<String>,
+    Json(body): Json<api::FillSecret>,
+) -> ApiResult<api::PermissionRequest> {
+    let vault = crate::secrets::vault().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            api::ErrorCode::InvalidRequest,
+            "this ProxyBox keeps no owners' secrets ([secrets] key_file is not configured)",
+        )
+    })?;
+    let value = body.value.trim();
+    if value.is_empty() || value.len() > VALUE_LIMIT {
+        return Err(ApiError::invalid(format!(
+            "value: between 1 and {VALUE_LIMIT} bytes"
+        )));
+    }
+    let shorter = body
+        .expires_in
+        .map(|span| span_to_duration(span).map_err(|e| ApiError::invalid(e.to_string())))
+        .transpose()?;
+    let now = Timestamp::now();
+    let mut policy = write(&policy);
+    let request = visible_request(&policy, &person, &id)?;
+    let id = request.id.clone();
+    let Some(secret) = crate::state::temporary_ref(&policy, request) else {
+        return Err(mondenkind_core::PolicyError::NoTemporarySecret(id).into());
+    };
+    let asked = request.requested_for.ok_or_else(|| {
+        ApiError::invalid(format!("request {id} says for how long it asks nothing"))
+    })?;
+    let lasts = match shorter {
+        Some(shorter) if shorter > asked => {
+            return Err(ApiError::invalid(format!(
+                "expires_in: the value lasts as long as the request asks, {asked:#}, or less"
+            )));
+        }
+        Some(shorter) => shorter,
+        None => asked,
+    };
+    let sealed = vault.seal(&secret, value);
+    policy.fill_temporary_secret(&id, &person.user, now, now + lasts, sealed, Via::Tailnet)?;
+    info!(
+        request = %id, %secret, by = %person.user, login = %person.login,
+        device = %person.device, via = "tailnet", expires_at = %(now + lasts),
+        "temporary secret given: permission request approved"
+    );
+    notifications.changed(&id);
+    Ok(Json(request_view(
+        &policy,
+        policy.request(&id).expect("exists"),
+    )))
 }
 
 async fn approve(

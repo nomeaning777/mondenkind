@@ -407,6 +407,28 @@ impl Client {
         self.call(Method::POST, "/requests", Some(body)).await
     }
 
+    /// Gives back a temporary secret the environment holds: the request that brought it, as
+    /// it then is.
+    pub async fn release_secret(&self, name: &str) -> Result<api::PermissionRequest, ClientError> {
+        let encoded = name.replace('/', "%2F");
+        self.call(
+            Method::POST,
+            &format!("/secrets/{encoded}/release"),
+            None::<&()>,
+        )
+        .await
+    }
+
+    /// Gives the value of the temporary secret request `id` declares, on the user API.
+    pub async fn fill(
+        &self,
+        id: &str,
+        body: &api::FillSecret,
+    ) -> Result<api::PermissionRequest, ClientError> {
+        self.call(Method::POST, &format!("/requests/{id}/fill"), Some(body))
+            .await
+    }
+
     async fn call<T: DeserializeOwned>(
         &self,
         method: Method,

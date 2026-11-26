@@ -140,6 +140,20 @@ id_type! {
     SecretName
 }
 
+/// What the name of every temporary secret begins with, and no other secret's: one an
+/// environment declares in a request and its owner fills in
+/// ([`crate::RequestedItem::TemporarySecret`]). The definitions, the secrets owners store,
+/// the sets and the requests for a secret leave such names alone, so that a temporary secret
+/// is never another secret, and reaches no environment but the one that declared it.
+pub const TEMPORARY_SECRET_PREFIX: &str = "temporary-";
+
+impl SecretName {
+    /// Whether the name is a temporary secret's ([`TEMPORARY_SECRET_PREFIX`]).
+    pub fn is_temporary(&self) -> bool {
+        self.0.starts_with(TEMPORARY_SECRET_PREFIX)
+    }
+}
+
 id_type! {
     /// Identifies a group of users.
     GroupId
@@ -171,6 +185,14 @@ id_type! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temporary_secrets_are_known_by_their_prefix() {
+        assert!(SecretName::new("temporary-pulumi").unwrap().is_temporary());
+        for name in ["pulumi", "temporary", "my-temporary-token", "temporaryx"] {
+            assert!(!SecretName::new(name).unwrap().is_temporary(), "{name}");
+        }
+    }
 
     #[test]
     fn permission_sets_may_be_builtin_and_nothing_else_may() {
