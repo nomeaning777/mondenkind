@@ -37,20 +37,22 @@ ports: ProxyBox's node and nine environments.
   `--disable-network-policy`; the policy is the boundary, so check.
 - KubeVirt, and VMs on the pod network with masquerade binding (the default). Check with
   `kubectl get vmi -A -o jsonpath='{.items[*].spec.domain.devices.interfaces}'`.
-- A registry the cluster pulls from, for the ProxyBox image.
+- Nodes that reach `ghcr.io`, where the ProxyBox image is, or a registry of your own with it.
 - A Tailscale tag, OAuth client and ACL as in `docs/tailscale.md`, for the way in.
 - A VM image with cloud-init, curl, nftables and sshd; Ubuntu's cloud images have them.
   The `mondenkind` CLI is not needed in the image: the VM fetches it from ProxyBox.
 
 ## ProxyBox
 
-1. **Image.** Build the `runtime` target and push it under the name `proxybox.yaml` uses.
-   `mise run image` does that for every name in `IMAGES` (`mise.toml`): the registry the
-   example pulls from, and a public copy at `docker.io/nomeaning/mondenkind:latest`. By hand:
+1. **Image.** `proxybox.yaml` pulls `ghcr.io/nomeaning777/mondenkind:latest`, which each
+   release publishes (`docs/release.md`). Name a version there instead (`:0.1.0`) to upgrade
+   when you choose rather than when the pod is next pulled. For a build that is not released,
+   build the `runtime` target, push it to a registry the cluster pulls from and name it in
+   both containers:
 
    ```sh
-   docker build --target runtime -t harbor.hoge.cc/nomeaning/mondenkind:latest .
-   docker push harbor.hoge.cc/nomeaning/mondenkind:latest
+   docker build --target runtime -t registry.example.net/mondenkind:dev .
+   docker push registry.example.net/mondenkind:dev
    ```
 
 2. **Settings.** `proxybox.toml` is ProxyBox's configuration: set `[tailscale]` to your

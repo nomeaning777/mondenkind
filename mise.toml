@@ -4,7 +4,8 @@ dprint = "0.50.1"
 go = "1.27.3"
 pre-commit = "4.5.1"
 # The components are named because a machine whose rustup profile is minimal, as a CI runner's
-# is, would otherwise get a toolchain without them.
+# is, would otherwise get a toolchain without them. The Dockerfile's builder, which releases
+# are built with, names the same version; change both together.
 rust = { version = "1.99.1", components = "clippy,rustfmt" }
 zizmor = "1.33.1"
 
@@ -12,11 +13,12 @@ zizmor = "1.33.1"
 pin = true
 lockfile = true
 
-# `mise run image`: the ProxyBox image, built once and pushed under every name in IMAGES.
-# The first is what examples/kubevirt/proxybox.yaml pulls; the second is a public copy.
+# `mise run image`: the ProxyBox image, built once and pushed under every name in IMAGES. For
+# trying a build that is not released: latest and the versions are the releases' to push
+# (.github/workflows/release.yml), so this one is dev.
 [tasks.image]
 description = "Build the ProxyBox image and push it under every name in IMAGES"
-env = { IMAGES = "harbor.hoge.cc/nomeaning/mondenkind:latest docker.io/nomeaning/mondenkind:latest" }
+env = { IMAGES = "ghcr.io/nomeaning777/mondenkind:dev" }
 run = """
 set -eu
 set -- $IMAGES
