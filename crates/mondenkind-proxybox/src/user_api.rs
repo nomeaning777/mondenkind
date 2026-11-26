@@ -43,6 +43,8 @@ pub struct UserApiState {
     pub jwt: Option<Arc<crate::jwt::Jwt>>,
     /// People signing in to GitHub.
     pub github_logins: Arc<crate::github_login::Logins>,
+    /// People signing in to Google.
+    pub google_logins: Arc<crate::google_login::Logins>,
     /// The names environments have for one another.
     pub environment_names: crate::environment_names::EnvironmentNames,
 }
@@ -69,6 +71,9 @@ pub fn user_router(state: UserApiState) -> Router {
         .route("/v1/ssh-keys/{owner}/{name}", post(generate_ssh_key))
         .route("/v1/github/logins", post(start_github_login))
         .route("/v1/github/logins/{id}", get(github_login))
+        .route("/v1/google/logins", post(start_google_login))
+        .route("/v1/google/logins/{id}", get(google_login))
+        .route("/v1/google/logins/{id}/code", post(google_login_code))
         .route(crate::jwt::JWKS_PATH, get(issuer_jwks))
         .route(crate::jwt::DISCOVERY_PATH, get(issuer_discovery))
         .with_state(state)
@@ -312,9 +317,14 @@ async fn store_owned_secret(
     let kind = mondenkind_store::SecretKind::from_parts(&body.kind, &config)
         .map_err(|e| ApiError::invalid(format!("kind: {e}")))?;
     if kind.is_made_by_sign_in() {
-        return Err(ApiError::invalid(
-            "kind: a github-user comes from signing in: mondenkind user github login",
-        ));
+        let service = match kind {
+            mondenkind_store::SecretKind::GoogleUser(_) => "google",
+            _ => "github",
+        };
+        return Err(ApiError::invalid(format!(
+            "kind: a {} comes from signing in: mondenkind user {service} login",
+            kind.name()
+        )));
     }
     if kind.is_generated() {
         return Err(ApiError::invalid(
@@ -603,6 +613,145 @@ async fn github_login(
         })
 }
 
+/// Starts `person` signing in to Google through a `google-oauth-client` they keep, or a group
+/// of theirs keeps; the sign-in becomes their own `google-user` secret once their CLI hands
+/// over the code Google sends them back with.
+async fn start_google_login(
+    State(UserApiState {
+        policy,
+        google_logins,
+        ..
+    }): State<UserApiState>,
+    person: Person,
+    Json(body): Json<api::StartGoogleLogin>,
+) -> ApiResult<api::GoogleLogin> {
+    if crate::secrets::vault().is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            api::ErrorCode::InvalidRequest,
+            "this ProxyBox keeps no owners' secrets ([secrets] key_file is not configured)",
+        ));
+    }
+    crate::google_login::check_redirect_uri(&body.redirect_uri).map_err(ApiError::invalid)?;
+    let scopes = crate::google_login::scopes_to_ask(&body.scopes).map_err(ApiError::invalid)?;
+    let (client_ref, client, name) = {
+        let policy = read(&policy);
+        let client_ref: mondenkind_core::SecretRef = body
+            .client
+            .parse()
+            .map_err(|e| ApiError::invalid(format!("client {:?}: {e}", body.client)))?;
+        if !may_keep(&policy, &person, &client_ref.owner) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                api::ErrorCode::NotAnApprover,
+                format!(
+                    "{} signs in only through clients they keep or their groups keep",
+                    person.user
+                ),
+            ));
+        }
+        let spec = policy
+            .definitions()
+            .secret(&client_ref.owner, &client_ref.name)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    api::ErrorCode::UnknownSecret,
+                    format!("{client_ref} is no secret"),
+                )
+            })?;
+        let mondenkind_store::SecretKind::GoogleOauthClient(client) = &spec.kind else {
+            return Err(ApiError::invalid(format!(
+                "{client_ref} is a {}, not a google-oauth-client",
+                spec.kind.name()
+            )));
+        };
+        let name = body
+            .name
+            .as_deref()
+            .unwrap_or(crate::google_login::DEFAULT_NAME);
+        let name = mondenkind_core::SecretName::new(name)
+            .map_err(|e| ApiError::invalid(format!("name {name:?}: {e}")))?;
+        let owner = Principal::User(person.user.clone());
+        // Refused now rather than once the person has signed in.
+        if policy.declares(&owner, &name) {
+            return Err(crate::state::WriteError::Declared { owner, name }.into());
+        }
+        let secret = mondenkind_core::SecretRef::new(owner, name.clone());
+        if let Some(kind) = crate::google_login::other_secret_at(&policy, &secret) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                api::ErrorCode::InvalidRequest,
+                crate::google_login::taken(&secret, kind),
+            ));
+        }
+        (client_ref, client.clone(), name)
+    };
+    let started = google_logins
+        .start(
+            person.user.clone(),
+            client_ref,
+            client,
+            name,
+            scopes,
+            body.redirect_uri,
+        )
+        .map_err(|error| match error {
+            crate::google_login::LoginError::TooMany { .. } => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                api::ErrorCode::InvalidRequest,
+                error.to_string(),
+            ),
+        })?;
+    // ProxyBox logs the sign-in itself; this says from where.
+    info!(by = %person.user, login = %person.login, device = %person.device, sign_in = %started.id, "Google sign-in asked for");
+    Ok(Json(started))
+}
+
+/// Where a sign-in to Google `person` started is.
+async fn google_login(
+    State(UserApiState { google_logins, .. }): State<UserApiState>,
+    person: Person,
+    Path(id): Path<String>,
+) -> ApiResult<api::GoogleLogin> {
+    google_logins
+        .view(&id, &person.user)
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                api::ErrorCode::InvalidRequest,
+                format!(
+                    "{} started no sign-in {id}, or it finished long ago",
+                    person.user
+                ),
+            )
+        })
+}
+
+/// The code Google sent `person` back with, for their sign-in: traded for tokens, and the
+/// sign-in stored. Answers once that is done, or has failed.
+async fn google_login_code(
+    State(UserApiState { google_logins, .. }): State<UserApiState>,
+    person: Person,
+    Path(id): Path<String>,
+    Json(body): Json<api::GoogleLoginCode>,
+) -> ApiResult<api::GoogleLogin> {
+    let done = google_logins
+        .code(&id, &person.user, body.code, &body.state)
+        .await
+        .map_err(|error| {
+            let status = match error {
+                crate::google_login::CodeError::Unknown { .. } => StatusCode::NOT_FOUND,
+                crate::google_login::CodeError::NotWaiting => StatusCode::CONFLICT,
+                crate::google_login::CodeError::State => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            ApiError::new(status, api::ErrorCode::InvalidRequest, error.to_string())
+        })?;
+    info!(by = %person.user, login = %person.login, device = %person.device, sign_in = %done.id, state = ?done.state, "Google sign-in code handed over");
+    Ok(Json(done))
+}
+
 async fn approve(
     State(UserApiState {
         policy,
@@ -730,6 +879,18 @@ mod tests {
         jwt: Option<Arc<crate::jwt::Jwt>>,
         github: Arc<crate::github::Minter>,
     ) -> (Router, SharedPolicy) {
+        // Nothing listens there: no test that reaches Google comes this way.
+        let google = Arc::new(crate::google::tests::test_google(
+            "http://127.0.0.1:9".to_owned(),
+        ));
+        router_talking_to(jwt, github, google).await
+    }
+
+    async fn router_talking_to(
+        jwt: Option<Arc<crate::jwt::Jwt>>,
+        github: Arc<crate::github::Minter>,
+        google: Arc<crate::google::Google>,
+    ) -> (Router, SharedPolicy) {
         let user = |name: &str| Principal::User(UserId::new(name).unwrap());
         let ops = GroupId::new("ops").unwrap();
         let mut prod = PermissionSet::new(
@@ -810,6 +971,7 @@ mod tests {
             nodes: None,
             jwt,
             github_logins: Arc::new(crate::github_login::Logins::new(policy.clone(), github)),
+            google_logins: Arc::new(crate::google_login::Logins::new(policy.clone(), google)),
             environment_names: Default::default(),
         });
         (router, policy)
@@ -1091,9 +1253,17 @@ mod tests {
             json!({ "value": "x", "kind": "github-app" }),
             json!({ "value": "x", "kind": "github-oauth-app" }),
             json!({ "value": "x", "kind": "github-oauth-app", "config": { "client_id": "a b" } }),
+            json!({ "value": "x", "kind": "google-oauth-client" }),
+            json!({ "value": "x", "kind": "google-oauth-client", "config": { "client_id": "GOCSPX-x" } }),
+            json!({
+                "value": "x", "kind": "google-oauth-client", "readable": true,
+                "config": { "client_id": "1234-abcd.apps.googleusercontent.com" },
+            }),
         ] {
             let (status, json) = put("/v1/secrets/user:alice/other", body.clone()).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {json}");
+            // A client secret pasted where the client ID goes is not said back.
+            assert!(!json.to_string().contains("GOCSPX"), "{json}");
         }
         // A group keeps its own GitHub App for people to sign in through, on its server.
         let (status, json) = put(
@@ -1115,6 +1285,34 @@ mod tests {
                 panic!("{:?}", spec.kind);
             };
             assert_eq!(app.web_base(), "https://ghe.example.com");
+        }
+        // And a Google OAuth client, the same way.
+        let (status, json) = put(
+            "/v1/secrets/group:ops/google-login",
+            json!({
+                "kind": "google-oauth-client",
+                "value": "GOCSPX-secret\n",
+                "config": { "client_id": "1234-abcd.apps.googleusercontent.com" },
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["kind"], "google-oauth-client");
+        assert_eq!(json["readable"], false);
+        {
+            let policy = read(&policy);
+            let secret: mondenkind_core::SecretRef = "group:ops/google-login".parse().unwrap();
+            let spec = crate::secrets::spec(&policy, &secret).unwrap();
+            let mondenkind_store::SecretKind::GoogleOauthClient(client) = &spec.kind else {
+                panic!("{:?}", spec.kind);
+            };
+            assert_eq!(client.client_id, "1234-abcd.apps.googleusercontent.com");
+            assert_eq!(
+                crate::secrets::read_source(&secret, &spec.source)
+                    .unwrap()
+                    .expose(),
+                "GOCSPX-secret"
+            );
         }
         // Gone once.
         let (status, _) = call(
@@ -1317,6 +1515,187 @@ mod tests {
         // Nobody's sign-in is anybody else's.
         let (status, _) = get(&router, LAPTOP, "/v1/github/logins/nope").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn people_sign_in_to_google_through_clients_they_or_their_groups_keep() {
+        use crate::google_login::tests::{CLIENT_ID, consent, fake_google};
+        crate::secrets::test_vault();
+        let (fake, base) = fake_google().await;
+        let google = Arc::new(crate::google::tests::test_google(base));
+        let (router, policy) =
+            router_talking_to(None, Arc::new(crate::github::tests::test_minter()), google).await;
+        for (name, body) in [
+            ("plain", json!({ "value": "x" })),
+            (
+                "google-login",
+                json!({
+                    "kind": "google-oauth-client",
+                    "value": "GOCSPX-secret",
+                    "config": { "client_id": CLIENT_ID },
+                }),
+            ),
+        ] {
+            let path = format!("/v1/secrets/group:ops/{name}");
+            let (status, json) = call(&router, LAPTOP, "PUT", &path, Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+        }
+        let start = |peer, body: Value| {
+            let router = router.clone();
+            async move { call(&router, peer, "POST", "/v1/google/logins", Some(body)).await }
+        };
+        let body = |client: &str, redirect_uri: &str| {
+            json!({
+                "client": client,
+                "scopes": ["gmail.readonly"],
+                "redirect_uri": redirect_uri,
+            })
+        };
+        const REDIRECT: &str = "http://127.0.0.1:8123/callback";
+        for (peer, body, expected) in [
+            // Not a secret anyone keeps.
+            (
+                LAPTOP,
+                body("group:ops/nothing", REDIRECT),
+                StatusCode::NOT_FOUND,
+            ),
+            // A secret, but no client.
+            (
+                LAPTOP,
+                body("group:ops/plain", REDIRECT),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            // Not bob's group.
+            (
+                BOBS_LAPTOP,
+                body("group:ops/google-login", REDIRECT),
+                StatusCode::FORBIDDEN,
+            ),
+            // Google sends the person back only to their own machine.
+            (
+                LAPTOP,
+                body("group:ops/google-login", "https://evil.example/callback"),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                LAPTOP,
+                json!({
+                    "client": "group:ops/google-login",
+                    "scopes": ["gmail readonly"],
+                    "redirect_uri": REDIRECT,
+                }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let (status, json) = start(peer, body.clone()).await;
+            assert_eq!(status, expected, "{body}: {json}");
+        }
+        // A google-user comes from signing in, never from a value sent.
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/user:alice/google",
+            Some(json!({
+                "value": "1//x",
+                "kind": "google-user",
+                "config": {
+                    "client": "group:ops/google-login",
+                    "client_id": CLIENT_ID,
+                    "sub": "1078",
+                },
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert!(
+            json.to_string().contains("mondenkind user google login"),
+            "{json}"
+        );
+
+        let (status, started) = start(LAPTOP, body("group:ops/google-login", REDIRECT)).await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let started: api::GoogleLogin = serde_json::from_value(started).unwrap();
+        assert_eq!(started.state, api::GoogleLoginState::Waiting);
+        assert_eq!(started.secret, "user:alice/google");
+        let (status, json) = get(
+            &router,
+            BOBS_LAPTOP,
+            &format!("/v1/google/logins/{}", started.id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        let (code, state) = consent(&fake, &started);
+        let path = format!("/v1/google/logins/{}/code", started.id);
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "POST",
+            &path,
+            Some(json!({ "code": code, "state": "forged" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "POST",
+            &path,
+            Some(json!({ "code": code, "state": state })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["state"], "done");
+        assert_eq!(json["account"], "alice@example.com");
+        let (status, _) = call(
+            &router,
+            LAPTOP,
+            "POST",
+            &path,
+            Some(json!({ "code": code, "state": state })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, json) = get(
+            &router,
+            LAPTOP,
+            &format!("/v1/google/logins/{}", started.id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["state"], "done");
+
+        // Listed as hers, never readable.
+        let (_, listed) = get(&router, LAPTOP, "/v1/secrets").await;
+        let google = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "google")
+            .unwrap()
+            .clone();
+        assert_eq!(google["owner"], "user:alice");
+        assert_eq!(google["kind"], "google-user");
+        assert_eq!(google["readable"], false);
+        assert_eq!(google["description"], "alice@example.com (gmail.readonly)");
+        let secret: mondenkind_core::SecretRef = "user:alice/google".parse().unwrap();
+        assert!(crate::secrets::spec(&read(&policy), &secret).is_ok());
+
+        // A sign-in never takes the place of another secret.
+        let (status, _) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/user:alice/mail",
+            Some(json!({ "value": "x" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mut taken = body("group:ops/google-login", REDIRECT);
+        taken["name"] = json!("mail");
+        let (status, json) = start(LAPTOP, taken).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert!(json.to_string().contains("is a opaque already"), "{json}");
     }
 
     #[tokio::test]

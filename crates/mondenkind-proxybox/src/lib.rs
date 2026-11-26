@@ -20,6 +20,8 @@ pub mod gcp;
 pub mod github;
 pub mod github_login;
 pub mod github_user;
+pub mod google;
+pub mod google_login;
 pub mod http;
 pub mod identity;
 pub mod jwt;

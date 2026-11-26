@@ -1,6 +1,6 @@
 //! `mondenkind user`: for people, from their own devices on the tailnet, where ProxyBox's user
 //! API knows them by their device. Secrets they keep: theirs and their groups'; signing in
-//! to GitHub.
+//! to GitHub and to Google.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -32,6 +32,10 @@ pub enum UserCommand {
     /// GitHub, as you: ProxyBox mints tokens acting as you, narrowed as permission sets say.
     #[command(subcommand)]
     Github(GithubCommand),
+    /// Google, as you: ProxyBox makes access tokens acting as you, and puts them into
+    /// requests as permission sets say. Environments never see them.
+    #[command(subcommand)]
+    Google(GoogleCommand),
     /// SSH keys ProxyBox makes and alone holds: environments log in with them where
     /// permission sets say, and never get the private key. Only the public half is shown,
     /// for you to register where the key should be accepted.
@@ -79,6 +83,38 @@ pub enum GithubCommand {
 }
 
 #[derive(Debug, clap::Subcommand)]
+pub enum GoogleCommand {
+    /// Sign in to Google through an OAuth client (a `google-oauth-client` secret you or a
+    /// group of yours keeps): the browser opens Google's sign-in, Google sends it back here,
+    /// and ProxyBox keeps the sign-in as your secret. What the sign-in may do is what you
+    /// allow on Google's consent screen of the scopes asked for here.
+    Login {
+        /// The client's secret, `owner/name`, as in `group:staff/google-login`.
+        #[arg(long)]
+        client: String,
+        /// What to store the sign-in as: `google` (the default).
+        #[arg(long)]
+        name: Option<String>,
+        /// Ask for what one of Google's Workspace MCP servers needs: gmail, calendar,
+        /// drive, docs, sheets, slides, chat, tasks or people. May be given more than once.
+        #[arg(long = "server", value_name = "SERVER")]
+        servers: Vec<String>,
+        /// Ask for a scope: `gmail.send` for https://www.googleapis.com/auth/gmail.send, or
+        /// any scope written out. May be given more than once.
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// Ask only for scopes that read: of the `--server` ones, those; a `--scope` not
+        /// known to only read is refused.
+        #[arg(long)]
+        readonly: bool,
+        /// Open no browser here: print the address to sign in at, and read back the
+        /// address the browser is sent to afterwards.
+        #[arg(long)]
+        no_browser: bool,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
 pub enum SecretCommand {
     /// The secrets you keep: names, kinds, who stored them when. Never their values.
     List,
@@ -90,7 +126,8 @@ pub enum SecretCommand {
         /// Whose: `user:<you>` (the default) or `group:<a group of yours>`.
         #[arg(long)]
         owner: Option<String>,
-        /// `opaque` (the default), `github-token`, `github-app` or `github-oauth-app`.
+        /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app` or
+        /// `google-oauth-client`.
         #[arg(long, default_value = "opaque")]
         kind: String,
         /// What it is, for approvers and environments.
@@ -101,7 +138,7 @@ pub enum SecretCommand {
         value_file: Option<PathBuf>,
         /// For a GitHub App: a JSON file with `app_id`, `installations` and the rest, as a
         /// definitions file has them; for the App as an OAuth client, `client_id` and, on a
-        /// GitHub Enterprise Server, `host`.
+        /// GitHub Enterprise Server, `host`; for a Google OAuth client, `client_id`.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
         /// Let environments that hold the secret read its value (`mondenkind secret get`
@@ -147,6 +184,11 @@ pub enum UserError {
     Config(PathBuf, String),
     #[error("the sign-in failed: {0}")]
     SignIn(String),
+    #[error("cannot wait for the browser on 127.0.0.1: {0}; --no-browser needs no waiting")]
+    Listen(#[source] std::io::Error),
+    /// What to ask Google for does not hold together.
+    #[error("{0}")]
+    Scopes(String),
     #[error(transparent)]
     Client(#[from] ClientError),
 }
@@ -167,6 +209,21 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
         UserCommand::SshKey(command) => return ssh_key(&client, command, json).await,
         UserCommand::Github(GithubCommand::Login { app, name }) => {
             return sign_in(&client, app, name, json).await;
+        }
+        UserCommand::Google(GoogleCommand::Login {
+            client: client_ref,
+            name,
+            servers,
+            scopes,
+            readonly,
+            no_browser,
+        }) => {
+            let wanted = crate::google_login::Wanted {
+                client: client_ref,
+                name,
+                scopes: crate::google_login::scopes(&servers, &scopes, readonly)?,
+            };
+            return crate::google_login::login(&client, wanted, no_browser, json).await;
         }
     };
     match command {

@@ -303,6 +303,8 @@ pub(crate) async fn forward_to<H: ConnectHandler>(
         }
         Connection::Intercept { interception } => {
             let (mut parts, body) = request.into_parts();
+            // Before the handler looks, as over TLS (`intercept`): what it writes goes on.
+            strip_hop_by_hop(&mut parts.headers);
             let inspection = interception
                 .requests
                 .inspect(peer, &target.host, &mut parts)

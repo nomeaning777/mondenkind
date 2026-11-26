@@ -260,6 +260,10 @@ pub enum InjectionError {
     Domain(#[from] DomainMatcherError),
     #[error("header name {0:?} is not a valid HTTP header name")]
     Header(String),
+    #[error(
+        "header {0:?} is hop-by-hop: it is for the connection to the proxy, and nothing put into it is sent on to the origin"
+    )]
+    HopByHop(String),
     #[error("format {0:?}: {1}")]
     Format(String, FormatError),
     #[error("path {0:?}: {1}")]
@@ -294,10 +298,31 @@ pub enum FormatError {
     Brace,
 }
 
+/// The hop-by-hop headers (RFC 9110 §7.6.1, and the legacy ones proxies still meet): the
+/// proxies take them out of every request before ProxyBox looks at it, and nothing is
+/// injected into them, so that what goes on to the origin is what was decided.
+const HOP_BY_HOP: [&str; 9] = [
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
 impl Injection {
     pub fn new(domain: DomainMatcher, header: &str, format: &str) -> Result<Self, InjectionError> {
         if header.is_empty() || !header.bytes().all(is_token_byte) {
             return Err(InjectionError::Header(header.to_owned()));
+        }
+        if HOP_BY_HOP
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(header))
+        {
+            return Err(InjectionError::HopByHop(header.to_owned()));
         }
         let format = InjectionFormat::parse(format)
             .map_err(|e| InjectionError::Format(format.to_owned(), e))?;
@@ -712,6 +737,15 @@ mod tests {
             bad("example.com", "X Y", None),
             InjectionError::Header(_)
         ));
+        // Nothing put into a hop-by-hop header would reach the origin, or would reach it as
+        // what the proxy should have taken out.
+        for header in ["Proxy-Authorization", "connection", "TE", "Upgrade"] {
+            assert_eq!(
+                bad("example.com", header, None),
+                InjectionError::HopByHop(header.to_owned()),
+                "{header}"
+            );
+        }
         for (format, error) in [
             ("Bearer", FormatError::PlaceholderCount),
             ("{value} {value}", FormatError::PlaceholderCount),

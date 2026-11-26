@@ -112,6 +112,8 @@ const KNOWN_CAP: usize = 256;
 pub const EXCHANGE_BODY_LIMIT: usize = 64 * 1024;
 /// How long a credential is trusted when its answer does not say.
 const DEFAULT_CREDENTIAL_LIFETIME: SignedDuration = SignedDuration::from_hours(1);
+/// How long an expired credential is remembered, to be told apart from one never seen.
+const KEEP_EXPIRED: SignedDuration = SignedDuration::from_hours(1);
 
 /// Why a request to a pinned host is not let through.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +125,18 @@ pub struct PinRefusal {
 }
 
 const ADVICE_USE_OWN: &str = "Google's hosts take only credentials from this environment's GCP roles here; set them up with `mondenkind gcp adc`";
+const ADVICE_EXPIRED: &str =
+    "get a fresh one from this environment's GCP role; `mondenkind gcp adc` sets that up";
+
+/// What the pinning knows of a token for an environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Knowledge {
+    /// Seen made for the environment, and good still.
+    Known,
+    /// Seen made for the environment, and expired since.
+    Expired,
+    Unknown,
+}
 
 /// The `Basic` user names under which the password is an access token: what docker and pip
 /// are told to send, and what `docker-credential-gcloud` answers (the helper that
@@ -133,16 +147,27 @@ const TOKEN_USERS: [&str; 2] = ["oauth2accesstoken", "_dcgcloud_token"];
 enum Credential {
     None,
     Bearer(String),
-    Basic { user: String, password: String },
+    Basic {
+        user: String,
+        password: String,
+    },
+    /// More than one `Authorization`: only one could be looked at, and all would go on.
+    Several,
     Other,
 }
 
+/// The credential in `headers`: their one `Authorization`, which must be text to be read; a
+/// value that is not is no credential ProxyBox knows, not the absence of one.
 fn credential(headers: &http::HeaderMap) -> Credential {
-    let Some(value) = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    else {
+    let mut values = headers.get_all(http::header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
         return Credential::None;
+    };
+    if values.next().is_some() {
+        return Credential::Several;
+    }
+    let Ok(value) = value.to_str() else {
+        return Credential::Other;
     };
     let value = value.trim();
     if let Some(token) = value
@@ -169,6 +194,16 @@ fn credential(headers: &http::HeaderMap) -> Credential {
         };
     }
     Credential::Other
+}
+
+/// Whether `host` is held to the pinning whatever is put into requests to it: where
+/// Google's credentials are made from others. Nothing ProxyBox injects takes a request
+/// there out of it.
+pub fn always_pinned(host: &str) -> bool {
+    matches!(
+        host,
+        "sts.googleapis.com" | "oauth2.googleapis.com" | "iamcredentials.googleapis.com"
+    )
 }
 
 /// Whether `host` is one of Google's artifact registries.
@@ -212,10 +247,14 @@ impl Pinning {
                 advice: ADVICE_USE_OWN,
             });
         }
-        // The exchange of ProxyBox's own tokens; the body says which, and is checked then.
+        // The exchange of ProxyBox's own tokens; the body says which, and is checked then. It
+        // needs no credential besides; one that comes along is held to what any other is.
         if host == "sts.googleapis.com" && path == "/v1/token" && method == http::Method::POST {
             return match &self.gcp {
-                Some(_) => Ok(watch_exchange),
+                Some(_) => {
+                    self.carried(environment, request, now)?;
+                    Ok(watch_exchange)
+                }
                 None => Err(PinRefusal {
                     reason: "no GCP tokens are issued here",
                     advice: "ProxyBox has no [gcp] section; there is nothing to exchange",
@@ -263,20 +302,31 @@ impl Pinning {
     ) -> Result<bool, PinRefusal> {
         match credential(&request.headers) {
             Credential::None => Ok(false),
-            Credential::Bearer(token) if self.knows(environment, &token, now) => Ok(true),
-            Credential::Bearer(_) => Err(PinRefusal {
-                reason: "a credential ProxyBox did not see made",
-                advice: ADVICE_USE_OWN,
-            }),
-            Credential::Basic { user, password }
-                if TOKEN_USERS.contains(&user.as_str())
-                    && self.knows(environment, &password, now) =>
-            {
-                Ok(true)
+            Credential::Bearer(token) => match self.knowledge(environment, &token, now) {
+                Knowledge::Known => Ok(true),
+                Knowledge::Expired => Err(expired()),
+                Knowledge::Unknown => Err(PinRefusal {
+                    reason: "ProxyBox does not recognize this credential for this environment",
+                    advice: ADVICE_USE_OWN,
+                }),
+            },
+            Credential::Basic { user, password } if TOKEN_USERS.contains(&user.as_str()) => {
+                match self.knowledge(environment, &password, now) {
+                    Knowledge::Known => Ok(true),
+                    Knowledge::Expired => Err(expired()),
+                    Knowledge::Unknown => Err(PinRefusal {
+                        reason: "a key or password from elsewhere",
+                        advice: ADVICE_USE_OWN,
+                    }),
+                }
             }
             Credential::Basic { .. } => Err(PinRefusal {
                 reason: "a key or password from elsewhere",
                 advice: ADVICE_USE_OWN,
+            }),
+            Credential::Several => Err(PinRefusal {
+                reason: "more than one credential",
+                advice: "send one Authorization header, with one credential this environment's GCP roles made",
             }),
             Credential::Other => Err(PinRefusal {
                 reason: "a credential of an unknown kind",
@@ -377,9 +427,17 @@ impl Pinning {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let list = known.entry(environment.clone()).or_default();
-        list.retain(|entry| entry.expires_at > now);
+        list.retain(|entry| now.duration_since(entry.expires_at) < KEEP_EXPIRED);
+        // Full: an expired one makes room first, the one that expired earliest; a good one
+        // only when none is, the oldest.
         if list.len() >= KNOWN_CAP {
-            list.remove(0);
+            let expired = list
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.expires_at <= now)
+                .min_by_key(|(_, entry)| entry.expires_at)
+                .map(|(index, _)| index);
+            list.remove(expired.unwrap_or(0));
         }
         list.push(Known {
             digest: digest(token),
@@ -388,15 +446,37 @@ impl Pinning {
     }
 
     pub fn knows(&self, environment: &EnvironmentId, token: &str, now: Timestamp) -> bool {
+        self.knowledge(environment, token, now) == Knowledge::Known
+    }
+
+    /// What is known of `token` for `environment` at `now`: expired only for an hour after
+    /// it expired, unknown since, whatever else was learnt meanwhile.
+    pub fn knowledge(&self, environment: &EnvironmentId, token: &str, now: Timestamp) -> Knowledge {
         let wanted = digest(token);
         let known = self
             .known
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        known.get(environment).is_some_and(|list| {
-            list.iter()
-                .any(|entry| entry.digest == wanted && entry.expires_at > now)
-        })
+        let latest = known
+            .get(environment)
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry.digest == wanted)
+            .map(|entry| entry.expires_at)
+            .max();
+        match latest {
+            Some(expires_at) if expires_at > now => Knowledge::Known,
+            Some(expires_at) if now.duration_since(expires_at) < KEEP_EXPIRED => Knowledge::Expired,
+            _ => Knowledge::Unknown,
+        }
+    }
+}
+
+/// Why a credential seen made, and expired since, is not let through.
+fn expired() -> PinRefusal {
+    PinRefusal {
+        reason: "this environment's GCP credential has expired",
+        advice: ADVICE_EXPIRED,
     }
 }
 
@@ -505,13 +585,26 @@ mod tests {
                 storage("GET", Some("Bearer ya29.elsewhere"))
                     .unwrap_err()
                     .reason,
-                "a credential ProxyBox did not see made"
+                "ProxyBox does not recognize this credential for this environment"
             );
             assert_eq!(
                 storage("GET", Some(&basic("_json_key", "{...}")))
                     .unwrap_err()
                     .reason,
                 "a key or password from elsewhere"
+            );
+            // A value that is no text is a credential all the same, of a kind not known.
+            let mut unreadable = parts("GET", "/storage/v1/b/x/o", None);
+            unreadable.headers.insert(
+                "authorization",
+                http::HeaderValue::from_bytes(b"Bearer \xff").unwrap(),
+            );
+            assert_eq!(
+                pinning
+                    .check(&dev, "storage.googleapis.com", &unreadable, now)
+                    .unwrap_err()
+                    .reason,
+                "a credential of an unknown kind"
             );
 
             // A credential learnt from STS's answer is good, as Bearer or as docker's Basic.
@@ -525,6 +618,20 @@ mod tests {
                 storage("POST", Some("Bearer ya29.ours")),
                 Ok(Inspection::none())
             );
+            // One known credential, not two: the second would go on unlooked at.
+            for second in ["Bearer ya29.elsewhere", "Bearer ya29.ours"] {
+                let mut both = parts("POST", "/storage/v1/b/x/o", Some("Bearer ya29.ours"));
+                both.headers
+                    .append("authorization", second.parse().unwrap());
+                assert_eq!(
+                    pinning
+                        .check(&dev, "storage.googleapis.com", &both, now)
+                        .unwrap_err()
+                        .reason,
+                    "more than one credential",
+                    "{second}"
+                );
+            }
             for user in ["oauth2accesstoken", "_dcgcloud_token"] {
                 assert_eq!(
                     storage("PUT", Some(&basic(user, "ya29.ours"))),
@@ -550,9 +657,152 @@ mod tests {
                     )
                     .unwrap_err()
                     .reason,
-                "a credential ProxyBox did not see made"
+                "ProxyBox does not recognize this credential for this environment"
             );
             assert!(!pinning.knows(&dev, "ya29.ours", now + SignedDuration::from_hours(2)));
+            // Once expired, it is said to be so, not to be unknown, for an hour. It expires
+            // an hour after it was learnt.
+            let later = now + SignedDuration::from_mins(90);
+            assert_eq!(
+                pinning.knowledge(&dev, "ya29.ours", later),
+                Knowledge::Expired
+            );
+            assert_eq!(
+                pinning
+                    .check(
+                        &dev,
+                        "storage.googleapis.com",
+                        &parts("GET", "/", Some("Bearer ya29.ours")),
+                        later
+                    )
+                    .unwrap_err()
+                    .reason,
+                "this environment's GCP credential has expired"
+            );
+            assert_eq!(
+                pinning
+                    .check(
+                        &dev,
+                        "storage.googleapis.com",
+                        &parts("GET", "/", Some(&basic("oauth2accesstoken", "ya29.ours"))),
+                        later
+                    )
+                    .unwrap_err()
+                    .reason,
+                "this environment's GCP credential has expired"
+            );
+            assert_eq!(
+                pinning.knowledge(&dev, "ya29.never", later),
+                Knowledge::Unknown
+            );
+        }
+
+        #[test]
+        fn expired_credentials_are_said_to_be_so_for_an_hour_whatever_else_is_learnt() {
+            let now = Timestamp::from_second(1_700_000_000).unwrap();
+            let pinning = Pinning::new(Some(gcp()));
+            let dev = env("dev");
+            let expires_at = now + SignedDuration::from_mins(1);
+            pinning.remember(&dev, "ya29.brief", expires_at, now);
+            // Nothing else is learnt meanwhile: expired for an hour after it expired, then
+            // unknown, as at an hour exactly and a day after.
+            for (after, knowledge) in [
+                (SignedDuration::ZERO, Knowledge::Expired),
+                (SignedDuration::from_mins(30), Knowledge::Expired),
+                (
+                    SignedDuration::from_hours(1) - SignedDuration::from_secs(1),
+                    Knowledge::Expired,
+                ),
+                (SignedDuration::from_hours(1), Knowledge::Unknown),
+                (SignedDuration::from_hours(24), Knowledge::Unknown),
+            ] {
+                assert_eq!(
+                    pinning.knowledge(&dev, "ya29.brief", expires_at + after),
+                    knowledge,
+                    "{after}"
+                );
+            }
+            // Another learnt meanwhile changes nothing of it.
+            let later = expires_at + SignedDuration::from_mins(30);
+            pinning.remember(
+                &dev,
+                "ya29.next",
+                later + SignedDuration::from_hours(1),
+                later,
+            );
+            assert_eq!(
+                pinning.knowledge(&dev, "ya29.brief", later),
+                Knowledge::Expired
+            );
+            assert_eq!(
+                pinning.knowledge(
+                    &dev,
+                    "ya29.brief",
+                    expires_at + SignedDuration::from_hours(2)
+                ),
+                Knowledge::Unknown
+            );
+        }
+
+        #[test]
+        fn a_full_list_makes_room_with_an_expired_credential_before_a_good_one() {
+            let now = Timestamp::from_second(1_700_000_000).unwrap();
+            let pinning = Pinning::new(Some(gcp()));
+            let dev = env("dev");
+            // A long-lived one first, then short-lived ones until the list is full.
+            pinning.remember(&dev, "ya29.long", now + SignedDuration::from_hours(10), now);
+            for n in 1..KNOWN_CAP {
+                pinning.remember(
+                    &dev,
+                    &format!("ya29.short-{n}"),
+                    now + SignedDuration::from_mins(1),
+                    now,
+                );
+            }
+            // Once the short ones expire, one more: an expired one makes room for it, and the
+            // long-lived one is still known.
+            let later = now + SignedDuration::from_mins(2);
+            pinning.remember(
+                &dev,
+                "ya29.more",
+                later + SignedDuration::from_hours(1),
+                later,
+            );
+            assert_eq!(
+                pinning.knowledge(&dev, "ya29.long", later),
+                Knowledge::Known
+            );
+            assert_eq!(
+                pinning.knowledge(&dev, "ya29.more", later),
+                Knowledge::Known
+            );
+            assert_eq!(
+                pinning.knowledge(&dev, "ya29.short-1", later),
+                Knowledge::Unknown
+            );
+            assert_eq!(
+                pinning.knowledge(&dev, "ya29.short-2", later),
+                Knowledge::Expired
+            );
+            // With none expired, the oldest makes room.
+            let full = Pinning::new(Some(gcp()));
+            for n in 0..KNOWN_CAP {
+                full.remember(
+                    &dev,
+                    &format!("ya29.good-{n}"),
+                    now + SignedDuration::from_hours(1),
+                    now,
+                );
+            }
+            full.remember(
+                &dev,
+                "ya29.newest",
+                now + SignedDuration::from_hours(1),
+                now,
+            );
+            assert_eq!(full.knowledge(&dev, "ya29.good-0", now), Knowledge::Unknown);
+            assert_eq!(full.knowledge(&dev, "ya29.good-1", now), Knowledge::Known);
+            assert_eq!(full.knowledge(&dev, "ya29.newest", now), Knowledge::Known);
         }
 
         #[test]
@@ -571,6 +821,19 @@ mod tests {
                     request_body: Some(EXCHANGE_BODY_LIMIT),
                     response_body: Some(EXCHANGE_BODY_LIMIT),
                 })
+            );
+            // An exchange needs no credential; one that comes along is held to the rule.
+            assert_eq!(
+                pinning
+                    .check(
+                        &dev.id,
+                        "sts.googleapis.com",
+                        &parts("POST", "/v1/token", Some("Bearer ya29.elsewhere")),
+                        now
+                    )
+                    .unwrap_err()
+                    .reason,
+                "ProxyBox does not recognize this credential for this environment"
             );
             let own = gcp
                 .token(&dev, &GcpRole::new("reader").unwrap(), now)
@@ -667,7 +930,7 @@ mod tests {
                     )
                     .unwrap_err()
                     .reason,
-                "a credential ProxyBox did not see made"
+                "ProxyBox does not recognize this credential for this environment"
             );
             let mint = mint(Some("Bearer federated"));
             pinning.remember(

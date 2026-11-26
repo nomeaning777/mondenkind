@@ -930,11 +930,13 @@ pub struct GroupConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SecretConfig {
-    /// `opaque` (the default), `github-token`, `github-app` or `github-oauth-app`.
+    /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app` or
+    /// `google-oauth-client`.
     #[serde(default)]
     pub kind: Option<String>,
     /// File holding the value; read when the secret is used. The private key (PEM) for a
-    /// GitHub App, the client secret for a GitHub App as an OAuth client.
+    /// GitHub App, the client secret for a GitHub App as an OAuth client and for a Google
+    /// OAuth client.
     pub file: PathBuf,
     #[serde(default)]
     pub description: String,
@@ -956,7 +958,7 @@ pub struct SecretConfig {
     /// by host name; github.com otherwise.
     #[serde(default)]
     pub host: Option<String>,
-    /// `github-oauth-app` only: the App's client ID.
+    /// `github-oauth-app` and `google-oauth-client`: the client ID.
     #[serde(default)]
     pub client_id: Option<String>,
 }
@@ -1291,6 +1293,25 @@ fn secret_specs(
                     "a github-user comes from its owner signing in (mondenkind user github login), not from definitions".to_owned(),
                 ));
             }
+            "google-user" => {
+                return Err(fields_error(
+                    "a google-user comes from its owner signing in (mondenkind user google login), not from definitions".to_owned(),
+                ));
+            }
+            "google-oauth-client" => {
+                if has_app_fields || config.host.is_some() {
+                    return Err(fields_error(
+                        "app_id, installations, default and host are for github-app and github-oauth-app, not google-oauth-client".to_owned(),
+                    ));
+                }
+                let Some(client_id) = config.client_id.clone() else {
+                    return Err(fields_error(
+                        "a google-oauth-client needs client_id".to_owned(),
+                    ));
+                };
+                let client = mondenkind_store::google::GoogleOauthClientConfig { client_id };
+                serde_json::to_string(&client).expect("plain data")
+            }
             "ssh-key" => {
                 return Err(fields_error(
                     "an ssh-key is made by ProxyBox for its owner (mondenkind user ssh-key create), not read from a file".to_owned(),
@@ -1299,7 +1320,7 @@ fn secret_specs(
             _ => {
                 if has_app_fields || config.host.is_some() || config.client_id.is_some() {
                     return Err(fields_error(format!(
-                        "app_id, installations, default, host and client_id are for github-app and github-oauth-app, not {kind_name}"
+                        "app_id, installations, default, host and client_id are for github-app, github-oauth-app and google-oauth-client, not {kind_name}"
                     )));
                 }
                 "{}".to_owned()
@@ -3656,9 +3677,9 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
         )
         .unwrap_err();
         assert!(
-            error
-                .to_string()
-                .contains("host and client_id are for github-app"),
+            error.to_string().contains(
+                "host and client_id are for github-app, github-oauth-app and google-oauth-client"
+            ),
             "{error}"
         );
     }
@@ -3707,6 +3728,66 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
         )
         .unwrap_err();
         assert!(error.to_string().contains("no set lends it"), "{error}");
+    }
+
+    #[test]
+    fn a_google_client_is_a_client_id_and_lent_to_no_set() {
+        let parsed = definitions(
+            "[groups.staff.secrets.google-login]\nkind = \"google-oauth-client\"\nfile = \"/client-secret\"\nclient_id = \"1234-abcd.apps.googleusercontent.com\"\n",
+        )
+        .unwrap();
+        let spec = parsed
+            .secret(
+                &Principal::Group(mondenkind_core::GroupId::new("staff").unwrap()),
+                &mondenkind_core::SecretName::new("google-login").unwrap(),
+            )
+            .unwrap();
+        let SecretKind::GoogleOauthClient(client) = &spec.kind else {
+            panic!("{:?}", spec.kind);
+        };
+        assert_eq!(client.client_id, "1234-abcd.apps.googleusercontent.com");
+        assert!(!spec.readable);
+
+        let client = |extra: &str| {
+            definitions(&format!(
+                "[users.alice.secrets.login]\nkind = \"google-oauth-client\"\nfile = \"/s\"\n{extra}"
+            ))
+            .unwrap_err()
+            .to_string()
+        };
+        const ID: &str = "client_id = \"1234-abcd.apps.googleusercontent.com\"\n";
+        assert!(client("").contains("needs client_id"));
+        assert!(
+            client(&format!("{ID}host = \"x.example.com\"\n")).contains("not google-oauth-client")
+        );
+        assert!(client(&format!("{ID}app_id = 1\n")).contains("not google-oauth-client"));
+        let pasted = client("client_id = \"GOCSPX-secret\"\n");
+        assert!(
+            pasted.contains("is not a Google OAuth client ID"),
+            "{pasted}"
+        );
+        // A secret pasted where the ID goes is not repeated.
+        assert!(!pasted.contains("GOCSPX"), "{pasted}");
+        assert!(client(&format!("{ID}readable = true\n")).contains("is never handed out"));
+        // Only signing in makes a sign-in.
+        let error =
+            definitions("[users.alice.secrets.google]\nkind = \"google-user\"\nfile = \"/s\"\n")
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("mondenkind user google login"),
+            "{error}"
+        );
+
+        // No set lends it, not even without a scope.
+        let error = definitions(&format!(
+            "[users.alice.secrets.login]\nkind = \"google-oauth-client\"\nfile = \"/s\"\n{ID}\
+             [permission_sets.s]\nsecrets = [\"login\"]\n[users.alice]\npermission_sets = [\"s\"]\n",
+        ))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("mondenkind user google login"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -446,7 +446,12 @@ pub(crate) mod tests {
 
     /// A minter for tests, reaching origins plainly.
     pub(crate) fn test_minter() -> Minter {
-        Minter::new(Arc::new(TcpOrigins)).unwrap()
+        Minter::new(tcp_origins()).unwrap()
+    }
+
+    /// Origins reached plainly, for tests whose fakes are on loopback.
+    pub(crate) fn tcp_origins() -> Arc<dyn OriginDialer> {
+        Arc::new(TcpOrigins)
     }
     const PUBLIC_KEY: &[u8] = include_bytes!("../tests/fixtures/github-app-test.pub.der");
 
