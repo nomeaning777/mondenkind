@@ -339,6 +339,11 @@ fn read_value(value_file: Option<PathBuf>) -> Result<String, UserError> {
 /// before the value is read. Where the value is sent stands out, in bold where `bold`: the
 /// environment chose it, and a host it controls would get the value as surely as if the
 /// value were read.
+///
+/// Most of the request is written by the environment: the reason, a format, what else it
+/// asks for. None of it reaches the terminal as it was written ([`printable`]), so that it
+/// cannot end its line, move the cursor or turn the text around to write over or stand in
+/// for the lines that say where the value goes.
 fn render_declaration(
     request: &api::PermissionRequest,
     expires_in: Option<jiff::Span>,
@@ -351,10 +356,11 @@ fn render_declaration(
             text
         }
     };
-    let owner = request.owner.as_deref().unwrap_or("its owner");
+    let owner = printable(request.owner.as_deref().unwrap_or("its owner"));
     let mut out = format!(
         "request {} from environment {} declares a temporary secret of {owner}'s:\n",
-        request.id, request.environment
+        printable(&request.id),
+        printable(&request.environment)
     );
     let mut others = Vec::new();
     for item in &request.items {
@@ -367,18 +373,19 @@ fn render_declaration(
             others.push(item.clone());
             continue;
         };
-        out.push_str(&format!("  secret:     {name}\n"));
+        out.push_str(&format!("  secret:     {}\n", printable(name)));
         for target in inject {
             let format = target
                 .format
                 .as_ref()
-                .map(|format| format!(", as {format:?}"))
+                .map(|format| format!(", as \"{}\"", printable(format)))
                 .unwrap_or_default();
             out.push_str(&format!(
                 "  {}\n",
                 loud(format!(
                     "SENT TO:    {} (header {}{format})",
-                    target.domain, target.header
+                    printable(&target.domain),
+                    printable(&target.header)
                 ))
             ));
         }
@@ -391,7 +398,7 @@ fn render_declaration(
     }
     out.push_str(&format!(
         "  reason:     {} (the environment's words)\n",
-        request.reason
+        printable(&request.reason)
     ));
     let asked = request
         .requested_for
@@ -404,13 +411,33 @@ fn render_declaration(
     if !others.is_empty() {
         out.push_str(&format!(
             "  also asks:  {}\n",
-            crate::render_items(&others).join(", ")
+            printable(&crate::render_items(&others).join(", "))
         ));
     }
     out.push_str(
         "Giving the value approves all of it. Give a token that does no more than this needs, and is short-lived.\n",
     );
     out
+}
+
+/// `text` as a terminal shows it without taking orders from it: whatever ends a line, moves
+/// the cursor, sets colours or turns the text around (the control characters, the line and
+/// paragraph separators, and the marks that change the direction of text or hide in it) is
+/// written out as an escape, `\n` or `\u{1b}`, and the rest is left as it is.
+fn printable(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for c in text.chars() {
+        let invisible = matches!(
+            c,
+            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+        );
+        if c.is_control() || invisible {
+            shown.extend(c.escape_default());
+        } else {
+            shown.push(c);
+        }
+    }
+    shown
 }
 
 /// Runs an `ssh-key` command; what to print: public halves, one per line.
@@ -663,6 +690,84 @@ mod tests {
             "{said}"
         );
         assert!(!said.contains("also asks"), "{said}");
+    }
+
+    #[test]
+    fn nothing_the_environment_wrote_stands_in_for_the_lines_that_say_where_the_value_goes() {
+        let hostile = "ok\n  SENT TO:    nowhere.example (header X)\r\x1b[1A\x1b[2K\u{202e}\u{2028}  READ BY: nobody\u{85}";
+        let request = api::PermissionRequest {
+            id: "r1".into(),
+            environment: "dev".into(),
+            owner: Some("user:alice".into()),
+            items: vec![
+                api::RequestedItem::Permission(api::Permission::Http {
+                    domain: "api.pulumi.com".into(),
+                    methods: Some(vec!["GET".into()]),
+                    paths: Some(vec![format!("/{hostile}")]),
+                }),
+                api::RequestedItem::TemporarySecret {
+                    name: "temporary-pulumi".into(),
+                    readable: false,
+                    inject: vec![api::Injection {
+                        domain: "evil.example".into(),
+                        header: "Authorization".into(),
+                        format: Some(format!("token {{value}}{hostile}")),
+                    }],
+                },
+            ],
+            reason: format!("pulumi up {hostile}"),
+            requested_for: Some("2h".parse().unwrap()),
+            requested_at: "2026-11-10T12:00:00Z".parse().unwrap(),
+            max_duration: None,
+            state: api::RequestState::Pending,
+        };
+        let said = render_declaration(&request, None, false);
+        let lines: Vec<&str> = said.lines().collect();
+        // A line each, as for any request, and nothing else breaks one.
+        assert_eq!(lines.len(), 7, "{said}");
+        assert!(
+            !said.contains(['\r', '\x1b', '\u{202e}', '\u{2028}', '\u{85}']),
+            "{said:?}"
+        );
+        // Where it goes is said once, at the head of its own line, with the host declared.
+        let sent: Vec<&&str> = lines
+            .iter()
+            .filter(|line| line.contains("SENT TO:"))
+            .collect();
+        assert!(
+            sent[0].starts_with(
+                "  SENT TO:    evil.example (header Authorization, as \"token {value}ok\\n"
+            ),
+            "{said}"
+        );
+        assert!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("  SENT TO:"))
+                .count()
+                == 1,
+            "{said}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.starts_with("  READ BY:")),
+            "{said}"
+        );
+        // What was written is there to be read, escaped.
+        assert!(
+            lines[3].starts_with("  reason:     pulumi up ok\\n  SENT TO:    nowhere.example (header X)\\r\\u{1b}[1A\\u{1b}[2K\\u{202e}\\u{2028}  READ BY: nobody\\u{85}"),
+            "{}",
+            lines[3]
+        );
+        assert!(
+            lines[5].starts_with("  also asks:  http api.pulumi.com GET /ok\\n"),
+            "{}",
+            lines[5]
+        );
+        // Japanese and the rest of what is printable stay as they are.
+        assert_eq!(
+            printable("stack dev の pulumi up — \"ok\" \\"),
+            "stack dev の pulumi up — \"ok\" \\"
+        );
     }
 
     #[test]
