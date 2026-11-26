@@ -15,6 +15,11 @@ members = [
 ]
 resolver = "3"
 
+# One version for every crate: ProxyBox and the CLI are released together, as vX.Y.Z.
+# release-please sets it (release-please-config.json), going by the comment at its end.
+[workspace.package]
+version = "0.1.0" # x-release-please-version
+
 [workspace.dependencies]
 async-trait = "0.1.92"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "query", "tokio"] }

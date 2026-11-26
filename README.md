@@ -85,3 +85,9 @@ For example, set up a development agent environment like the following:
 - Allow Rust toolchain downloads and access to crates.io
 - Allow access to the context7 MCP (credentials are held by the proxy)
 - The agent can request additional internet access as needed
+
+# Releases
+
+Each release publishes the ProxyBox image at `ghcr.io/nomeaning777/mondenkind` and attaches
+the CLI for environments, `mondenkind-linux-x86_64`, to its GitHub Release. How releases are
+made: [docs/release.md](docs/release.md).

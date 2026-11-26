@@ -1,0 +1,9 @@
+# actionlint 1.7.12 does not know the `queue` key of `concurrency`, which GitHub documents
+# (`queue: max` keeps every waiting run instead of only the newest) and release.yml uses. Only
+# that one message, in that one file, is ignored; everything else there is still checked.
+# Remove this once actionlint knows the key: rhysd/actionlint#654 (the change) and
+# rhysd/actionlint#657 (the report).
+paths:
+  .github/workflows/release.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'

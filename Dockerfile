@@ -1,4 +1,7 @@
-FROM lukemathwalker/cargo-chef:latest-rust-1 AS chef
+# Rust is the version mise.toml names, so that a release is built with the toolchain the
+# checks ran with; change both together. Debian is trixie, as the runtime image is, so that
+# the binaries need no newer glibc than it has.
+FROM lukemathwalker/cargo-chef:0.1.78-rust-1.99.1-trixie AS chef
 WORKDIR /app
 
 FROM chef AS planner
@@ -27,6 +30,13 @@ RUN case "$TARGETARCH" in \
   && cargo build --release --locked --target "$arch-unknown-linux-musl" -p mondenkind-cli \
   && mkdir -p "dist/linux-$arch" \
   && cp "target/$arch-unknown-linux-musl/release/mondenkind" "dist/linux-$arch/mondenkind"
+
+# The static CLI builds alone, as <os>-<arch>/mondenkind: what a release attaches, the same
+# bytes as ProxyBox hands to environments. Written out rather than run:
+# `docker build --target dist --output type=local,dest=out .` puts them in out/.
+FROM scratch AS dist
+
+COPY --from=builder /app/dist /
 
 # The environment CLI on its own; also the source of the binary for the sandbox below.
 FROM debian:trixie-slim AS cli
@@ -66,6 +76,9 @@ RUN CGO_ENABLED=0 GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" \
       -o /out/mondenkind-tailnetd ./cmd/mondenkind-tailnetd
 
 FROM debian:trixie-slim AS runtime
+
+# Where GHCR links the published image to.
+LABEL org.opencontainers.image.source="https://github.com/nomeaning777/mondenkind"
 
 # ca-certificates gives ProxyBox the roots it verifies origins with on intercepted hosts. The
 # user's ids are fixed so that a pod can name them (examples/kubevirt sets fsGroup to 10001).
