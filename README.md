@@ -36,7 +36,7 @@ authenticates to, is decided by [docs/scope.md](docs/scope.md).
 
 - PermissionSet defines accessable resources to environment.
 - A set can include other sets (`includes = ["builtin:rust", "builtin:go"]`) and add entries of its own.
-- ProxyBox brings sets for toolchains, registries and GitHub, named `builtin:<name>` ([docs/builtin-sets.md](docs/builtin-sets.md)).
+- ProxyBox brings sets for toolchains, registries, GitHub and Google Workspace, named `builtin:<name>` ([docs/builtin-sets.md](docs/builtin-sets.md)).
 
 Examples
 

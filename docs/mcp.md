@@ -29,6 +29,9 @@ file = "/etc/mondenkind/secrets/alice/context7-key"
 ```
 
 - `mcp_servers.<name>` declares a server by the name sets use; `url` is its endpoint.
+  Google's Workspace servers are built in (`google-gmail`, `google-calendar` and the others,
+  with the `builtin:google-*` sets; [builtin-sets.md](builtin-sets.md)): sets name them
+  without declaring them, and no definitions file may declare a server under their names.
 - A set's `mcp` entries name a server and the tools allowed; omit `tools` for every tool.
   Several grants add up, as for HTTP: a tool is allowed when any grant allows it.
 - Authentication is injection on the server's host, exactly as for intercepted HTTP: the
