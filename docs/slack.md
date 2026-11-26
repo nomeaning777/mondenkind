@@ -91,6 +91,17 @@ to say so.
 - **Deny…** opens a dialog for an optional reason of at most 300 characters, which the
   requester can read.
 
+A request that declares a temporary secret (`docs/secrets.md`) is approved by giving the
+secret's value, and the value is never given in Slack. Its message has no button that
+approves: it shows the command to run on the approver's own device,
+`mondenkind user secret fill <id>`, and keeps **Deny…**. What it asks for says where the
+value would be sent (`sent to` the host, in the header) or that the environment reads it,
+for the approver to look at before giving the value. Once the value is given, the message
+says the request is approved, as any other; given back by the environment, it says so.
+
+Slack has no button that revokes an approval, for any request: it is revoked over the user
+API or the admin API.
+
 After a decision the message is rewritten with the outcome. Decisions made elsewhere, such
 as over the admin API, or a request expiring undecided, update the message too.
 

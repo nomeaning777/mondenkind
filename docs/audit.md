@@ -2,21 +2,24 @@
 
 ProxyBox keeps a trail of what was decided, applied, handed out and used, in its store.
 
-| Kind                  | What                                                | Says                                                                                                |
-| --------------------- | --------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `request.submitted`   | an environment asked for access                     | the request, the environment                                                                        |
-| `request.approved`    | a request was approved                              | who (`actor`), through what (`via`), until when (`detail`)                                          |
-| `request.denied`      | a request was denied                                | who, through what, the reason                                                                       |
-| `request.revoked`     | an approval was taken back                          | who, through what                                                                                   |
-| `request.expired`     | a request or an approval ran out                    |                                                                                                     |
-| `definitions.applied` | the definitions were replaced                       | who and through what, how many sets, principals and environments, what each kept set gained or lost |
-| `secret.read`         | an environment read a secret's value over its API   | the secret                                                                                          |
-| `secret.injected`     | ProxyBox put a secret into an environment's request | the secret, the host (`detail.host`); counted                                                       |
-| `ssh.signed`          | ProxyBox signed a login with an SSH key it holds    | the key (a secret, or `warpgate:<user>`), where to (`detail.to`: `login@host:port`); counted        |
-| `token.issued`        | ProxyBox issued a token                             | `jwt:<audience>` or `gcp:<role>`, where it went (`detail.to`: `api` or the host); counted           |
-| `access.allowed`      | an environment's attempt went through               | the host (with the port for raw TCP) or MCP server, what it was (`detail.what`); counted            |
-| `access.refused`      | ProxyBox said no                                    | as above, and why (`detail.reason`); counted                                                        |
-| `access.failed`       | allowed, but it did not work                        | as above, and why; counted                                                                          |
+| Kind                  | What                                                         | Says                                                                                                                                                  |
+| --------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `request.submitted`   | an environment asked for access                              | the request, the environment                                                                                                                          |
+| `request.approved`    | a request was approved                                       | who (`actor`), through what (`via`), until when (`detail`)                                                                                            |
+| `request.denied`      | a request was denied                                         | who, through what, the reason                                                                                                                         |
+| `request.revoked`     | an approval was taken back                                   | who, through what                                                                                                                                     |
+| `request.expired`     | a request or an approval ran out                             |                                                                                                                                                       |
+| `request.released`    | an environment gave back a temporary secret's request        | through what (`environment`)                                                                                                                          |
+| `definitions.applied` | the definitions were replaced                                | who and through what, how many sets, principals and environments, what each kept set gained or lost                                                   |
+| `secret.read`         | an environment read a secret's value over its API            | the secret                                                                                                                                            |
+| `secret.stored`       | a person stored a secret, or gave a temporary secret's value | who, through what, the secret; for a temporary secret the request (`detail.request`), where it goes and until when                                    |
+| `secret.deleted`      | a secret was removed, or a temporary secret's value deleted  | the secret, who if a person did; for a temporary secret the request and why (`detail.reason`: `expired`, `revoked`, `released` or `environment-gone`) |
+| `secret.injected`     | ProxyBox put a secret into an environment's request          | the secret, the host (`detail.host`); counted                                                                                                         |
+| `ssh.signed`          | ProxyBox signed a login with an SSH key it holds             | the key (a secret, or `warpgate:<user>`), where to (`detail.to`: `login@host:port`); counted                                                          |
+| `token.issued`        | ProxyBox issued a token                                      | `jwt:<audience>` or `gcp:<role>`, where it went (`detail.to`: `api` or the host); counted                                                             |
+| `access.allowed`      | an environment's attempt went through                        | the host (with the port for raw TCP) or MCP server, what it was (`detail.what`); counted                                                              |
+| `access.refused`      | ProxyBox said no                                             | as above, and why (`detail.reason`); counted                                                                                                          |
+| `access.failed`       | allowed, but it did not work                                 | as above, and why; counted                                                                                                                            |
 
 A counted event is one row per environment, subject, detail and hour, with `count` and the
 first and last time in that hour (`at`, `last_at`): a secret sent to two hosts is two rows, a
