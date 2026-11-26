@@ -819,6 +819,7 @@ mod tests {
             Some(api::SignInEnd {
                 state: api::SignInEndState::Ended,
                 reason: None,
+                service: api::SignInService::Github,
             })
         );
         assert_eq!(*fake.renewed.lock().unwrap(), ["ghr_1"]);

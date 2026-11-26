@@ -227,6 +227,10 @@ pub async fn login(
         .await?;
     let state = state_of(&login.authorization_url)
         .ok_or_else(|| UserError::SignIn("ProxyBox's address to sign in at has no state".into()))?;
+    // One through a client of the same project is ended before this one goes on.
+    if let Some(end) = &login.replaced {
+        eprintln!("mondenkind: {}", ended_first(&login.secret, end));
+    }
     let within = Duration::try_from(login.expires_at.duration_since(jiff::Timestamp::now()))
         .unwrap_or(Duration::ZERO);
     let (callback, browser) = match &listener {
@@ -327,7 +331,8 @@ async fn finish(
     callback: Callback,
 ) -> Result<api::GoogleLogin, UserError> {
     let code = code_of(callback, state)?;
-    let mut done = proxybox
+    // ProxyBox answers once the code is traded and the sign-in stored, or that failed.
+    let done = proxybox
         .google_login_code(
             &login.id,
             &api::GoogleLoginCode {
@@ -336,10 +341,6 @@ async fn finish(
             },
         )
         .await?;
-    while done.state == api::GoogleLoginState::Exchanging {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        done = proxybox.google_login(&login.id).await?;
-    }
     match done.state {
         api::GoogleLoginState::Done => Ok(done),
         _ => Err(UserError::SignIn(
@@ -349,13 +350,31 @@ async fn finish(
     }
 }
 
-/// Who signed in, and where it is kept.
-fn signed_in(login: &api::GoogleLogin) -> String {
+/// That the sign-in under the name before, through a client of the same project, is ended
+/// and forgotten before the new one goes on, and how ending it went.
+fn ended_first(secret: &str, end: &api::SignInEnd) -> String {
     format!(
-        "signed in as {}; stored {}\n",
+        "the sign-in stored as {secret}, through a client of this project, {} first, and is forgotten here; should this sign-in go no further, there is none",
+        crate::user::ending(end)
+    )
+}
+
+/// Who signed in, where it is kept, and how ending the sign-in it replaced went. That is
+/// said here when the replaced sign-in was ended once this one was stored, whether or not
+/// another was ended, and said, when it started; the one ended at the start is not said again.
+fn signed_in(login: &api::GoogleLogin) -> String {
+    let done = format!(
+        "signed in as {}; stored {}",
         login.account.as_deref().unwrap_or("?"),
         login.secret
-    )
+    );
+    match &login.replaced {
+        Some(end) if login.replaced_when_stored => format!(
+            "{done}; the sign-in it replaced {}\n",
+            crate::user::ending(end)
+        ),
+        _ => format!("{done}\n"),
+    }
 }
 
 #[cfg(test)]
@@ -580,10 +599,60 @@ mod tests {
             scopes: vec!["gmail.readonly".into()],
             missing: vec![],
             reason: None,
+            replaced: None,
+            replaced_when_stored: false,
         };
         assert_eq!(
             signed_in(&login),
             "signed in as alice@example.com; stored user:alice/google\n"
+        );
+        // One of another grant is ended once this one is stored, and said then.
+        let mut replacing = login.clone();
+        replacing.replaced = Some(api::SignInEnd {
+            state: api::SignInEndState::Ended,
+            reason: None,
+            service: api::SignInService::Google,
+        });
+        replacing.replaced_when_stored = true;
+        assert_eq!(
+            signed_in(&replacing),
+            "signed in as alice@example.com; stored user:alice/google; the sign-in it replaced is ended on Google\n"
+        );
+        // One of the same grant was ended, and said, when this one started.
+        let mut started = replacing.clone();
+        started.replaced_when_stored = false;
+        assert_eq!(
+            signed_in(&started),
+            "signed in as alice@example.com; stored user:alice/google\n"
+        );
+        assert_eq!(
+            ended_first("user:alice/google", replacing.replaced.as_ref().unwrap()),
+            "the sign-in stored as user:alice/google, through a client of this project, is ended on Google first, and is forgotten here; should this sign-in go no further, there is none"
+        );
+        let alive = api::SignInEnd {
+            state: api::SignInEndState::Alive,
+            reason: Some("Google did not answer: timed out; end it at https://myaccount.google.com/permissions".into()),
+            service: api::SignInService::Google,
+        };
+        let said = ended_first("user:alice/google", &alive);
+        assert!(
+            said.contains("could not be ended on Google: Google did not answer")
+                && said.contains("myaccount.google.com/permissions")
+                && said.contains("is forgotten here"),
+            "{said}"
+        );
+        // One ended at the start, then another, stored under the name meanwhile, left alive
+        // once this one was stored: the second is said too, with where to end it by hand.
+        let done = api::GoogleLogin {
+            replaced: Some(alive),
+            replaced_when_stored: true,
+            ..replacing
+        };
+        let said = signed_in(&done);
+        assert!(
+            said.starts_with("signed in as alice@example.com; stored user:alice/google; the sign-in it replaced could not be ended on Google: Google did not answer")
+                && said.contains("end it at https://myaccount.google.com/permissions"),
+            "{said}"
         );
     }
 }

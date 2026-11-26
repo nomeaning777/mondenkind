@@ -251,12 +251,6 @@ impl Client {
         self.call(Method::POST, "/google/logins", Some(body)).await
     }
 
-    /// Where a sign-in to Google is, on the user API.
-    pub async fn google_login(&self, id: &str) -> Result<api::GoogleLogin, ClientError> {
-        self.call(Method::GET, &format!("/google/logins/{id}"), None::<&()>)
-            .await
-    }
-
     /// Hands the code Google sent the browser back with to a sign-in, on the user API; the
     /// sign-in as it ended.
     pub async fn google_login_code(

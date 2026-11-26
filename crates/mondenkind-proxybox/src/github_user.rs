@@ -320,6 +320,7 @@ impl Minter {
         let end = match (alive, lapsing) {
             (Some(reason), _) => api::SignInEnd {
                 state: api::SignInEndState::Alive,
+                service: api::SignInService::Github,
                 reason: Some(format!(
                     "{reason}; end it on GitHub: {}/settings/apps/authorizations",
                     app.web_base()
@@ -327,10 +328,12 @@ impl Minter {
             },
             (None, Some(reason)) => api::SignInEnd {
                 state: api::SignInEndState::Lapsing,
+                service: api::SignInService::Github,
                 reason: Some(reason),
             },
             (None, None) => api::SignInEnd {
                 state: api::SignInEndState::Ended,
+                service: api::SignInService::Github,
                 reason: None,
             },
         };

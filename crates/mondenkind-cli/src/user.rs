@@ -658,8 +658,8 @@ fn signed_in(login: &api::GithubLogin) -> String {
     }
 }
 
-/// What was forgotten, and for a sign-in, how ending it went: on GitHub, or, of PagerDuty,
-/// which cannot revoke, what lasts.
+/// What was forgotten, and for a sign-in, how ending it went: on GitHub or Google, or, of
+/// PagerDuty, which cannot revoke, what lasts.
 fn forgot(deleted: &api::DeletedSecret) -> String {
     let id = format!("{}/{}", deleted.owner, deleted.name);
     match (&deleted.sign_in, deleted.kind.as_deref()) {
@@ -672,15 +672,20 @@ fn forgot(deleted: &api::DeletedSecret) -> String {
     }
 }
 
-/// How ending a sign-in on GitHub went, after "the sign-in".
-fn ending(end: &api::SignInEnd) -> String {
+/// How ending a sign-in went on its service, after "the sign-in".
+pub(crate) fn ending(end: &api::SignInEnd) -> String {
     let reason = end.reason.as_deref().unwrap_or("for no reason given");
+    let service = match end.service {
+        api::SignInService::Github => "GitHub",
+        api::SignInService::Google => "Google",
+        api::SignInService::Pagerduty => "PagerDuty",
+    };
     match end.state {
-        api::SignInEndState::Ended => "is ended on GitHub".to_owned(),
+        api::SignInEndState::Ended => format!("is ended on {service}"),
         api::SignInEndState::Lapsing => format!(
-            "is ended on GitHub, but a token of it could not be revoked and lapses within 8 hours: {reason}"
+            "is ended on {service}, but a token of it could not be revoked and lapses within 8 hours: {reason}"
         ),
-        api::SignInEndState::Alive => format!("could not be ended on GitHub: {reason}"),
+        api::SignInEndState::Alive => format!("could not be ended on {service}: {reason}"),
     }
 }
 
@@ -903,6 +908,7 @@ mod tests {
             forgot(&deleted(Some(api::SignInEnd {
                 state: api::SignInEndState::Ended,
                 reason: None,
+                service: api::SignInService::Github,
             }))),
             "forgot user:alice/github; the sign-in is ended on GitHub\n"
         );
@@ -912,6 +918,7 @@ mod tests {
                 "timed out; end it on GitHub: https://github.com/settings/apps/authorizations"
                     .into(),
             ),
+            service: api::SignInService::Github,
         })));
         assert!(
             alive.contains("could not be ended") && alive.contains("settings/apps/authorizations"),
@@ -924,12 +931,27 @@ mod tests {
             sign_in: Some(api::SignInEnd {
                 state: api::SignInEndState::Lapsing,
                 reason: Some("the access tokens lapse within a day".into()),
+                service: api::SignInService::Pagerduty,
             }),
             kind: Some("pagerduty-user".into()),
         };
         assert_eq!(
             forgot(&pagerduty),
             "forgot user:alice/pagerduty and the tokens ProxyBox kept of it; the access tokens lapse within a day\n"
+        );
+        // A Google sign-in says Google.
+        assert_eq!(
+            forgot(&api::DeletedSecret {
+                owner: "user:alice".into(),
+                name: "google".into(),
+                sign_in: Some(api::SignInEnd {
+                    state: api::SignInEndState::Ended,
+                    reason: None,
+                    service: api::SignInService::Google,
+                }),
+                kind: Some("google-user".into()),
+            }),
+            "forgot user:alice/google; the sign-in is ended on Google\n"
         );
     }
 
@@ -953,6 +975,7 @@ mod tests {
         login.replaced = Some(api::SignInEnd {
             state: api::SignInEndState::Lapsing,
             reason: Some("the App user:alice/login signed in through is gone".into()),
+            service: api::SignInService::Github,
         });
         let said = signed_in(&login);
         assert!(

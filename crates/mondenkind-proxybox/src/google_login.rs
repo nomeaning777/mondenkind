@@ -7,9 +7,17 @@
 //! tokens with the client secret and stores the refresh token as the person's `google-user`
 //! secret. The refresh token never passes through the CLI.
 //!
-//! Google keeps one grant for a Google account and a client together, and revoking any token
-//! of it ends all of it. So one sign-in at most is kept for each: a second one under another
-//! name is refused, and what it got is dropped, neither stored nor revoked.
+//! Google keeps one grant for a Google account and a Cloud project together, whichever of the
+//! project's clients signed in, and revoking any token of it ends all of it: every token of
+//! every client of the project. So one sign-in at most is kept for each: a second one under
+//! another name is refused, and what it got is dropped, neither stored nor revoked.
+//!
+//! A sign-in forgotten or replaced is ended on Google: its refresh token is revoked, alone
+//! with its project (see `Logins::projects`), so that no sign-in of the same grant is stored
+//! meanwhile only to be ended with it. One replaced by a sign-in through a client of the same
+//! project is ended when that one starts, the grant being theirs together, and forgotten
+//! however that went; one of another grant once the new one is stored, unless a sign-in of
+//! its grant is kept by then.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -20,7 +28,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jiff::{SignedDuration, Timestamp};
 use mondenkind_api as api;
 use mondenkind_core::{LoopbackRedirect, Principal, SecretName, SecretRef, UserId};
-use mondenkind_store::google::{GoogleOauthClient, GoogleUser};
+use mondenkind_store::google::{GoogleOauthClient, GoogleUser, project_of};
 use mondenkind_store::{OwnedSecret, SecretKind, SecretSource, SecretSpec};
 use serde::Deserialize;
 use tracing::{info, warn};
@@ -39,13 +47,15 @@ const MAX_WAITING: usize = 3;
 const WAIT_FOR_CODE: SignedDuration = SignedDuration::from_mins(10);
 /// How long a finished sign-in can still be looked at.
 const KEEP_FINISHED: SignedDuration = SignedDuration::from_mins(10);
-/// The longest a sign-in waits its turn with its client (see `Logins::clients`) before it
-/// trades its code: past it, the code is not traded. A token already given that is to be
-/// revoked waits as long as it takes: what holds the client is bounded by Google's own
+/// The longest a sign-in waits its turn with its client's project (see `Logins::projects`)
+/// before it trades its code: past it, the code is not traded. A token already given that is
+/// to be revoked waits as long as it takes: what holds the project is bounded by Google's own
 /// timeouts.
 const WAIT_FOR_CLIENT: std::time::Duration = std::time::Duration::from_secs(60);
 /// What Google's own scopes are written under; a scope is named by what follows.
 pub const SCOPE_PREFIX: &str = "https://www.googleapis.com/auth/";
+/// Where a person ends what Google could not: the apps with access to their account.
+pub const PERMISSIONS_PAGE: &str = "https://myaccount.google.com/permissions";
 /// What every sign-in asks for besides, to know who signed in.
 const IDENTITY_SCOPES: [&str; 2] = ["openid", "email"];
 /// Who issues Google's ID tokens, as their `iss` says.
@@ -56,16 +66,17 @@ pub struct Logins {
     policy: SharedPolicy,
     google: Arc<Google>,
     logins: Mutex<HashMap<String, Login>>,
-    /// By client ID: held shared by each sign-in from trading its code until what came of it
-    /// is stored or dropped, and alone while a token of the client is revoked. Revoking
-    /// ends a grant, and so must never fall between another sign-in of it getting its tokens
-    /// and being stored: who signed in is known only once the tokens are there.
-    clients: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
-    /// How long a sign-in waits its turn with its client.
+    /// By Cloud project (of the client ID): held shared by each sign-in from trading its code
+    /// until what came of it is stored or dropped, and alone while a token of the project is
+    /// revoked. Revoking ends a grant, and so must never fall between another sign-in of it
+    /// getting its tokens and being stored: who signed in is known only once the tokens are
+    /// there.
+    projects: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
+    /// How long a sign-in waits its turn with its client's project.
     wait_for_client: std::time::Duration,
-    /// Told when a sign-in is about to wait to be alone with its client, to revoke.
+    /// Told when a sign-in is about to wait to be alone with a project, to revoke.
     #[cfg(test)]
-    before_revoking: Arc<tokio::sync::Notify>,
+    pub(crate) before_revoking: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for Logins {
@@ -97,6 +108,10 @@ struct Pending {
 pub enum LoginError {
     #[error("{by} has {MAX_WAITING} sign-ins waiting already; finish or let one expire")]
     TooMany { by: UserId },
+    #[error(
+        "other sign-ins of the client's project kept it busy too long to end the sign-in before; sign in again"
+    )]
+    Busy,
 }
 
 /// Why a code is not taken.
@@ -115,6 +130,8 @@ struct Done {
     user: GoogleUser,
     /// The scopes asked for and not allowed, short.
     missing: Vec<String>,
+    /// How ending the sign-in it replaced went, one through another client.
+    replaced: Option<api::SignInEnd>,
 }
 
 impl Logins {
@@ -123,7 +140,7 @@ impl Logins {
             policy,
             google,
             logins: Mutex::new(HashMap::new()),
-            clients: Mutex::new(HashMap::new()),
+            projects: Mutex::new(HashMap::new()),
             wait_for_client: WAIT_FOR_CLIENT,
             #[cfg(test)]
             before_revoking: Arc::new(tokio::sync::Notify::new()),
@@ -137,12 +154,12 @@ impl Logins {
         self
     }
 
-    /// The lock of the client `client_id`: see `clients`.
-    fn client_lock(&self, client_id: &str) -> Arc<tokio::sync::RwLock<()>> {
-        self.clients
+    /// The lock of the project of the client `client_id`: see `projects`.
+    pub(crate) fn project_lock(&self, client_id: &str) -> Arc<tokio::sync::RwLock<()>> {
+        self.projects
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(client_id.to_owned())
+            .entry(project_of(client_id).to_owned())
             .or_default()
             .clone()
     }
@@ -155,7 +172,10 @@ impl Logins {
     /// `scopes` (from [`scopes_to_ask`]), Google to send them back to `redirect_uri` (checked
     /// by [`check_redirect_uri`]), and the sign-in to be stored as their secret `name`.
     /// Checking that they may use the client is the caller's.
-    pub fn start(
+    ///
+    /// A sign-in stored under the name through the same client is ended first, and said so:
+    /// should this one go no further, there is none.
+    pub async fn start(
         &self,
         by: UserId,
         client_ref: SecretRef,
@@ -164,16 +184,12 @@ impl Logins {
         scopes: Vec<String>,
         redirect_uri: String,
     ) -> Result<api::GoogleLogin, LoginError> {
+        self.room_for(&by)?;
+        let secret = SecretRef::new(Principal::User(by.clone()), name);
+        let replaced = self.end_before(&by, &secret, &client).await?;
         let now = Timestamp::now();
         let mut logins = self.lock();
         prune(&mut logins, now);
-        let waiting = logins
-            .values()
-            .filter(|l| l.by == by && l.view.state == api::GoogleLoginState::Waiting)
-            .count();
-        if waiting >= MAX_WAITING {
-            return Err(LoginError::TooMany { by });
-        }
         let id = uuid::Uuid::new_v4().simple().to_string();
         let state = random_token();
         let Pkce {
@@ -196,7 +212,6 @@ impl Logins {
                 ])
                 .finish()
         );
-        let secret = SecretRef::new(Principal::User(by.clone()), name);
         let view = api::GoogleLogin {
             id: id.clone(),
             state: api::GoogleLoginState::Waiting,
@@ -208,6 +223,8 @@ impl Logins {
             scopes: Vec::new(),
             missing: Vec::new(),
             reason: None,
+            replaced,
+            replaced_when_stored: false,
         };
         info!(%by, client = %client_ref, %secret, sign_in = %id, scopes = scopes.join(" "), "Google sign-in started");
         logins.insert(
@@ -226,6 +243,112 @@ impl Logins {
             },
         );
         Ok(view)
+    }
+
+    /// Whether `by` may have one more sign-in waiting.
+    fn room_for(&self, by: &UserId) -> Result<(), LoginError> {
+        let mut logins = self.lock();
+        prune(&mut logins, Timestamp::now());
+        let waiting = logins
+            .values()
+            .filter(|l| l.by == *by && l.view.state == api::GoogleLoginState::Waiting)
+            .count();
+        if waiting >= MAX_WAITING {
+            return Err(LoginError::TooMany { by: by.clone() });
+        }
+        Ok(())
+    }
+
+    /// Ends the sign-in stored at `secret` when it is through a client of `client`'s project,
+    /// alone with the project, and forgets it however that went: what a new sign-in of the
+    /// project starts with, ending it later being ending the new one too. How it went, if
+    /// there was one.
+    async fn end_before(
+        &self,
+        by: &UserId,
+        secret: &SecretRef,
+        client: &GoogleOauthClient,
+    ) -> Result<Option<api::SignInEnd>, LoginError> {
+        let through_client = |policy: &PersistentPolicy| {
+            sign_in_at(policy, secret)
+                .filter(|(user, _, _)| user.project() == project_of(&client.client_id))
+        };
+        if through_client(&read(&self.policy)).is_none() {
+            return Ok(None);
+        }
+        let _alone = tokio::time::timeout(
+            self.wait_for_client,
+            self.project_lock(&client.client_id).write_owned(),
+        )
+        .await
+        .map_err(|_| LoginError::Busy)?;
+        // As it is now that this is alone with the project.
+        let Some((user, nonce, refresh)) = through_client(&read(&self.policy)) else {
+            return Ok(None);
+        };
+        let end = self.end(secret, refresh).await;
+        // Forgotten whatever Google said, if it is still the one ended: one Google did not
+        // end is the person's to end by hand, which the answer says.
+        let mut policy = write(&self.policy);
+        if sign_in_at(&policy, secret)
+            .is_some_and(|(now, now_nonce, _)| now == user && now_nonce == nonce)
+            && let Err(error) =
+                policy.delete_owned_secret(&secret.owner, &secret.name, by, Timestamp::now())
+        {
+            warn!(%secret, %error, "the sign-in before could not be forgotten");
+        }
+        drop(policy);
+        info!(%secret, state = ?end.state, "the sign-in before, of the same project, ended for a new one");
+        Ok(Some(end))
+    }
+
+    /// Ends on Google the sign-in at `secret` whose refresh token is `refresh`, and forgets
+    /// the access token kept for it. Revoking any token of it ends the whole grant of its
+    /// account and project: the caller is alone with the project. A token Google no longer
+    /// takes is ended already.
+    pub(crate) async fn end(
+        &self,
+        secret: &SecretRef,
+        refresh: Result<Secret, String>,
+    ) -> api::SignInEnd {
+        self.google.forget(secret);
+        let revoked = match refresh {
+            Ok(refresh) => self
+                .google
+                .revoke(&refresh)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(error) => Err(error),
+        };
+        match revoked {
+            Ok(()) => {
+                info!(%secret, "sign-in ended on Google");
+                api::SignInEnd {
+                    state: api::SignInEndState::Ended,
+                    reason: None,
+                    service: api::SignInService::Google,
+                }
+            }
+            Err(reason) => {
+                warn!(%secret, %reason, "sign-in not ended on Google");
+                api::SignInEnd {
+                    state: api::SignInEndState::Alive,
+                    reason: Some(format!("{reason}; end it at {PERMISSIONS_PAGE}")),
+                    service: api::SignInService::Google,
+                }
+            }
+        }
+    }
+
+    /// Waits to be alone with the project of the client `client_id`, for ending a sign-in of
+    /// it; as long as it takes, the sign-ins under way each ending within Google's timeouts.
+    pub(crate) async fn alone_with(
+        &self,
+        client_id: &str,
+    ) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        #[cfg(test)]
+        self.before_revoking.notify_one();
+        self.project_lock(client_id).write_owned().await
     }
 
     /// The sign-in `id`, if `by` started it.
@@ -297,12 +420,20 @@ impl Logins {
         };
         login.finished_at = Some(Timestamp::now());
         match outcome {
-            Ok(Done { user, missing }) => {
+            Ok(Done {
+                user,
+                missing,
+                replaced,
+            }) => {
                 info!(%secret, account = user.who(), "Google sign-in stored");
                 login.view.state = api::GoogleLoginState::Done;
                 login.view.account = Some(user.who().to_owned());
                 login.view.scopes = user.scopes;
                 login.view.missing = missing;
+                if replaced.is_some() {
+                    login.view.replaced = replaced;
+                    login.view.replaced_when_stored = true;
+                }
             }
             Err(reason) => {
                 info!(%secret, %reason, "Google sign-in failed");
@@ -322,11 +453,12 @@ impl Logins {
         code: &str,
     ) -> Result<Done, String> {
         let client = &pending.client;
-        let client_lock = self.client_lock(&client.client_id);
+        let client_lock = self.project_lock(&client.client_id);
         let trading = tokio::time::timeout(self.wait_for_client, client_lock.clone().read_owned())
             .await
             .map_err(|_| {
-                "other sign-ins through the client kept it busy too long; sign in again".to_owned()
+                "other sign-ins of the client's project kept it busy too long; sign in again"
+                    .to_owned()
             })?;
         // The client as it is now that it is this one's turn.
         let client_secret = client_secret(&self.policy, &pending.client_ref, client)
@@ -357,7 +489,12 @@ impl Logins {
             // trade its code until this is done; what is kept is looked at again then.
             drop(trading);
             let kept = |logins: &Self| {
-                !with_grant(&read(&logins.policy), &identity.sub, &client.client_id).is_empty()
+                !with_grant(
+                    &read(&logins.policy),
+                    &identity.sub,
+                    project_of(&client.client_id),
+                )
+                .is_empty()
             };
             if !kept(self) {
                 #[cfg(test)]
@@ -410,43 +547,70 @@ impl Logins {
             updated_at: Timestamp::now(),
             updated_by: by.clone(),
         };
-        let mut policy = write(&self.policy);
-        // The client may have gone, or become another, while Google was asked: a sign-in
-        // through it would serve nothing.
-        if client_source(&policy, &pending.client_ref, client).is_none() {
-            return Err(format!(
-                "{} is gone, or is another client now; sign in again",
-                pending.client_ref
-            ));
-        }
-        // Checked when the sign-in started, and again now that it is stored: another
-        // secret may have taken the name meanwhile.
-        if let Some(kind) = other_secret_at(&policy, secret) {
-            return Err(taken(secret, kind));
-        }
-        // What Google gave is dropped: revoking it would end the sign-in kept already.
-        if let Some(kept) = with_grant(&policy, &user.sub, &user.client_id)
-            .into_iter()
-            .find(|kept| kept != secret)
-        {
-            let kept = if kept.owner == secret.owner {
-                kept.to_string()
-            } else {
-                "another person's secret".to_owned()
-            };
-            return Err(format!(
-                "{} is signed in through this client already, as {kept}; Google keeps one sign-in for the two, so use that one, or remove it first (mondenkind user secret rm)",
-                user.who()
-            ));
-        }
-        policy
-            .put_owned_secret(owned)
-            .map_err(|e| format!("the sign-in could not be stored: {e}"))?;
-        drop(policy);
+        let before = {
+            let mut policy = write(&self.policy);
+            // The client may have gone, or become another, while Google was asked: a sign-in
+            // through it would serve nothing.
+            if client_source(&policy, &pending.client_ref, client).is_none() {
+                return Err(format!(
+                    "{} is gone, or is another client now; sign in again",
+                    pending.client_ref
+                ));
+            }
+            // Checked when the sign-in started, and again now that it is stored: another
+            // secret may have taken the name meanwhile.
+            if let Some(kind) = other_secret_at(&policy, secret) {
+                return Err(taken(secret, kind));
+            }
+            // What Google gave is dropped: revoking it would end the sign-in kept already.
+            if let Some(kept) = with_grant(&policy, &user.sub, user.project())
+                .into_iter()
+                .find(|kept| kept != secret)
+            {
+                let kept = if kept.owner == secret.owner {
+                    kept.to_string()
+                } else {
+                    "another person's secret".to_owned()
+                };
+                return Err(format!(
+                    "{} is signed in through a client of this project already, as {kept}; Google keeps one sign-in for the two, so use that one, or remove it first (mondenkind user secret rm)",
+                    user.who()
+                ));
+            }
+            // A sign-in replaced here, stored since this one started (another account, or
+            // another project), is of another grant: ended below. One of this grant is not:
+            // ending it would end this one.
+            let before =
+                sign_in_at(&policy, secret).filter(|(before, _, _)| !before.same_grant(&user));
+            policy
+                .put_owned_secret(owned)
+                .map_err(|e| format!("the sign-in could not be stored: {e}"))?;
+            before
+        };
         // The access token the sign-in came with serves first.
         self.google
             .seed(secret, &user, nonce, tokens.access_token, tokens.expires_in);
-        Ok(Done { user, missing })
+        // Its grant is another: ended once this one is stored, alone with its project, and
+        // holding this one's no longer; unless a sign-in of its grant is kept by then, which
+        // ending it would end.
+        drop(trading);
+        let replaced = match before {
+            Some((before, _, refresh)) => {
+                let _alone = self.alone_with(&before.client_id).await;
+                if with_grant(&read(&self.policy), &before.sub, before.project()).is_empty() {
+                    Some(self.end(secret, refresh).await)
+                } else {
+                    info!(%secret, "the sign-in replaced is not ended: one of its grant is kept now");
+                    None
+                }
+            }
+            None => None,
+        };
+        Ok(Done {
+            user,
+            missing,
+            replaced,
+        })
     }
 }
 
@@ -477,8 +641,8 @@ fn client_source(
         })
 }
 
-/// The sign-ins kept, anyone's, of the Google account `sub` through the client `client_id`.
-pub(crate) fn with_grant(policy: &PersistentPolicy, sub: &str, client_id: &str) -> Vec<SecretRef> {
+/// The sign-ins kept, anyone's, of the Google account `sub` through a client of `project`.
+pub(crate) fn with_grant(policy: &PersistentPolicy, sub: &str, project: &str) -> Vec<SecretRef> {
     policy
         .definitions()
         .secrets
@@ -488,7 +652,7 @@ pub(crate) fn with_grant(policy: &PersistentPolicy, sub: &str, client_id: &str) 
                 .iter()
                 .filter_map(move |(name, spec)| match &spec.kind {
                     SecretKind::GoogleUser(user)
-                        if user.sub == sub && user.client_id == client_id =>
+                        if user.sub == sub && user.project() == project =>
                     {
                         Some(SecretRef::new(owner.clone(), name.clone()))
                     }
@@ -496,6 +660,22 @@ pub(crate) fn with_grant(policy: &PersistentPolicy, sub: &str, client_id: &str) 
                 })
         })
         .collect()
+}
+
+/// The Google sign-in stored at `secret`: who, the nonce its refresh token was sealed with
+/// (new at every store), and the refresh token, or why it cannot be read.
+pub(crate) fn sign_in_at(
+    policy: &PersistentPolicy,
+    secret: &SecretRef,
+) -> Option<(GoogleUser, Vec<u8>, Result<Secret, String>)> {
+    let spec = policy.definitions().secret(&secret.owner, &secret.name)?;
+    let (SecretKind::GoogleUser(user), SecretSource::Stored { nonce, .. }) =
+        (&spec.kind, &spec.source)
+    else {
+        return None;
+    };
+    let refresh = crate::secrets::read_source(secret, &spec.source).map_err(|e| e.to_string());
+    Some((user.clone(), nonce.clone(), refresh))
 }
 
 /// The kind of the secret already at `secret` when it is no Google sign-in, which a sign-in
@@ -752,6 +932,8 @@ pub(crate) mod tests {
         pub(crate) answers: Mutex<HashMap<String, Answer>>,
         /// The codes whose answer is held until the test lets it go.
         pub(crate) gates: Mutex<HashMap<String, Gate>>,
+        /// Revocations fail, as when Google does not answer.
+        pub(crate) refuse_revoke: Mutex<bool>,
         /// The next renewal's answer, held until the test lets it go.
         pub(crate) renewal_gate: Mutex<Option<Gate>>,
         /// Done while a code is traded, before Google answers.
@@ -844,9 +1026,9 @@ pub(crate) mod tests {
                     Json(json!({ "error": "invalid_grant", "error_description": "Bad Request" })),
                 );
             }
-            Answer::GrantOther => ("2000", CLIENT_ID),
+            Answer::GrantOther => ("2000", form["client_id"].as_str()),
             Answer::OtherAudience => ("1078", "5678-efgh.apps.googleusercontent.com"),
-            Answer::Grant | Answer::NoRefresh => ("1078", CLIENT_ID),
+            Answer::Grant | Answer::NoRefresh => ("1078", form["client_id"].as_str()),
         };
         let left_out = fake.left_out.lock().unwrap().clone();
         let scope: Vec<String> = fake.challenges.lock().unwrap()
@@ -874,6 +1056,9 @@ pub(crate) mod tests {
     }
 
     async fn revoke(State(fake): State<Arc<Fake>>, body: Bytes) -> http::StatusCode {
+        if *fake.refuse_revoke.lock().unwrap() {
+            return http::StatusCode::SERVICE_UNAVAILABLE;
+        }
         fake.revoked
             .lock()
             .unwrap()
@@ -963,7 +1148,7 @@ pub(crate) mod tests {
             crate::state::PersistentPolicy::new(definitions.policy().unwrap(), definitions, store);
     }
 
-    fn start(logins: &Logins, name: &str) -> api::GoogleLogin {
+    async fn start(logins: &Logins, name: &str) -> api::GoogleLogin {
         logins
             .start(
                 alice(),
@@ -973,6 +1158,7 @@ pub(crate) mod tests {
                 scopes_to_ask(&["gmail.readonly".into(), "calendar.events".into()]).unwrap(),
                 REDIRECT.into(),
             )
+            .await
             .unwrap()
     }
 
@@ -1030,7 +1216,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_sign_in_is_stored_as_the_persons_refresh_token() {
         let (logins, fake, policy) = logins().await;
-        let started = start(&logins, "google");
+        let started = start(&logins, "google").await;
         assert_eq!(started.state, api::GoogleLoginState::Waiting);
         assert_eq!(started.secret, "user:alice/google");
         assert_eq!(started.redirect_uri, REDIRECT);
@@ -1117,7 +1303,7 @@ pub(crate) mod tests {
 
         // Signing in again under the name replaces the sign-in.
         *fake.left_out.lock().unwrap() = Vec::new();
-        let again = start(&logins, "google");
+        let again = start(&logins, "google").await;
         let again = hand_over(&logins, &fake, &again).await;
         assert_eq!(again.state, api::GoogleLoginState::Done, "{again:?}");
         assert!(again.missing.is_empty());
@@ -1127,21 +1313,296 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn signing_in_again_through_the_client_ends_the_sign_in_before_first() {
+        let (logins, fake, policy) = logins().await;
+        let first = start(&logins, "google").await;
+        assert_eq!(first.replaced, None);
+        hand_over(&logins, &fake, &first).await;
+        // Signing in again through the same client: the one before is ended, and
+        // forgotten, before the browser goes to Google.
+        let again = start(&logins, "google").await;
+        assert_eq!(
+            again.replaced,
+            Some(api::SignInEnd {
+                state: api::SignInEndState::Ended,
+                reason: None,
+                service: api::SignInService::Google,
+            })
+        );
+        assert_eq!(*fake.revoked.lock().unwrap(), ["1//refresh-4/code-1"]);
+        let secret: SecretRef = "user:alice/google".parse().unwrap();
+        assert!(crate::secrets::spec(&read(&policy), &secret).is_err());
+        {
+            let policy = read(&policy);
+            let trail = policy
+                .store()
+                .audit_since(Timestamp::now() - SignedDuration::from_hours(1), None)
+                .unwrap();
+            assert!(trail.iter().any(|e| e.kind == "secret.deleted"));
+        }
+        // It goes on, and is stored; what it says of the one before stays.
+        let done = hand_over(&logins, &fake, &again).await;
+        assert_eq!(done.state, api::GoogleLoginState::Done);
+        assert_eq!(done.replaced, again.replaced);
+        let (_, _, refresh) = stored(&policy, "user:alice/google");
+        assert_eq!(refresh, "1//refresh-4/code-2");
+
+        // Google does not answer: the one before is not ended, which is said with where to
+        // end it by hand, and is forgotten here all the same.
+        *fake.refuse_revoke.lock().unwrap() = true;
+        let third = start(&logins, "google").await;
+        let replaced = third.replaced.clone().unwrap();
+        assert_eq!(replaced.state, api::SignInEndState::Alive);
+        assert!(
+            replaced
+                .reason
+                .as_deref()
+                .unwrap()
+                .ends_with("end it at https://myaccount.google.com/permissions"),
+            "{replaced:?}"
+        );
+        assert!(crate::secrets::spec(&read(&policy), &secret).is_err());
+        assert_eq!(
+            hand_over(&logins, &fake, &third).await.state,
+            api::GoogleLoginState::Done
+        );
+        let (_, _, refresh) = stored(&policy, "user:alice/google");
+        assert_eq!(refresh, "1//refresh-4/code-3");
+        assert_eq!(fake.revoked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn signing_in_again_through_another_project_ends_the_one_before_once_stored() {
+        let (logins, fake, policy) = logins().await;
+        let other_ref: SecretRef = "user:alice/google-login-2".parse().unwrap();
+        let other = GoogleOauthClient {
+            client_id: "5678-efgh.apps.googleusercontent.com".into(),
+        };
+        crate::google::tests::store(
+            &policy,
+            &other_ref,
+            SecretKind::GoogleOauthClient(other.clone()),
+            "GOCSPX-secret",
+        );
+        let first = start(&logins, "google").await;
+        hand_over(&logins, &fake, &first).await;
+        // Through another client: another grant, so the one before stays until the new one
+        // is stored.
+        let again = logins
+            .start(
+                alice(),
+                other_ref,
+                other,
+                SecretName::new("google").unwrap(),
+                scopes_to_ask(&["gmail.readonly".into()]).unwrap(),
+                REDIRECT.into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(again.replaced, None);
+        assert!(fake.revoked.lock().unwrap().is_empty());
+        let (user, _, _) = stored(&policy, "user:alice/google");
+        assert_eq!(user.client_id, CLIENT_ID);
+        let done = hand_over(&logins, &fake, &again).await;
+        assert_eq!(done.state, api::GoogleLoginState::Done, "{done:?}");
+        assert_eq!(
+            done.replaced.map(|end| end.state),
+            Some(api::SignInEndState::Ended)
+        );
+        assert_eq!(*fake.revoked.lock().unwrap(), ["1//refresh-4/code-1"]);
+        let (user, _, refresh) = stored(&policy, "user:alice/google");
+        assert_eq!(user.client_id, "5678-efgh.apps.googleusercontent.com");
+        assert_eq!(refresh, "1//refresh-4/code-2");
+    }
+
+    #[tokio::test]
+    async fn another_client_of_the_same_project_is_the_same_grant() {
+        let (logins, fake, policy) = logins().await;
+        let sibling_ref: SecretRef = "user:alice/google-login-2".parse().unwrap();
+        let sibling = GoogleOauthClient {
+            client_id: "1234-other.apps.googleusercontent.com".into(),
+        };
+        crate::google::tests::store(
+            &policy,
+            &sibling_ref,
+            SecretKind::GoogleOauthClient(sibling.clone()),
+            "GOCSPX-secret",
+        );
+        let first = start(&logins, "google").await;
+        hand_over(&logins, &fake, &first).await;
+        // Through another client of project 1234: revoking later would end the new one too,
+        // so the one before is ended, and forgotten, when the new one starts.
+        let again = logins
+            .start(
+                alice(),
+                sibling_ref.clone(),
+                sibling.clone(),
+                SecretName::new("google").unwrap(),
+                scopes_to_ask(&["gmail.readonly".into()]).unwrap(),
+                REDIRECT.into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            again.replaced.as_ref().map(|end| end.state),
+            Some(api::SignInEndState::Ended)
+        );
+        assert_eq!(*fake.revoked.lock().unwrap(), ["1//refresh-4/code-1"]);
+        let secret: SecretRef = "user:alice/google".parse().unwrap();
+        assert!(crate::secrets::spec(&read(&policy), &secret).is_err());
+        let done = hand_over(&logins, &fake, &again).await;
+        assert_eq!(done.state, api::GoogleLoginState::Done, "{done:?}");
+        assert_eq!(fake.revoked.lock().unwrap().len(), 1);
+        // And one sign-in per account and project: the same account through the first
+        // client under another name is refused.
+        let second = start(&logins, "google-again").await;
+        let refused = hand_over(&logins, &fake, &second).await;
+        assert_eq!(refused.state, api::GoogleLoginState::Failed);
+        assert!(
+            refused
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("through a client of this project already"),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_stored_meanwhile_under_the_name_is_ended_when_replaced() {
+        let (logins, fake, policy) = logins().await;
+        // Two sign-ins under the name, started before either is stored, finished as two
+        // accounts: the second replaces the first, and ends it, its grant being another.
+        let first = start(&logins, "google").await;
+        let second = start(&logins, "google").await;
+        assert_eq!(
+            hand_over(&logins, &fake, &first).await.state,
+            api::GoogleLoginState::Done
+        );
+        *fake.answer.lock().unwrap() = Answer::GrantOther;
+        let done = hand_over(&logins, &fake, &second).await;
+        assert_eq!(done.state, api::GoogleLoginState::Done, "{done:?}");
+        assert_eq!(
+            done.replaced.map(|end| end.state),
+            Some(api::SignInEndState::Ended)
+        );
+        assert_eq!(*fake.revoked.lock().unwrap(), ["1//refresh-4/code-1"]);
+        let (user, _, refresh) = stored(&policy, "user:alice/google");
+        assert_eq!(
+            (user.sub.as_str(), refresh.as_str()),
+            ("2000", "1//refresh-4/code-2")
+        );
+
+        // The same account twice (the first, free again): one grant, and the one replaced
+        // is not ended.
+        *fake.answer.lock().unwrap() = Answer::Grant;
+        let third = start(&logins, "google-work").await;
+        let fourth = start(&logins, "google-work").await;
+        hand_over(&logins, &fake, &third).await;
+        let done = hand_over(&logins, &fake, &fourth).await;
+        assert_eq!(done.state, api::GoogleLoginState::Done, "{done:?}");
+        assert_eq!(done.replaced, None);
+        assert_eq!(fake.revoked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_ended_at_the_start_and_another_left_alive_once_stored_are_both_said() {
+        let (logins, fake, policy) = logins().await;
+        let first = start(&logins, "google").await;
+        hand_over(&logins, &fake, &first).await;
+        // Signing in again: the first is ended at the start, and said then.
+        let again = start(&logins, "google").await;
+        assert_eq!(
+            again.replaced.as_ref().map(|end| end.state),
+            Some(api::SignInEndState::Ended)
+        );
+        assert!(!again.replaced_when_stored);
+        // Meanwhile another account signs in under the name.
+        let meanwhile = start(&logins, "google").await;
+        assert_eq!(meanwhile.replaced, None);
+        *fake.answer.lock().unwrap() = Answer::GrantOther;
+        let stored_meanwhile = hand_over(&logins, &fake, &meanwhile).await;
+        assert_eq!(stored_meanwhile.state, api::GoogleLoginState::Done);
+        let (user, _, _) = stored(&policy, "user:alice/google");
+        assert_eq!(user.sub, "2000");
+        // Signing in again goes on, and replaces that one, which Google does not end: that is
+        // said now, with where to end it by hand, instead of what was said at the start.
+        *fake.answer.lock().unwrap() = Answer::Grant;
+        *fake.refuse_revoke.lock().unwrap() = true;
+        let done = hand_over(&logins, &fake, &again).await;
+        assert_eq!(done.state, api::GoogleLoginState::Done, "{done:?}");
+        let replaced = done.replaced.clone().unwrap();
+        assert_eq!(replaced.state, api::SignInEndState::Alive);
+        assert!(
+            replaced
+                .reason
+                .as_deref()
+                .unwrap()
+                .ends_with("end it at https://myaccount.google.com/permissions"),
+            "{replaced:?}"
+        );
+        assert!(done.replaced_when_stored);
+        let (user, _, _) = stored(&policy, "user:alice/google");
+        assert_eq!(user.sub, "1078");
+        assert_eq!(*fake.revoked.lock().unwrap(), ["1//refresh-4/code-1"]);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_replaced_is_not_ended_when_its_grant_is_kept_by_then() {
+        let (logins, fake, policy) = logins().await;
+        let first = start(&logins, "google").await;
+        let second = start(&logins, "google").await;
+        hand_over(&logins, &fake, &first).await;
+        // The second, another account, replaces the first; before it is alone with the
+        // project to end it, a sign-in of the first's grant is kept under another name.
+        let held = logins.project_lock(CLIENT_ID).read_owned().await;
+        *fake.answer.lock().unwrap() = Answer::GrantOther;
+        let (code, state) = consent(&fake, &second);
+        let finishing = {
+            let logins = logins.clone();
+            let id = second.id.clone();
+            tokio::spawn(async move { logins.code(&id, &alice(), code, &state).await })
+        };
+        logins.before_revoking.notified().await;
+        let first_account = GoogleUser {
+            client: "user:alice/google-login".parse().unwrap(),
+            client_id: CLIENT_ID.into(),
+            sub: "1078".into(),
+            email: Some("alice@example.com".into()),
+            scopes: vec!["openid".into()],
+        };
+        crate::google::tests::store(
+            &policy,
+            &"user:alice/google-kept".parse().unwrap(),
+            SecretKind::GoogleUser(first_account),
+            "1//refresh-kept",
+        );
+        drop(held);
+        let done = finishing.await.unwrap().unwrap();
+        assert_eq!(done.state, api::GoogleLoginState::Done, "{done:?}");
+        // Ending it would end the one kept: not done.
+        assert_eq!(done.replaced, None);
+        assert!(fake.revoked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn one_sign_in_is_kept_for_an_account_and_a_client() {
         let (logins, fake, policy) = logins().await;
-        let first = start(&logins, "google");
+        let first = start(&logins, "google").await;
         assert_eq!(
             hand_over(&logins, &fake, &first).await.state,
             api::GoogleLoginState::Done
         );
         // The same account through the same client under another name: refused, and what
         // Google gave is dropped, not revoked, which would end the first.
-        let second = start(&logins, "google-work");
+        let second = start(&logins, "google-work").await;
         let refused = hand_over(&logins, &fake, &second).await;
         assert_eq!(refused.state, api::GoogleLoginState::Failed);
         let reason = refused.reason.unwrap();
         assert!(
-            reason.contains("signed in through this client already, as user:alice/google"),
+            reason.contains(
+                "signed in through a client of this project already, as user:alice/google"
+            ),
             "{reason}"
         );
         assert!(fake.revoked.lock().unwrap().is_empty());
@@ -1149,7 +1610,7 @@ pub(crate) mod tests {
         assert!(crate::secrets::spec(&read(&policy), &secret).is_err());
         // Another account is another grant.
         *fake.answer.lock().unwrap() = Answer::GrantOther;
-        let other = start(&logins, "google-work");
+        let other = start(&logins, "google-work").await;
         assert_eq!(
             hand_over(&logins, &fake, &other).await.state,
             api::GoogleLoginState::Done
@@ -1160,7 +1621,7 @@ pub(crate) mod tests {
     async fn a_sign_in_without_a_refresh_token_is_not_kept() {
         let (logins, fake, policy) = logins().await;
         *fake.answer.lock().unwrap() = Answer::NoRefresh;
-        let started = start(&logins, "google");
+        let started = start(&logins, "google").await;
         let failed = hand_over(&logins, &fake, &started).await;
         assert_eq!(failed.state, api::GoogleLoginState::Failed);
         assert!(
@@ -1178,13 +1639,13 @@ pub(crate) mod tests {
 
         // With a sign-in of the account kept, revoking would end it: not done.
         *fake.answer.lock().unwrap() = Answer::Grant;
-        let kept = start(&logins, "google");
+        let kept = start(&logins, "google").await;
         assert_eq!(
             hand_over(&logins, &fake, &kept).await.state,
             api::GoogleLoginState::Done
         );
         *fake.answer.lock().unwrap() = Answer::NoRefresh;
-        let again = start(&logins, "google");
+        let again = start(&logins, "google-again").await;
         let failed = hand_over(&logins, &fake, &again).await;
         assert_eq!(failed.state, api::GoogleLoginState::Failed);
         assert_eq!(fake.revoked.lock().unwrap().len(), 1);
@@ -1197,10 +1658,10 @@ pub(crate) mod tests {
         let (logins, fake, policy) = logins().await;
         // One sign-in is held while Google answers it; another, of the same account, gets
         // no refresh token meanwhile.
-        let slow = start(&logins, "google");
+        let slow = start(&logins, "google").await;
         let (slow_code, slow_state) = consent(&fake, &slow);
         let held = gate(&fake, &slow_code);
-        let failing = start(&logins, "google-again");
+        let failing = start(&logins, "google-again").await;
         let (failing_code, failing_state) = consent(&fake, &failing);
         fake.answers
             .lock()
@@ -1238,16 +1699,16 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_sign_in_kept_spares_the_wait_to_revoke() {
         let (logins, fake, _policy) = logins().await;
-        let kept = start(&logins, "google");
+        let kept = start(&logins, "google").await;
         assert_eq!(
             hand_over(&logins, &fake, &kept).await.state,
             api::GoogleLoginState::Done
         );
         // Another sign-in through the client is under way; one of the kept account gets no
         // refresh token. Nothing is to be revoked, so it does not wait for the other.
-        let _other = logins.client_lock(CLIENT_ID).read_owned().await;
+        let _other = logins.project_lock(CLIENT_ID).read_owned().await;
         *fake.answer.lock().unwrap() = Answer::NoRefresh;
-        let again = start(&logins, "google");
+        let again = start(&logins, "google-again").await;
         let (code, state) = consent(&fake, &again);
         let failed = tokio::time::timeout(
             std::time::Duration::from_secs(10),
@@ -1264,8 +1725,8 @@ pub(crate) mod tests {
     async fn a_code_waits_its_turn_a_while_and_a_revocation_until_it_is_done() {
         let (logins, fake, _policy) = logins_waiting(std::time::Duration::from_millis(100)).await;
         // Kept alone too long by a revocation: the code is not traded.
-        let alone = logins.client_lock(CLIENT_ID).write_owned().await;
-        let started = start(&logins, "google");
+        let alone = logins.project_lock(CLIENT_ID).write_owned().await;
+        let started = start(&logins, "google").await;
         let failed = hand_over(&logins, &fake, &started).await;
         assert_eq!(failed.state, api::GoogleLoginState::Failed);
         assert!(
@@ -1276,9 +1737,9 @@ pub(crate) mod tests {
         drop(alone);
         // A token given with no refresh token waits, past that, for another sign-in under
         // way to be done, and is then revoked.
-        let other = logins.client_lock(CLIENT_ID).read_owned().await;
+        let other = logins.project_lock(CLIENT_ID).read_owned().await;
         *fake.answer.lock().unwrap() = Answer::NoRefresh;
-        let started = start(&logins, "google");
+        let started = start(&logins, "google").await;
         let (code, state) = consent(&fake, &started);
         let failed = {
             let logins = logins.clone();
@@ -1301,8 +1762,8 @@ pub(crate) mod tests {
         let (logins, fake, policy) = logins().await;
         // The client becomes another while the sign-in waits its turn: its secret is not
         // read, and nothing is traded.
-        let alone = logins.client_lock(CLIENT_ID).write_owned().await;
-        let waiting = start(&logins, "google");
+        let alone = logins.project_lock(CLIENT_ID).write_owned().await;
+        let waiting = start(&logins, "google").await;
         let (code, state) = consent(&fake, &waiting);
         let failed = {
             let logins = logins.clone();
@@ -1333,7 +1794,7 @@ pub(crate) mod tests {
     async fn a_sign_in_through_a_client_changed_meanwhile_is_not_stored() {
         // The client becomes another while Google answers.
         let (logins, fake, policy) = logins().await;
-        let traded = start(&logins, "google");
+        let traded = start(&logins, "google").await;
         let during = policy.clone();
         *fake.during_exchange.lock().unwrap() = Some(Box::new(move || replace_client(&during)));
         let failed = hand_over(&logins, &fake, &traded).await;
@@ -1353,7 +1814,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_code_handed_over_twice_at_once_is_traded_once() {
         let (logins, fake, _policy) = logins().await;
-        let started = start(&logins, "google");
+        let started = start(&logins, "google").await;
         let (code, state) = consent(&fake, &started);
         // The first is held while Google answers it; the second comes meanwhile.
         let held = gate(&fake, &code);
@@ -1388,7 +1849,7 @@ pub(crate) mod tests {
     async fn what_google_refuses_and_who_it_does_not_vouch_for_are_said() {
         let (logins, fake, _policy) = logins().await;
         *fake.answer.lock().unwrap() = Answer::Refuse;
-        let started = start(&logins, "google");
+        let started = start(&logins, "google").await;
         let failed = hand_over(&logins, &fake, &started).await;
         assert_eq!(failed.state, api::GoogleLoginState::Failed);
         assert_eq!(
@@ -1397,7 +1858,7 @@ pub(crate) mod tests {
         );
 
         *fake.answer.lock().unwrap() = Answer::OtherAudience;
-        let started = start(&logins, "google");
+        let started = start(&logins, "google").await;
         let failed = hand_over(&logins, &fake, &started).await;
         assert_eq!(
             failed.reason.as_deref(),
@@ -1409,7 +1870,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_code_goes_only_to_the_client_it_is_for() {
         let (logins, fake, policy) = logins().await;
-        let started = start(&logins, "google");
+        let started = start(&logins, "google").await;
         // The client's definition changes to another client meanwhile.
         let mut definitions = definitions();
         let spec = definitions
@@ -1441,7 +1902,7 @@ pub(crate) mod tests {
     async fn a_sign_in_never_destroys_another_secret_of_that_name() {
         let (logins, fake, policy) = logins().await;
         let secret: SecretRef = "user:alice/google".parse().unwrap();
-        let started = start(&logins, "google");
+        let started = start(&logins, "google").await;
         // Her token takes the name while she signs in.
         let (nonce, sealed) = crate::secrets::test_vault().seal(&secret, "token");
         write(&policy)
@@ -1476,9 +1937,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn waiting_sign_ins_are_few_and_expire() {
         let (logins, _fake, _policy) = logins().await;
-        let first = start(&logins, "google");
+        let first = start(&logins, "google").await;
         for _ in 1..MAX_WAITING {
-            start(&logins, "google");
+            start(&logins, "google").await;
         }
         let error = logins
             .start(
@@ -1489,13 +1950,14 @@ pub(crate) mod tests {
                 scopes_to_ask(&[]).unwrap(),
                 REDIRECT.into(),
             )
+            .await
             .unwrap_err();
         assert!(matches!(error, LoginError::TooMany { .. }), "{error}");
         // One that waited too long is forgotten, and makes room.
         logins.lock().get_mut(&first.id).unwrap().view.expires_at =
             Timestamp::now() - SignedDuration::from_secs(1);
         assert_eq!(logins.view(&first.id, &alice()), None);
-        start(&logins, "google");
+        start(&logins, "google").await;
     }
 
     #[test]

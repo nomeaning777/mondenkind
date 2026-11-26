@@ -254,6 +254,14 @@ impl Google {
         Ok(access)
     }
 
+    /// Forgets the access token kept for `secret`, the sign-in there ended.
+    pub(crate) fn forget(&self, secret: &SecretRef) {
+        self.kept
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(secret);
+    }
+
     /// Keeps the access token a sign-in came with, so that the first request needs none
     /// made: `nonce` is the one the sign-in's refresh token was stored with.
     pub(crate) fn seed(
