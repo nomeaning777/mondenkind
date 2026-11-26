@@ -102,6 +102,8 @@ enable <name>`).
   ignore them as they do any header they do not know.
 - The `Mcp-Param-*` headers, the arguments a tool marks with `x-mcp-header` (2026-07-28),
   are passed on as the client sent them; the server checks them against the arguments.
+- A server that takes `POST` alone, as a stateless server of 2026-07-28 does, answers
+  `GET` and `DELETE` with `405`; that answer reaches the client as it is, `Allow` included.
 - `input_required` (2026-07-28) needs nothing of ProxyBox: the answer and the same call
   sent again with `requestState` and `inputResponses` pass through, and the call is checked
   again.

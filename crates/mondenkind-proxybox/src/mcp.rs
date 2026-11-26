@@ -35,6 +35,14 @@ use crate::state::read;
 pub const TOOL_NOT_ALLOWED: i64 = -32001;
 /// Headers that belong to the MCP exchange and travel both ways.
 const MCP_HEADERS: [&str; 2] = ["mcp-session-id", "mcp-protocol-version"];
+/// The headers of a server's answer that reach the client: the MCP exchange's, the type of
+/// the body, and the methods a `405` says the endpoint takes.
+const ANSWER_HEADERS: [&str; 4] = [
+    "mcp-session-id",
+    "mcp-protocol-version",
+    "content-type",
+    "allow",
+];
 /// The start of the headers that mirror the arguments a tool marks with `x-mcp-header`
 /// (2026-07-28). The server checks them against the arguments; ProxyBox passes them on.
 const MCP_PARAM_PREFIX: &str = "mcp-param-";
@@ -218,12 +226,7 @@ async fn relay_post(
         ),
         _ => None,
     };
-    let mut response = Response::builder().status(parts.status);
-    for name in MCP_HEADERS.iter().chain([&"content-type"]) {
-        if let Some(value) = parts.headers.get(*name) {
-            response = response.header(*name, value.clone());
-        }
-    }
+    let response = answer(&parts);
     let content_type = parts.headers.get(header::CONTENT_TYPE).cloned();
     let body = if is_event_stream(content_type.as_ref()) {
         event_stream_body(upstream_body, filter)
@@ -298,15 +301,20 @@ async fn relay_plain(
         .await
         .map_err(|e| bad_gateway(state, &access, e))?;
     let (parts, body) = response.into_parts();
-    let mut response = Response::builder().status(parts.status);
-    for name in MCP_HEADERS.iter().chain([&"content-type"]) {
-        if let Some(value) = parts.headers.get(*name) {
-            response = response.header(*name, value.clone());
-        }
-    }
-    Ok(response
+    Ok(answer(&parts)
         .body(Body::new(body.map_err(std::io::Error::other)))
         .expect("static response parts"))
+}
+
+/// The answer to the client: the server's status, and those of its headers it should see.
+fn answer(parts: &http::response::Parts) -> http::response::Builder {
+    let mut response = Response::builder().status(parts.status);
+    for name in ANSWER_HEADERS {
+        for value in parts.headers.get_all(name) {
+            response = response.header(name, value.clone());
+        }
+    }
+    response
 }
 
 /// The request to the server: the client's MCP headers, the headers `mirrored` from the
@@ -684,8 +692,8 @@ pub(crate) mod tests {
         StatusCode::NO_CONTENT
     }
 
-    /// A server of 2026-07-28, as Google's Workspace servers are: stateless, the headers
-    /// checked against the body, and `resolve-library-id` asking the user first
+    /// A server of 2026-07-28, as Google's Workspace servers are: stateless, `POST` alone,
+    /// the headers checked against the body, and `resolve-library-id` asking the user first
     /// (`input_required`, then the same call again with the answer).
     async fn stateless_post(
         State(seen): State<Arc<Seen>>,
@@ -791,6 +799,15 @@ pub(crate) mod tests {
         }
     }
 
+    async fn post_alone() -> Response {
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "POST")],
+            "POST only",
+        )
+            .into_response()
+    }
+
     async fn fake_server() -> (Arc<Seen>, u16) {
         let seen = Arc::new(Seen::default());
         let router = Router::new()
@@ -801,7 +818,12 @@ pub(crate) mod tests {
                     .delete(axum_delete(mcp_delete)),
             )
             .route("/sse", axum_post(mcp_post))
-            .route("/stateless", axum_post(stateless_post))
+            .route(
+                "/stateless",
+                axum_post(stateless_post)
+                    .get(axum_get(post_alone))
+                    .delete(axum_delete(post_alone)),
+            )
             .with_state(seen.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1438,6 +1460,29 @@ addresses = ["{DEV_IP}/32"]
                 .iter()
                 .all(|p| p.headers["mcp-name"] == "resolve-library-id")
         );
+        std::fs::remove_file(key).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_takes_post_alone_has_get_and_delete_refused_with_its_allow() {
+        let (_seen, port) = fake_server().await;
+        let key = key_file("post-alone");
+        let policy = policy(&format!("http://localhost:{port}/stateless"), &key);
+        let (status, headers, body) = call(
+            &policy,
+            DEV_IP,
+            "GET",
+            "/v1/mcp/docs",
+            None,
+            &[PROTOCOL_VERSION, ("accept", "text/event-stream")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{body}");
+        assert_eq!(headers[header::ALLOW], "POST");
+        let (status, headers, body) =
+            call(&policy, DEV_IP, "DELETE", "/v1/mcp/docs", None, &[]).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{body}");
+        assert_eq!(headers[header::ALLOW], "POST");
         std::fs::remove_file(key).unwrap();
     }
 
