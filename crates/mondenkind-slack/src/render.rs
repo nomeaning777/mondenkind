@@ -21,6 +21,11 @@
 //! approve what they were not shown. The names in a message (an environment's, a user's,
 //! the request's own) are identifiers, of 64 bytes at most where they are made, and have
 //! their room by that.
+//!
+//! A request that declares a temporary secret is approved by giving the secret's value, on
+//! the approver's own device, and never in Slack. Its message has no buttons that approve;
+//! it says what to run instead, and where the value would go, for the approver to look at
+//! before they give it.
 
 use std::fmt;
 
@@ -101,10 +106,14 @@ pub fn render(request: &PermissionRequest) -> Message {
     if let Some(left_out) = &layout.left_out {
         blocks.push(context(left_out.notice(request)));
     }
-    blocks.push(match &request.state {
-        RequestState::Pending => actions(request, layout.left_out.is_none()),
-        state => context(outcome(state)),
-    });
+    match &request.state {
+        RequestState::Pending if declares_secret(request) => {
+            blocks.push(context(fill_notice(request)));
+            blocks.push(actions(request, false));
+        }
+        RequestState::Pending => blocks.push(actions(request, layout.left_out.is_none())),
+        state => blocks.push(context(outcome(state))),
+    }
     Message {
         text: format!(
             "Permission request {} from {}: {}",
@@ -299,6 +308,25 @@ fn actions(request: &PermissionRequest, whole: bool) -> Value {
     json!({ "type": "actions", "block_id": DECISION_BLOCK, "elements": elements })
 }
 
+/// Whether `request` declares a temporary secret: then giving its value approves it, which
+/// is not done in Slack.
+fn declares_secret(request: &PermissionRequest) -> bool {
+    request
+        .items
+        .iter()
+        .any(|item| matches!(item, RequestedItem::TemporarySecret { .. }))
+}
+
+/// What an approver of a request that declares a temporary secret does instead of clicking.
+fn fill_notice(request: &PermissionRequest) -> String {
+    format!(
+        "\u{1f511} Giving the secret's value is what approves this request, and it is not given here. \
+         On your own device: {}. It shows where the value goes before it reads the value; \
+         give a token that does no more than this needs, and is short-lived.",
+        code(&format!("mondenkind user secret fill {}", request.id))
+    )
+}
+
 /// The label of the button that approves for the time asked. Slack shows about thirty
 /// characters of a label, and a time that would end in the middle is not named: it is read
 /// in full above the buttons.
@@ -357,6 +385,12 @@ fn outcome(state: &RequestState) -> String {
                 date(*at)
             )
         }
+        RequestState::Released { at } => {
+            format!(
+                "\u{21a9}\u{fe0f} Given back by the environment on {}",
+                date(*at)
+            )
+        }
     }
 }
 
@@ -381,6 +415,7 @@ fn state_name(state: &RequestState) -> &'static str {
         RequestState::Denied { .. } => "denied",
         RequestState::Expired => "expired",
         RequestState::Revoked { .. } => "revoked",
+        RequestState::Released { .. } => "released",
     }
 }
 
@@ -452,6 +487,35 @@ fn item(item: &RequestedItem) -> String {
         },
         RequestedItem::Permission(Permission::Warpgate { role }) => {
             format!("• warpgate role {}", code(role))
+        }
+        // Where the value goes is what the approver is to look at: the environment chose it.
+        RequestedItem::TemporarySecret {
+            name,
+            readable,
+            inject,
+        } => {
+            let mut uses: Vec<String> = inject
+                .iter()
+                .map(|target| {
+                    let mut text = format!(
+                        "\u{26a0}\u{fe0f} *sent to {}* in {}",
+                        code(&target.domain),
+                        code(&target.header)
+                    );
+                    if let Some(format) = &target.format {
+                        text.push_str(&format!(" as {}", code(format)));
+                    }
+                    text
+                })
+                .collect();
+            if *readable {
+                uses.push("\u{26a0}\u{fe0f} *read by the environment*".to_owned());
+            }
+            format!(
+                "• temporary secret {}, its value from you: {}",
+                code(name),
+                uses.join("; ")
+            )
         }
     }
 }
@@ -839,6 +903,77 @@ mod tests {
         assert!(text.contains("*Longest allowed*\\n2h"), "{text}");
     }
 
+    /// A request from `dev` declaring `temporary-pulumi`, sent to api.pulumi.com, with the
+    /// host beside it.
+    fn declaring(state: RequestState) -> PermissionRequest {
+        let mut request = request(state);
+        request.items = vec![
+            RequestedItem::Permission(Permission::Domain("api.pulumi.com".into())),
+            RequestedItem::TemporarySecret {
+                name: "temporary-pulumi".into(),
+                readable: false,
+                inject: vec![mondenkind_api::Injection {
+                    domain: "api.pulumi.com".into(),
+                    header: "Authorization".into(),
+                    format: Some("token {value}".into()),
+                }],
+            },
+        ];
+        request.requested_for = Some("2h".parse().unwrap());
+        request
+    }
+
+    #[test]
+    fn a_declared_secret_is_given_on_the_approver_s_device_and_not_approved_here() {
+        let message = render(&declaring(RequestState::Pending));
+        // Denied here, and approved nowhere here.
+        assert_eq!(
+            buttons(&message),
+            vec![("deny".into(), r#"{"request":"r1"}"#.into(), "Deny…".into())]
+        );
+        let notice = contexts(&message);
+        assert_eq!(notice.len(), 1, "{notice:?}");
+        assert!(
+            notice[0].contains("`mondenkind user secret fill r1`")
+                && notice[0].contains("not given here"),
+            "{}",
+            notice[0]
+        );
+        // Where the value goes is there to be seen.
+        let asks = section(&message, "*Asks for*");
+        assert!(
+            asks.contains(
+                "• temporary secret `temporary-pulumi`, its value from you: \u{26a0}\u{fe0f} *sent to `api.pulumi.com`* in `Authorization` as `token {value}`"
+            ),
+            "{asks}"
+        );
+        assert!(asks.contains("• domain `api.pulumi.com`"), "{asks}");
+        let mut readable = declaring(RequestState::Pending);
+        readable.items[1] = RequestedItem::TemporarySecret {
+            name: "temporary-db".into(),
+            readable: true,
+            inject: Vec::new(),
+        };
+        let asks = section(&render(&readable), "*Asks for*");
+        assert!(
+            asks.contains(
+                "`temporary-db`, its value from you: \u{26a0}\u{fe0f} *read by the environment*"
+            ),
+            "{asks}"
+        );
+        assert_slack_takes(&message);
+        // Decided, it says how it ended, as any other; given back, by whom.
+        let at: Timestamp = "2026-11-06T10:30:00Z".parse().unwrap();
+        let released = render(&declaring(RequestState::Released { at }));
+        assert!(released.blocks.iter().all(|b| b["type"] != "actions"));
+        assert_eq!(released.text, "Permission request r1 from dev: released");
+        let outcome = contexts(&released);
+        assert!(
+            outcome[0].starts_with("\u{21a9}\u{fe0f} Given back by the environment on <!date^"),
+            "{outcome:?}"
+        );
+    }
+
     #[test]
     fn approving_as_requested_is_offered_only_when_it_can_succeed() {
         let mut too_long = request(RequestState::Pending);
@@ -996,6 +1131,15 @@ mod tests {
                     ports: vec![hostile.into()],
                 }),
                 RequestedItem::Set(hostile.into()),
+                RequestedItem::TemporarySecret {
+                    name: hostile.into(),
+                    readable: true,
+                    inject: vec![mondenkind_api::Injection {
+                        domain: hostile.into(),
+                        header: hostile.into(),
+                        format: Some(hostile.into()),
+                    }],
+                },
             ];
             request.environment = hostile.into();
             request.id = hostile.into();
@@ -1017,6 +1161,7 @@ mod tests {
                 by: hostile.into(),
                 at,
             },
+            RequestState::Released { at },
         ];
         for state in states {
             let request = written(state);
@@ -1596,6 +1741,18 @@ mod tests {
             assert_eq!(contexts(&message).len(), usize::from(decided));
             assert_slack_takes(&message);
         }
+        // A request that declares a secret has no button that approves, and says what to
+        // run instead: with that, and what is left out, it is still what Slack takes.
+        let mut declaring = full(RequestState::Pending);
+        declaring.items.push(RequestedItem::TemporarySecret {
+            name: name.clone(),
+            readable: true,
+            inject: Vec::new(),
+        });
+        let message = render(&declaring);
+        assert_eq!(contexts(&message).len(), 2);
+        assert_eq!(button_ids(&message), ["deny"]);
+        assert_slack_takes(&message);
         // Past it in every part at once: a thousand items more than have room and a reason
         // of megabytes, or a single item of a megabyte.
         let mut lines = vec![2989, 3000];
