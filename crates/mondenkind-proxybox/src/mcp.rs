@@ -23,6 +23,7 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use jiff::Timestamp;
 use mondenkind_core::{Decision, DomainName, EnvironmentId, McpServerId, Tools};
+use mondenkind_http::RequestHandler;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use tracing::{debug, info, warn};
@@ -211,12 +212,7 @@ async fn relay_post(
         Full::new(body),
     )
     .await?;
-    let response = state
-        .mcp
-        .client
-        .request(request)
-        .await
-        .map_err(|e| bad_gateway(state, &access, e))?;
+    let response = exchange(state, peer, &access, request).await?;
     let (parts, upstream_body) = response.into_parts();
     let filter = match (method.as_deref(), &access.tools) {
         (Some("tools/list"), Tools::Only(names)) => Some(
@@ -295,16 +291,36 @@ async fn relay_plain(
         Full::new(Bytes::new()),
     )
     .await?;
-    let response = state
-        .mcp
-        .client
-        .request(request)
-        .await
-        .map_err(|e| bad_gateway(state, &access, e))?;
+    let response = exchange(state, peer, &access, request).await?;
     let (parts, body) = response.into_parts();
     Ok(answer(&parts)
         .body(Body::new(body.map_err(std::io::Error::other)))
         .expect("static response parts"))
+}
+
+/// Sends `request` to the server, and tells the injector the status of its answer, as the
+/// proxies tell it of every answer: a token the server refuses (`401`) is dropped, and the
+/// next request gets a new one.
+async fn exchange(
+    state: &ApiState,
+    peer: SocketAddr,
+    access: &Access,
+    request: http::Request<Full<Bytes>>,
+) -> Result<http::Response<hyper::body::Incoming>, ApiError> {
+    let (parts, body) = request.into_parts();
+    let sent = parts.clone();
+    let response = state
+        .mcp
+        .client
+        .request(http::Request::from_parts(parts, body))
+        .await
+        .map_err(|e| bad_gateway(state, access, e))?;
+    let host = sent.uri.host().unwrap_or_default().to_owned();
+    state
+        .injector
+        .answered(peer, &host, &sent, response.status())
+        .await;
+    Ok(response)
 }
 
 /// The answer to the client: the server's status, and those of its headers it should see.
@@ -1244,6 +1260,156 @@ addresses = ["{DEV_IP}/32"]
             .collect();
         assert_eq!(names, ["get-library-docs", "resolve-library-id"]);
         std::fs::remove_file(key).unwrap();
+    }
+
+    /// The `Authorization` of every request a server that refuses PagerDuty's first token saw.
+    #[derive(Default)]
+    struct Refusing {
+        seen: Mutex<Vec<String>>,
+    }
+
+    /// Answers `401` to `Bearer pd-app-1`, as PagerDuty's MCP server would a revoked token,
+    /// and anything else as the fake server does.
+    async fn refuse_first_token(
+        State(refusing): State<Arc<Refusing>>,
+        method: Method,
+        headers: HeaderMap,
+    ) -> Response {
+        let authorization = headers
+            .get(header::AUTHORIZATION)
+            .map(|v| v.to_str().unwrap().to_owned())
+            .unwrap_or_default();
+        refusing.seen.lock().unwrap().push(authorization.clone());
+        if authorization == "Bearer pd-app-1" {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        match method {
+            Method::POST => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": []}}).to_string(),
+            )
+                .into_response(),
+            Method::GET => (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                "data: {}\n\n",
+            )
+                .into_response(),
+            _ => StatusCode::NO_CONTENT.into_response(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pagerduty_token_the_server_refuses_is_made_again_for_the_next_relayed_request() {
+        use crate::pagerduty::tests::{CLIENT_SECRET, app, fake_pagerduty, test_pagerduty};
+        for method in ["POST", "GET", "DELETE"] {
+            let refusing = Arc::new(Refusing::default());
+            let router = Router::new()
+                .route(
+                    "/mcp",
+                    axum_post(refuse_first_token)
+                        .get(refuse_first_token)
+                        .delete(refuse_first_token),
+                )
+                .with_state(refusing.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let (fake, base) = fake_pagerduty().await;
+            let secret_file = key_file(&format!("pagerduty-{method}"));
+            std::fs::write(&secret_file, CLIENT_SECRET).unwrap();
+
+            // alice's `dev` may use the server `pd`, with her PagerDuty App's token.
+            let alice = Principal::User(UserId::new("alice").unwrap());
+            let mut set = PermissionSet::new(
+                PermissionSetId::new("pd").unwrap(),
+                vec![Permission::Mcp(McpAccess::from_parts("pd", None).unwrap())],
+            );
+            set.secrets.push(SecretParameter {
+                name: SecretName::new("pagerduty").unwrap(),
+                scope: Default::default(),
+                inject: vec![
+                    Injection::from_parts("localhost", "Authorization", Some("Bearer {value}"))
+                        .unwrap(),
+                ],
+                ssh: Vec::new(),
+            });
+            let mut dev =
+                IsolatedEnvironment::new(EnvironmentId::new("dev").unwrap(), alice.clone());
+            dev.addresses
+                .insert(format!("{DEV_IP}/32").parse().unwrap());
+            let definitions = Definitions {
+                permission_sets: vec![set],
+                attachments: BTreeMap::from([(
+                    alice.clone(),
+                    Attachment {
+                        granted: vec![PermissionSetId::new("pd").unwrap()],
+                        requestable: Vec::new(),
+                        selectable: Vec::new(),
+                    },
+                )]),
+                environments: vec![dev],
+                mcp_servers: BTreeMap::from([(
+                    McpServerId::new("pd").unwrap(),
+                    McpServerSpec {
+                        url: format!("http://localhost:{port}/mcp"),
+                        description: "fake".into(),
+                    },
+                )]),
+                secrets: BTreeMap::from([(
+                    alice,
+                    Secrets::from([(
+                        SecretName::new("pagerduty").unwrap(),
+                        SecretSpec {
+                            kind: SecretKind::PagerdutyApp(app()),
+                            source: SecretSource::File(secret_file.clone()),
+                            description: String::new(),
+                            readable: false,
+                        },
+                    )]),
+                )]),
+                ..Definitions::default()
+            };
+            let policy =
+                crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+            // One injector for every request, as ProxyBox has, which keeps the tokens.
+            let mut state = state(policy.clone());
+            state.injector = Arc::new(
+                crate::http::PolicyRequestHandler::new(policy, state.github.clone())
+                    .with_pagerduty(Arc::new(test_pagerduty(base))),
+            );
+            let send = || {
+                let mut request = http::Request::builder()
+                    .method(method)
+                    .uri("/v1/mcp/pd")
+                    .header(header::ACCEPT, "application/json, text/event-stream");
+                let body = if method == "POST" {
+                    request = request.header(header::CONTENT_TYPE, "application/json");
+                    Body::from(rpc(1, "tools/list", json!({})).to_string())
+                } else {
+                    Body::empty()
+                };
+                let mut request = request.body(body).unwrap();
+                request
+                    .extensions_mut()
+                    .insert(ConnectInfo(SocketAddr::from((DEV_IP, 40000))));
+                environment_router(state.clone()).oneshot(request)
+            };
+            // The server refuses the first token: passed on as it came, and dropped.
+            let refused = send().await.unwrap();
+            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{method}");
+            // The next request gets a new one.
+            let next = send().await.unwrap();
+            assert!(next.status().is_success(), "{method}: {}", next.status());
+            assert_eq!(
+                *refusing.seen.lock().unwrap(),
+                ["Bearer pd-app-1", "Bearer pd-app-2"],
+                "{method}"
+            );
+            assert_eq!(fake.calls_of("client_credentials").len(), 2, "{method}");
+            std::fs::remove_file(secret_file).unwrap();
+        }
     }
 
     #[tokio::test]
