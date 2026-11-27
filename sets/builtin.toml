@@ -261,3 +261,19 @@ inject = [
 ]
 env = { GH_HOST = "${host}", GH_ENTERPRISE_TOKEN = "mondenkind-injected" }
 gitconfig = { "url.https://${host}/.insteadOf" = "git@${host}:" }
+
+# PagerDuty's REST API with a token ProxyBox puts into the requests: of the owner's secret named
+# `pagerduty` (`token` names another), a person's sign-in (pagerduty-user) when a user keeps
+# it, the App's own token (pagerduty-app) when a group does. The environment has a
+# placeholder, which tools that send `Authorization: Token token=<key>` carry as well: the
+# header is replaced whole. One token serves both regions' hosts; it reaches only PagerDuty.
+[permission_sets.pagerduty]
+description = "PagerDuty's REST API, with the owner's token"
+parameters = { token = { secret = "pagerduty" } }
+domains = ["api.pagerduty.com", "api.eu.pagerduty.com"]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "api.pagerduty.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "${token}", domain = "api.eu.pagerduty.com", header = "Authorization", format = "Bearer {value}" },
+]
+env = { PAGERDUTY_TOKEN = "mondenkind-injected" }
