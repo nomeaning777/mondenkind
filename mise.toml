@@ -1,10 +1,12 @@
 [tools]
 actionlint = "1.7.12"
 dprint = "0.50.1"
+# The Dockerfile's Go image, which releases are built with, names the same version; change
+# both together (dockerfile-versions below fails while they differ).
 go = "1.27.3"
 pre-commit = "4.5.1"
 # The components are named because a machine whose rustup profile is minimal, as a CI runner's
-# is, would otherwise get a toolchain without them. The Dockerfile's builder, which releases
+# is, would otherwise get a toolchain without them. The Dockerfile's Rust image, which releases
 # are built with, names the same version; change both together.
 rust = { version = "1.99.1", components = "clippy,rustfmt" }
 zizmor = "1.33.1"
@@ -34,7 +36,12 @@ done
 # except the integration tests.
 [tasks.check]
 description = "Everything CI checks on every change, except the integration tests"
-run = [{ task = "fmt-check" }, { task = "rust-check" }, { task = "go-check" }]
+run = [
+  { task = "fmt-check" },
+  { task = "dockerfile-versions" },
+  { task = "rust-check" },
+  { task = "go-check" },
+]
 
 [tasks.fmt]
 description = "Format everything fmt-check looks at"
@@ -50,6 +57,35 @@ if [ -n "$unformatted" ]; then
   echo "gofmt: $unformatted" >&2
   exit 1
 fi
+"""
+
+# Releases are built with the Rust and Go of the Dockerfile's images, whose tags name their
+# versions (rust:1.99.1-trixie, golang:1.27.3-trixie). This fails when a tag names another
+# version than [tools] does, so that the checks run with the toolchains releases are built with.
+[tasks.dockerfile-versions]
+description = "Check that the Dockerfile's Rust and Go images are the versions mise.toml names"
+run = """
+set -eu
+status=0
+for pair in rust:rust go:golang; do
+  tool=${pair%%:*}
+  image=${pair#*:}
+  want=$(mise tool "$tool" --requested)
+  refs=$(awk -v image="$image" '$1 == "FROM" && index($2, image ":") == 1 { print $2 }' Dockerfile)
+  if [ -z "$refs" ]; then
+    echo "Dockerfile: no FROM $image:<tag> to compare with $tool $want of mise.toml" >&2
+    status=1
+  fi
+  for ref in $refs; do
+    tag=${ref#*:}
+    # The version is the tag up to its first "-": 1.99.1 of rust:1.99.1-trixie@sha256:...
+    if [ "${tag%%[-@]*}" != "$want" ]; then
+      echo "Dockerfile: FROM ${ref%%@*}, but mise.toml has $tool $want" >&2
+      status=1
+    fi
+  done
+done
+exit "$status"
 """
 
 [tasks.clippy]
