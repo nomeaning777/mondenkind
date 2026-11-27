@@ -377,10 +377,12 @@ impl Logins {
         policy
             .put_owned_secret(owned)
             .map_err(|e| format!("the sign-in could not be stored: {e}"))?;
-        drop(policy);
-        // The access token the sign-in came with serves first.
+        // The access token the sign-in came with serves first. Kept under the lock that stored
+        // the sign-in, so that removing it, which takes the lock, never comes between the two
+        // and leaves the token kept.
         self.pagerduty
             .seed(secret, &user, nonce, tokens.access_token, expires_at);
+        drop(policy);
         Ok(Done { user, missing })
     }
 }
