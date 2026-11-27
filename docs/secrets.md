@@ -605,13 +605,21 @@ one left unused for 30 days, or a year after signing in, and every sign-in throu
 whose tokens are revoked (Revoke All Tokens). PagerDuty does not say which ended it, so a
 request that needs a new access token then fails (`502`), saying only that PagerDuty no
 longer accepts the sign-in, which was revoked or has expired, and the command that signs in
-again: `mondenkind user pagerduty login --app group:sre/pagerduty`, through the App signed in
-through, with `--name` for a sign-in stored under another name than `pagerduty`. A sign-in takes no scope: it does what the person allowed, at most the App's
-scopes, and the sets' `http` narrows the requests.
+again as it was: through the App signed in through, for the scopes PagerDuty allowed, and
+with `--name` for a sign-in stored under another name than `pagerduty`:
+
+```sh
+mondenkind user pagerduty login --app group:sre/pagerduty --scope incidents.read
+```
+
+A sign-in takes no scope: it does what the person allowed, at most the App's scopes, and the
+sets' `http` narrows the requests.
 
 Only the App the person signed in through is ever sent their tokens, and only while its
 secret is still that App: the same client ID, account and region. An App secret removed, or
-replaced by another App's, stops the sign-ins made through it from being used.
+replaced by another App's, stops the sign-ins made through it from being used. A request
+with one says so, and to sign in again through an App of the person's choosing
+(`--app <owner/name>`).
 
 ### When PagerDuty refuses a token
 
@@ -621,9 +629,9 @@ request with `401`, the token ProxyBox put in is dropped, and the next request g
 one. The `401` goes back to the environment as it came, and the request is not sent again.
 A secret's token is dropped once a minute at most, so that a token PagerDuty keeps refusing
 is not made anew on every request. Revoke All Tokens ends the sign-ins through the App too.
-A request with the access token ProxyBox kept for one gets PagerDuty's `401`, as above; the
-next renews the token from the refresh token, which PagerDuty refuses, and that request is
-the one that says to sign in again.
+A request with the access token ProxyBox kept for one gets PagerDuty's `401`, as above. The
+request with which ProxyBox next tries the refresh token, once that token is dropped, is the
+one that says to sign in again, as PagerDuty refuses the refresh token.
 
 ### Ending a sign-in
 
