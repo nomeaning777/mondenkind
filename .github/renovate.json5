@@ -135,13 +135,22 @@
     // The tags of the rust and golang images do not wait. Renovate learns when a tag was pushed
     // from Docker Hub, which pages through no more than 1000 tags of an image for anyone not
     // signed in; those two have more, so their tags come without dates, and an update without
-    // a date would wait for good. The versions of mise.toml still wait, and CI fails until
-    // both are in the pull request, so neither is merged before its 7 days. alpine has fewer
-    // tags, and its updates wait.
+    // a date would wait for good. The versions of mise.toml still wait, and the pull request
+    // waits for both (below). alpine has fewer tags, and its updates wait.
     {
       matchManagers: ["dockerfile"],
       matchDepNames: ["rust", "golang"],
       minimumReleaseAge: null,
+    },
+    // A new Rust or Go is opened as a pull request only once both its updates are there, the
+    // version of mise.toml and the tag of the image: either one alone would fail CI. Until the
+    // version of mise.toml is 7 days old, the tag alone waits. A new digest under the same tag
+    // is not held back by this. When the two still differ: docs/release.md, "Rust and Go".
+    {
+      matchManagers: ["mise", "dockerfile"],
+      matchDepNames: ["rust", "go", "golang"],
+      matchUpdateTypes: ["major", "minor", "patch"],
+      minimumGroupSize: 2,
     },
 
     // A new digest of a base image under the same tag: the image built again, with Debian's
