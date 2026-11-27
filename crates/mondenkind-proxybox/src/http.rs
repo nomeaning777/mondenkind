@@ -1144,8 +1144,8 @@ const NEEDS_RECOGNIZED: &str =
     "the request requires a GCP credential that ProxyBox recognizes for this environment";
 
 /// Why a secret to be put into a request is unavailable when neither the definitions nor its
-/// owner hold it, whatever it was.
-const NOT_HELD: &str = "neither the definitions nor its owner hold it (it was removed, or never stored); its owner stores one with `mondenkind user secret put`, or signs in again if it was a sign-in";
+/// owner hold it, whatever it was. A sign-in comes first: storing one by hand is refused.
+const NOT_HELD: &str = "neither the definitions nor its owner hold it (it was removed, or never stored); if it was a sign-in, its owner signs in again, and otherwise stores one with `mondenkind user secret put`";
 
 /// What [`PolicyRequestHandler::inject`] puts into a request, as decided: one secret or
 /// token for each header it fills, and the headers it is to replace.
@@ -1839,7 +1839,7 @@ impl PolicyRequestHandler {
                             "neither the definitions nor its owner hold the secret",
                         )
                         .advice(
-                            "tell the owner: it was removed or never stored; they store it, or sign in again if it was a sign-in",
+                            "tell its owner: it was removed or never stored; if it was a sign-in, they sign in again, and otherwise store it",
                         ),
                     );
                     return Err(bad_gateway(format!(
@@ -6284,7 +6284,7 @@ permission_sets = ["builtin:pagerduty"]
     }
 
     #[tokio::test]
-    async fn a_secret_not_held_says_to_store_it_or_sign_in_again_whatever_its_kind() {
+    async fn a_secret_not_held_says_to_sign_in_again_or_store_it_whatever_its_kind() {
         let (handler, fake, policy) = pagerduty_handler(
             r#"
 [permission_sets.tracker]
@@ -6303,7 +6303,7 @@ members = ["alice"]
         let dev = SocketAddr::from((DEV_IP, 40000));
         let refused = |secret: &str| {
             format!(
-                "secret {secret} is unavailable: neither the definitions nor its owner hold it (it was removed, or never stored); its owner stores one with `mondenkind user secret put`, or signs in again if it was a sign-in"
+                "secret {secret} is unavailable: neither the definitions nor its owner hold it (it was removed, or never stored); if it was a sign-in, its owner signs in again, and otherwise stores one with `mondenkind user secret put`"
             )
         };
         // alice ends her sign-in (`mondenkind user secret rm pagerduty`); the set still
@@ -6344,7 +6344,7 @@ members = ["alice"]
             .map(|entry| (entry.target, entry.reason, entry.advice))
             .collect();
         let advice = Some(
-            "tell the owner: it was removed or never stored; they store it, or sign in again if it was a sign-in"
+            "tell its owner: it was removed or never stored; if it was a sign-in, they sign in again, and otherwise store it"
                 .to_owned(),
         );
         let reason = "neither the definitions nor its owner hold the secret".to_owned();

@@ -131,9 +131,10 @@ user if the request needs a credential. A variable may hold the placeholder with
 it (`mondenkind-injected:user`): it asks for one particular credential, so pass it on as it is
 and do not swap it for the plain one. Where nothing answers a placeholder the request is
 refused, and `env-log` says what is answered there, or which permission set to ask for. A
-`502` saying that neither the definitions nor its owner hold a secret means the user has not
-stored it, or removed it (a sign-in they ended, say): storing it or signing in again is theirs
-to do on their own device, not yours; tell them. If a
+`502` saying that neither the definitions nor its owner hold a secret means the owner it names
+(`user:<name>`, or `group:<name>`, whose members keep its secrets) has not stored it, or
+removed it (a sign-in they ended, say): signing in again or storing it is that owner's to do,
+not yours; tell the user who it is. If a
 GitHub request that names no
 repository (GraphQL) must go to a particular account, set
 `GH_TOKEN=mondenkind-injected:<account>` for that command.

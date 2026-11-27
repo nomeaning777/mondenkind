@@ -127,8 +127,9 @@ requestable_permission_sets = [
 permission_sets = ["github"] # infra's environments get infra's token
 ```
 
-Every principal that uses a set must declare the secrets the set names; applying
-definitions where that is not the case fails with `UndeclaredSecret`.
+A principal that uses a set need not hold the secrets the set names: the definitions apply
+all the same, and using one that is missing says so ("Not there yet" in
+[Secrets their owners store](#secrets-their-owners-store)).
 
 A secret can be limited to a scope the kind understands, for secrets whose value is derived
 on demand (a GitHub App minting a token for some repositories, for example):
@@ -602,10 +603,11 @@ ProxyBox's log says so each time, at `info`: `refresh token renewed`, with the s
 signed in, and never the token. Nothing renews a sign-in in the background: PagerDuty ends
 one left unused for 30 days, or a year after signing in, and every sign-in through an App
 whose tokens are revoked (Revoke All Tokens). PagerDuty does not say which ended it, so a
-request with it says only that PagerDuty no longer accepts the sign-in, which was revoked or
-has expired, and to sign in again (`mondenkind user pagerduty login`). A sign-in takes no
-scope: it does what the person allowed, at most the App's scopes, and the sets' `http`
-narrows the requests.
+request that needs a new access token then fails (`502`), saying only that PagerDuty no
+longer accepts the sign-in, which was revoked or has expired, and the command that signs in
+again: `mondenkind user pagerduty login --app group:sre/pagerduty`, through the App signed in
+through, with `--name` for a sign-in stored under another name than `pagerduty`. A sign-in takes no scope: it does what the person allowed, at most the App's
+scopes, and the sets' `http` narrows the requests.
 
 Only the App the person signed in through is ever sent their tokens, and only while its
 secret is still that App: the same client ID, account and region. An App secret removed, or
@@ -618,8 +620,10 @@ kept token would be refused until it expired, a day later. So when PagerDuty ans
 request with `401`, the token ProxyBox put in is dropped, and the next request gets a new
 one. The `401` goes back to the environment as it came, and the request is not sent again.
 A secret's token is dropped once a minute at most, so that a token PagerDuty keeps refusing
-is not made anew on every request. Revoke All Tokens ends the sign-ins through the App too:
-the next request with one says to sign in again.
+is not made anew on every request. Revoke All Tokens ends the sign-ins through the App too.
+A request with the access token ProxyBox kept for one gets PagerDuty's `401`, as above; the
+next renews the token from the refresh token, which PagerDuty refuses, and that request is
+the one that says to sign in again.
 
 ### Ending a sign-in
 
@@ -635,9 +639,9 @@ use Revoke All Tokens in the App's settings on PagerDuty, which ends every token
 everyone's. The refresh token never left ProxyBox, so the one forgotten is nowhere else.
 
 Sets that name the sign-in still name it, and the requests it was put into fail (`502`),
-saying that neither the definitions nor its owner hold the secret: the owner stores one, or
-signs in again if it was a sign-in. ProxyBox no longer knows what kind of secret it was, so
-the same is said of any secret removed, or never stored.
+saying that neither the definitions nor its owner hold the secret: if it was a sign-in, the
+owner signs in again, and otherwise stores one. ProxyBox no longer knows what kind of secret
+it was, so the same is said of any secret removed, or never stored.
 
 ### Putting them into requests
 
