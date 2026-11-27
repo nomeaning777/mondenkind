@@ -19,6 +19,7 @@ mod google_login;
 mod jks;
 mod loopback;
 mod mcp_setup;
+mod pagerduty_login;
 mod relay;
 mod setup;
 mod skill;

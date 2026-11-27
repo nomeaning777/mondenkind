@@ -272,6 +272,36 @@ impl Client {
         .await
     }
 
+    /// Starts signing in to PagerDuty on the user API.
+    pub async fn start_pagerduty_login(
+        &self,
+        body: &api::StartPagerdutyLogin,
+    ) -> Result<api::PagerdutyLogin, ClientError> {
+        self.call(Method::POST, "/pagerduty/logins", Some(body))
+            .await
+    }
+
+    /// Where a sign-in to PagerDuty is, on the user API.
+    pub async fn pagerduty_login(&self, id: &str) -> Result<api::PagerdutyLogin, ClientError> {
+        self.call(Method::GET, &format!("/pagerduty/logins/{id}"), None::<&()>)
+            .await
+    }
+
+    /// Hands the code PagerDuty sent the browser back with to a sign-in, on the user API; the
+    /// sign-in as it ended.
+    pub async fn pagerduty_login_code(
+        &self,
+        id: &str,
+        body: &api::PagerdutyLoginCode,
+    ) -> Result<api::PagerdutyLogin, ClientError> {
+        self.call(
+            Method::POST,
+            &format!("/pagerduty/logins/{id}/code"),
+            Some(body),
+        )
+        .await
+    }
+
     /// Makes a secret of `owner`'s one that is not handed out, on the user API.
     pub async fn conceal_owned_secret(
         &self,

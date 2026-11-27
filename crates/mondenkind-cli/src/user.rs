@@ -1,6 +1,6 @@
 //! `mondenkind user`: for people, from their own devices on the tailnet, where ProxyBox's user
 //! API knows them by their device. Secrets they keep: theirs and their groups'; signing in
-//! to GitHub and to Google.
+//! to GitHub, to Google and to PagerDuty.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -36,6 +36,10 @@ pub enum UserCommand {
     /// requests as permission sets say. Environments never see them.
     #[command(subcommand)]
     Google(GoogleCommand),
+    /// PagerDuty, as you: ProxyBox makes access tokens acting as you, and puts them into
+    /// requests as permission sets say. Environments never see them.
+    #[command(subcommand)]
+    Pagerduty(PagerdutyCommand),
     /// SSH keys ProxyBox makes and alone holds: environments log in with them where
     /// permission sets say, and never get the private key. Only the public half is shown,
     /// for you to register where the key should be accepted.
@@ -115,6 +119,35 @@ pub enum GoogleCommand {
 }
 
 #[derive(Debug, clap::Subcommand)]
+pub enum PagerdutyCommand {
+    /// Sign in to PagerDuty through a Scoped OAuth App (a `pagerduty-app` secret with a
+    /// `redirect_uri`, that you or a group of yours keeps): the browser opens PagerDuty's
+    /// sign-in, PagerDuty sends it back to the App's redirect URL, and ProxyBox keeps the
+    /// sign-in as your secret. Where that URL is this machine's loopback, this command waits
+    /// on its port, which must be free.
+    Login {
+        /// The App's secret, `owner/name`, as in `group:sre/pagerduty`.
+        #[arg(long)]
+        app: String,
+        /// What to store the sign-in as: `pagerduty` (the default, what `builtin:pagerduty`
+        /// names).
+        #[arg(long)]
+        name: Option<String>,
+        /// Ask for a scope among the App's, as `incidents.read`; all the App's when none is
+        /// given. May be given more than once.
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// Ask only for scopes that read (`….read`); a `--scope` that does not is refused.
+        #[arg(long)]
+        readonly: bool,
+        /// Open no browser here and wait on no port: print the address to sign in at, and
+        /// read back the address the browser is sent to afterwards.
+        #[arg(long)]
+        no_browser: bool,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
 pub enum SecretCommand {
     /// The secrets you keep: names, kinds, who stored them when. Never their values.
     List,
@@ -126,8 +159,8 @@ pub enum SecretCommand {
         /// Whose: `user:<you>` (the default) or `group:<a group of yours>`.
         #[arg(long)]
         owner: Option<String>,
-        /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app` or
-        /// `google-oauth-client`.
+        /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app`,
+        /// `google-oauth-client` or `pagerduty-app`.
         #[arg(long, default_value = "opaque")]
         kind: String,
         /// What it is, for approvers and environments.
@@ -138,7 +171,9 @@ pub enum SecretCommand {
         value_file: Option<PathBuf>,
         /// For a GitHub App: a JSON file with `app_id`, `installations` and the rest, as a
         /// definitions file has them; for the App as an OAuth client, `client_id` and, on a
-        /// GitHub Enterprise Server, `host`; for a Google OAuth client, `client_id`.
+        /// GitHub Enterprise Server, `host`; for a Google OAuth client, `client_id`; for a
+        /// PagerDuty App, `client_id`, `subdomain`, `scopes` and, where they apply, `region`
+        /// and `redirect_uri`.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
         /// Let environments that hold the secret read its value (`mondenkind secret get`
@@ -203,6 +238,14 @@ pub enum UserError {
     SignIn(String),
     #[error("cannot wait for the browser on 127.0.0.1: {0}; --no-browser needs no waiting")]
     Listen(#[source] std::io::Error),
+    #[error(
+        "cannot wait for the browser at {address}, where the App sends it back: {source}; stop what listens there, or sign in with --no-browser and paste the address"
+    )]
+    Bind {
+        address: String,
+        #[source]
+        source: std::io::Error,
+    },
     /// What to ask Google for does not hold together.
     #[error("{0}")]
     Scopes(String),
@@ -245,6 +288,21 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
                 scopes: crate::google_login::scopes(&servers, &scopes, readonly)?,
             };
             return crate::google_login::login(&client, wanted, no_browser, json).await;
+        }
+        UserCommand::Pagerduty(PagerdutyCommand::Login {
+            app,
+            name,
+            scopes,
+            readonly,
+            no_browser,
+        }) => {
+            let wanted = crate::pagerduty_login::Wanted {
+                app,
+                name,
+                scopes,
+                readonly,
+            };
+            return crate::pagerduty_login::login(&client, wanted, no_browser, json).await;
         }
     };
     match command {
@@ -600,12 +658,17 @@ fn signed_in(login: &api::GithubLogin) -> String {
     }
 }
 
-/// What was forgotten, and for a sign-in, how ending it on GitHub went.
+/// What was forgotten, and for a sign-in, how ending it went: on GitHub, or, of PagerDuty,
+/// which cannot revoke, what lasts.
 fn forgot(deleted: &api::DeletedSecret) -> String {
     let id = format!("{}/{}", deleted.owner, deleted.name);
-    match &deleted.sign_in {
-        Some(end) => format!("forgot {id}; the sign-in {}\n", ending(end)),
-        None => format!("forgot {id}\n"),
+    match (&deleted.sign_in, deleted.kind.as_deref()) {
+        (Some(end), Some("pagerduty-user")) => format!(
+            "forgot {id} and the tokens ProxyBox kept of it; {}\n",
+            end.reason.as_deref().unwrap_or("for no reason given")
+        ),
+        (Some(end), _) => format!("forgot {id}; the sign-in {}\n", ending(end)),
+        (None, _) => format!("forgot {id}\n"),
     }
 }
 
@@ -853,6 +916,20 @@ mod tests {
         assert!(
             alive.contains("could not be ended") && alive.contains("settings/apps/authorizations"),
             "{alive}"
+        );
+        // PagerDuty revokes nothing: what lasts is said as ProxyBox says it.
+        let pagerduty = api::DeletedSecret {
+            owner: "user:alice".into(),
+            name: "pagerduty".into(),
+            sign_in: Some(api::SignInEnd {
+                state: api::SignInEndState::Lapsing,
+                reason: Some("the access tokens lapse within a day".into()),
+            }),
+            kind: Some("pagerduty-user".into()),
+        };
+        assert_eq!(
+            forgot(&pagerduty),
+            "forgot user:alice/pagerduty and the tokens ProxyBox kept of it; the access tokens lapse within a day\n"
         );
     }
 
