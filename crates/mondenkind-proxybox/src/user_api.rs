@@ -320,6 +320,7 @@ async fn store_owned_secret(
     if kind.is_made_by_sign_in() {
         let service = match kind {
             mondenkind_store::SecretKind::GoogleUser(_) => "google",
+            mondenkind_store::SecretKind::PagerdutyUser(_) => "pagerduty",
             _ => "github",
         };
         return Err(ApiError::invalid(format!(

@@ -312,6 +312,8 @@ pub async fn resolve(
         | SecretKind::GithubUser(_)
         | SecretKind::GoogleOauthClient(_)
         | SecretKind::GoogleUser(_)
+        | SecretKind::PagerdutyApp(_)
+        | SecretKind::PagerdutyUser(_)
         | SecretKind::SshKey(_) => Err(SecretError::NotReadable(secret.clone())),
     }
 }

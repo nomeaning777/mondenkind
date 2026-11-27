@@ -1828,6 +1828,14 @@ impl PolicyRequestHandler {
                     // The sign-in's access token, for every request: what it may do is
                     // what the person allowed, narrowed by the set's `http`.
                     SecretKind::GoogleUser(user) => Plan::Google { user: user.clone() },
+                    SecretKind::PagerdutyApp(_) | SecretKind::PagerdutyUser(_) => {
+                        warn!(%environment, %name, secret = %injected.secret, "rejected: PagerDuty's tokens are not put into requests yet");
+                        self.secret_failed(environment, &injected.secret, "secret is PagerDuty's");
+                        return Err(bad_gateway(format!(
+                            "secret {} is unavailable: ProxyBox does not put PagerDuty's tokens into requests yet",
+                            injected.secret
+                        )));
+                    }
                     SecretKind::SshKey(_) => {
                         // Refused when the definitions are applied, as above.
                         warn!(%environment, %name, secret = %injected.secret, "rejected: an SSH key is never injected");

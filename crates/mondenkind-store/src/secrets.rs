@@ -16,6 +16,9 @@ use crate::github::{
 use crate::google::{
     GoogleError, GoogleOauthClient, GoogleOauthClientConfig, GoogleUser, GoogleUserConfig,
 };
+use crate::pagerduty::{
+    PagerdutyApp, PagerdutyAppConfig, PagerdutyError, PagerdutyUser, PagerdutyUserConfig,
+};
 
 /// What a secret is, which tells how it is used: how it is injected into requests, the
 /// environment variable it is usually handed over in, and what a scope means for it.
@@ -40,6 +43,12 @@ pub enum SecretKind {
     /// A person signed in to Google through a `google-oauth-client`, whose refresh token is
     /// the value; access tokens are made from it. Only the sign-in makes one.
     GoogleUser(GoogleUser),
+    /// A PagerDuty Scoped OAuth App, whose client secret is the value: the App's own tokens
+    /// are made from it, narrowed by scope, and people sign in to PagerDuty through it.
+    PagerdutyApp(PagerdutyApp),
+    /// A person signed in to PagerDuty through a `pagerduty-app`, whose refresh token is the
+    /// value; access tokens are made from it. Only the sign-in makes one.
+    PagerdutyUser(PagerdutyUser),
     /// An SSH key ProxyBox made and alone holds: the private key is the value, and never
     /// leaves; ProxyBox signs SSH logins with it. Only its public half is shown.
     SshKey(SshKey),
@@ -89,7 +98,7 @@ impl SshKey {
 }
 
 /// The kinds, as written in definitions.
-pub const KIND_NAMES: [&str; 8] = [
+pub const KIND_NAMES: [&str; 10] = [
     "opaque",
     "github-token",
     "github-app",
@@ -97,6 +106,8 @@ pub const KIND_NAMES: [&str; 8] = [
     "github-user",
     "google-oauth-client",
     "google-user",
+    "pagerduty-app",
+    "pagerduty-user",
     "ssh-key",
 ];
 
@@ -111,6 +122,8 @@ impl SecretKind {
             SecretKind::GithubUser(_) => "github-user",
             SecretKind::GoogleOauthClient(_) => "google-oauth-client",
             SecretKind::GoogleUser(_) => "google-user",
+            SecretKind::PagerdutyApp(_) => "pagerduty-app",
+            SecretKind::PagerdutyUser(_) => "pagerduty-user",
             SecretKind::SshKey(_) => "ssh-key",
         }
     }
@@ -156,6 +169,20 @@ impl SecretKind {
                     GoogleUser::from_config(config).map_err(KindError::GoogleUser)?,
                 ))
             }
+            "pagerduty-app" => {
+                let config: PagerdutyAppConfig =
+                    serde_json::from_str(config).map_err(config_error)?;
+                Ok(SecretKind::PagerdutyApp(
+                    PagerdutyApp::from_config(config).map_err(KindError::PagerdutyApp)?,
+                ))
+            }
+            "pagerduty-user" => {
+                let config: PagerdutyUserConfig =
+                    serde_json::from_str(config).map_err(config_error)?;
+                Ok(SecretKind::PagerdutyUser(
+                    PagerdutyUser::from_config(config).map_err(KindError::PagerdutyUser)?,
+                ))
+            }
             "ssh-key" => {
                 let config: SshKeyConfig = serde_json::from_str(config).map_err(config_error)?;
                 Ok(SecretKind::SshKey(SshKey::new(&config.public_key)?))
@@ -181,6 +208,12 @@ impl SecretKind {
                 serde_json::to_string(&client.to_config()).expect("plain data")
             }
             SecretKind::GoogleUser(user) => {
+                serde_json::to_string(&user.to_config()).expect("plain data")
+            }
+            SecretKind::PagerdutyApp(app) => {
+                serde_json::to_string(&app.to_config()).expect("plain data")
+            }
+            SecretKind::PagerdutyUser(user) => {
                 serde_json::to_string(&user.to_config()).expect("plain data")
             }
             SecretKind::SshKey(key) => serde_json::to_string(&SshKeyConfig {
@@ -209,6 +242,16 @@ impl SecretKind {
             // The scopes the person allowed at sign-in are the most it does; a set narrows
             // within them by its `http` and its `mcp` tools, not by a scope.
             SecretKind::GoogleUser(_) => {
+                if scope.is_empty() {
+                    Ok(())
+                } else {
+                    Err(ScopeError::NotScopable)
+                }
+            }
+            // The App's tokens ask for the scopes the scope lists, all within the App's.
+            SecretKind::PagerdutyApp(app) => app.narrow(scope).map(|_| ()),
+            // What the person allowed at sign-in is the most it does, as for Google.
+            SecretKind::PagerdutyUser(_) => {
                 if scope.is_empty() {
                     Ok(())
                 } else {
@@ -256,16 +299,23 @@ pub enum KindError {
     GoogleOauthClient(GoogleError),
     #[error("google-user: {0}")]
     GoogleUser(GoogleError),
+    #[error("pagerduty-app: {0}")]
+    PagerdutyApp(PagerdutyError),
+    #[error("pagerduty-user: {0}")]
+    PagerdutyUser(PagerdutyError),
     #[error("ssh-key: {0}")]
     SshKey(#[from] SshKeyError),
 }
 
 impl SecretKind {
-    /// Whether only ProxyBox makes secrets of this kind: a `github-user` or a `google-user`
-    /// comes from a person signing in, never from a definitions file or a value someone
-    /// sends.
+    /// Whether only ProxyBox makes secrets of this kind: a `github-user`, a `google-user` or
+    /// a `pagerduty-user` comes from a person signing in, never from a definitions file or a
+    /// value someone sends.
     pub fn is_made_by_sign_in(&self) -> bool {
-        matches!(self, SecretKind::GithubUser(_) | SecretKind::GoogleUser(_))
+        matches!(
+            self,
+            SecretKind::GithubUser(_) | SecretKind::GoogleUser(_) | SecretKind::PagerdutyUser(_)
+        )
     }
 
     /// Whether only ProxyBox makes the value: an `ssh-key` is generated, so that the
@@ -283,12 +333,15 @@ impl SecretKind {
                 | SecretKind::GithubUser(_)
                 | SecretKind::GoogleOauthClient(_)
                 | SecretKind::GoogleUser(_)
+                | SecretKind::PagerdutyApp(_)
+                | SecretKind::PagerdutyUser(_)
         )
     }
 
     /// Whether a secret of this kind may be readable at all. An OAuth client's secret is
-    /// ProxyBox's own, a sign-in reaches whatever its person does on GitHub or Google, and an
-    /// SSH key is made so as never to leave: none is ever handed out.
+    /// ProxyBox's own, a sign-in reaches whatever its person does on GitHub, Google or
+    /// PagerDuty, a PagerDuty App's tokens go only into requests, and an SSH key is made so
+    /// as never to leave: none is ever handed out.
     pub fn may_be_readable(&self) -> bool {
         !matches!(
             self,
@@ -296,6 +349,8 @@ impl SecretKind {
                 | SecretKind::GithubUser(_)
                 | SecretKind::GoogleOauthClient(_)
                 | SecretKind::GoogleUser(_)
+                | SecretKind::PagerdutyApp(_)
+                | SecretKind::PagerdutyUser(_)
                 | SecretKind::SshKey(_)
         )
     }
@@ -347,6 +402,12 @@ mod tests {
                 "google-user" => {
                     r#"{"client":"group:staff/google-login","client_id":"1234-abcd.apps.googleusercontent.com","sub":"1078","email":"alice@example.com","scopes":["openid","gmail.readonly"]}"#
                 }
+                "pagerduty-app" => {
+                    r#"{"client_id":"90b153bf-cfeb-4837-8b6a-864b7ff85656","subdomain":"acme","region":"eu","scopes":["incidents.read"],"redirect_uri":"http://127.0.0.1:8765/callback"}"#
+                }
+                "pagerduty-user" => {
+                    r#"{"app":"group:sre/pagerduty","client_id":"90b153bf-cfeb-4837-8b6a-864b7ff85656","subdomain":"acme","region":"us","account_id":"P9JEHMK","user_id":"P8OGMIK","sub":"alice@example.com","scopes":["incidents.read"]}"#
+                }
                 "ssh-key" => r#"{"public_key":"ssh-ed25519 AAAAC3Nz user:alice/warpgate"}"#,
                 _ => "{}",
             };
@@ -359,7 +420,7 @@ mod tests {
         let error = SecretKind::from_parts("aws", "{}").unwrap_err();
         assert_eq!(
             error.to_string(),
-            "unknown secret kind \"aws\"; known kinds: opaque, github-token, github-app, github-oauth-app, github-user, google-oauth-client, google-user, ssh-key"
+            "unknown secret kind \"aws\"; known kinds: opaque, github-token, github-app, github-oauth-app, github-user, google-oauth-client, google-user, pagerduty-app, pagerduty-user, ssh-key"
         );
         assert!(matches!(
             SecretKind::from_parts("github-app", r#"{"app_id":1}"#).unwrap_err(),
@@ -416,6 +477,73 @@ mod tests {
             )
             .unwrap_err(),
             KindError::Config { ref kind, .. } if kind == "google-oauth-client"
+        ));
+    }
+
+    #[test]
+    fn pagerduty_apps_and_sign_ins_are_never_handed_out() {
+        let app = SecretKind::from_parts(
+            "pagerduty-app",
+            r#"{"client_id":"c1","subdomain":"acme","scopes":["incidents.read","services.read"]}"#,
+        )
+        .unwrap();
+        assert!(!app.may_be_readable());
+        assert!(app.is_minted());
+        assert!(!app.is_made_by_sign_in());
+        let scope = |value: &str| Scope::from([("scopes".to_owned(), value.to_owned())]);
+        assert_eq!(app.check_scope(&scope("incidents.read")), Ok(()));
+        assert_eq!(
+            app.check_scope(&scope("incidents.write")),
+            Err(ScopeError::PagerdutyScopeOutside("incidents.write".into()))
+        );
+        let user = SecretKind::from_parts(
+            "pagerduty-user",
+            r#"{"app":"group:sre/pagerduty","client_id":"c1","subdomain":"acme","region":"us","account_id":"P1","user_id":"P2","sub":"alice@example.com"}"#,
+        )
+        .unwrap();
+        assert!(!user.may_be_readable());
+        assert!(user.is_made_by_sign_in());
+        assert_eq!(user.check_scope(&Scope::new()), Ok(()));
+        assert_eq!(
+            user.check_scope(&scope("incidents.read")),
+            Err(ScopeError::NotScopable)
+        );
+        for (config, says) in [
+            (
+                r#"{"client_id":"c1","scopes":["incidents.read"]}"#,
+                "subdomain is needed",
+            ),
+            (
+                r#"{"client_id":"c1","subdomain":"acme"}"#,
+                "scopes is needed",
+            ),
+            (
+                r#"{"client_id":"c1","subdomain":"acme","region":"jp","scopes":["incidents.read"]}"#,
+                "is not us or eu",
+            ),
+            (
+                r#"{"client_id":"c1","subdomain":"acme","scopes":["openid","incidents.read"]}"#,
+                "asked for by ProxyBox itself",
+            ),
+            (
+                r#"{"client_id":"c1","subdomain":"acme","scopes":["as_account-us.acme"]}"#,
+                "asked for by ProxyBox itself",
+            ),
+        ] {
+            let error = SecretKind::from_parts("pagerduty-app", config)
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with("pagerduty-app: "), "{error}");
+            assert!(error.contains(says), "{config}: {error}");
+        }
+        // A typo is not a field left out.
+        assert!(matches!(
+            SecretKind::from_parts(
+                "pagerduty-app",
+                r#"{"client_id":"c1","subdomain":"acme","scopes":["incidents.read"],"regoin":"eu"}"#
+            )
+            .unwrap_err(),
+            KindError::Config { ref kind, .. } if kind == "pagerduty-app"
         ));
     }
 
