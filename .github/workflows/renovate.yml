@@ -1,0 +1,48 @@
+# Renovate, which opens the pull requests that update the dependencies (docs/release.md,
+# "Keeping the dependencies up to date"). What it updates, and when, is .github/renovate.json5.
+# It runs every day, though it opens new pull requests on Mondays only: the other runs rebase
+# the open pull requests, merge those that merge themselves, and open the fixes of
+# vulnerabilities, which do not wait. It can be run by hand (Actions, "Renovate", "Run
+# workflow"), to have it open at once what was ticked on the Dependency Dashboard issue.
+#
+# The conventions are ci.yml's: every action is named by a commit hash, and each job has only
+# the permissions it uses.
+name: Renovate
+
+on:
+  schedule:
+    - cron: "17 18 * * *" # 03:17 JST
+  workflow_dispatch:
+
+# One run at a time; a run started while another runs waits for it.
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  # The version of Renovate, rather than the action's default, so that a change of it is a
+  # pull request of its own.
+  # renovate: datasource=github-releases depName=renovatebot/renovate
+  RENOVATE_VERSION: 45.1.0
+
+jobs:
+  # The token is a fine-grained PAT, not GITHUB_TOKEN: GITHUB_TOKEN cannot change workflows,
+  # which the updates of actions do, and CI would not run on pull requests it opened without
+  # someone approving each run. It is a secret of the renovate environment, which only main
+  # may deploy to.
+  renovate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: renovate
+    permissions: {}
+    steps:
+      - uses: renovatebot/github-action@7b402fe76b7bc4273576663a09be2f0f85266e2f # v47.0.0
+        with:
+          token: ${{ secrets.RENOVATE_TOKEN }}
+          renovate-version: ${{ env.RENOVATE_VERSION }}
+        env:
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          RENOVATE_ONBOARDING: "false"
+          RENOVATE_REQUIRE_CONFIG: required

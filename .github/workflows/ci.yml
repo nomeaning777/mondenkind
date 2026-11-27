@@ -22,7 +22,9 @@ permissions:
   contents: read
 
 env:
-  # mise itself is the one tool mise.toml cannot pin.
+  # mise itself is the one tool mise.toml cannot pin. Renovate updates it by the comment below,
+  # which has to be the line right above.
+  # renovate: datasource=github-releases depName=jdx/mise extractVersion=^v(?<version>.+)$
   MISE_VERSION: 2026.11.14
 
 jobs:
