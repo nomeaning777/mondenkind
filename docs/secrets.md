@@ -85,8 +85,9 @@ mondenkind user secret rm github
   cannot be stored. The others may be used by any set, so a built-in set that names a secret
   (`builtin:github` names `github`) works with a secret its owner stored, without a line of
   the definitions.
-- **Not there yet**: a set may name a secret its owner has not stored. The definitions apply;
-  using the secret says it is missing, and how to store it.
+- **Not there yet**: a set may name a secret its owner has not stored, or has removed. The
+  definitions apply; using the secret says it is missing, and how to store it. A request it
+  would be put into also says to sign in again if it was a sign-in.
 - **Signing in to GitHub** stores a secret too, a `github-user`, which cannot be stored by
   hand ([GitHub as a person](#github-as-a-person-signing-in)); so does signing in to
   PagerDuty, a `pagerduty-user` ([PagerDuty](#pagerduty)).
@@ -649,6 +650,11 @@ PagerDuty cannot revoke a token, so nothing ends on PagerDuty: the answer's `sig
 is `lapsing`. The access tokens PagerDuty already gave lapse within a day. To end them now,
 use Revoke All Tokens in the App's settings on PagerDuty, which ends every token of the App,
 everyone's. The refresh token never left ProxyBox, so the one forgotten is nowhere else.
+
+Sets that name the sign-in still name it. Requests it would be put into fail (`502`), saying
+that neither the definitions nor its owner hold the secret, and that the owner signs in again
+if it was a sign-in, or otherwise stores one. Once the secret is gone, ProxyBox no longer
+knows what kind it was, so the same is said of any secret removed or never stored.
 
 ### Putting them into requests
 

@@ -130,17 +130,20 @@ says for which requests there is one. That is no reason to send a token of your 
 user if the request needs a credential. A variable may hold the placeholder with a name after
 it (`mondenkind-injected:user`): it asks for one particular credential, so pass it on as it is
 and do not swap it for the plain one. Where nothing answers a placeholder the request is
-refused, and `env-log` says what is answered there, or which permission set to ask for. If a
-GitHub request that names no
-repository (GraphQL) must go to a particular account, set
-`GH_TOKEN=mondenkind-injected:<account>` for that command.
+refused, and `env-log` says what is answered there, or which permission set to ask for. A
+`502` saying that neither the definitions nor its owner hold a secret means the owner it
+names (`user:<name>`, or the members of `group:<name>`) has not stored it, or has removed it
+(by ending a sign-in, say): signing in again or storing it is for that owner to do, not you;
+tell the user which owner it is. If a GitHub request that names no repository (GraphQL) must
+go to a particular account, set `GH_TOKEN=mondenkind-injected:<account>` for that command.
 
 PagerDuty's REST API (`builtin:pagerduty`): ProxyBox puts the owner's token into requests to
 `api.pagerduty.com` and `api.eu.pagerduty.com`, and `mondenkind env` sets
 `PAGERDUTY_TOKEN=mondenkind-injected`. Use it as the API key: `Authorization: Token
 token=$PAGERDUTY_TOKEN`, which tools written for API keys send, or `Authorization: Bearer
-$PAGERDUTY_TOKEN`. A `502` that says to sign in again (`mondenkind user pagerduty login`) is
-for the user to do on their own device, not you; tell them. A `401` from PagerDuty is passed
+$PAGERDUTY_TOKEN`. A `502` that says to sign in again, as when PagerDuty no longer accepts
+the sign-in or the user ended it, is for the user to do on their own device (`mondenkind user
+pagerduty login`), not you; tell them. A `401` from PagerDuty is passed
 on as it came: try once more a little later, as ProxyBox gets a new token for the next
 request. The Events API (`events.pagerduty.com`) takes a routing key, not this token.
 
