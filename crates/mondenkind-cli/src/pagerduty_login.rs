@@ -250,20 +250,36 @@ mod tests {
         assert!(said.contains(&format!("127.0.0.1:{port}")), "{said}");
         assert!(said.contains("--no-browser"), "{said}");
         drop(held);
-        // Free again: waited at, on IPv4 and, where there is one, IPv6.
-        let listeners = listen(&Loopback {
-            host: "localhost".into(),
-            port,
-            path: "/callback".into(),
-        })
-        .await
-        .unwrap();
-        assert!(!listeners.is_empty());
-        assert!(
-            listeners
-                .iter()
-                .all(|listener| listener.local_addr().unwrap().port() == port)
-        );
+        // A free port is waited at, on IPv4 and, where there is one, IPv6. A port let go
+        // here may be taken meanwhile by a connection of another test's: another is tried.
+        for _ in 0..10 {
+            let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let at = Loopback {
+                host: "localhost".into(),
+                port,
+                path: "/callback".into(),
+            };
+            match listen(&at).await {
+                Ok(listeners) => {
+                    assert!(!listeners.is_empty());
+                    assert!(
+                        listeners
+                            .iter()
+                            .all(|listener| listener.local_addr().unwrap().port() == port)
+                    );
+                    return;
+                }
+                Err(UserError::Bind { source, .. })
+                    if source.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+        panic!("no free port to wait at");
     }
 
     #[test]
