@@ -936,13 +936,13 @@ pub struct GroupConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SecretConfig {
-    /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app` or
-    /// `google-oauth-client`.
+    /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app`,
+    /// `google-oauth-client` or `pagerduty-app`.
     #[serde(default)]
     pub kind: Option<String>,
     /// File holding the value; read when the secret is used. The private key (PEM) for a
-    /// GitHub App, the client secret for a GitHub App as an OAuth client and for a Google
-    /// OAuth client.
+    /// GitHub App, the client secret for a GitHub App as an OAuth client, for a Google OAuth
+    /// client and for a PagerDuty App.
     pub file: PathBuf,
     #[serde(default)]
     pub description: String,
@@ -964,9 +964,23 @@ pub struct SecretConfig {
     /// by host name; github.com otherwise.
     #[serde(default)]
     pub host: Option<String>,
-    /// `github-oauth-app` and `google-oauth-client`: the client ID.
+    /// `github-oauth-app`, `google-oauth-client` and `pagerduty-app`: the client ID.
     #[serde(default)]
     pub client_id: Option<String>,
+    /// `pagerduty-app` only: the account's subdomain, `acme` of acme.pagerduty.com.
+    #[serde(default)]
+    pub subdomain: Option<String>,
+    /// `pagerduty-app` only: `us` (the default) or `eu`.
+    #[serde(default)]
+    pub region: Option<String>,
+    /// `pagerduty-app` only: the permissions the App was given on PagerDuty, the most its
+    /// tokens ask for.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// `pagerduty-app` only: the redirect URL registered with the App, for people to sign in
+    /// through it.
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
 }
 
 /// One installation of a GitHub App.
@@ -1257,6 +1271,15 @@ fn secret_specs(
         };
         let has_app_fields =
             config.app_id.is_some() || !config.installations.is_empty() || config.default.is_some();
+        let has_pagerduty_fields = config.subdomain.is_some()
+            || config.region.is_some()
+            || !config.scopes.is_empty()
+            || config.redirect_uri.is_some();
+        if has_pagerduty_fields && kind_name != "pagerduty-app" {
+            return Err(fields_error(format!(
+                "subdomain, region, scopes and redirect_uri are for pagerduty-app, not {kind_name}"
+            )));
+        }
         let json = match kind_name {
             "github-app" => {
                 if config.client_id.is_some() {
@@ -1324,6 +1347,29 @@ fn secret_specs(
                 let client = mondenkind_store::google::GoogleOauthClientConfig { client_id };
                 serde_json::to_string(&client).expect("plain data")
             }
+            "pagerduty-user" => {
+                return Err(fields_error(
+                    "a pagerduty-user comes from its owner signing in (mondenkind user pagerduty login), not from definitions".to_owned(),
+                ));
+            }
+            "pagerduty-app" => {
+                if has_app_fields || config.host.is_some() {
+                    return Err(fields_error(
+                        "app_id, installations, default and host are for github-app and github-oauth-app, not pagerduty-app".to_owned(),
+                    ));
+                }
+                let Some(client_id) = config.client_id.clone() else {
+                    return Err(fields_error("a pagerduty-app needs client_id".to_owned()));
+                };
+                let app = mondenkind_store::pagerduty::PagerdutyAppConfig {
+                    client_id,
+                    subdomain: config.subdomain.clone().unwrap_or_default(),
+                    region: config.region.clone(),
+                    scopes: config.scopes.clone(),
+                    redirect_uri: config.redirect_uri.clone(),
+                };
+                serde_json::to_string(&app).expect("plain data")
+            }
             "ssh-key" => {
                 return Err(fields_error(
                     "an ssh-key is made by ProxyBox for its owner (mondenkind user ssh-key create), not read from a file".to_owned(),
@@ -1332,7 +1378,7 @@ fn secret_specs(
             _ => {
                 if has_app_fields || config.host.is_some() || config.client_id.is_some() {
                     return Err(fields_error(format!(
-                        "app_id, installations, default, host and client_id are for github-app, github-oauth-app and google-oauth-client, not {kind_name}"
+                        "app_id, installations, default, host and client_id are for github-app, github-oauth-app and google-oauth-client (client_id for pagerduty-app too), not {kind_name}"
                     )));
                 }
                 "{}".to_owned()
@@ -3798,6 +3844,79 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
         .unwrap_err();
         assert!(
             error.to_string().contains("mondenkind user google login"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_pagerduty_app_is_an_account_and_its_scopes_and_a_sign_in_is_never_written() {
+        let parsed = definitions(
+            "[groups.sre.secrets.pagerduty]\nkind = \"pagerduty-app\"\nfile = \"/client-secret\"\n\
+             client_id = \"90b153bf-cfeb-4837-8b6a-864b7ff85656\"\nsubdomain = \"acme\"\nregion = \"eu\"\n\
+             scopes = [\"incidents.read\", \"services.read\"]\nredirect_uri = \"http://localhost:8765/callback\"\n",
+        )
+        .unwrap();
+        let spec = parsed
+            .secret(
+                &Principal::Group(mondenkind_core::GroupId::new("sre").unwrap()),
+                &mondenkind_core::SecretName::new("pagerduty").unwrap(),
+            )
+            .unwrap();
+        let SecretKind::PagerdutyApp(app) = &spec.kind else {
+            panic!("{:?}", spec.kind);
+        };
+        assert_eq!(app.subdomain, "acme");
+        assert_eq!(app.region.name(), "eu");
+        assert_eq!(app.scopes, ["incidents.read", "services.read"]);
+        assert_eq!(
+            app.redirect_uri.as_deref(),
+            Some("http://localhost:8765/callback")
+        );
+        assert!(!spec.readable);
+
+        let app = |fields: &str| {
+            definitions(&format!(
+                "[users.alice.secrets.pd]\nkind = \"pagerduty-app\"\nfile = \"/s\"\n{fields}"
+            ))
+            .unwrap_err()
+            .to_string()
+        };
+        const ID: &str = "client_id = \"c1\"\n";
+        const OK: &str = "subdomain = \"acme\"\nscopes = [\"incidents.read\"]\n";
+        assert!(app(OK).contains("needs client_id"));
+        assert!(
+            app(&format!("{ID}scopes = [\"incidents.read\"]\n")).contains("subdomain is needed")
+        );
+        assert!(app(&format!("{ID}subdomain = \"acme\"\n")).contains("scopes is needed"));
+        assert!(app(&format!("{ID}{OK}region = \"jp\"\n")).contains("is not us or eu"));
+        for own in ["openid", "as_account-us.acme"] {
+            let error = app(&format!(
+                "{ID}subdomain = \"acme\"\nscopes = [\"incidents.read\", \"{own}\"]\n"
+            ));
+            assert!(error.contains("asked for by ProxyBox itself"), "{error}");
+        }
+        assert!(app(&format!("{ID}{OK}host = \"x.example.com\"\n")).contains("not pagerduty-app"));
+        assert!(app(&format!("{ID}{OK}readable = true\n")).contains("is never handed out"));
+        // The fields are the App's alone.
+        let error = definitions(
+            "[users.alice.secrets.t]\nkind = \"github-token\"\nfile = \"/t\"\nsubdomain = \"acme\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("subdomain, region, scopes and redirect_uri are for pagerduty-app"),
+            "{error}"
+        );
+        // Only signing in makes a sign-in.
+        let error = definitions(
+            "[users.alice.secrets.pagerduty]\nkind = \"pagerduty-user\"\nfile = \"/s\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("mondenkind user pagerduty login"),
             "{error}"
         );
     }

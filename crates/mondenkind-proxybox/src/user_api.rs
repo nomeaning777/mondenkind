@@ -45,6 +45,8 @@ pub struct UserApiState {
     pub github_logins: Arc<crate::github_login::Logins>,
     /// People signing in to Google.
     pub google_logins: Arc<crate::google_login::Logins>,
+    /// People signing in to PagerDuty, and the tokens of PagerDuty Apps and sign-ins.
+    pub pagerduty_logins: Arc<crate::pagerduty_login::Logins>,
     /// The names environments have for one another.
     pub environment_names: crate::environment_names::EnvironmentNames,
 }
@@ -75,6 +77,9 @@ pub fn user_router(state: UserApiState) -> Router {
         .route("/v1/google/logins", post(start_google_login))
         .route("/v1/google/logins/{id}", get(google_login))
         .route("/v1/google/logins/{id}/code", post(google_login_code))
+        .route("/v1/pagerduty/logins", post(start_pagerduty_login))
+        .route("/v1/pagerduty/logins/{id}", get(pagerduty_login))
+        .route("/v1/pagerduty/logins/{id}/code", post(pagerduty_login_code))
         .route(crate::jwt::JWKS_PATH, get(issuer_jwks))
         .route(crate::jwt::DISCOVERY_PATH, get(issuer_discovery))
         .with_state(state)
@@ -461,12 +466,17 @@ async fn conceal_owned_secret(
     Ok(Json(owned_view(secret)))
 }
 
-/// Forgets a secret of `owner`'s, as `person`; a sign-in is ended on GitHub too. A temporary
-/// secret is forgotten by revoking the request that brought it.
+/// What forgetting a PagerDuty sign-in leaves, which ProxyBox cannot end.
+const PAGERDUTY_LAPSING: &str = "PagerDuty has no way to revoke a token, so the access tokens it already gave lapse on their own within a day; to end them now, use Revoke All Tokens in the App's settings on PagerDuty, which ends every token of the App, everyone's";
+
+/// Forgets a secret of `owner`'s, as `person`; a sign-in is ended on GitHub too, and the
+/// tokens ProxyBox kept of a PagerDuty App or sign-in are dropped. A temporary secret is
+/// forgotten by revoking the request that brought it.
 async fn delete_owned_secret(
     State(UserApiState {
         policy,
         github_logins,
+        pagerduty_logins,
         notifications,
         ..
     }): State<UserApiState>,
@@ -506,9 +516,13 @@ async fn delete_owned_secret(
     // A sign-in is not renewed while it is forgotten: a renewal would store a refresh token
     // after it, or use up the one it is ended with.
     let held = github.hold_sign_in(&secret).await;
-    let signed_in = {
+    let (signed_in, kind) = {
         let mut policy = write(&policy);
         let signed_in = crate::github_user::sign_in_at(&policy, &secret);
+        let kind = policy
+            .definitions()
+            .secret(&owner, &name)
+            .map(|spec| spec.kind.clone());
         if !policy.delete_owned_secret(&owner, &name, &person.user, Timestamp::now())? {
             return Err(ApiError::new(
                 StatusCode::NOT_FOUND,
@@ -516,20 +530,32 @@ async fn delete_owned_secret(
                 format!("{owner} stored no secret {name}"),
             ));
         }
-        signed_in
+        (signed_in, kind)
     };
     let tokens = github.take_tokens(&secret);
     drop(held);
+    // Gone from the policy, a sign-in or an App makes no token any more; what is kept goes.
+    pagerduty_logins.pagerduty().forget(&secret);
     info!(%secret, by = %person.user, "owner's secret deleted");
-    let sign_in = match signed_in {
-        Some((user, refresh)) => Some(github.end_sign_in(&policy, &user, refresh, tokens).await),
-        None => None,
+    let (sign_in, kind) = match (signed_in, kind) {
+        (Some((user, refresh)), _) => (
+            Some(github.end_sign_in(&policy, &user, refresh, tokens).await),
+            Some("github-user"),
+        ),
+        (None, Some(mondenkind_store::SecretKind::PagerdutyUser(_))) => (
+            Some(api::SignInEnd {
+                state: api::SignInEndState::Lapsing,
+                reason: Some(PAGERDUTY_LAPSING.to_owned()),
+            }),
+            Some("pagerduty-user"),
+        ),
+        _ => (None, None),
     };
     Ok(Json(api::DeletedSecret {
         owner: owner.to_string(),
         name: name.to_string(),
-        kind: sign_in.as_ref().map(|_| "github-user".to_owned()),
         sign_in,
+        kind: kind.map(str::to_owned),
     }))
 }
 
@@ -790,6 +816,154 @@ async fn google_login_code(
     Ok(Json(done))
 }
 
+/// Starts `person` signing in to PagerDuty through a `pagerduty-app` they keep, or a group of
+/// theirs keeps; the sign-in becomes their own `pagerduty-user` secret once their CLI hands
+/// over the code PagerDuty sends them back with. What the App does not allow is refused here,
+/// before anyone is sent to PagerDuty.
+async fn start_pagerduty_login(
+    State(UserApiState {
+        policy,
+        pagerduty_logins,
+        ..
+    }): State<UserApiState>,
+    person: Person,
+    Json(body): Json<api::StartPagerdutyLogin>,
+) -> ApiResult<api::PagerdutyLogin> {
+    if crate::secrets::vault().is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            api::ErrorCode::InvalidRequest,
+            "this ProxyBox keeps no owners' secrets ([secrets] key_file is not configured)",
+        ));
+    }
+    let (app_ref, app, name, scopes) = {
+        let policy = read(&policy);
+        let app_ref: mondenkind_core::SecretRef = body
+            .app
+            .parse()
+            .map_err(|e| ApiError::invalid(format!("app {:?}: {e}", body.app)))?;
+        if !may_keep(&policy, &person, &app_ref.owner) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                api::ErrorCode::NotAnApprover,
+                format!(
+                    "{} signs in only through Apps they keep or their groups keep",
+                    person.user
+                ),
+            ));
+        }
+        let spec = policy
+            .definitions()
+            .secret(&app_ref.owner, &app_ref.name)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    api::ErrorCode::UnknownSecret,
+                    format!("{app_ref} is no secret"),
+                )
+            })?;
+        let mondenkind_store::SecretKind::PagerdutyApp(app) = &spec.kind else {
+            return Err(ApiError::invalid(format!(
+                "{app_ref} is a {}, not a pagerduty-app",
+                spec.kind.name()
+            )));
+        };
+        if app.redirect_uri.is_none() {
+            return Err(ApiError::invalid(
+                crate::pagerduty_login::LoginError::NoRedirect(app_ref.clone()).to_string(),
+            ));
+        }
+        let scopes = crate::pagerduty_login::scopes_to_ask(app, &body.scopes, body.readonly)
+            .map_err(ApiError::invalid)?;
+        let name = body
+            .name
+            .as_deref()
+            .unwrap_or(crate::pagerduty_login::DEFAULT_NAME);
+        let name = mondenkind_core::SecretName::new(name)
+            .map_err(|e| ApiError::invalid(format!("name {name:?}: {e}")))?;
+        let owner = Principal::User(person.user.clone());
+        // Refused now rather than once the person has signed in.
+        if name.is_temporary() {
+            return Err(crate::state::WriteError::Reserved { name }.into());
+        }
+        if policy.declares(&owner, &name) {
+            return Err(crate::state::WriteError::Declared { owner, name }.into());
+        }
+        let secret = mondenkind_core::SecretRef::new(owner, name.clone());
+        if let Some(kind) = crate::pagerduty_login::other_secret_at(&policy, &secret) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                api::ErrorCode::InvalidRequest,
+                crate::pagerduty_login::taken(&secret, kind),
+            ));
+        }
+        (app_ref, app.clone(), name, scopes)
+    };
+    let started = pagerduty_logins
+        .start(person.user.clone(), app_ref, app, name, scopes)
+        .map_err(|error| match error {
+            crate::pagerduty_login::LoginError::TooMany { .. } => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                api::ErrorCode::InvalidRequest,
+                error.to_string(),
+            ),
+            crate::pagerduty_login::LoginError::NoRedirect(_) => {
+                ApiError::invalid(error.to_string())
+            }
+        })?;
+    // ProxyBox logs the sign-in itself; this says from where.
+    info!(by = %person.user, login = %person.login, device = %person.device, sign_in = %started.id, "PagerDuty sign-in asked for");
+    Ok(Json(started))
+}
+
+/// Where a sign-in to PagerDuty `person` started is.
+async fn pagerduty_login(
+    State(UserApiState {
+        pagerduty_logins, ..
+    }): State<UserApiState>,
+    person: Person,
+    Path(id): Path<String>,
+) -> ApiResult<api::PagerdutyLogin> {
+    pagerduty_logins
+        .view(&id, &person.user)
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                api::ErrorCode::InvalidRequest,
+                format!(
+                    "{} started no sign-in {id}, or it finished long ago",
+                    person.user
+                ),
+            )
+        })
+}
+
+/// The code PagerDuty sent `person` back with, for their sign-in: traded for tokens, and the
+/// sign-in stored. Answers once that is done, or has failed.
+async fn pagerduty_login_code(
+    State(UserApiState {
+        pagerduty_logins, ..
+    }): State<UserApiState>,
+    person: Person,
+    Path(id): Path<String>,
+    Json(body): Json<api::PagerdutyLoginCode>,
+) -> ApiResult<api::PagerdutyLogin> {
+    let done = pagerduty_logins
+        .code(&id, &person.user, body.code, &body.state)
+        .await
+        .map_err(|error| {
+            let status = match error {
+                crate::pagerduty_login::CodeError::Unknown { .. } => StatusCode::NOT_FOUND,
+                crate::pagerduty_login::CodeError::NotWaiting => StatusCode::CONFLICT,
+                crate::pagerduty_login::CodeError::State => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            ApiError::new(status, api::ErrorCode::InvalidRequest, error.to_string())
+        })?;
+    info!(by = %person.user, login = %person.login, device = %person.device, sign_in = %done.id, state = ?done.state, "PagerDuty sign-in code handed over");
+    Ok(Json(done))
+}
+
 /// Gives the value of the temporary secret that request `id` declares, as `person`, which
 /// approves the request: from now, for as long as it asks or for less. A value is given
 /// once: there is no giving another, and none for a request that declares no secret.
@@ -992,6 +1166,35 @@ mod tests {
         github: Arc<crate::github::Minter>,
         google: Arc<crate::google::Google>,
     ) -> (Router, SharedPolicy) {
+        // Nothing listens there: no test that reaches PagerDuty comes this way.
+        let pagerduty = Arc::new(crate::pagerduty::tests::test_pagerduty(
+            "http://127.0.0.1:9".to_owned(),
+        ));
+        router_talking_to_all(jwt, github, google, pagerduty).await
+    }
+
+    /// As [`router_talking_to`], talking to `pagerduty`.
+    async fn router_talking_to_pagerduty(
+        pagerduty: Arc<crate::pagerduty::Pagerduty>,
+    ) -> (Router, SharedPolicy) {
+        let google = Arc::new(crate::google::tests::test_google(
+            "http://127.0.0.1:9".to_owned(),
+        ));
+        router_talking_to_all(
+            None,
+            Arc::new(crate::github::tests::test_minter()),
+            google,
+            pagerduty,
+        )
+        .await
+    }
+
+    async fn router_talking_to_all(
+        jwt: Option<Arc<crate::jwt::Jwt>>,
+        github: Arc<crate::github::Minter>,
+        google: Arc<crate::google::Google>,
+        pagerduty: Arc<crate::pagerduty::Pagerduty>,
+    ) -> (Router, SharedPolicy) {
         let user = |name: &str| Principal::User(UserId::new(name).unwrap());
         let ops = GroupId::new("ops").unwrap();
         let mut prod = PermissionSet::new(
@@ -1073,6 +1276,10 @@ mod tests {
             jwt,
             github_logins: Arc::new(crate::github_login::Logins::new(policy.clone(), github)),
             google_logins: Arc::new(crate::google_login::Logins::new(policy.clone(), google)),
+            pagerduty_logins: Arc::new(crate::pagerduty_login::Logins::new(
+                policy.clone(),
+                pagerduty,
+            )),
             environment_names: Default::default(),
         });
         (router, policy)
@@ -1797,6 +2004,273 @@ mod tests {
         let (status, json) = start(LAPTOP, taken).await;
         assert_eq!(status, StatusCode::CONFLICT, "{json}");
         assert!(json.to_string().contains("is a opaque already"), "{json}");
+    }
+
+    #[tokio::test]
+    async fn people_sign_in_to_pagerduty_through_apps_they_or_their_groups_keep() {
+        use crate::pagerduty::tests::{CLIENT_ID, CLIENT_SECRET, REDIRECT, fake_pagerduty};
+        use crate::pagerduty_login::tests::consent;
+        crate::secrets::test_vault();
+        let (fake, base) = fake_pagerduty().await;
+        let pagerduty = Arc::new(crate::pagerduty::tests::test_pagerduty(base));
+        let (router, policy) = router_talking_to_pagerduty(pagerduty.clone()).await;
+        let app = |extra: Value| {
+            let mut config = json!({
+                "client_id": CLIENT_ID,
+                "subdomain": "acme",
+                "scopes": ["incidents.read", "services.read"],
+            });
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({ "kind": "pagerduty-app", "value": CLIENT_SECRET, "config": config })
+        };
+        // A PagerDuty App is stored with its account, region and scopes; one without them,
+        // or naming what ProxyBox asks for itself, is not.
+        for (body, says) in [
+            (
+                json!({ "kind": "pagerduty-app", "value": "x", "config": { "client_id": CLIENT_ID, "scopes": ["incidents.read"] } }),
+                "subdomain is needed",
+            ),
+            (
+                json!({ "kind": "pagerduty-app", "value": "x", "config": { "client_id": CLIENT_ID, "subdomain": "acme" } }),
+                "scopes is needed",
+            ),
+            (app(json!({ "region": "jp" })), "is not us or eu"),
+            (
+                app(json!({ "scopes": ["openid"] })),
+                "asked for by ProxyBox itself",
+            ),
+            (
+                app(json!({ "scopes": ["as_account-us.acme", "incidents.read"] })),
+                "asked for by ProxyBox itself",
+            ),
+            (
+                app(json!({ "redirect_uri": "http://example.com/" })),
+                "redirect_uri",
+            ),
+        ] {
+            let (status, json) = call(
+                &router,
+                LAPTOP,
+                "PUT",
+                "/v1/secrets/group:ops/pd",
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {json}");
+            assert!(json.to_string().contains(says), "{body}: {json}");
+        }
+        let mut readable = app(json!({}));
+        readable["readable"] = json!(true);
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/group:ops/pd",
+            Some(readable),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert!(json.to_string().contains("is never handed out"), "{json}");
+        for (name, body) in [
+            ("plain", json!({ "value": "x" })),
+            ("pd", app(json!({ "redirect_uri": REDIRECT }))),
+            ("pd-no-redirect", app(json!({}))),
+        ] {
+            let path = format!("/v1/secrets/group:ops/{name}");
+            let (status, json) = call(&router, LAPTOP, "PUT", &path, Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+            if name == "pd" {
+                assert_eq!(json["kind"], "pagerduty-app");
+                assert_eq!(json["readable"], false);
+            }
+        }
+        // A pagerduty-user comes from signing in, never from a value sent.
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/user:alice/pagerduty",
+            Some(json!({
+                "value": "pd-refresh",
+                "kind": "pagerduty-user",
+                "config": {
+                    "app": "group:ops/pd", "client_id": CLIENT_ID, "subdomain": "acme",
+                    "region": "us", "account_id": "P1", "user_id": "P2", "sub": "alice@example.com",
+                },
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert!(
+            json.to_string().contains("mondenkind user pagerduty login"),
+            "{json}"
+        );
+
+        let start = |peer, body: Value| {
+            let router = router.clone();
+            async move { call(&router, peer, "POST", "/v1/pagerduty/logins", Some(body)).await }
+        };
+        for (peer, body, expected, says) in [
+            (
+                LAPTOP,
+                json!({ "app": "group:ops/nothing" }),
+                StatusCode::NOT_FOUND,
+                "is no secret",
+            ),
+            (
+                LAPTOP,
+                json!({ "app": "group:ops/plain" }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not a pagerduty-app",
+            ),
+            (
+                BOBS_LAPTOP,
+                json!({ "app": "group:ops/pd" }),
+                StatusCode::FORBIDDEN,
+                "keep",
+            ),
+            (
+                LAPTOP,
+                json!({ "app": "group:ops/pd-no-redirect" }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "has no redirect_uri",
+            ),
+            // What the App was not given is refused before PagerDuty is asked anything.
+            (
+                LAPTOP,
+                json!({ "app": "group:ops/pd", "scopes": ["incidents.write"] }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "is not among the App's scopes",
+            ),
+            (
+                LAPTOP,
+                json!({ "app": "group:ops/pd", "name": "temporary-pd" }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "temporary",
+            ),
+        ] {
+            let (status, json) = start(peer, body.clone()).await;
+            assert_eq!(status, expected, "{body}: {json}");
+            assert!(json.to_string().contains(says), "{body}: {json}");
+        }
+
+        let (status, started) = start(
+            LAPTOP,
+            json!({ "app": "group:ops/pd", "scopes": ["incidents.read"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let started: api::PagerdutyLogin = serde_json::from_value(started).unwrap();
+        assert_eq!(started.state, api::PagerdutyLoginState::Waiting);
+        assert_eq!(started.secret, "user:alice/pagerduty");
+        assert_eq!(started.redirect_uri, REDIRECT);
+        assert!(
+            started
+                .authorization_url
+                .contains("scope=openid+incidents.read")
+        );
+        let (status, _) = get(
+            &router,
+            BOBS_LAPTOP,
+            &format!("/v1/pagerduty/logins/{}", started.id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (code, state) = consent(&fake, &started);
+        let path = format!("/v1/pagerduty/logins/{}/code", started.id);
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "POST",
+            &path,
+            Some(json!({ "code": code, "state": "forged" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "POST",
+            &path,
+            Some(json!({ "code": code, "state": state })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["state"], "done");
+        assert_eq!(json["account"], "alice@example.com on acme");
+        // The tokens never come this way.
+        assert!(!json.to_string().contains("pd-refresh"), "{json}");
+        assert!(!json.to_string().contains("pd-user"), "{json}");
+        let (status, json) = get(
+            &router,
+            LAPTOP,
+            &format!("/v1/pagerduty/logins/{}", started.id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["state"], "done");
+
+        // Listed as hers, never readable.
+        let (_, listed) = get(&router, LAPTOP, "/v1/secrets").await;
+        assert!(!listed.to_string().contains("pd-refresh"), "{listed}");
+        let signed_in = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "pagerduty")
+            .unwrap()
+            .clone();
+        assert_eq!(signed_in["owner"], "user:alice");
+        assert_eq!(signed_in["kind"], "pagerduty-user");
+        assert_eq!(signed_in["readable"], false);
+        assert_eq!(signed_in["description"], "alice@example.com on acme");
+        let secret: mondenkind_core::SecretRef = "user:alice/pagerduty".parse().unwrap();
+        assert!(pagerduty.keeps(&secret));
+
+        // Removed: the sign-in and its token kept go, and the answer says what of it lasts.
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "DELETE",
+            "/v1/secrets/user:alice/pagerduty",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["kind"], "pagerduty-user");
+        assert_eq!(json["sign_in"]["state"], "lapsing");
+        let reason = json["sign_in"]["reason"].as_str().unwrap();
+        assert!(reason.contains("within a day"), "{reason}");
+        assert!(reason.contains("Revoke All Tokens"), "{reason}");
+        assert!(crate::secrets::spec(&read(&policy), &secret).is_err());
+        assert!(!pagerduty.keeps(&secret));
+
+        // An App removed drops its tokens too, and says nothing of a sign-in.
+        let app_ref: mondenkind_core::SecretRef = "group:ops/pd".parse().unwrap();
+        let mondenkind_store::SecretKind::PagerdutyApp(app) =
+            crate::secrets::spec(&read(&policy), &app_ref)
+                .unwrap()
+                .kind
+                .clone()
+        else {
+            panic!("not an App");
+        };
+        pagerduty
+            .app_token(&policy, &app_ref, &app, &app.scopes)
+            .await
+            .unwrap();
+        assert!(pagerduty.keeps(&app_ref));
+        let (status, json) =
+            call(&router, LAPTOP, "DELETE", "/v1/secrets/group:ops/pd", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(
+            json.get("sign_in").is_none() && json.get("kind").is_none(),
+            "{json}"
+        );
+        assert!(!pagerduty.keeps(&app_ref));
     }
 
     #[tokio::test]
