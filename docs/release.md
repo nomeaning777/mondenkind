@@ -161,10 +161,23 @@ The version of Rust or Go in `mise.toml` and the tag of its image in the `Docker
 one pull request, rust toolchain or go toolchain, together with `mise.lock`. Apart, both would
 fail CI: `mise run dockerfile-versions` fails while the two differ.
 
-Renovate learns of the two from different places: the version in `mise.toml` from the releases
-of Rust and of Go, the tag from Docker Hub. Should a run come when only one of them is 7 days
-old, the pull request has that one alone, and fails `dockerfile-versions`. Leave it: a later
-run adds the other, and CI passes then.
+Renovate learns of the two from different places, and they do not wait alike. The version in
+`mise.toml` comes from the releases of Rust and of Go, and waits its 7 days. The tag comes from
+Docker Hub, which tells when each tag was pushed, but pages through no more than the first 1000
+tags of an image for anyone not signed in. `rust` and `golang` have more, so Renovate has no
+date for their tags, and they do not wait (an update without a date would otherwise wait for
+good).
+The pull request is opened only once both are there (`minimumGroupSize`), that is once the
+version in `mise.toml` is 7 days old; until then the tag waits, listed on the Dependency
+Dashboard under "Group Size Not Met". Ticking it there would open a pull request with the
+`Dockerfile` alone, which fails CI.
+
+The two still part when a release follows another within 7 days, such as 1.100.1 a few days
+after 1.100.0. The tag goes to the newest release at once, while `mise.toml` goes to the newest
+that is 7 days old: the pull request has `rust:1.100.1-trixie` with 1.100.0 in `mise.toml`,
+and fails `dockerfile-versions`. A pull request already open for 1.100.0 fails the same way
+once 1.100.1 is out. Leave it: when 1.100.1 is 7 days old, Renovate moves `mise.toml` to it,
+and CI passes.
 
 ### The base images
 
@@ -192,7 +205,8 @@ Renovate keeps an issue titled "Dependency Dashboard" up to date. It lists every
 Renovate found, the pull requests that are open, the updates waiting for Monday (under
 "Awaiting Schedule") and those waiting for their 7 days (under "Pending Status Checks"). To
 have one of those opened at once, tick its checkbox, then run the workflow by hand (Actions,
-"Renovate", "Run workflow").
+"Renovate", "Run workflow"). A new tag of `rust` or `golang` that waits for `mise.toml` is
+listed under "Group Size Not Met" ([Rust and Go](#rust-and-go)).
 
 ### Setting up Renovate
 
