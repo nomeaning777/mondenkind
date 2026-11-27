@@ -634,8 +634,9 @@ fn coding(headers: &http::HeaderMap) -> Option<String> {
     (!codings.is_empty()).then(|| codings.join(", "))
 }
 
-/// The response as the client gets it: read whole and shown to the handler when it asked,
-/// else as it comes. A body coded against the request is not shown; the handler hears why.
+/// The response as the client gets it: its status told to the handler, then the body read
+/// whole and shown to it when it asked, else as it comes. A body coded against the request is
+/// not shown; the handler hears why.
 pub(crate) async fn response_body(
     requests: &dyn RequestHandler,
     peer: SocketAddr,
@@ -644,6 +645,7 @@ pub(crate) async fn response_body(
     response: Response<Body>,
     inspection: Inspection,
 ) -> Result<Response<Body>, Rejection> {
+    requests.answered(peer, host, sent, response.status()).await;
     let Some(limit) = inspection.response_body else {
         return Ok(response);
     };
