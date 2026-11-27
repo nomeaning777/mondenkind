@@ -561,7 +561,11 @@ impl Pagerduty {
         Ok(Tokens {
             access_token: Secret::new(answer.access_token),
             expires_in: answer.expires_in,
-            refresh_token: answer.refresh_token.map(Secret::new),
+            // An empty one renews nothing: as good as none.
+            refresh_token: answer
+                .refresh_token
+                .filter(|token| !token.trim().is_empty())
+                .map(Secret::new),
             scope: answer.scope,
             id_token: answer.id_token,
         })
@@ -726,6 +730,8 @@ pub(crate) mod tests {
         NoIdToken,
         /// No refresh token.
         NoRefresh,
+        /// An empty refresh token.
+        EmptyRefresh,
         /// An OAuth error.
         Refuse,
     }
@@ -750,6 +756,8 @@ pub(crate) mod tests {
         pub(crate) made: Mutex<u32>,
         /// Refresh tokens are refused, as when the sign-in expired.
         pub(crate) refuse_refresh: Mutex<bool>,
+        /// Renewals give an empty refresh token.
+        pub(crate) empty_rotation: Mutex<bool>,
         /// Done while a renewal is under way, before PagerDuty answers it.
         pub(crate) during_renewal: Mutex<Option<Hook>>,
         /// Done while an App token is made, before PagerDuty answers.
@@ -840,13 +848,18 @@ pub(crate) mod tests {
                     during();
                 }
                 let n = fake.made();
+                let rotated = if *fake.empty_rotation.lock().unwrap() {
+                    String::new()
+                } else {
+                    format!("pd-refresh-rotated-{n}")
+                };
                 (
                     http::StatusCode::OK,
                     Json(json!({
                         "access_token": format!("pd-user-{n}-from-{}", form["refresh_token"]),
                         "token_type": "bearer",
                         "expires_in": fake.expires_in(),
-                        "refresh_token": format!("pd-refresh-rotated-{n}"),
+                        "refresh_token": rotated,
                         "scope": "openid incidents.read",
                     })),
                 )
@@ -896,6 +909,9 @@ pub(crate) mod tests {
                 }
                 if answer == Answer::NoRefresh {
                     body.as_object_mut().unwrap().remove("refresh_token");
+                }
+                if answer == Answer::EmptyRefresh {
+                    body["refresh_token"] = json!("");
                 }
                 (http::StatusCode::OK, Json(body))
             }
@@ -1148,6 +1164,26 @@ pub(crate) mod tests {
             "{error}"
         );
         assert!(locked(&pagerduty.apps).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_refresh_token_does_not_take_the_stored_ones_place() {
+        let (pagerduty, fake, policy) = pagerduty_with_alice().await;
+        *fake.empty_rotation.lock().unwrap() = true;
+        let token = pagerduty
+            .user_token(&policy, &secret(), &user())
+            .await
+            .unwrap();
+        assert_eq!(token.token.expose(), "pd-user-1-from-pd-refresh-0");
+        assert_eq!(stored_value(&policy, &secret()), "pd-refresh-0");
+        // Kept, for the refresh token as stored.
+        assert_eq!(
+            pagerduty
+                .user_token(&policy, &secret(), &user())
+                .await
+                .unwrap(),
+            token
+        );
     }
 
     #[tokio::test]

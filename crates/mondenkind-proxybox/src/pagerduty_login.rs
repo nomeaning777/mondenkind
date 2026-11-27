@@ -761,6 +761,7 @@ pub(crate) mod tests {
             (Answer::OtherAudience, "for another client"),
             (Answer::NoIdToken, "holds no ID token"),
             (Answer::NoRefresh, "gave no refresh token"),
+            (Answer::EmptyRefresh, "gave no refresh token"),
             (Answer::Refuse, "PagerDuty said invalid_grant"),
         ] {
             *fake.answer.lock().unwrap() = answer;
@@ -770,6 +771,30 @@ pub(crate) mod tests {
             assert!(reason.contains(says), "{answer:?}: {reason}");
             assert!(
                 stored(&policy, "user:alice/pagerduty-new").is_none(),
+                "{answer:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_without_a_refresh_token_leaves_the_one_kept() {
+        let (logins, fake, policy) = logins().await;
+        for answer in [Answer::EmptyRefresh, Answer::NoRefresh] {
+            *fake.answer.lock().unwrap() = answer;
+            // Signing in again under the name alice's sign-in is kept as.
+            let failed = hand_over(&logins, &fake, &start(&logins, "pagerduty", &[])).await;
+            assert_eq!(failed.state, api::PagerdutyLoginState::Failed, "{answer:?}");
+            assert!(
+                failed
+                    .reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("gave no refresh token"),
+                "{failed:?}"
+            );
+            assert_eq!(
+                stored_value(&policy, &crate::pagerduty::tests::secret()),
+                "pd-refresh-0",
                 "{answer:?}"
             );
         }
