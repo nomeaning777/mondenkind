@@ -157,21 +157,10 @@
       automerge: true,
     },
 
-    // The tools of development: those of mise.toml, mise itself, and the dprint plugins. None
-    // goes into what is released, and CI fails on one that breaks the checks.
-    {
-      matchDepNames: [
-        "actionlint",
-        "dprint",
-        "pre-commit",
-        "zizmor",
-        "jdx/mise",
-        "dprint/dprint-plugin-markdown",
-        "dprint/dprint-plugin-toml",
-        "dprint/dprint-plugin-exec",
-      ],
-      groupName: "dev tools",
-    },
+    // The tools of development: those of mise.toml, mise itself, and the dprint plugins. Their
+    // minor and patch updates make one pull request, which merges itself: none of them goes
+    // into what is released, and CI fails on one that breaks the checks. A major update of one
+    // is a pull request of its own, merged by hand.
     {
       matchDepNames: [
         "actionlint",
@@ -184,6 +173,7 @@
         "dprint/dprint-plugin-exec",
       ],
       matchUpdateTypes: ["minor", "patch"],
+      groupName: "dev tools",
       automerge: true,
     },
   ],

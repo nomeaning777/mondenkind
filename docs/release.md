@@ -121,19 +121,19 @@ up to date with main and with what has come out since.
 
 The updates are grouped, so that a usual week brings a handful of pull requests:
 
-| Pull request          | What it updates                                                                                    | Title          | Merged by                 |
-| --------------------- | -------------------------------------------------------------------------------------------------- | -------------- | ------------------------- |
-| cargo dependencies    | Cargo's dependencies, minor and patch updates, but not the minor ones of a 0.x version             | `build(deps):` | hand                      |
-| go modules            | The Go modules, minor and patch updates                                                            | `build(deps):` | hand                      |
-| github actions        | The actions, minor and patch updates                                                               | `ci(deps):`    | hand                      |
-| rust toolchain        | `rust` of `mise.toml` and `mise.lock`, and the tag of the `rust` image                             | `build(deps):` | hand                      |
-| go toolchain          | `go` of `mise.toml` and `mise.lock`, and the tag of the `golang` image                             | `build(deps):` | hand                      |
-| base image digests    | A new digest of a base image under the same tag                                                    | `build(deps):` | itself                    |
-| dev tools             | actionlint, dprint, pre-commit, zizmor, mise itself, the dprint plugins                            | `chore(deps):` | itself, if minor or patch |
-| renovate              | Renovate and its action, once a month                                                              | `ci(deps):`    | hand                      |
-| lock file maintenance | What `Cargo.lock` and `mise.lock` pin besides what `Cargo.toml` and `mise.toml` name, once a month | `build(deps):` | hand                      |
-| one of its own each   | A major update, a minor update of a 0.x crate, a new version of alpine, cargo-chef                 | by what it is  | hand                      |
-| one of its own each   | The fix of a vulnerability                                                                         | `fix(deps):`   | hand                      |
+| Pull request          | What it updates                                                                                    | Title          | Merged by |
+| --------------------- | -------------------------------------------------------------------------------------------------- | -------------- | --------- |
+| cargo dependencies    | Cargo's dependencies, minor and patch updates, but not the minor ones of a 0.x version             | `build(deps):` | hand      |
+| go modules            | The Go modules, minor and patch updates                                                            | `build(deps):` | hand      |
+| github actions        | The actions, minor and patch updates                                                               | `ci(deps):`    | hand      |
+| rust toolchain        | `rust` of `mise.toml` and `mise.lock`, and the tag of the `rust` image                             | `build(deps):` | hand      |
+| go toolchain          | `go` of `mise.toml` and `mise.lock`, and the tag of the `golang` image                             | `build(deps):` | hand      |
+| base image digests    | A new digest of a base image under the same tag                                                    | `build(deps):` | itself    |
+| dev tools             | actionlint, dprint, pre-commit, zizmor, mise itself, the dprint plugins, minor and patch updates   | `chore(deps):` | itself    |
+| renovate              | Renovate and its action, once a month                                                              | `ci(deps):`    | hand      |
+| lock file maintenance | What `Cargo.lock` and `mise.lock` pin besides what `Cargo.toml` and `mise.toml` name, once a month | `build(deps):` | hand      |
+| one of its own each   | A major update, a minor update of a 0.x crate, a new version of alpine, cargo-chef                 | by what it is  | hand      |
+| one of its own each   | The fix of a vulnerability                                                                         | `fix(deps):`   | hand      |
 
 The type in the title follows the table of [Making a release](#making-a-release): what goes
 into the image or the CLI released is `build:`, the workflows `ci:`, the tools of development
