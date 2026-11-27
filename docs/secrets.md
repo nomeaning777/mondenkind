@@ -612,6 +612,9 @@ with `--name` for a sign-in stored under another name than `pagerduty`:
 mondenkind user pagerduty login --app group:sre/pagerduty --scope incidents.read
 ```
 
+Where PagerDuty allowed the sign-in no scope, the command says `--scope <scope>`, for the
+person to choose, rather than ask for all the App's.
+
 A sign-in takes no scope: it does what the person allowed, at most the App's scopes, and the
 sets' `http` narrows the requests.
 

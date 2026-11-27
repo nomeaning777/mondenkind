@@ -134,14 +134,19 @@ impl TokenError {
 
     /// PagerDuty refused the refresh token of the sign-in at `secret`, of `user`, whose App
     /// is still the App it signed in through: signing in again is through that App, for the
-    /// scopes PagerDuty allowed, so that no more is asked for than before.
+    /// scopes PagerDuty allowed, so that no more is asked for than before. A sign-in PagerDuty
+    /// allowed none for leaves them to the person: with no `--scope`, every one of the App's
+    /// would be asked for.
     fn refused(secret: &SecretRef, user: &PagerdutyUser) -> Self {
-        let scopes: Vec<&str> = user
+        let mut scopes: Vec<&str> = user
             .scopes
             .iter()
             .map(String::as_str)
             .filter(|scope| !crate::pagerduty_login::proxyboxs_own(scope))
             .collect();
+        if scopes.is_empty() {
+            scopes.push("<scope>");
+        }
         Self::SignIn {
             reason: SIGN_IN_REFUSED.to_owned(),
             again: sign_in_again(secret, &user.app.to_string(), &scopes),
@@ -1421,6 +1426,35 @@ pub(crate) mod tests {
         assert_eq!(
             crate::pagerduty_login::scopes_to_ask(&app(), &asked, false).unwrap(),
             ["incidents.read", "services.read"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_sign_in_allowed_no_scope_leaves_the_scopes_to_the_person() {
+        let (pagerduty, fake, policy) = pagerduty_with_alice().await;
+        *fake.refuse_refresh.lock().unwrap() = true;
+        // PagerDuty allowed openid alone: no permission scope was kept. A command without
+        // --scope would ask for every one of the App's.
+        let empty = PagerdutyUser {
+            scopes: scopes(&["openid"]),
+            ..user()
+        };
+        store(
+            &policy,
+            &secret(),
+            SecretKind::PagerdutyUser(empty.clone()),
+            "pd-refresh-empty",
+        );
+        let error = pagerduty
+            .user_token(&policy, &secret(), &empty)
+            .await
+            .unwrap_err();
+        let TokenError::SignIn { again, .. } = &error else {
+            panic!("{error}");
+        };
+        assert_eq!(
+            again,
+            "mondenkind user pagerduty login --app group:sre/pagerduty --scope <scope>"
         );
     }
 
