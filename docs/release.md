@@ -24,7 +24,10 @@ titles of the pull requests merged since the last release. Each release brings:
    `chore(main): release X.Y.Z`, or updates the one that is open. It sets the version
    in `Cargo.toml` and `Cargo.lock` and adds the release's section to `CHANGELOG.md`. CI runs
    on it like on any other pull request.
-2. Merge the release pull request when the release should be made. The push that merges it
+2. Check the base images for new digests, and merge an update of them first if there are
+   ([below](#updating-the-base-images)). This comes before every release, as Debian's fixes
+   come out at any time; when no digest has changed, there is nothing to merge.
+3. Merge the release pull request when the release should be made. The push that merges it
    makes the tag and the GitHub Release; the jobs after it build the image, push it and attach
    the CLI. The GitHub Release appears first; the image and the CLI follow when the build
    ends.
@@ -84,6 +87,52 @@ pull request.
 
 A release already made is not written again. To change what it says, edit the GitHub Release
 and `CHANGELOG.md`, the latter in a pull request of its own.
+
+## Updating the base images
+
+The `Dockerfile` names each base image by its tag and a digest, as
+`debian:trixie-slim@sha256:...`, so that a commit builds from the same images whenever it is
+built. Nothing updates the digests automatically, so the images stay as they are until someone
+changes them, security fixes included: the runtime image is Debian's with `ca-certificates`
+added, and a fix to Debian's packages (glibc, OpenSSL) reaches it only through a new digest of
+`debian:trixie-slim`. Before each release, on a branch from an up-to-date main:
+
+1. Replace each digest in the `Dockerfile` with the one its tag points at now. This script does
+   it (with GNU sed). It gets every digest before it changes anything, and stops with the
+   `Dockerfile` as it was when it cannot get one:
+
+   ```sh
+   sh -eu <<'EOF'
+   updates=
+   for image in $(sed -n 's/^FROM \([^@ ]*\)@sha256:.*/\1/p' Dockerfile | sort -u); do
+     digest=$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')
+     if ! printf '%s\n' "$digest" | grep -qxE 'sha256:[0-9a-f]{64}'; then
+       echo "no digest for $image: '$digest'" >&2
+       exit 1
+     fi
+     updates="$updates $image@$digest"
+   done
+   for update in $updates; do
+     sed -i "s|^FROM ${update%@*}@sha256:[0-9a-f]*|FROM $update|" Dockerfile
+   done
+   EOF
+   ```
+
+   To do it by hand, take the `Digest:` at the top of what `docker buildx imagetools inspect
+   <tag>` prints. That is the digest of the multi-platform index; the ones listed under
+   `Manifests:` are each one platform's, and with one of those a release would not build for
+   the other platforms.
+2. See what changed: `git diff Dockerfile`. If nothing did, the images are up to date and there
+   is nothing more to do; go on with the release.
+3. Check that the image still builds: `docker build --target runtime .`.
+4. Open a pull request with the change and merge it before the release pull request. Title it
+   `build: ...`, which leaves it out of the changelog and makes no release by itself; when the
+   update is the reason for releasing, such as a security fix in Debian, title it `fix: ...`
+   so that it makes one.
+
+The tags stay as they are. A newer Rust or Go is a new tag, and it goes in the same pull request
+as the same version in `mise.toml`: `mise run dockerfile-versions`, which CI runs, fails while
+the two differ.
 
 ## Building a release again
 

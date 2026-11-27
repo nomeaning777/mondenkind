@@ -66,6 +66,9 @@ jobs:
         with:
           version: ${{ env.MISE_VERSION }}
       - run: mise run fmt-check
+      # The Dockerfile's Rust and Go against mise.toml's: as quick a check as fmt-check, so it
+      # runs here rather than in a job of its own.
+      - run: mise run dockerfile-versions
 
   rust:
     runs-on: ubuntu-24.04

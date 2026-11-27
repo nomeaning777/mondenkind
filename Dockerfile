@@ -1,7 +1,19 @@
+# Every base image is named by its tag and a digest, so that a commit builds from the same
+# images whenever it is built: tags are pushed again, the versioned ones too. The digest is the
+# one of the tag's multi-platform index, not one platform's, so that every platform a release
+# is built for finds its image. The tag is there to be read, and to be updated with the digest
+# (docs/release.md).
+
 # Rust is the version mise.toml names, so that a release is built with the toolchain the
-# checks ran with; change both together. Debian is trixie, as the runtime image is, so that
-# the binaries need no newer glibc than it has.
-FROM lukemathwalker/cargo-chef:0.1.78-rust-1.99.1-trixie AS chef
+# checks ran with; change both together (`mise run dockerfile-versions` fails while they
+# differ). Debian is trixie, as the runtime image is, so that the binaries need no newer glibc
+# than it has.
+FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS chef
+
+# cargo-chef, which lets the dependencies be built in a layer of their own (cook below), at a
+# version named here: this layer is built again only when it or the base image changes.
+ARG CARGO_CHEF_VERSION=0.1.78
+RUN cargo install --locked cargo-chef --version "$CARGO_CHEF_VERSION"
 WORKDIR /app
 
 FROM chef AS planner
@@ -32,14 +44,14 @@ RUN case "$TARGETARCH" in \
   && cp "target/$arch-unknown-linux-musl/release/mondenkind" "dist/linux-$arch/mondenkind"
 
 # The environment CLI on its own; also the source of the binary for the sandbox below.
-FROM debian:trixie-slim AS cli
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS cli
 
 COPY --from=builder /app/target/release/mondenkind /usr/local/bin/mondenkind
 ENTRYPOINT ["mondenkind"]
 
 # An isolated environment for examples/compose: the tools an agent typically needs, plus the
 # CLI, and nothing that lets it out.
-FROM debian:trixie-slim AS sandbox
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS sandbox
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
@@ -51,13 +63,14 @@ CMD ["sleep", "infinity"]
 
 # For examples/compose: sets up redirection in ProxyBox's network namespace and the default
 # route in the sandbox's, then exits. Keeps NET_ADMIN out of the images that stay running.
-FROM alpine:3.21 AS netfilter
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS netfilter
 
 RUN apk add --no-cache iptables iproute2
 
 # The Tailscale side of ProxyBox: a Go daemon on tsnet that ProxyBox runs as its child
-# (docs/tailscale.md). Static, so that it needs nothing of the runtime image.
-FROM golang:1.27.3-trixie AS gobuilder
+# (docs/tailscale.md). Static, so that it needs nothing of the runtime image. Go is the version
+# mise.toml names, as Rust is above; change both together.
+FROM golang:1.27.3-trixie@sha256:af1bfc2614ebb1dbd31af514b78740fd678850e76498762b425ecee4c5c6ea80 AS gobuilder
 WORKDIR /app
 
 COPY go.mod go.sum ./
@@ -68,7 +81,7 @@ ARG TARGETARCH
 RUN CGO_ENABLED=0 GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" \
       -o /out/mondenkind-tailnetd ./cmd/mondenkind-tailnetd
 
-FROM debian:trixie-slim AS runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
 # Where GHCR links the published image to.
 LABEL org.opencontainers.image.source="https://github.com/nomeaning777/mondenkind"
