@@ -13,6 +13,13 @@ on:
   schedule:
     - cron: "17 18 * * *" # 03:17 JST
   workflow_dispatch:
+    inputs:
+      # Renovate says why it left a pull request unmerged, or a branch as it was, at debug only.
+      log-level:
+        description: How much Renovate logs
+        type: choice
+        options: [info, debug]
+        default: info
 
 # One run at a time; a run started while another runs waits for it.
 concurrency:
@@ -46,3 +53,4 @@ jobs:
           RENOVATE_REPOSITORIES: ${{ github.repository }}
           RENOVATE_ONBOARDING: "false"
           RENOVATE_REQUIRE_CONFIG: required
+          LOG_LEVEL: ${{ inputs.log-level || 'info' }}
