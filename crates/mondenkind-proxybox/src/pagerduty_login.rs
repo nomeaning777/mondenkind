@@ -488,11 +488,17 @@ fn granted(scope: Option<&str>, asked: &[String]) -> Vec<String> {
     match scope {
         Some(scope) => scope
             .split_ascii_whitespace()
-            .filter(|scope| *scope != OPENID && !scope.starts_with("as_account-"))
+            .filter(|scope| !proxyboxs_own(scope))
             .map(str::to_owned)
             .collect(),
         None => asked.to_vec(),
     }
+}
+
+/// Whether `scope` is one ProxyBox asks for by itself, `openid` or an account scope
+/// (`as_account-…`), and no permission a sign-in is asked for with (`--scope`).
+pub(crate) fn proxyboxs_own(scope: &str) -> bool {
+    scope == OPENID || scope.starts_with("as_account-")
 }
 
 /// Who an ID token says signed in.

@@ -598,15 +598,30 @@ With a set naming the sign-in, the person's environments get an access token act
 It is kept in memory alone and renewed from the refresh token once less than five minutes of
 it remain; PagerDuty gives a new refresh token with it, which takes the stored one's place.
 Each time it stores a new refresh token, ProxyBox's log says so at `info` (`refresh token
-renewed`), with the secret and who signed in, never the token.
-Nothing renews a sign-in in the background: one left unused for 30 days, or a year after
-signing in, has lapsed on PagerDuty, and a request with it says to sign in again
-(`mondenkind user pagerduty login`). A sign-in takes no scope: it does what the person
-allowed, at most the App's scopes, and the sets' `http` narrows the requests.
+renewed`), with the secret and who signed in, never the token. A sign-in takes no scope: it
+does what the person allowed, at most the App's scopes, and the sets' `http` narrows the
+requests.
+
+Nothing renews a sign-in in the background: PagerDuty ends one left unused for 30 days, or a
+year after signing in, and every sign-in through an App whose tokens are revoked (Revoke All
+Tokens). PagerDuty does not say which of these ended it. The next request that needs a new
+access token fails (`502`), saying that PagerDuty no longer accepts the sign-in, which was
+revoked or has expired, and giving the command that signs in again as before: through the
+same App, for the scopes PagerDuty allowed, and with `--name` where the sign-in is stored
+under a name other than `pagerduty`:
+
+```sh
+mondenkind user pagerduty login --app group:sre/pagerduty --scope incidents.read
+```
+
+Where PagerDuty allowed the sign-in no scope, the command has `--scope <scope>` for the
+person to fill in.
 
 Only the App the person signed in through is ever sent their tokens, and only while its
 secret is still that App: the same client ID, account and region. An App secret removed, or
-replaced by another App's, stops the sign-ins made through it from being used.
+replaced by another App's, stops the sign-ins made through it from being used. A request
+with one says so, and to sign in again through an App of the person's choosing
+(`--app <owner/name>`).
 
 ### When PagerDuty refuses a token
 
@@ -616,6 +631,11 @@ request with `401`, the token ProxyBox put in is dropped, and the next request g
 one. The `401` goes back to the environment as it came, and the request is not sent again.
 A secret's token is dropped once a minute at most, so that a token PagerDuty keeps refusing
 is not made anew on every request.
+
+Revoke All Tokens ends the sign-ins through the App too. While ProxyBox still keeps an
+access token for one, requests with it get PagerDuty's `401` as above. Once that token is
+dropped, the next request has ProxyBox try the refresh token; PagerDuty refuses it, and that
+request fails, saying to sign in again.
 
 ### Ending a sign-in
 

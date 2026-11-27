@@ -49,6 +49,9 @@ const TOKEN_LIFETIME: SignedDuration = SignedDuration::from_hours(1);
 /// How often a secret's token may be dropped for a `401`: what PagerDuty refuses is made
 /// again, but not on every request while it refuses everything.
 const DROP_INTERVAL: SignedDuration = SignedDuration::from_mins(1);
+/// Why a sign-in whose refresh token PagerDuty refuses (`invalid_grant`) cannot serve.
+const SIGN_IN_REFUSED: &str =
+    "PagerDuty no longer accepts the sign-in, which was revoked or has expired";
 
 #[derive(Debug, thiserror::Error)]
 pub enum PagerdutyError {
@@ -85,9 +88,9 @@ pub enum TokenError {
         .0.join(", ")
     )]
     Missing(Vec<String>),
-    /// The sign-in cannot serve any more.
-    #[error("{0}; sign in again: mondenkind user pagerduty login")]
-    SignIn(String),
+    /// The sign-in cannot serve any more; `again` signs in again as it.
+    #[error("{reason}; sign in again: {again}")]
+    SignIn { reason: String, again: String },
     /// The secret changed while its token was being made: what was made is not its.
     #[error("{0} changed while its access token was made; send the request again")]
     Changed(SecretRef),
@@ -116,6 +119,53 @@ struct AppAsk {
     source: String,
     /// Sorted.
     scopes: Vec<String>,
+}
+
+impl TokenError {
+    /// The sign-in at `secret` cannot serve for `reason`, another than PagerDuty refusing it.
+    /// Its App may not serve either (gone, another App now, its client secret unreadable), so
+    /// which App to sign in through is left to the person.
+    fn sign_in(secret: &SecretRef, reason: impl Into<String>) -> Self {
+        Self::SignIn {
+            reason: reason.into(),
+            again: sign_in_again(secret, "<owner/name>", &[]),
+        }
+    }
+
+    /// PagerDuty refused the refresh token of the sign-in at `secret`, of `user`, whose App
+    /// is still the App it signed in through: signing in again is through that App, for the
+    /// scopes PagerDuty allowed, so that no more is asked for than before. A sign-in PagerDuty
+    /// allowed none for leaves them to the person: with no `--scope`, every one of the App's
+    /// would be asked for.
+    fn refused(secret: &SecretRef, user: &PagerdutyUser) -> Self {
+        let mut scopes: Vec<&str> = user
+            .scopes
+            .iter()
+            .map(String::as_str)
+            .filter(|scope| !crate::pagerduty_login::proxyboxs_own(scope))
+            .collect();
+        if scopes.is_empty() {
+            scopes.push("<scope>");
+        }
+        Self::SignIn {
+            reason: SIGN_IN_REFUSED.to_owned(),
+            again: sign_in_again(secret, &user.app.to_string(), &scopes),
+        }
+    }
+}
+
+/// The command that signs in again as the sign-in at `secret`, through `app`, asking for
+/// `scopes` (all the App's when none), under the sign-in's name where that is not the one a
+/// sign-in gets by default.
+fn sign_in_again(secret: &SecretRef, app: &str, scopes: &[&str]) -> String {
+    let mut command = format!("mondenkind user pagerduty login --app {app}");
+    for scope in scopes {
+        command.push_str(&format!(" --scope {scope}"));
+    }
+    if secret.name.as_str() != crate::pagerduty_login::DEFAULT_NAME {
+        command.push_str(&format!(" --name {}", secret.name));
+    }
+    command
 }
 
 impl AppAsk {
@@ -369,9 +419,9 @@ impl Pagerduty {
             return Ok(access);
         }
         let client_secret = crate::secrets::read_source(&user.app, &app_source)
-            .map_err(|e| TokenError::SignIn(e.to_string()))?;
+            .map_err(|e| TokenError::sign_in(secret, e.to_string()))?;
         let refresh = crate::secrets::read_source(secret, &refresh)
-            .map_err(|e| TokenError::SignIn(e.to_string()))?;
+            .map_err(|e| TokenError::sign_in(secret, e.to_string()))?;
         let asked_at = Timestamp::now();
         let tokens = self
             .tokens(&[
@@ -382,10 +432,11 @@ impl Pagerduty {
             ])
             .await
             .map_err(|error| match error {
+                // PagerDuty says the same of a sign-in revoked (the App's Revoke All Tokens)
+                // and of one that lapsed: which it was is not said. The App was found to be
+                // the one signed in through just before.
                 PagerdutyError::OAuth { error, .. } if error == "invalid_grant" => {
-                    TokenError::SignIn(
-                        "the sign-in expired (30 days unused, or a year since signing in) or was revoked on PagerDuty".to_owned(),
-                    )
+                    TokenError::refused(secret, user)
                 }
                 other => other.into(),
             })?;
@@ -639,7 +690,7 @@ fn current_in(
     let definitions = policy.definitions();
     let spec = definitions
         .secret(&secret.owner, &secret.name)
-        .ok_or_else(|| TokenError::SignIn(format!("{secret} is gone")))?;
+        .ok_or_else(|| TokenError::sign_in(secret, format!("{secret} is gone")))?;
     let nonce = match (&spec.kind, &spec.source) {
         (SecretKind::PagerdutyUser(now), SecretSource::Stored { nonce, .. }) if now == user => {
             nonce.clone()
@@ -650,16 +701,22 @@ fn current_in(
     let app = definitions
         .secret(&user.app.owner, &user.app.name)
         .ok_or_else(|| {
-            TokenError::SignIn(format!("the App {} signed in through is gone", user.app))
+            TokenError::sign_in(
+                secret,
+                format!("the App {} signed in through is gone", user.app),
+            )
         })?;
     match &app.kind {
         SecretKind::PagerdutyApp(now) if user.signed_in_through(now) => {}
         _ => {
-            return Err(TokenError::SignIn(format!(
-                "{} is not the App {} signed in through any more",
-                user.app,
-                user.who()
-            )));
+            return Err(TokenError::sign_in(
+                secret,
+                format!(
+                    "{} is not the App {} signed in through any more",
+                    user.app,
+                    user.who()
+                ),
+            ));
         }
     }
     Ok((signed(user, nonce), spec.source.clone(), app.source.clone()))
@@ -1315,18 +1372,89 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn an_expired_sign_in_says_to_sign_in_again() {
+    async fn a_refused_sign_in_says_to_sign_in_again_as_it_was_and_not_why_it_ended() {
         let (pagerduty, fake, policy) = pagerduty_with_alice().await;
+        // invalid_grant, as for a sign-in revoked with the App's Revoke All Tokens and for
+        // one that lapsed alike.
         *fake.refuse_refresh.lock().unwrap() = true;
         let error = pagerduty
             .user_token(&policy, &secret(), &user())
             .await
             .unwrap_err();
-        assert!(
-            error.to_string().ends_with(
-                "or was revoked on PagerDuty; sign in again: mondenkind user pagerduty login"
-            ),
-            "{error}"
+        // The command to run: through the App signed in through, for what PagerDuty allowed
+        // (incidents.read alone, of the App's three), so that no more is asked for.
+        assert_eq!(
+            error.to_string(),
+            "PagerDuty no longer accepts the sign-in, which was revoked or has expired; sign in again: mondenkind user pagerduty login --app group:sre/pagerduty --scope incidents.read"
+        );
+        // A sign-in stored under another name than the default is signed in again under it.
+        // What ProxyBox asks for by itself, were it kept among the scopes, is left out: the
+        // sign-in refuses it as a --scope.
+        let work: SecretRef = "user:alice/pagerduty-work".parse().unwrap();
+        let worker = PagerdutyUser {
+            scopes: scopes(&[
+                "openid",
+                "incidents.read",
+                "services.read",
+                "as_account-us.acme",
+            ]),
+            ..user()
+        };
+        store(
+            &policy,
+            &work,
+            SecretKind::PagerdutyUser(worker.clone()),
+            "pd-refresh-work",
+        );
+        let error = pagerduty
+            .user_token(&policy, &work, &worker)
+            .await
+            .unwrap_err();
+        let TokenError::SignIn { again, .. } = &error else {
+            panic!("{error}");
+        };
+        assert_eq!(
+            again,
+            "mondenkind user pagerduty login --app group:sre/pagerduty --scope incidents.read --scope services.read --name pagerduty-work"
+        );
+        // The sign-in takes those scopes as they are.
+        let asked: Vec<String> = again
+            .split(" --scope ")
+            .skip(1)
+            .map(|rest| rest.split(' ').next().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            crate::pagerduty_login::scopes_to_ask(&app(), &asked, false).unwrap(),
+            ["incidents.read", "services.read"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_sign_in_allowed_no_scope_leaves_the_scopes_to_the_person() {
+        let (pagerduty, fake, policy) = pagerduty_with_alice().await;
+        *fake.refuse_refresh.lock().unwrap() = true;
+        // PagerDuty allowed openid alone: no permission scope was kept. A command without
+        // --scope would ask for every one of the App's.
+        let empty = PagerdutyUser {
+            scopes: scopes(&["openid"]),
+            ..user()
+        };
+        store(
+            &policy,
+            &secret(),
+            SecretKind::PagerdutyUser(empty.clone()),
+            "pd-refresh-empty",
+        );
+        let error = pagerduty
+            .user_token(&policy, &secret(), &empty)
+            .await
+            .unwrap_err();
+        let TokenError::SignIn { again, .. } = &error else {
+            panic!("{error}");
+        };
+        assert_eq!(
+            again,
+            "mondenkind user pagerduty login --app group:sre/pagerduty --scope <scope>"
         );
     }
 
@@ -1394,9 +1522,10 @@ pub(crate) mod tests {
             .user_token(&policy, &secret(), &user())
             .await
             .unwrap_err();
+        // Which App to sign in through now is the person's to choose.
         assert_eq!(
             error.to_string(),
-            "group:sre/pagerduty is not the App alice@example.com on acme signed in through any more; sign in again: mondenkind user pagerduty login"
+            "group:sre/pagerduty is not the App alice@example.com on acme signed in through any more; sign in again: mondenkind user pagerduty login --app <owner/name>"
         );
         // Nor while it is of another region.
         store(
@@ -1413,6 +1542,25 @@ pub(crate) mod tests {
                 .user_token(&policy, &secret(), &user())
                 .await
                 .is_err()
+        );
+        // Nor once it is gone; again the App is the person's to choose.
+        assert!(
+            write(&policy)
+                .delete_owned_secret(
+                    &app_ref().owner,
+                    &app_ref().name,
+                    &alice(),
+                    Timestamp::now()
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            pagerduty
+                .user_token(&policy, &secret(), &user())
+                .await
+                .unwrap_err()
+                .to_string(),
+            "the App group:sre/pagerduty signed in through is gone; sign in again: mondenkind user pagerduty login --app <owner/name>"
         );
         assert_eq!(fake.calls_of("refresh_token").len(), 1);
     }
