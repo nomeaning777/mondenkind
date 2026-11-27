@@ -414,7 +414,7 @@ impl Pagerduty {
             if let Some((nonce, sealed)) = rotated {
                 match policy.renew_owned_secret(secret, &of.nonce, nonce.clone(), sealed) {
                     Ok(true) => {
-                        debug!(%secret, "refresh token renewed");
+                        info!(%secret, account = user.who(), "refresh token renewed: PagerDuty gave a new one, stored in place of the old");
                         of.nonce = nonce;
                     }
                     // Replaced meanwhile: said below.
@@ -1328,6 +1328,48 @@ pub(crate) mod tests {
             ),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_refresh_token_stored_is_said_in_the_log_at_info() {
+        let (pagerduty, fake, policy) = pagerduty_with_alice().await;
+        // The log as ProxyBox writes it with RUST_LOG=info. All of this test is on one
+        // thread, the fake PagerDuty included.
+        let log = crate::test_log::capture();
+        pagerduty
+            .user_token(&policy, &secret(), &user())
+            .await
+            .unwrap();
+        // Renewed again, PagerDuty giving no new refresh token this time: nothing is stored,
+        // and nothing said of it.
+        locked(&pagerduty.users)
+            .get_mut(&secret())
+            .unwrap()
+            .access
+            .expires_at = Timestamp::now() + SignedDuration::from_mins(4);
+        *fake.empty_rotation.lock().unwrap() = true;
+        pagerduty
+            .user_token(&policy, &secret(), &user())
+            .await
+            .unwrap();
+        let written = log.finish();
+        assert_eq!(stored_value(&policy, &secret()), "pd-refresh-rotated-1");
+        let renewed: Vec<&str> = written
+            .lines()
+            .filter(|line| line.contains("refresh token renewed"))
+            .collect();
+        assert_eq!(renewed.len(), 1, "{written}");
+        assert!(renewed[0].contains(" INFO "), "{written}");
+        assert!(
+            renewed[0].contains("secret=user:alice/pagerduty"),
+            "{written}"
+        );
+        assert!(
+            renewed[0].contains("alice@example.com on acme"),
+            "{written}"
+        );
+        // No refresh token is ever in the log, the old nor the new.
+        assert!(!written.contains("pd-refresh-"), "{written}");
     }
 
     #[tokio::test]

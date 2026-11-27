@@ -597,6 +597,8 @@ with the client secret and the PKCE verifier it kept.
 With a set naming the sign-in, the person's environments get an access token acting as them.
 It is kept in memory alone and renewed from the refresh token once less than five minutes of
 it remain; PagerDuty gives a new refresh token with it, which takes the stored one's place.
+Each time it stores a new refresh token, ProxyBox's log says so at `info` (`refresh token
+renewed`), with the secret and who signed in, never the token.
 Nothing renews a sign-in in the background: one left unused for 30 days, or a year after
 signing in, has lapsed on PagerDuty, and a request with it says to sign in again
 (`mondenkind user pagerduty login`). A sign-in takes no scope: it does what the person
