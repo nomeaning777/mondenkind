@@ -18,6 +18,7 @@ mod definitions;
 pub mod github;
 pub mod google;
 mod owned;
+pub mod pagerduty;
 mod requests;
 mod schema;
 mod secrets;

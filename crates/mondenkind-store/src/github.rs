@@ -199,6 +199,10 @@ pub enum ScopeError {
     },
     #[error("permission {permission}: level {level:?} is not one of read, write, admin")]
     Level { permission: String, level: String },
+    #[error("scope {0} is not among the App's scopes")]
+    PagerdutyScopeOutside(String),
+    #[error("scopes names no scope; leave it out for all the App's scopes")]
+    PagerdutyNoScopes,
 }
 
 /// What a scope narrows a grant to, once checked against the definition.
