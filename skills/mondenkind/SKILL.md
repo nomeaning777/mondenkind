@@ -139,8 +139,9 @@ PagerDuty's REST API (`builtin:pagerduty`): ProxyBox puts the owner's token into
 `api.pagerduty.com` and `api.eu.pagerduty.com`, and `mondenkind env` sets
 `PAGERDUTY_TOKEN=mondenkind-injected`. Use it as the API key: `Authorization: Token
 token=$PAGERDUTY_TOKEN`, which tools written for API keys send, or `Authorization: Bearer
-$PAGERDUTY_TOKEN`. A `502` that says to sign in again (`mondenkind user pagerduty login`) is
-for the user to do on their own device, not you; tell them. A `401` from PagerDuty is passed
+$PAGERDUTY_TOKEN`. A `502` that says to sign in again, as when PagerDuty no longer accepts
+the sign-in, is for the user to do on their own device (`mondenkind user pagerduty login`),
+not you; tell them. A `401` from PagerDuty is passed
 on as it came: try once more a little later, as ProxyBox gets a new token for the next
 request. The Events API (`events.pagerduty.com`) takes a routing key, not this token.
 

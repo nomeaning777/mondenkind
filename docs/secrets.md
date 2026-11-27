@@ -597,10 +597,14 @@ with the client secret and the PKCE verifier it kept.
 With a set naming the sign-in, the person's environments get an access token acting as them.
 It is kept in memory alone and renewed from the refresh token once less than five minutes of
 it remain; PagerDuty gives a new refresh token with it, which takes the stored one's place.
-Nothing renews a sign-in in the background: one left unused for 30 days, or a year after
-signing in, has lapsed on PagerDuty, and a request with it says to sign in again
-(`mondenkind user pagerduty login`). A sign-in takes no scope: it does what the person
-allowed, at most the App's scopes, and the sets' `http` narrows the requests.
+ProxyBox's log says so each time, at `info`: `refresh token renewed`, with the secret and who
+signed in, and never the token. Nothing renews a sign-in in the background: PagerDuty ends
+one left unused for 30 days, or a year after signing in, and every sign-in through an App
+whose tokens are revoked (Revoke All Tokens). PagerDuty does not say which ended it, so a
+request with it says only that PagerDuty no longer accepts the sign-in, which was revoked or
+has expired, and to sign in again (`mondenkind user pagerduty login`). A sign-in takes no
+scope: it does what the person allowed, at most the App's scopes, and the sets' `http`
+narrows the requests.
 
 Only the App the person signed in through is ever sent their tokens, and only while its
 secret is still that App: the same client ID, account and region. An App secret removed, or
@@ -613,7 +617,8 @@ kept token would be refused until it expired, a day later. So when PagerDuty ans
 request with `401`, the token ProxyBox put in is dropped, and the next request gets a new
 one. The `401` goes back to the environment as it came, and the request is not sent again.
 A secret's token is dropped once a minute at most, so that a token PagerDuty keeps refusing
-is not made anew on every request.
+is not made anew on every request. Revoke All Tokens ends the sign-ins through the App too:
+the next request with one says to sign in again.
 
 ### Ending a sign-in
 

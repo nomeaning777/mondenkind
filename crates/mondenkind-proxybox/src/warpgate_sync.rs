@@ -6424,7 +6424,14 @@ pub(crate) mod tests {
 
     /// What a log is written to, for a test to read.
     #[derive(Clone, Default)]
-    struct Written(Arc<Mutex<Vec<u8>>>);
+    pub(crate) struct Written(Arc<Mutex<Vec<u8>>>);
+
+    impl Written {
+        /// What was written so far.
+        pub(crate) fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
 
     impl std::io::Write for Written {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -6473,7 +6480,7 @@ pub(crate) mod tests {
         // and what was said of it, where it is removed; the second's name, in what is
         // wrong after the round; and Warpgate's reason, where the call is refused and
         // again in what is wrong.
-        let written = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
+        let written = written.text();
         for (said, times) in [
             ("\"mk.gone\\nFORGED name\"", 1),
             ("\"by hand\\nFORGED description\"", 1),
