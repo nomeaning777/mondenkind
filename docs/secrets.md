@@ -127,8 +127,9 @@ requestable_permission_sets = [
 permission_sets = ["github"] # infra's environments get infra's token
 ```
 
-Every principal that uses a set must declare the secrets the set names; applying
-definitions where that is not the case fails with `UndeclaredSecret`.
+A principal that uses a set need not hold the secrets the set names: the definitions apply
+all the same, and using one that is missing says so ("Not there yet" in
+[Secrets their owners store](#secrets-their-owners-store)).
 
 A secret can be limited to a scope the kind understands, for secrets whose value is derived
 on demand (a GitHub App minting a token for some repositories, for example):
