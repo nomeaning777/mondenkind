@@ -1,7 +1,7 @@
 # Built-in permission sets
 
 ProxyBox brings permission sets of its own for what every deployment needs alike:
-toolchains, package registries, distributions' mirrors and GitHub. They live in
+toolchains, package registries, distributions' mirrors, GitHub and PagerDuty. They live in
 [`sets/builtin.toml`](../sets/builtin.toml), compiled into ProxyBox, and definitions name them
 with the prefix `builtin:`. `mondenkind-proxybox builtin` prints them as this ProxyBox has
 them.
@@ -30,6 +30,7 @@ them.
 | `builtin:github-ssh`         | SSH to GitHub                                                          |
 | `builtin:github`             | GitHub with the owner's token, put into the requests by ProxyBox       |
 | `builtin:github-enterprise`  | a GitHub Enterprise Server with the owner's token (needs `host`)       |
+| `builtin:pagerduty`          | PagerDuty's REST API with the owner's token, put in by ProxyBox        |
 
 ## Naming them
 
@@ -174,6 +175,31 @@ mondenkind user secret put takumi-guard < token.txt   # a tg_anon_... or tg_org_
   be read: give the set to principals that have one.
 - `{ set = "builtin:takumi-guard-token", with = { token = "guard-org" } }` names another
   secret.
+
+## PagerDuty
+
+`builtin:pagerduty` opens PagerDuty's REST API, `api.pagerduty.com` and
+`api.eu.pagerduty.com`, and has ProxyBox put the owner's secret `pagerduty` into the requests
+that carry the placeholder, as `Authorization: Bearer <token>`. Tools get the placeholder as
+`PAGERDUTY_TOKEN`:
+
+```toml
+[users.alice]
+permission_sets = ["builtin:pagerduty"] # alice's sign-in, as alice
+
+[groups.sre]
+permission_sets = ["builtin:pagerduty"] # sre's App, as the App
+```
+
+- Whose token it is follows from who keeps the secret, as for `builtin:github`: a user's
+  `pagerduty` is their sign-in (`mondenkind user pagerduty login`), a group's is a
+  `pagerduty-app`, whose own tokens go in, for all of its scopes.
+- A tool written for an API key sends `Authorization: Token token=<key>`; with the
+  placeholder as the key, the header is replaced whole, and the tool works unchanged.
+- `{ set = "builtin:pagerduty", with = { token = "pagerduty-oncall" } }` names another
+  secret. A set of one's own narrows an App's scopes, which this one does not
+  ([secrets.md](secrets.md#pagerduty)).
+- The Events API (`events.pagerduty.com`) is not in it: it takes a routing key, not a token.
 
 ## What they may hold
 
