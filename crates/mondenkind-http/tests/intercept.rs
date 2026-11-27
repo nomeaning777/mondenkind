@@ -36,6 +36,8 @@ struct Checker {
     responses: Mutex<Vec<(u16, String)>>,
     /// Why a response whose body it asked for was not shown.
     unread: Mutex<Vec<String>>,
+    /// The status of every answer, by the path of its request.
+    answered: Mutex<Vec<(String, u16)>>,
 }
 
 #[async_trait::async_trait]
@@ -79,6 +81,19 @@ impl RequestHandler for Checker {
             return Err(Rejection::new(StatusCode::FORBIDDEN, "that word"));
         }
         Ok(())
+    }
+
+    async fn answered(
+        &self,
+        _peer: SocketAddr,
+        _host: &str,
+        request: &http::request::Parts,
+        status: StatusCode,
+    ) {
+        self.answered
+            .lock()
+            .unwrap()
+            .push((request.uri.path().to_owned(), status.as_u16()));
     }
 
     async fn response(
@@ -285,6 +300,9 @@ async fn start_origin(authority: &Arc<Authority>) -> SocketAddr {
                         String::from_utf8_lossy(&body)
                     );
                     let mut response = hyper::Response::builder().header("x-origin", "yes");
+                    if uri == "/unauthorized" {
+                        response = response.status(StatusCode::UNAUTHORIZED);
+                    }
                     if coded {
                         response = response.header("content-encoding", "gzip");
                     }
@@ -333,6 +351,7 @@ async fn setup() -> Setup {
         bodies: Mutex::new(Vec::new()),
         responses: Mutex::new(Vec::new()),
         unread: Mutex::new(Vec::new()),
+        answered: Mutex::new(Vec::new()),
     });
     let interception = Interception {
         tls: proxy_ca.server_config().unwrap(),
@@ -731,6 +750,52 @@ async fn bodies_are_shown_to_the_handler_when_it_asks() {
     let unread = setup.checker.unread.lock().unwrap();
     assert_eq!(unread.len(), 1, "{unread:?}");
     assert!(unread[0].contains("gzip"), "{}", unread[0]);
+}
+
+#[tokio::test]
+async fn the_handler_hears_the_status_of_every_answer() {
+    let setup = setup().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy_address = listener.local_addr().unwrap();
+    let proxy = HttpProxy::new(setup.handler(), setup.upstream_tls.clone());
+    tokio::spawn(async move { proxy.serve(listener).await.unwrap() });
+    let mut stream = TcpStream::connect(proxy_address).await.unwrap();
+    stream
+        .write_all(b"CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        timeout(IO_TIMEOUT, stream.read_exact(&mut byte))
+            .await
+            .expect("no CONNECT response")
+            .unwrap();
+        head.push(byte[0]);
+    }
+    let responses = https_over(
+        stream,
+        &setup.proxy_ca,
+        &[
+            // Neither body is asked for, and both statuses are heard.
+            "GET /unauthorized HTTP/1.1\r\nHost: origin.test\r\n\r\n",
+            "GET /plain HTTP/1.1\r\nHost: origin.test\r\n\r\n",
+            // One whose body is, as well; and one refused, which reached no origin.
+            "PUT /a HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 2\r\n\r\nhi",
+            "DELETE /x HTTP/1.1\r\nHost: origin.test\r\nConnection: close\r\n\r\n",
+        ],
+    )
+    .await;
+    assert!(responses[0].starts_with("HTTP/1.1 401"), "{}", responses[0]);
+    assert!(responses[3].starts_with("HTTP/1.1 403"), "{}", responses[3]);
+    assert_eq!(
+        *setup.checker.answered.lock().unwrap(),
+        [
+            ("/unauthorized".to_owned(), 401),
+            ("/plain".to_owned(), 200),
+            ("/a".to_owned(), 200),
+        ]
+    );
 }
 
 #[tokio::test]
