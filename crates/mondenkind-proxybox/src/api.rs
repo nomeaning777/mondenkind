@@ -3868,6 +3868,70 @@ addresses = ["10.0.0.7/32"]
     }
 
     #[tokio::test]
+    async fn pagerduty_apps_and_sign_ins_are_never_handed_to_environments() {
+        crate::secrets::test_vault();
+        let file =
+            std::env::temp_dir().join(format!("mondenkind-api-pagerduty-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&file, "pdcs-client-secret\n").unwrap();
+        let definitions = crate::definitions::DefinitionsFile::parse(&format!(
+            "[permission_sets.pd]\nsecrets = [\"pd-app\", \"pagerduty\"]\n\
+             inject = [{{ secret = \"pd-app\", domain = \"api.pagerduty.com\", header = \"X-App\" }}, \
+             {{ secret = \"pagerduty\", domain = \"api.pagerduty.com\", header = \"Authorization\" }}]\n\
+             [users.alice]\npermission_sets = [\"pd\"]\n\
+             [users.alice.secrets.pd-app]\nkind = \"pagerduty-app\"\nfile = \"{}\"\n\
+             client_id = \"c1\"\nsubdomain = \"acme\"\nscopes = [\"incidents.read\"]\n\
+             [environments.dev]\nowner = \"user:alice\"\naddresses = [\"10.0.0.5/32\"]\n",
+            file.display()
+        ))
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let user = mondenkind_store::SecretKind::from_parts(
+            "pagerduty-user",
+            r#"{"app":"user:alice/pd-app","client_id":"c1","subdomain":"acme","region":"us","account_id":"P1","user_id":"P2","sub":"alice@example.com"}"#,
+        )
+        .unwrap();
+        let secret: mondenkind_core::SecretRef = "user:alice/pagerduty".parse().unwrap();
+        let (nonce, sealed) = crate::secrets::test_vault().seal(&secret, "pd-refresh");
+        crate::state::write(&policy)
+            .put_owned_secret(mondenkind_store::OwnedSecret {
+                owner: secret.owner.clone(),
+                name: secret.name.clone(),
+                spec: mondenkind_store::SecretSpec {
+                    kind: user,
+                    source: mondenkind_store::SecretSource::Stored { nonce, sealed },
+                    description: String::new(),
+                    readable: false,
+                },
+                updated_at: Timestamp::now(),
+                updated_by: UserId::new("alice").unwrap(),
+            })
+            .unwrap();
+        // Granted and listed, as what is put into requests; never read, as `mondenkind secret
+        // get` and `exec` would.
+        let (status, json) = env(&policy, DEV_IP, "GET", "/v1/secrets", None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        let kinds: Vec<&str> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|granted| granted["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, ["pagerduty-app", "pagerduty-user"]);
+        for name in ["pd-app", "pagerduty"] {
+            let (status, json) =
+                env(&policy, DEV_IP, "GET", &format!("/v1/secrets/{name}"), None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {json}");
+            assert_eq!(json["code"], "secret_not_readable");
+            assert!(!json.to_string().contains("pd-refresh"), "{json}");
+            assert!(!json.to_string().contains("pdcs-client-secret"), "{json}");
+        }
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[tokio::test]
     async fn an_ssh_login_is_signed_only_as_the_sets_say_and_the_key_stays() {
         use base64::Engine as _;
         use base64::engine::general_purpose::STANDARD;

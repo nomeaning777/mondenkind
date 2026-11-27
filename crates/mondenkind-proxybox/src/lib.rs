@@ -32,6 +32,8 @@ pub mod notify;
 pub mod ntp;
 mod oauth;
 pub mod oidc;
+pub mod pagerduty;
+pub mod pagerduty_login;
 pub mod private_names;
 pub mod resolve;
 pub mod secrets;

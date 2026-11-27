@@ -38,6 +38,7 @@ use crate::env_log::{EnvLog, Event, Subject, What};
 use crate::environment_names::{EnvironmentNames, Named};
 use crate::gcp::{Gcp, Pinning};
 use crate::jwt::Jwt;
+use crate::pagerduty::Pagerduty;
 use crate::private_names::PrivateNames;
 use crate::resolve::{ResolveError, resolve_public};
 use crate::secrets;
@@ -115,6 +116,9 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     /// Makes the access tokens of Google sign-ins that are injected; none in tests that
     /// inject none.
     google: Option<Arc<Google>>,
+    /// Makes the tokens of PagerDuty Apps and sign-ins that are injected; none in tests that
+    /// inject none.
+    pagerduty: Option<Arc<Pagerduty>>,
     /// The names environments have for one another: a connection to one is a connection
     /// into that environment, decided for it and led to where its definition says.
     environment_names: EnvironmentNames,
@@ -352,6 +356,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
             google: None,
+            pagerduty: None,
             environment_names: EnvironmentNames::default(),
             nodes: None,
         }
@@ -414,6 +419,13 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         self
     }
 
+    /// Has `pagerduty` make the tokens of PagerDuty Apps and sign-ins that are injected.
+    /// Before [`with_tls`](Self::with_tls).
+    pub fn with_pagerduty(mut self, pagerduty: Arc<Pagerduty>) -> Self {
+        self.pagerduty = Some(pagerduty);
+        self
+    }
+
     /// Notes `event` for the environment at `peer`, if the address is one's.
     fn note(&self, peer: IpAddr, event: Event) {
         if let Some(environment) = read(&self.policy).identify(peer) {
@@ -471,6 +483,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 pinning: self.pinning.clone(),
                 jwt: self.jwt.clone(),
                 google: self.google.clone(),
+                pagerduty: self.pagerduty.clone(),
             }),
             // The host's network; a connection to a name on the tailnet gets its
             // environment's node's route when it is allowed.
@@ -1067,7 +1080,14 @@ pub struct PolicyRequestHandler {
     jwt: Option<Arc<Jwt>>,
     /// Makes the access tokens of Google sign-ins that are injected.
     google: Option<Arc<Google>>,
+    /// Makes the tokens of PagerDuty Apps and sign-ins that are injected.
+    pagerduty: Option<Arc<Pagerduty>>,
 }
+
+/// The PagerDuty tokens put into a request, by secret: kept on the request, so that the
+/// answer finds which token PagerDuty refused.
+#[derive(Clone, Debug)]
+struct PagerdutySent(Vec<(SecretRef, u64)>);
 
 /// How one injected secret's value is to be obtained for a request: decided under the
 /// policy lock, carried out after it.
@@ -1088,6 +1108,15 @@ enum Plan {
     /// An access token acting as the person signed in to Google.
     Google {
         user: mondenkind_store::google::GoogleUser,
+    },
+    /// A token of a PagerDuty App, for the scopes the grant narrows it to.
+    PagerdutyApp {
+        app: mondenkind_store::pagerduty::PagerdutyApp,
+        scopes: Vec<String>,
+    },
+    /// An access token acting as the person signed in to PagerDuty.
+    PagerdutyUser {
+        user: mondenkind_store::pagerduty::PagerdutyUser,
     },
     /// A stored value read already, for the pinning to judge it: put in as it is.
     Ready(crate::secrets::Secret),
@@ -1146,7 +1175,11 @@ impl Planned {
         {
             return Some(match self.secrets[index].1 {
                 Plan::File(_) | Plan::Ready(_) => Writer::Stored(index),
-                Plan::App { .. } | Plan::User { .. } | Plan::Google { .. } => Writer::Minted,
+                Plan::App { .. }
+                | Plan::User { .. }
+                | Plan::Google { .. }
+                | Plan::PagerdutyApp { .. }
+                | Plan::PagerdutyUser { .. } => Writer::Minted,
             });
         }
         self.tokens
@@ -1200,6 +1233,7 @@ impl PolicyRequestHandler {
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
             google: None,
+            pagerduty: None,
         }
     }
 
@@ -1224,6 +1258,12 @@ impl PolicyRequestHandler {
     /// Has `google` make the access tokens of Google sign-ins that are injected.
     pub fn with_google(mut self, google: Arc<Google>) -> Self {
         self.google = Some(google);
+        self
+    }
+
+    /// Has `pagerduty` make the tokens of PagerDuty Apps and sign-ins that are injected.
+    pub fn with_pagerduty(mut self, pagerduty: Arc<Pagerduty>) -> Self {
+        self.pagerduty = Some(pagerduty);
         self
     }
 
@@ -1828,13 +1868,32 @@ impl PolicyRequestHandler {
                     // The sign-in's access token, for every request: what it may do is
                     // what the person allowed, narrowed by the set's `http`.
                     SecretKind::GoogleUser(user) => Plan::Google { user: user.clone() },
-                    SecretKind::PagerdutyApp(_) | SecretKind::PagerdutyUser(_) => {
-                        warn!(%environment, %name, secret = %injected.secret, "rejected: PagerDuty's tokens are not put into requests yet");
-                        self.secret_failed(environment, &injected.secret, "secret is PagerDuty's");
-                        return Err(bad_gateway(format!(
-                            "secret {} is unavailable: ProxyBox does not put PagerDuty's tokens into requests yet",
-                            injected.secret
-                        )));
+                    SecretKind::PagerdutyUser(user) => Plan::PagerdutyUser { user: user.clone() },
+                    SecretKind::PagerdutyApp(app) => {
+                        // Not asked for: the scope is not looked at.
+                        if !asked_here {
+                            continue;
+                        }
+                        // Checked when the definitions are applied and a request is made;
+                        // here for an App whose scopes shrank since.
+                        match app.narrow(&injected.scope) {
+                            Ok(scopes) => Plan::PagerdutyApp {
+                                app: app.clone(),
+                                scopes,
+                            },
+                            Err(error) => {
+                                warn!(%environment, %name, secret = %injected.secret, %error, "rejected: the grant's scope does not fit the PagerDuty App");
+                                self.secret_failed(
+                                    environment,
+                                    &injected.secret,
+                                    "the grant's scope does not fit the App",
+                                );
+                                return Err(bad_gateway(format!(
+                                    "secret {} is unavailable: scope: {error}",
+                                    injected.secret
+                                )));
+                            }
+                        }
                     }
                     SecretKind::SshKey(_) => {
                         // Refused when the definitions are applied, as above.
@@ -1998,6 +2057,7 @@ impl PolicyRequestHandler {
         } = planned;
         let mut used = Vec::new();
         let mut written: Vec<String> = Vec::new();
+        let mut pagerduty_sent = Vec::new();
         for (injected, plan, others) in chosen {
             if !others.is_empty() {
                 warn!(
@@ -2052,6 +2112,34 @@ impl PolicyRequestHandler {
                         .map_err(|e| unavailable(e.to_string(), "token could not be made"))?
                         .token
                 }
+                Plan::PagerdutyApp { app, scopes } => {
+                    let pagerduty = self.pagerduty.as_ref().ok_or_else(|| {
+                        unavailable(
+                            "this ProxyBox makes no PagerDuty tokens".to_owned(),
+                            "token could not be made",
+                        )
+                    })?;
+                    let made = pagerduty
+                        .app_token(&self.policy, &injected.secret, &app, &scopes)
+                        .await
+                        .map_err(|e| unavailable(e.to_string(), "token could not be made"))?;
+                    pagerduty_sent.push((injected.secret.clone(), made.serial));
+                    made.token
+                }
+                Plan::PagerdutyUser { user } => {
+                    let pagerduty = self.pagerduty.as_ref().ok_or_else(|| {
+                        unavailable(
+                            "this ProxyBox makes no PagerDuty tokens".to_owned(),
+                            "token could not be made",
+                        )
+                    })?;
+                    let made = pagerduty
+                        .user_token(&self.policy, &injected.secret, &user)
+                        .await
+                        .map_err(|e| unavailable(e.to_string(), "token could not be made"))?;
+                    pagerduty_sent.push((injected.secret.clone(), made.serial));
+                    made.token
+                }
             };
             let header = HeaderName::from_bytes(injected.injection.header().as_bytes())
                 .map_err(|_| bad_gateway(format!("{}: invalid header name", injected.injection)))?;
@@ -2090,6 +2178,9 @@ impl PolicyRequestHandler {
             }
             written.push(token.injection.header().to_owned());
             used.push(format!("jwt:{audience}"));
+        }
+        if !pagerduty_sent.is_empty() {
+            request.extensions.insert(PagerdutySent(pagerduty_sent));
         }
         // A header that carried something and that an injection was to replace goes on only
         // as ProxyBox wrote it. Where nothing was put in after all (no installation of an App
@@ -2576,6 +2667,29 @@ impl RequestHandler for PolicyRequestHandler {
             self.count_used(&environment, &name, &uncounted.used);
         }
         Ok(())
+    }
+
+    /// The status of an answer: a `401` to a request ProxyBox put a PagerDuty token into
+    /// drops that token, for the next request to get a new one. The answer goes to the
+    /// environment as it came, and the request is not sent again.
+    async fn answered(
+        &self,
+        _peer: SocketAddr,
+        _host: &str,
+        request: &http::request::Parts,
+        status: StatusCode,
+    ) {
+        if status != StatusCode::UNAUTHORIZED {
+            return;
+        }
+        let (Some(pagerduty), Some(PagerdutySent(sent))) =
+            (&self.pagerduty, request.extensions.get::<PagerdutySent>())
+        else {
+            return;
+        };
+        for (secret, serial) in sent {
+            pagerduty.refused(secret, *serial);
+        }
     }
 
     /// The answer of an exchange: the credential it carries is remembered as the
@@ -3107,6 +3221,7 @@ mod tests {
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
             google: None,
+            pagerduty: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -4164,6 +4279,7 @@ addresses = ["{DEV_IP}/32"]
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
             google: None,
+            pagerduty: None,
         };
         let graphql = |credential: &str| {
             let mut request = parts("POST", "/graphql");
@@ -4528,6 +4644,7 @@ additional_groups = ["docs"]
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
             google: None,
+            pagerduty: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -4763,6 +4880,7 @@ additional_groups = ["docs"]
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
             google: None,
+            pagerduty: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -4955,6 +5073,7 @@ additional_groups = ["docs"]
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
             google: None,
+            pagerduty: None,
         };
         (handler, fake)
     }
@@ -5069,6 +5188,7 @@ additional_groups = ["docs"]
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
             google: Some(Arc::new(crate::google::tests::test_google(base))),
+            pagerduty: None,
         };
         (handler, fake)
     }
@@ -5340,6 +5460,7 @@ additional_groups = ["docs"]
             pinning: Arc::new(gcp_issuing()),
             jwt: None,
             google: None,
+            pagerduty: None,
         };
         let mut bare = exchange(None);
         assert_eq!(
@@ -5856,6 +5977,280 @@ addresses = ["{DEV_IP}/32"]
         );
     }
 
+    /// The address of `ops`, the environment of the group `sre`, in [`pagerduty_handler`].
+    const OPS_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 6);
+
+    /// `sre`, of which alice is a member, keeps `group:sre/pagerduty`, an App of acme's that
+    /// may read incidents and services and write incidents, its client secret in a file; alice
+    /// has signed in through it as `user:alice/pagerduty`. `sets` says what lends them: alice's
+    /// environment `dev` is at `DEV_IP`, sre's `ops` at [`OPS_IP`].
+    async fn pagerduty_handler(
+        sets: &str,
+    ) -> (
+        PolicyRequestHandler,
+        Arc<crate::pagerduty::tests::Fake>,
+        SharedPolicy,
+    ) {
+        use crate::pagerduty::tests::{CLIENT_ID, CLIENT_SECRET, REDIRECT, fake_pagerduty};
+        crate::secrets::test_vault();
+        let (fake, base) = fake_pagerduty().await;
+        let file = std::env::temp_dir().join(format!(
+            "mondenkind-pagerduty-secret-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&file, format!("{CLIENT_SECRET}\n")).unwrap();
+        let text = format!(
+            r#"
+{sets}
+
+[groups.sre.secrets.pagerduty]
+kind = "pagerduty-app"
+file = "{file}"
+client_id = "{CLIENT_ID}"
+subdomain = "acme"
+scopes = ["incidents.read", "services.read", "incidents.write"]
+redirect_uri = "{REDIRECT}"
+
+[environments.ops]
+owner = "group:sre"
+addresses = ["{OPS_IP}/32"]
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["{DEV_IP}/32"]
+"#,
+            file = file.display(),
+        );
+        let definitions = crate::definitions::DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        crate::pagerduty::tests::store(
+            &policy,
+            &crate::pagerduty::tests::secret(),
+            SecretKind::PagerdutyUser(crate::pagerduty::tests::user()),
+            "pd-refresh-0",
+        );
+        let handler = PolicyRequestHandler::new(policy.clone(), minter())
+            .with_pagerduty(Arc::new(crate::pagerduty::tests::test_pagerduty(base)));
+        (handler, fake, policy)
+    }
+
+    /// A request for `path` carrying `authorization`, if any.
+    fn with_authorization(path: &str, authorization: Option<&str>) -> http::request::Parts {
+        let mut request = parts("GET", path);
+        if let Some(authorization) = authorization {
+            request
+                .headers
+                .insert("authorization", authorization.parse().unwrap());
+        }
+        request
+    }
+
+    fn authorization_of(request: &http::request::Parts) -> Option<&str> {
+        request
+            .headers
+            .get("authorization")
+            .map(|value| value.to_str().unwrap())
+    }
+
+    /// The set `pd`, held by sre, lending its App narrowed to `scopes`.
+    fn pagerduty_set(scopes: &str) -> String {
+        format!(
+            r#"
+[permission_sets.pd]
+domains = ["api.pagerduty.com"]
+secrets = [{{ name = "pagerduty", scope = {{ scopes = "{scopes}" }} }}]
+inject = [{{ secret = "pagerduty", domain = "api.pagerduty.com", header = "Authorization", format = "Bearer {{value}}" }}]
+
+[users.alice]
+
+[groups.sre]
+members = ["alice"]
+permission_sets = ["pd"]
+"#
+        )
+    }
+
+    #[tokio::test]
+    async fn a_pagerduty_apps_token_for_the_scope_goes_into_requests_that_ask_for_it() {
+        let (handler, fake, policy) = pagerduty_handler(&pagerduty_set("incidents.read")).await;
+        let peer = SocketAddr::from((OPS_IP, 40000));
+        // A tool that sends PagerDuty's API key form, with the placeholder.
+        let mut asking = with_authorization("/incidents", Some("Token token=mondenkind-injected"));
+        handler
+            .inspect(peer, "api.pagerduty.com", &mut asking)
+            .await
+            .unwrap();
+        assert_eq!(authorization_of(&asking), Some("Bearer pd-app-1"));
+        let calls = fake.calls_of("client_credentials");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["scope"], "as_account-us.acme incidents.read");
+        assert_eq!(calls[0]["client_id"], crate::pagerduty::tests::CLIENT_ID);
+        assert_eq!(
+            counted(&policy, "secret.injected", "api.pagerduty.com"),
+            BTreeMap::from([("group:sre/pagerduty".to_owned(), 1)])
+        );
+        // Kept for the next.
+        let mut again = with_authorization("/services", Some("Bearer mondenkind-injected"));
+        handler
+            .inspect(peer, "api.pagerduty.com", &mut again)
+            .await
+            .unwrap();
+        assert_eq!(authorization_of(&again), Some("Bearer pd-app-1"));
+        // One that does not ask gets nothing, and nothing is made for it.
+        let mut plain = with_authorization("/incidents", None);
+        handler
+            .inspect(peer, "api.pagerduty.com", &mut plain)
+            .await
+            .unwrap();
+        assert_eq!(authorization_of(&plain), None);
+        assert_eq!(fake.calls_of("client_credentials").len(), 1);
+    }
+
+    #[test]
+    fn a_scope_outside_a_pagerduty_apps_scopes_is_refused_when_the_definitions_are_applied() {
+        let text = format!(
+            r#"{}
+[groups.sre.secrets.pagerduty]
+kind = "pagerduty-app"
+file = "/client-secret"
+client_id = "c1"
+subdomain = "acme"
+scopes = ["incidents.read", "services.read", "incidents.write"]
+"#,
+            pagerduty_set("incidents.read,users.read")
+        );
+        let error = crate::definitions::DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("scope users.read is not among the App's scopes"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pagerduty_token_without_a_scope_asked_for_fails_the_request() {
+        let (handler, fake, _policy) =
+            pagerduty_handler(&pagerduty_set("incidents.read,services.read")).await;
+        *fake.left_out.lock().unwrap() = vec!["services.read".to_owned()];
+        let mut asking = with_authorization("/incidents", Some("Bearer mondenkind-injected"));
+        let refused = handler
+            .inspect(
+                SocketAddr::from((OPS_IP, 40000)),
+                "api.pagerduty.com",
+                &mut asking,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status, StatusCode::BAD_GATEWAY);
+        assert!(
+            refused
+                .reason
+                .contains("PagerDuty did not grant services.read"),
+            "{}",
+            refused.reason
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pagerduty_token_refused_401_is_made_again_at_most_once_a_minute() {
+        let (handler, fake, _policy) = pagerduty_handler(&pagerduty_set("incidents.read")).await;
+        let peer = SocketAddr::from((OPS_IP, 40000));
+        async fn send(handler: &PolicyRequestHandler, peer: SocketAddr) -> http::request::Parts {
+            let mut request = with_authorization("/incidents", Some("Bearer mondenkind-injected"));
+            handler
+                .inspect(peer, "api.pagerduty.com", &mut request)
+                .await
+                .unwrap();
+            request
+        }
+        let first = send(&handler, peer).await;
+        assert_eq!(authorization_of(&first), Some("Bearer pd-app-1"));
+        // An answer that is no 401 keeps it.
+        handler
+            .answered(peer, "api.pagerduty.com", &first, StatusCode::FORBIDDEN)
+            .await;
+        assert_eq!(
+            authorization_of(&send(&handler, peer).await),
+            Some("Bearer pd-app-1")
+        );
+        // PagerDuty refuses it ("Revoke All Tokens"): the next request gets a new one.
+        handler
+            .answered(peer, "api.pagerduty.com", &first, StatusCode::UNAUTHORIZED)
+            .await;
+        let second = send(&handler, peer).await;
+        assert_eq!(authorization_of(&second), Some("Bearer pd-app-2"));
+        // Refused again within the minute: kept, and PagerDuty is not asked again.
+        handler
+            .answered(peer, "api.pagerduty.com", &second, StatusCode::UNAUTHORIZED)
+            .await;
+        assert_eq!(
+            authorization_of(&send(&handler, peer).await),
+            Some("Bearer pd-app-2")
+        );
+        assert_eq!(fake.calls_of("client_credentials").len(), 2);
+        // A request ProxyBox put nothing into drops nothing.
+        let plain = with_authorization("/incidents", None);
+        handler
+            .answered(peer, "api.pagerduty.com", &plain, StatusCode::UNAUTHORIZED)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn builtin_pagerduty_puts_in_a_users_sign_in_and_a_groups_app() {
+        let (handler, fake, _policy) = pagerduty_handler(
+            r#"
+[users.alice]
+permission_sets = ["builtin:pagerduty"]
+
+[groups.sre]
+members = ["alice"]
+permission_sets = ["builtin:pagerduty"]
+"#,
+        )
+        .await;
+        // alice's environment: her sign-in, on either region's host.
+        let dev = SocketAddr::from((DEV_IP, 40000));
+        let mut mine = with_authorization("/users/me", Some("Token token=mondenkind-injected"));
+        handler
+            .inspect(dev, "api.pagerduty.com", &mut mine)
+            .await
+            .unwrap();
+        assert_eq!(
+            authorization_of(&mine),
+            Some("Bearer pd-user-1-from-pd-refresh-0")
+        );
+        let mut eu = with_authorization("/users/me", Some("Bearer mondenkind-injected"));
+        handler
+            .inspect(dev, "api.eu.pagerduty.com", &mut eu)
+            .await
+            .unwrap();
+        assert_eq!(
+            authorization_of(&eu),
+            Some("Bearer pd-user-1-from-pd-refresh-0")
+        );
+        // sre's environment: the App's own token, for all its scopes.
+        let ops = SocketAddr::from((OPS_IP, 40000));
+        let mut theirs = with_authorization("/incidents", Some("Bearer mondenkind-injected"));
+        handler
+            .inspect(ops, "api.pagerduty.com", &mut theirs)
+            .await
+            .unwrap();
+        assert_eq!(authorization_of(&theirs), Some("Bearer pd-app-2"));
+        assert_eq!(
+            fake.calls_of("client_credentials")[0]["scope"],
+            "as_account-us.acme incidents.read incidents.write services.read"
+        );
+        assert_eq!(fake.calls_of("refresh_token").len(), 1);
+    }
+
     #[tokio::test]
     async fn other_accounts_fall_back_to_the_default_installation() {
         let (seen, base) = crate::github::tests::fake_github().await;
@@ -5871,6 +6266,7 @@ addresses = ["{DEV_IP}/32"]
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
             google: None,
+            pagerduty: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -5947,6 +6343,7 @@ addresses = ["{DEV_IP}/32"]
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
             google: None,
+            pagerduty: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -5995,6 +6392,7 @@ addresses = ["{DEV_IP}/32"]
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
             google: None,
+            pagerduty: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         handler
