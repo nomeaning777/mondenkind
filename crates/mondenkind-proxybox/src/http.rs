@@ -1143,6 +1143,10 @@ struct Uncounted {
 const NEEDS_RECOGNIZED: &str =
     "the request requires a GCP credential that ProxyBox recognizes for this environment";
 
+/// Why a secret to be put into a request is unavailable when neither the definitions nor its
+/// owner hold it, whatever it was. A sign-in comes first: storing one by hand is refused.
+const NOT_HELD: &str = "neither the definitions nor its owner hold it (it was removed, or never stored); if it was a sign-in, its owner signs in again, and otherwise stores one with `mondenkind user secret put`";
+
 /// What [`PolicyRequestHandler::inject`] puts into a request, as decided: one secret or
 /// token for each header it fills, and the headers it is to replace.
 pub(crate) struct Planned {
@@ -1819,18 +1823,27 @@ impl PolicyRequestHandler {
             let owner = policy.environment(environment).map(|env| env.owner.clone());
             let mut applicable = Vec::new();
             for injected in found {
+                // A set may name a secret its owner has not stored, or has removed: a sign-in
+                // ended with `user secret rm`, say. What it was is not known any more, so
+                // what is said fits every kind.
                 let Some(spec) = policy
                     .definitions()
                     .secret(&injected.secret.owner, &injected.secret.name)
                 else {
-                    warn!(%environment, %name, secret = %injected.secret, "rejected: an injected secret is no longer declared");
-                    self.secret_failed(
+                    warn!(%environment, %name, secret = %injected.secret, "rejected: neither the definitions nor its owner hold an injected secret");
+                    self.env_log.record(
                         environment,
-                        &injected.secret,
-                        "secret is no longer declared",
+                        Event::failed(
+                            What::Secret,
+                            Subject::Secret(injected.secret.clone()),
+                            "neither the definitions nor its owner hold the secret",
+                        )
+                        .advice(
+                            "tell its owner: it was removed or never stored; if it was a sign-in, they sign in again, and otherwise store it",
+                        ),
                     );
                     return Err(bad_gateway(format!(
-                        "secret {} is unavailable: it is no longer declared",
+                        "secret {} is unavailable: {NOT_HELD}",
                         injected.secret
                     )));
                 };
@@ -6268,6 +6281,80 @@ permission_sets = ["builtin:pagerduty"]
             "as_account-us.acme incidents.read incidents.write services.read"
         );
         assert_eq!(fake.calls_of("refresh_token").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_secret_not_held_says_to_sign_in_again_or_store_it_whatever_its_kind() {
+        let (handler, fake, policy) = pagerduty_handler(
+            r#"
+[permission_sets.tracker]
+domains = ["api.tracker.example"]
+secrets = ["tracker"]
+inject = [{ secret = "tracker", domain = "api.tracker.example", header = "Authorization", format = "Bearer {value}" }]
+
+[users.alice]
+permission_sets = ["builtin:pagerduty", "tracker"]
+
+[groups.sre]
+members = ["alice"]
+"#,
+        )
+        .await;
+        let dev = SocketAddr::from((DEV_IP, 40000));
+        let refused = |secret: &str| {
+            format!(
+                "secret {secret} is unavailable: neither the definitions nor its owner hold it (it was removed, or never stored); if it was a sign-in, its owner signs in again, and otherwise stores one with `mondenkind user secret put`"
+            )
+        };
+        // alice ends her sign-in (`mondenkind user secret rm pagerduty`); the set still
+        // names it.
+        let alice = crate::pagerduty::tests::alice();
+        assert!(
+            crate::state::write(&policy)
+                .delete_owned_secret(
+                    &Principal::User(alice.clone()),
+                    &mondenkind_core::SecretName::new("pagerduty").unwrap(),
+                    &alice,
+                    Timestamp::now(),
+                )
+                .unwrap()
+        );
+        let mut request = with_authorization("/users/me", Some("Bearer mondenkind-injected"));
+        let rejection = handler
+            .inspect(dev, "api.pagerduty.com", &mut request)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(rejection.reason, refused("user:alice/pagerduty"));
+        assert!(fake.calls.lock().unwrap().is_empty());
+        // A secret of another kind that was never stored is said the same way.
+        let mut request = with_authorization("/issues", Some("Bearer mondenkind-injected"));
+        let rejection = handler
+            .inspect(dev, "api.tracker.example", &mut request)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(rejection.reason, refused("user:alice/tracker"));
+        // The environment's log says so of each, and who can mend it.
+        let failed: Vec<_> = handler
+            .env_log
+            .entries(&EnvironmentId::new("dev").unwrap(), None)
+            .into_iter()
+            .filter(|entry| entry.outcome == crate::env_log::Outcome::Failed)
+            .map(|entry| (entry.target, entry.reason, entry.advice))
+            .collect();
+        let advice = Some(
+            "tell its owner: it was removed or never stored; if it was a sign-in, they sign in again, and otherwise store it"
+                .to_owned(),
+        );
+        let reason = "neither the definitions nor its owner hold the secret".to_owned();
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        for target in ["user:alice/pagerduty", "user:alice/tracker"] {
+            assert!(
+                failed.contains(&(target.to_owned(), reason.clone(), advice.clone())),
+                "{target}: {failed:?}"
+            );
+        }
     }
 
     #[tokio::test]
