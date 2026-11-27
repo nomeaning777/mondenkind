@@ -498,6 +498,7 @@ async fn delete_owned_secret(
             owner: owner.to_string(),
             name: name.to_string(),
             sign_in: None,
+            kind: None,
         }));
     }
     let secret = mondenkind_core::SecretRef::new(owner.clone(), name.clone());
@@ -527,6 +528,7 @@ async fn delete_owned_secret(
     Ok(Json(api::DeletedSecret {
         owner: owner.to_string(),
         name: name.to_string(),
+        kind: sign_in.as_ref().map(|_| "github-user".to_owned()),
         sign_in,
     }))
 }
@@ -1473,7 +1475,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(
             json,
-            json!({ "owner": "user:alice", "name": "github", "sign_in": { "state": "ended" } })
+            json!({ "owner": "user:alice", "name": "github", "sign_in": { "state": "ended" }, "kind": "github-user" })
         );
         // The stored refresh token is used up (GitHub takes only ghr_2 now, which nobody
         // kept), and every user token is revoked: the cached one, the narrowed one, and the

@@ -811,17 +811,19 @@ pub struct InjectionTarget {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoreSecret {
-    /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app` or
-    /// `google-oauth-client`.
+    /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app`,
+    /// `google-oauth-client` or `pagerduty-app`.
     #[serde(default = "default_secret_kind")]
     pub kind: String,
-    /// The value: a token, or a GitHub App's private key in PEM. Never given back.
+    /// The value: a token, a GitHub App's private key in PEM, or an OAuth client's secret.
+    /// Never given back.
     pub value: String,
     /// What it is, for approvers and environments.
     #[serde(default)]
     pub description: String,
     /// A GitHub App's `app_id`, `installations` and the rest, as a definitions file has them;
-    /// an OAuth client's `client_id`.
+    /// an OAuth client's `client_id`; a PagerDuty App's `client_id`, `subdomain`, `region`,
+    /// `scopes` and `redirect_uri`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
     /// Whether environments that hold the secret may read its value. It can be said only
@@ -878,12 +880,17 @@ pub struct GenerateSshKey {
 pub struct DeletedSecret {
     pub owner: String,
     pub name: String,
-    /// For a sign-in (`github-user`): how ending it on GitHub went.
+    /// For a sign-in (`github-user`, `pagerduty-user`): how ending it went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignInEnd>,
+    /// For a sign-in: its kind, which says whose `sign_in` is. A ProxyBox from before
+    /// PagerDuty's sign-ins leaves it out, and its sign-ins are GitHub's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
-/// How ending a forgotten sign-in on GitHub went.
+/// How ending a forgotten sign-in went: on GitHub, which revokes; for PagerDuty, which
+/// cannot, ProxyBox forgetting what it kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignInEnd {
     pub state: SignInEndState,
@@ -898,7 +905,9 @@ pub enum SignInEndState {
     /// No token of it works any more.
     Ended,
     /// Its refresh token works no more, but a user token of it could not be revoked: it
-    /// lapses on its own, within eight hours.
+    /// lapses on its own, within eight hours. Of PagerDuty, which has no way to revoke a
+    /// token: ProxyBox forgot what it kept, and the access tokens it was given lapse within a
+    /// day; `reason` says how to end them sooner.
     Lapsing,
     /// Its refresh token could not be used up, and may still work.
     Alive,
@@ -1016,6 +1025,77 @@ pub struct GoogleLoginCode {
 impl std::fmt::Debug for GoogleLoginCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GoogleLoginCode").finish_non_exhaustive()
+    }
+}
+
+/// Signing in to PagerDuty, from `POST /v1/pagerduty/logins` on the user API: through which
+/// `pagerduty-app`, for what, and the name the resulting `pagerduty-user` secret is stored
+/// under. PagerDuty sends the person back to the App's `redirect_uri`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartPagerdutyLogin {
+    /// `owner/name` of a `pagerduty-app` the person keeps or a group of theirs keeps.
+    pub app: String,
+    /// The secret's name; `pagerduty` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The scopes to ask for, among the App's; all of the App's when empty. `openid` is
+    /// always asked for besides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// Ask only for scopes that read (`….read`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readonly: bool,
+}
+
+/// Where a sign-in to PagerDuty is: waiting for the code PagerDuty gives the person, trading
+/// it for tokens, done, or failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PagerdutyLoginState {
+    Waiting,
+    Exchanging,
+    Done,
+    Failed,
+}
+
+/// A sign-in to PagerDuty, from `POST /v1/pagerduty/logins`, `GET /v1/pagerduty/logins/{id}`
+/// and `POST /v1/pagerduty/logins/{id}/code`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagerdutyLogin {
+    pub id: String,
+    pub state: PagerdutyLoginState,
+    /// Where the person signs in, with everything PagerDuty needs to know.
+    pub authorization_url: String,
+    /// Where PagerDuty sends them back: the App's `redirect_uri`.
+    pub redirect_uri: String,
+    /// When the sign-in stops waiting for its code.
+    pub expires_at: Timestamp,
+    /// `user:<you>/<name>`, where the sign-in is stored.
+    pub secret: String,
+    /// Who signed in, once done: `alice@example.com on acme`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// What PagerDuty allowed, once done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// What was asked for and not allowed, once done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// Why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Body of `POST /v1/pagerduty/logins/{id}/code`: what PagerDuty sent the person back with.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct PagerdutyLoginCode {
+    pub code: String,
+    pub state: String,
+}
+
+impl std::fmt::Debug for PagerdutyLoginCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PagerdutyLoginCode").finish_non_exhaustive()
     }
 }
 

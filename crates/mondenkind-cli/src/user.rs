@@ -833,6 +833,7 @@ mod tests {
             owner: "user:alice".into(),
             name: "github".into(),
             sign_in,
+            kind: None,
         };
         assert_eq!(forgot(&deleted(None)), "forgot user:alice/github\n");
         assert_eq!(
