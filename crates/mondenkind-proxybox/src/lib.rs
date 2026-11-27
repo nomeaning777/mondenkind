@@ -43,6 +43,8 @@ pub mod state;
 pub mod tailnet;
 #[cfg(test)]
 mod temporary_tests;
+#[cfg(test)]
+mod test_log;
 pub mod user_api;
 pub mod warpgate;
 pub mod warpgate_login;

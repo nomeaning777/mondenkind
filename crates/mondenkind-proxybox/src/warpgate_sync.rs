@@ -6422,29 +6422,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// What a log is written to, for a test to read.
-    #[derive(Clone, Default)]
-    struct Written(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Written {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl tracing_subscriber::fmt::MakeWriter<'_> for Written {
-        type Writer = Self;
-
-        fn make_writer(&self) -> Self {
-            self.clone()
-        }
-    }
-
     #[tokio::test]
     async fn what_somebody_wrote_at_warpgate_makes_no_line_of_its_own_in_the_log() {
         let (warpgate, _, mut keeper) = keeper(staging()).await;
@@ -6457,14 +6434,9 @@ pub(crate) mod tests {
 
         // The log as ProxyBox writes it, for as long as the round is gone through. All of
         // this test is on one thread, the Warpgate it speaks to included.
-        let written = Written::default();
-        let log = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_writer(written.clone())
-            .finish();
-        let logging = tracing::subscriber::set_default(log);
+        let log = crate::test_log::capture();
         let report = keeper.round(at(NOW)).await.unwrap();
-        drop(logging);
+        let written = log.finish();
         let strangers = report.strangers.unwrap();
         let removed: Vec<bool> = strangers.iter().map(|one| one.removed.is_ok()).collect();
         assert_eq!(removed, [true, false]);
@@ -6473,7 +6445,6 @@ pub(crate) mod tests {
         // and what was said of it, where it is removed; the second's name, in what is
         // wrong after the round; and Warpgate's reason, where the call is refused and
         // again in what is wrong.
-        let written = String::from_utf8(written.0.lock().unwrap().clone()).unwrap();
         for (said, times) in [
             ("\"mk.gone\\nFORGED name\"", 1),
             ("\"by hand\\nFORGED description\"", 1),
