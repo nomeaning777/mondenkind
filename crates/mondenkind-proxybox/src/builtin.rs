@@ -12,8 +12,11 @@
 //! none and takes a plain host name only, never a pattern.
 //!
 //! What differs from one ProxyBox to another stays in the definitions: built-in sets have no
-//! MCP servers, GCP roles or audiences. They may name secrets, which are then the owner's of
-//! that name, as for any set.
+//! GCP roles or audiences. They may name secrets, which are then the owner's of that name, as
+//! for any set. MCP servers that are the same everywhere, Google's Workspace servers for one,
+//! are declared in the same file (`[mcp_servers]`), and are the only ones its sets grant.
+//! Definitions whose sets name one, built-in or their own (to allow fewer of its tools), take
+//! it in, under a name no definitions file may declare.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -21,13 +24,13 @@ use std::sync::OnceLock;
 use mondenkind_core::BUILTIN_PREFIX;
 use serde::Deserialize;
 
-use crate::definitions::{DefinitionsError, PermissionSetConfig};
+use crate::definitions::{DefinitionsError, McpServerConfig, PermissionSetConfig};
 
 /// The built-in sets, as written.
 pub const SOURCE: &str = include_str!("../../../sets/builtin.toml");
 
 /// What a built-in set may not have: what only one ProxyBox's definitions can say.
-const LOCAL_ONLY: [&str; 4] = ["mcp", "gcp", "gcp_hosts", "jwt"];
+const LOCAL_ONLY: [&str; 3] = ["gcp", "gcp_hosts", "jwt"];
 
 /// A parameter of a built-in set.
 #[derive(Debug, Deserialize)]
@@ -56,6 +59,21 @@ fn sets() -> &'static BTreeMap<String, toml::Table> {
                 (name.clone(), set)
             })
             .collect()
+    })
+}
+
+/// The MCP servers the built-in sets grant, by name, as written.
+pub fn mcp_servers() -> &'static BTreeMap<String, McpServerConfig> {
+    static SERVERS: OnceLock<BTreeMap<String, McpServerConfig>> = OnceLock::new();
+    SERVERS.get_or_init(|| {
+        let file: toml::Table = toml::from_str(SOURCE).expect("sets/builtin.toml is TOML");
+        match file.get("mcp_servers") {
+            Some(servers) => servers
+                .clone()
+                .try_into()
+                .expect("sets/builtin.toml's [mcp_servers] are MCP servers"),
+            None => BTreeMap::new(),
+        }
     })
 }
 
@@ -145,6 +163,20 @@ pub fn instantiate(
         return Err(DefinitionsError::BuiltinSource(format!(
             "{name}: has {field}, which only the definitions may say"
         )));
+    }
+    // An MCP server a built-in set grants is one of the file's own.
+    for rule in set
+        .get("mcp")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let server = rule.get("server").and_then(toml::Value::as_str);
+        if !server.is_some_and(|server| mcp_servers().contains_key(server)) {
+            return Err(DefinitionsError::BuiltinSource(format!(
+                "{name}: mcp names server {server:?}, which sets/builtin.toml does not declare"
+            )));
+        }
     }
     toml::Value::Table(set)
         .try_into()

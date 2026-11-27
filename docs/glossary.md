@@ -84,15 +84,17 @@ keeps requests, the address book and the records of secrets handed out.
 is: `opaque` (a plain value), `github-token`, `github-app` (installation tokens minted on
 demand, narrowed by a **scope**), `github-oauth-app` (a GitHub App people sign in through,
 lent by no set), `github-user` (a person's **sign-in**, tokens acting as them minted from
-it, narrowed the same way), `pagerduty-app` (a PagerDuty Scoped OAuth App: its own tokens,
-narrowed by a scope to some of its permissions, and people sign in through it) and
-`pagerduty-user` (a person's sign-in to PagerDuty). Its value is in a file the definitions
-name, read only when used, or **stored by its owner** through the user API (`mondenkind user
-secret put`), sealed with ProxyBox's key. A secret is **injected**: put into requests to named
-hosts and headers by ProxyBox, so that the environment never sees it and tools get a
-**placeholder** (`mondenkind-injected`) instead. Only a secret marked **readable** is also
-**handed out** (`mondenkind secret get`, or to one command with `mondenkind secret exec`;
-recorded). An owner says so when storing a value, and can afterwards only take it back.
+it, narrowed the same way), `google-oauth-client` (a Google OAuth client people sign in
+through, lent by no set), `google-user` (a person's sign-in to Google, access tokens acting as
+them made from it), `pagerduty-app` (a PagerDuty Scoped OAuth App: its own tokens, narrowed by
+a scope to some of its permissions, and people sign in through it) and `pagerduty-user` (a
+person's sign-in to PagerDuty). Its value is in a file the definitions name, read only when
+used, or **stored by its owner** through the user API (`mondenkind user secret put`), sealed
+with ProxyBox's key. A secret is **injected**: put into requests to named hosts and headers
+by ProxyBox, so that the environment never sees it and tools get a **placeholder**
+(`mondenkind-injected`) instead. Only a secret marked **readable** is also **handed out**
+(`mondenkind secret get`, or to one command with `mondenkind secret exec`; recorded). An
+owner says so when storing a value, and can afterwards only take it back.
 
 **Temporary secret** (`mondenkind request --temporary-secret`) — A secret an environment
 declares in a request, under a name beginning with `temporary-`, saying where ProxyBox puts
@@ -103,10 +105,11 @@ ProxyBox keeps the value sealed while the request is in force and deletes it whe
 expires, is revoked, is **given back** by the environment (`mondenkind secret release`), or
 its environment is gone (`docs/secrets.md`).
 
-**Sign-in** (`mondenkind user github login`) — A person signing in to GitHub through a
-`github-oauth-app`, entering a code on GitHub. ProxyBox keeps the refresh token GitHub gives
-as the person's `github-user` secret, mints tokens acting as them from it, renews it while
-it is in use, and ends it on GitHub when it is removed or replaced (`docs/secrets.md`). A
+**Sign-in** (`mondenkind user github login`, `mondenkind user google login`) — A person
+signing in to GitHub through a `github-oauth-app`, entering a code on GitHub, or to Google
+through a `google-oauth-client`, consenting in their browser. ProxyBox keeps the refresh
+token as the person's `github-user` or `google-user` secret, makes tokens acting as them from
+it, and ends it on GitHub or Google when it is removed or replaced (`docs/secrets.md`). A
 sign-in to PagerDuty (`mondenkind user pagerduty login`) goes through a `pagerduty-app` in
 the person's browser, and is kept as their `pagerduty-user`; PagerDuty cannot revoke a
 token, so removing it forgets what ProxyBox kept, and the tokens already given lapse within

@@ -44,7 +44,7 @@ readable = true # handed out to the environments that hold it; left out, it is o
   value is only ever put into requests, and reading it is refused (`secret_not_readable`).
   A set that gives such a secret as a variable (`env`, `exec_env`) is refused when the
   definitions are applied, since the variable could never be filled. A `github-oauth-app`,
-  a `pagerduty-app` and a sign-in are never readable.
+  a `google-oauth-client`, a `pagerduty-app` and a sign-in are never readable.
 
 A secret says what the value is. How tools in an environment see it (which variable, or a
 placeholder for a value ProxyBox injects) is the permission set's business: see
@@ -675,6 +675,198 @@ group that keeps it the App's own token ([builtin-sets.md](builtin-sets.md)).
 - To use both in one environment, a person's sign-in and a group's App, write the sets
   yourself, and have one of the two answer to a name (`placeholder =
   "mondenkind-injected:user"`, [below](#injecting-them-into-requests)).
+
+## Google as a person: signing in
+
+People sign in to Google, and their environments use Google's APIs and Workspace's MCP
+servers as them, through a Google OAuth client, the way a GitHub sign-in goes through an App.
+Two kinds of secret take part:
+
+- `google-oauth-client`: the client people sign in through. Its value is the client secret;
+  it says its `client_id`. Any principal may keep one, a group for its members say. No set
+  lends it, and it is never readable.
+- `google-user`: a person's sign-in. Signing in makes it, as the person's own secret; it is
+  never stored by hand nor declared in the definitions. It holds the refresh token Google
+  gave, sealed like any stored value, the client it came through, who signed in (Google's
+  `sub` and the address) and the scopes they allowed.
+
+### Agents and Google's MCP servers
+
+Google's Workspace AI Tools Addendum, in force from 1 February 2027, has AI agents, and the
+tools they run, reach Workspace data through Google's MCP servers and not around them; an
+agent that calls the REST APIs directly is held to a lower quota. That binds agents, not
+ProxyBox: environments are used by people too, and ProxyBox puts a sign-in wherever the sets
+say, REST and MCP alike. Which sets an agent holds is the deployment's choice. Give agents
+the MCP sets (`builtin:google-gmail` and the others, [below](#sets-for-it)), and keep
+`builtin:google-apis` for people's tools.
+
+### The client
+
+In the Google Auth Platform of a Cloud project:
+
+- create a client of type **Desktop app**: the person's CLI takes Google's redirect on
+  127.0.0.1;
+- turn on **Use this client for an AI-powered agent**. Workspace's MCP servers refuse the
+  tokens of a client without it (`invalid token`); it grants nothing more;
+- choose its audience:
+  - one person with a personal Gmail account: user type **Personal**, the client kept as
+    `user:<them>`. It needs no verification, and is not held to the seven days a sign-in
+    lasts in an External app that is still in Testing;
+  - the people of a Google Workspace organization: user type **Internal**, made by an
+    administrator in the organization's project, kept by a group (or in the definitions)
+    its members draw on.
+
+  Several personal Gmail accounts on one client is not what this is made for.
+- use the Cloud project for mondenkind alone. Google keeps one grant for a person and a
+  project, whichever of the project's clients they signed in through, and ending one
+  sign-in ends it whole, the tokens of every client of the project
+  ([below](#ending-a-google-sign-in)). Another tool signing in through a client of the same
+  project would lose its sign-ins with it.
+
+Then keep it, as yourself or for a group of yours:
+
+```sh
+echo '{ "client_id": "1234-xxxx.apps.googleusercontent.com" }' > client.json
+mondenkind user secret put google-login --kind google-oauth-client \
+  --config client.json --value-file client-secret.txt
+```
+
+or in the definitions:
+
+```toml
+[groups.staff.secrets.google-login]
+kind = "google-oauth-client"
+file = "/etc/mondenkind/secrets/staff/google-login" # the client secret
+client_id = "1234-xxxx.apps.googleusercontent.com"
+```
+
+A client ID must be in the form Google gives a Desktop app's,
+`<project number>-<letters>.apps.googleusercontent.com`. One that is not is refused, and the
+error does not repeat it, in case it is the client secret pasted in the wrong place.
+
+### Signing in
+
+```sh
+mondenkind user google login --client group:staff/google-login --server gmail --server calendar
+# the browser opens Google's sign-in; once the person consents:
+# signed in as alice@example.com; stored user:alice/google
+```
+
+- Anyone signs in through a client they keep or a group of theirs keeps. The CLI waits on
+  127.0.0.1 for Google to send the browser back and hands ProxyBox the code, which ProxyBox
+  trades for tokens with the client secret and PKCE. The refresh token never passes through
+  the CLI. A code is taken once, from whoever started the sign-in, with the sign-in's
+  `state`.
+- `--server <product>` asks for what that Workspace MCP server needs, as Google's guides list
+  it: `gmail`, `calendar`, `drive`, `docs`, `sheets`, `slides`, `chat`, `tasks`, `people`.
+  `--scope gmail.send` asks for one scope (short for
+  `https://www.googleapis.com/auth/gmail.send`; a scope written out works too), and may be
+  given more than once. `--readonly` asks only for scopes that read, and refuses a `--scope`
+  not known to only read. `openid` and `email` are always asked for besides, to know who
+  signed in.
+- What the sign-in may do is what the person allowed on the consent screen. A scope left out
+  there is not stored, and the CLI says which ones were left out.
+- `--no-browser`, for a machine without one: the CLI prints the address to sign in at, binds
+  nothing, and reads back the address the browser ends up at, which does not load.
+- The sign-in is stored as `user:<them>/google`, the name the built-in sets use; `--name`
+  picks another. A name that holds another kind of secret is left alone.
+- `mondenkind user secret list` shows it as a `google-user`, with who and what:
+  `alice@example.com (gmail.readonly, calendar.events.readonly, …)`.
+- One sign-in per Google account and Cloud project, Google keeping one grant for the two: the
+  same account through a client of the same project under a second name is refused. Use the
+  one kept, or remove it first. ProxyBox knows a client's project by the number its client
+  ID starts with (`1234-….apps.googleusercontent.com` is of project 1234).
+- A sign-in waits ten minutes for its code, three at a time per person. Google's errors are
+  said as Google gave them.
+- On the audit trail as any stored secret: `secret.stored`.
+
+### Its tokens
+
+- When a request needs one, ProxyBox makes an access token from the refresh token. It lasts
+  an hour and is kept in memory alone, until shortly before it expires.
+- It goes into requests where the sets say, as any secret does: into REST APIs through the
+  intercepting proxy, into MCP servers through the relay. A sign-in takes no scope; a set
+  narrows what it lets through with its `http` (methods and paths) or its `mcp` tools.
+- Tools that insist on a token get the placeholder, `mondenkind-injected`, which ProxyBox
+  replaces.
+- A sign-in is never handed out: `secret get` refuses it.
+- Its tokens are made and sent only while the client signed in through is still that client.
+  A client secret removed, or replaced by another client's, stops the sign-ins made through
+  it.
+- A sign-in the person revoked, or that lapsed, says so when it is used, and asks to sign in
+  again with `mondenkind user google login`.
+
+### Sets for it
+
+`builtin:google-apis` puts the sign-in into Workspace's REST APIs, for people's tools:
+`gmail`, `docs`, `sheets`, `slides`, `chat`, `people` and `tasks.googleapis.com`, and on
+`www.googleapis.com`, which Cloud Storage shares, only Drive, Calendar, Gmail and Tasks
+(`/drive/**`, `/upload/drive/**`, `/batch/drive/**`, `/calendar/**`, `/batch/calendar/**`,
+`/gmail/**`, `/upload/gmail/**`, `/tasks/**`). Tools send `Authorization: Bearer
+mondenkind-injected`.
+
+`builtin:google-gmail`, `-calendar`, `-drive`, `-docs`, `-sheets`, `-slides`, `-chat`,
+`-tasks` and `-people` each lend one of Google's MCP servers, `google-<product>`, with every
+tool, and put the sign-in into it. A set of the definitions names the same server to lend
+fewer tools:
+
+```toml
+[permission_sets.mail-read]
+mcp = [{ server = "google-gmail", tools = ["search_threads", "get_thread"] }]
+secrets = ["google"]
+inject = [
+  { secret = "google", domain = "gmailmcp.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+]
+```
+
+`token` names another sign-in: `{ set = "builtin:google-gmail", with = { token = "google-work" } }`.
+
+Google's servers ask the person to confirm heavy operations (sending, sharing, deleting)
+through MCP's form elicitation. For an MCP host that does not support elicitation, Google
+serves `/mcp/v1self` beside `/mcp/v1`, with only the tools that do without it; People's
+server uses no elicitation and has none. Declare it as a server of your own, under a name of
+your own:
+
+```toml
+[mcp_servers.gmail-self]
+url = "https://gmailmcp.googleapis.com/mcp/v1self"
+```
+
+### With GCP's pinned credentials
+
+Where `gcp_hosts` pins Google's credentials ([gcp.md](gcp.md#pinned-credentials)), a request
+whose `Authorization` ProxyBox fills with a `google-user`, chosen over every other secret
+and token that wanted the header, is not held to the pinning: what goes to Google is then
+ProxyBox's own credential, not one brought in from elsewhere. That does not hold on
+`sts.googleapis.com`, `oauth2.googleapis.com` and `iamcredentials.googleapis.com`, where
+Google's credentials are made from others.
+
+### Ending a Google sign-in
+
+`mondenkind user secret rm google` forgets the sign-in, revokes its refresh token at Google
+and drops the access token kept for it:
+
+```
+forgot user:alice/google; the sign-in is ended on Google
+```
+
+- Google's revocation ends the whole grant of the account and the Cloud project: every token
+  of every client of the project. That is why one sign-in is kept per account and project,
+  and why it is done while no sign-in through a client of the project is trading its code:
+  none of the same grant is stored only to be ended with it.
+- Signing in again under the name ends the sign-in stored there. One through a client of the
+  same project shares the new one's grant: it is ended when the new one starts, before the
+  browser goes to Google, and forgotten here however that went; should the new sign-in go no
+  further, there is none. One of another grant (another project, or another account stored
+  under the name meanwhile) is ended once the new one is stored, unless a sign-in of its
+  grant is kept by then. The CLI says which, and how it went: both, when one was ended at
+  the start and another once the new one was stored.
+- How it went is one of two. `ended`: Google revoked it, or had already. `alive`: it could
+  not be revoked (Google did not answer, say) and may still work; the answer points to
+  `https://myaccount.google.com/permissions`, where the person can remove the project's
+  access themselves.
+
+So remove sign-ins before the client they were made through.
 
 ## Injecting them into requests
 

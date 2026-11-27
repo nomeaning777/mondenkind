@@ -129,10 +129,16 @@ impl GoogleUser {
         self.client_id == client.client_id
     }
 
-    /// Whether `other` is a sign-in of the same Google account through the same client.
-    /// Google keeps one grant for the two together, which ending either ends.
+    /// The Cloud project the client signed in through belongs to: see [`project_of`].
+    pub fn project(&self) -> &str {
+        project_of(&self.client_id)
+    }
+
+    /// Whether `other` is a sign-in of the same Google account through a client of the same
+    /// Cloud project. Google keeps one grant for the two together: revoking any token of it
+    /// ends every token of every client of the project.
     pub fn same_grant(&self, other: &GoogleUser) -> bool {
-        self.sub == other.sub && self.client_id == other.client_id
+        self.sub == other.sub && self.project() == other.project()
     }
 
     /// Who signed in, for people: their address, else the `sub` Google names them by.
@@ -141,14 +147,27 @@ impl GoogleUser {
     }
 }
 
-/// A client ID as Google writes it, without the whitespace around it.
+/// The Cloud project a client ID is of: the number it starts with
+/// (`1234-abcd.apps.googleusercontent.com` is of project `1234`), as Google makes them and as
+/// every client ID kept is checked to be ([`parse_client_id`]).
+pub fn project_of(client_id: &str) -> &str {
+    client_id
+        .split_once('-')
+        .map_or(client_id, |(number, _)| number)
+}
+
+/// A client ID as Google writes it, without the whitespace around it:
+/// `<project number>-<letters>.apps.googleusercontent.com`, as a Desktop app's is.
 fn parse_client_id(text: &str) -> Result<String, GoogleError> {
     let client_id = text.trim();
     let well_formed = client_id
         .strip_suffix(CLIENT_ID_SUFFIX)
-        .is_some_and(|head| {
-            !head.is_empty()
-                && head
+        .and_then(|head| head.split_once('-'))
+        .is_some_and(|(number, rest)| {
+            !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+                && !rest.is_empty()
+                && rest
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         });
@@ -189,6 +208,12 @@ mod tests {
         assert_eq!(other.who(), "1078");
         assert!(!user.same_grant(&GoogleUser {
             sub: "2000".into(),
+            ..other.clone()
+        }));
+        // Another client of the same project is the same grant; of another project, not.
+        assert_eq!(user.project(), "1234");
+        assert!(user.same_grant(&GoogleUser {
+            client_id: "1234-other.apps.googleusercontent.com".into(),
             ..other.clone()
         }));
         assert!(!user.same_grant(&GoogleUser {
@@ -236,6 +261,12 @@ mod tests {
             "GOCSPX-abcdef",
             "1234 abcd.apps.googleusercontent.com",
             "1234/abcd.apps.googleusercontent.com",
+            // Not `<project number>-<letters>`.
+            "1234.apps.googleusercontent.com",
+            "abcd.apps.googleusercontent.com",
+            "x1-abcd.apps.googleusercontent.com",
+            "-abcd.apps.googleusercontent.com",
+            "1234-.apps.googleusercontent.com",
         ] {
             assert_eq!(
                 GoogleOauthClient::from_config(config(bad)).unwrap_err(),

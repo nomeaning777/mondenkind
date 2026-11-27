@@ -1,8 +1,9 @@
 # The permission sets ProxyBox brings itself. Definitions name them with the prefix builtin:
 # (`includes = ["builtin:rust"]`, `requestable_permission_sets = ["builtin:go"]`); only those
 # named are taken in, and a new ProxyBox brings what changed here. docs/builtin-sets.md has
-# the rules: no MCP servers, GCP roles or audiences here; secrets by name only, which are the
-# owner's of that name; parameters for what differs, written ${name}.
+# the rules: no GCP roles or audiences here, and MCP servers only those that are the same
+# everywhere, declared at the end of this file; secrets by name only, which are the owner's
+# of that name; parameters for what differs, written ${name}.
 
 # Toolchains and package registries, one set per language, all of them fetches only: GET and
 # HEAD on the hosts and paths the tools read from, so that nothing is published or uploaded
@@ -277,3 +278,179 @@ inject = [
   { secret = "${token}", domain = "api.eu.pagerduty.com", header = "Authorization", format = "Bearer {value}" },
 ]
 env = { PAGERDUTY_TOKEN = "mondenkind-injected" }
+
+# Google as the person signed in: the owner's `google-user` (`mondenkind user google login`;
+# `token` names a sign-in other than `google`). What the sign-in may do is what the person
+# allowed at sign-in; docs/secrets.md has the rest.
+
+# Workspace's REST APIs, for the tools people use. Each product on a host of its own, never
+# `*.googleapis.com`; www.googleapis.com only under the Workspace paths, Cloud Storage being
+# there too. Tools send the placeholder where a token goes: `Authorization: Bearer
+# mondenkind-injected`.
+[permission_sets.google-apis]
+description = "Google Workspace's REST APIs (Gmail, Calendar, Drive, Docs, Sheets, Slides, Chat, People, Tasks), as the person signed in"
+parameters = { token = { secret = "google" } }
+domains = [
+  "gmail.googleapis.com",
+  "docs.googleapis.com",
+  "sheets.googleapis.com",
+  "slides.googleapis.com",
+  "chat.googleapis.com",
+  "people.googleapis.com",
+  "tasks.googleapis.com",
+]
+http = [
+  { domain = "www.googleapis.com", paths = [
+    "/drive/**",
+    "/upload/drive/**",
+    "/batch/drive/**",
+    "/calendar/**",
+    "/batch/calendar/**",
+    "/gmail/**",
+    "/upload/gmail/**",
+    "/tasks/**",
+  ] },
+]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "gmail.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "${token}", domain = "docs.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "${token}", domain = "sheets.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "${token}", domain = "slides.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "${token}", domain = "chat.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "${token}", domain = "people.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "${token}", domain = "tasks.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+  { secret = "${token}", domain = "www.googleapis.com", header = "Authorization", format = "Bearer {value}", paths = [
+    "/drive/**",
+    "/upload/drive/**",
+    "/batch/drive/**",
+    "/calendar/**",
+    "/batch/calendar/**",
+    "/gmail/**",
+    "/upload/gmail/**",
+    "/tasks/**",
+  ] },
+]
+
+# Workspace through Google's MCP servers, one set per product: what agents are to use. Every
+# tool of the server; a set of the definitions narrows them with its own `mcp` entry. The
+# sign-in needs the scopes `mondenkind user google login --server <product>` asks for.
+[permission_sets.google-gmail]
+description = "Gmail through Google's MCP server, as the person signed in"
+parameters = { token = { secret = "google" } }
+mcp = [{ server = "google-gmail" }]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "gmailmcp.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+]
+
+[permission_sets.google-calendar]
+description = "Google Calendar through Google's MCP server, as the person signed in"
+parameters = { token = { secret = "google" } }
+mcp = [{ server = "google-calendar" }]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "calendarmcp.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+]
+
+[permission_sets.google-drive]
+description = "Google Drive through Google's MCP server, as the person signed in"
+parameters = { token = { secret = "google" } }
+mcp = [{ server = "google-drive" }]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "drivemcp.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+]
+
+[permission_sets.google-docs]
+description = "Google Docs through Google's MCP server, as the person signed in"
+parameters = { token = { secret = "google" } }
+mcp = [{ server = "google-docs" }]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "docsmcp.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+]
+
+[permission_sets.google-sheets]
+description = "Google Sheets through Google's MCP server, as the person signed in"
+parameters = { token = { secret = "google" } }
+mcp = [{ server = "google-sheets" }]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "sheetsmcp.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+]
+
+[permission_sets.google-slides]
+description = "Google Slides through Google's MCP server, as the person signed in"
+parameters = { token = { secret = "google" } }
+mcp = [{ server = "google-slides" }]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "slidesmcp.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+]
+
+[permission_sets.google-chat]
+description = "Google Chat through Google's MCP server, as the person signed in"
+parameters = { token = { secret = "google" } }
+mcp = [{ server = "google-chat" }]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "chatmcp.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+]
+
+[permission_sets.google-tasks]
+description = "Google Tasks through Google's MCP server, as the person signed in"
+parameters = { token = { secret = "google" } }
+mcp = [{ server = "google-tasks" }]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "tasksmcp.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+]
+
+[permission_sets.google-people]
+description = "Google People (contacts, the directory) through Google's MCP server, as the person signed in"
+parameters = { token = { secret = "google" } }
+mcp = [{ server = "google-people" }]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "people.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+]
+
+# The MCP servers the sets above grant: Google's, the same for every ProxyBox
+# (https://developers.google.com/workspace/guides/configure-mcp-servers). No definitions file
+# may declare a server under these names.
+[mcp_servers.google-gmail]
+url = "https://gmailmcp.googleapis.com/mcp/v1"
+description = "Gmail, Google's MCP server"
+
+[mcp_servers.google-calendar]
+url = "https://calendarmcp.googleapis.com/mcp/v1"
+description = "Google Calendar, Google's MCP server"
+
+[mcp_servers.google-drive]
+url = "https://drivemcp.googleapis.com/mcp/v1"
+description = "Google Drive, Google's MCP server"
+
+[mcp_servers.google-docs]
+url = "https://docsmcp.googleapis.com/mcp/v1"
+description = "Google Docs, Google's MCP server"
+
+[mcp_servers.google-sheets]
+url = "https://sheetsmcp.googleapis.com/mcp/v1"
+description = "Google Sheets, Google's MCP server"
+
+[mcp_servers.google-slides]
+url = "https://slidesmcp.googleapis.com/mcp/v1"
+description = "Google Slides, Google's MCP server"
+
+[mcp_servers.google-chat]
+url = "https://chatmcp.googleapis.com/mcp/v1"
+description = "Google Chat, Google's MCP server"
+
+[mcp_servers.google-tasks]
+url = "https://tasksmcp.googleapis.com/mcp/v1"
+description = "Google Tasks, Google's MCP server"
+
+[mcp_servers.google-people]
+url = "https://people.googleapis.com/mcp/v1"
+description = "Google People, Google's MCP server (Developer Preview)"

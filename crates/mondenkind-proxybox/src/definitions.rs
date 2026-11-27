@@ -437,6 +437,10 @@ pub enum DefinitionsError {
     McpServerId(String, #[source] mondenkind_core::IdError),
     #[error("MCP server {server}: url {url:?} must start with https:// or http://")]
     McpUrl { server: String, url: String },
+    #[error(
+        "MCP server {0}: the name is a built-in server's (mondenkind-proxybox builtin); declare yours under another"
+    )]
+    McpBuiltinName(String),
     #[error(transparent)]
     UnknownMcpServer(#[from] UnknownMcpServer),
     #[error(transparent)]
@@ -1207,6 +1211,9 @@ impl DefinitionsFile {
 
         let mut mcp_servers = BTreeMap::new();
         for (name, server) in self.mcp_servers {
+            if crate::builtin::mcp_servers().contains_key(&name) {
+                return Err(DefinitionsError::McpBuiltinName(name));
+            }
             let id = mondenkind_core::McpServerId::new(&name)
                 .map_err(|e| DefinitionsError::McpServerId(name.clone(), e))?;
             if !(server.url.starts_with("https://") || server.url.starts_with("http://")) {
@@ -1222,6 +1229,20 @@ impl DefinitionsFile {
                     description: server.description,
                 },
             );
+        }
+        // The built-in servers the sets grant: the built-in sets, and sets of the definitions
+        // that name one to allow fewer of its tools.
+        for set in &permission_sets {
+            for access in set.permissions.iter().filter_map(|p| p.mcp()) {
+                if let Some(server) = crate::builtin::mcp_servers().get(access.server.as_str()) {
+                    mcp_servers
+                        .entry(access.server.clone())
+                        .or_insert_with(|| McpServerSpec {
+                            url: server.url.clone(),
+                            description: server.description.clone(),
+                        });
+                }
+            }
         }
         let definitions = Definitions {
             permission_sets,
@@ -3204,6 +3225,64 @@ inject = [{{ secret = "token", domain = "api.example.com", header = "Authorizati
             let x = set(&definitions, "x");
             assert!(!x.permissions.is_empty() || !x.secrets.is_empty(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_builtin_set_brings_the_mcp_server_it_grants() {
+        let definitions =
+            resolve("[permission_sets.mail]\nincludes = [\"builtin:google-gmail\"]\n").unwrap();
+        let server = mondenkind_core::McpServerId::new("google-gmail").unwrap();
+        assert_eq!(
+            definitions.mcp_servers[&server].url,
+            "https://gmailmcp.googleapis.com/mcp/v1"
+        );
+        let mail = set(&definitions, "mail");
+        assert!(
+            mail.permissions
+                .iter()
+                .any(|p| p.mcp().is_some_and(|access| access.server == server)),
+            "{:?}",
+            mail.permissions
+        );
+        let google = &mail.secrets[0];
+        assert_eq!(google.name.as_str(), "google");
+        assert_eq!(
+            google.inject[0].domain.to_string(),
+            "gmailmcp.googleapis.com"
+        );
+        // Only the servers the sets grant; another sign-in by name as any secret.
+        assert_eq!(definitions.mcp_servers.len(), 1);
+        let work = resolve(
+            "[permission_sets.cal]\nincludes = [{ set = \"builtin:google-calendar\", with = { token = \"google-work\" } }]\n",
+        )
+        .unwrap();
+        assert_eq!(set(&work, "cal").secrets[0].name.as_str(), "google-work");
+        assert!(
+            resolve("[permission_sets.x]\nincludes = [\"builtin:rust\"]\n")
+                .unwrap()
+                .mcp_servers
+                .is_empty()
+        );
+        // Their names are theirs.
+        let error = resolve("[mcp_servers.google-gmail]\nurl = \"https://mine.example.com/mcp\"\n")
+            .unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::McpBuiltinName(ref name) if name == "google-gmail"),
+            "{error}"
+        );
+        // A set of the definitions narrows a built-in server's tools with its own entry.
+        let narrowed = resolve(
+            "[permission_sets.read]\nmcp = [{ server = \"google-gmail\", tools = [\"search_threads\"] }]\n\
+             secrets = [\"google\"]\n\
+             inject = [{ secret = \"google\", domain = \"gmailmcp.googleapis.com\", header = \"Authorization\", format = \"Bearer {value}\" }]\n",
+        );
+        let narrowed = narrowed.unwrap();
+        assert!(narrowed.mcp_servers.contains_key(&server));
+        let read = set(&narrowed, "read");
+        assert_eq!(
+            read.permissions[0].mcp().unwrap().tools.names(),
+            Some(vec!["search_threads".to_owned()])
+        );
     }
 
     #[test]

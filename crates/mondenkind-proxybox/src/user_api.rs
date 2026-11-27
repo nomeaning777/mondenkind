@@ -469,14 +469,15 @@ async fn conceal_owned_secret(
 /// What forgetting a PagerDuty sign-in leaves, which ProxyBox cannot end.
 const PAGERDUTY_LAPSING: &str = "PagerDuty has no way to revoke a token, so the access tokens it already gave lapse on their own within a day; to end them now, use Revoke All Tokens in the App's settings on PagerDuty, which ends every token of the App, everyone's";
 
-/// Forgets a secret of `owner`'s, as `person`; a sign-in is ended on GitHub too, and the
-/// tokens ProxyBox kept of a PagerDuty App or sign-in are dropped. A temporary secret is
-/// forgotten by revoking the request that brought it.
+/// Forgets a secret of `owner`'s, as `person`; a sign-in is ended on GitHub or Google too,
+/// and the tokens ProxyBox kept of a PagerDuty App or sign-in are dropped. A temporary secret
+/// is forgotten by revoking the request that brought it.
 async fn delete_owned_secret(
     State(UserApiState {
         policy,
         github_logins,
         pagerduty_logins,
+        google_logins,
         notifications,
         ..
     }): State<UserApiState>,
@@ -516,9 +517,31 @@ async fn delete_owned_secret(
     // A sign-in is not renewed while it is forgotten: a renewal would store a refresh token
     // after it, or use up the one it is ended with.
     let held = github.hold_sign_in(&secret).await;
-    let (signed_in, kind) = {
+    // A Google sign-in is forgotten and ended alone with its project: no sign-in of the same
+    // grant is stored meanwhile, only to be ended with it. What is deleted is what was stored
+    // when that began; signed in again meanwhile, the project is the new one's.
+    let seen = |policy: &crate::state::PersistentPolicy| {
+        crate::google_login::sign_in_at(policy, &secret).map(|(user, nonce, _)| (user, nonce))
+    };
+    let mut alone = None;
+    let (signed_in, google, kind) = loop {
+        let now = seen(&read(&policy));
+        if now.as_ref() != alone.as_ref().map(|(seen, _)| seen) {
+            // Let go of the project held for what was seen before: the one now may be the
+            // same project, whose lock is then taken anew.
+            alone = None;
+            if let Some(now) = now {
+                let guard = google_logins.alone_with(&now.0.client_id).await;
+                alone = Some((now, guard));
+            }
+            continue;
+        }
         let mut policy = write(&policy);
+        if seen(&policy).as_ref() != alone.as_ref().map(|(seen, _)| seen) {
+            continue;
+        }
         let signed_in = crate::github_user::sign_in_at(&policy, &secret);
+        let google = crate::google_login::sign_in_at(&policy, &secret);
         let kind = policy
             .definitions()
             .secret(&owner, &name)
@@ -530,27 +553,33 @@ async fn delete_owned_secret(
                 format!("{owner} stored no secret {name}"),
             ));
         }
-        (signed_in, kind)
+        break (signed_in, google, kind);
     };
     let tokens = github.take_tokens(&secret);
     drop(held);
     // Gone from the policy, a sign-in or an App makes no token any more; what is kept goes.
     pagerduty_logins.pagerduty().forget(&secret);
     info!(%secret, by = %person.user, "owner's secret deleted");
-    let (sign_in, kind) = match (signed_in, kind) {
-        (Some((user, refresh)), _) => (
+    let (sign_in, kind) = match (signed_in, google, kind) {
+        (Some((user, refresh)), _, _) => (
             Some(github.end_sign_in(&policy, &user, refresh, tokens).await),
             Some("github-user"),
         ),
-        (None, Some(mondenkind_store::SecretKind::PagerdutyUser(_))) => (
+        (None, Some((_, _, refresh)), _) => (
+            Some(google_logins.end(&secret, refresh).await),
+            Some("google-user"),
+        ),
+        (None, None, Some(mondenkind_store::SecretKind::PagerdutyUser(_))) => (
             Some(api::SignInEnd {
                 state: api::SignInEndState::Lapsing,
                 reason: Some(PAGERDUTY_LAPSING.to_owned()),
+                service: api::SignInService::Pagerduty,
             }),
             Some("pagerduty-user"),
         ),
         _ => (None, None),
     };
+    drop(alone);
     Ok(Json(api::DeletedSecret {
         owner: owner.to_string(),
         name: name.to_string(),
@@ -760,10 +789,16 @@ async fn start_google_login(
             scopes,
             body.redirect_uri,
         )
+        .await
         .map_err(|error| match error {
             crate::google_login::LoginError::TooMany { .. } => ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 api::ErrorCode::InvalidRequest,
+                error.to_string(),
+            ),
+            crate::google_login::LoginError::Busy => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                api::ErrorCode::Internal,
                 error.to_string(),
             ),
         })?;
@@ -1158,14 +1193,15 @@ mod tests {
         let google = Arc::new(crate::google::tests::test_google(
             "http://127.0.0.1:9".to_owned(),
         ));
-        router_talking_to(jwt, github, google).await
+        let (router, policy, _) = router_talking_to(jwt, github, google).await;
+        (router, policy)
     }
 
     async fn router_talking_to(
         jwt: Option<Arc<crate::jwt::Jwt>>,
         github: Arc<crate::github::Minter>,
         google: Arc<crate::google::Google>,
-    ) -> (Router, SharedPolicy) {
+    ) -> (Router, SharedPolicy, Arc<crate::google_login::Logins>) {
         // Nothing listens there: no test that reaches PagerDuty comes this way.
         let pagerduty = Arc::new(crate::pagerduty::tests::test_pagerduty(
             "http://127.0.0.1:9".to_owned(),
@@ -1180,13 +1216,14 @@ mod tests {
         let google = Arc::new(crate::google::tests::test_google(
             "http://127.0.0.1:9".to_owned(),
         ));
-        router_talking_to_all(
+        let (router, policy, _) = router_talking_to_all(
             None,
             Arc::new(crate::github::tests::test_minter()),
             google,
             pagerduty,
         )
-        .await
+        .await;
+        (router, policy)
     }
 
     async fn router_talking_to_all(
@@ -1194,7 +1231,7 @@ mod tests {
         github: Arc<crate::github::Minter>,
         google: Arc<crate::google::Google>,
         pagerduty: Arc<crate::pagerduty::Pagerduty>,
-    ) -> (Router, SharedPolicy) {
+    ) -> (Router, SharedPolicy, Arc<crate::google_login::Logins>) {
         let user = |name: &str| Principal::User(UserId::new(name).unwrap());
         let ops = GroupId::new("ops").unwrap();
         let mut prod = PermissionSet::new(
@@ -1268,6 +1305,7 @@ mod tests {
             .await
             .unwrap();
         let policy = crate::state::shared_in_memory_with(policy, definitions);
+        let google_logins = Arc::new(crate::google_login::Logins::new(policy.clone(), google));
         let router = user_router(UserApiState {
             policy: policy.clone(),
             identity: Arc::new(Identity::new(policy.clone(), node)),
@@ -1275,14 +1313,14 @@ mod tests {
             nodes: None,
             jwt,
             github_logins: Arc::new(crate::github_login::Logins::new(policy.clone(), github)),
-            google_logins: Arc::new(crate::google_login::Logins::new(policy.clone(), google)),
+            google_logins: google_logins.clone(),
             pagerduty_logins: Arc::new(crate::pagerduty_login::Logins::new(
                 policy.clone(),
                 pagerduty,
             )),
             environment_names: Default::default(),
         });
-        (router, policy)
+        (router, policy, google_logins)
     }
 
     #[tokio::test]
@@ -1682,7 +1720,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(
             json,
-            json!({ "owner": "user:alice", "name": "github", "sign_in": { "state": "ended" }, "kind": "github-user" })
+            json!({ "owner": "user:alice", "name": "github", "sign_in": { "state": "ended", "service": "github" }, "kind": "github-user" })
         );
         // The stored refresh token is used up (GitHub takes only ghr_2 now, which nobody
         // kept), and every user token is revoked: the cached one, the narrowed one, and the
@@ -1724,6 +1762,135 @@ mod tests {
         assert_eq!(json["sign_in"]["state"], "lapsing", "{json}");
         assert_eq!(*fake.refresh.lock().unwrap(), "ghr_3");
         assert!(!fake.revoked.lock().unwrap().contains("ghu_3"));
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_google_sign_in_ends_it_on_google() {
+        use crate::google::tests::{store, user};
+        crate::secrets::test_vault();
+        let (fake, base) = crate::google_login::tests::fake_google().await;
+        let (router, policy, _) = router_talking_to(
+            None,
+            Arc::new(crate::github::tests::test_minter()),
+            Arc::new(crate::google::tests::test_google(base)),
+        )
+        .await;
+        let client: mondenkind_core::SecretRef = "user:alice/google-login".parse().unwrap();
+        let secret: mondenkind_core::SecretRef = "user:alice/google".parse().unwrap();
+        store(
+            &policy,
+            &client,
+            mondenkind_store::SecretKind::GoogleOauthClient(crate::google_login::tests::client()),
+            "GOCSPX-secret",
+        );
+        store(
+            &policy,
+            &secret,
+            mondenkind_store::SecretKind::GoogleUser(user()),
+            "1//refresh-0",
+        );
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "DELETE",
+            "/v1/secrets/user:alice/google",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(
+            json,
+            json!({ "owner": "user:alice", "name": "google", "sign_in": { "state": "ended", "service": "google" }, "kind": "google-user" })
+        );
+        assert_eq!(*fake.revoked.lock().unwrap(), ["1//refresh-0"]);
+        assert!(crate::secrets::spec(&read(&policy), &secret).is_err());
+
+        // Google does not answer: forgotten all the same, and said where to end it.
+        store(
+            &policy,
+            &secret,
+            mondenkind_store::SecretKind::GoogleUser(user()),
+            "1//refresh-1",
+        );
+        *fake.refuse_revoke.lock().unwrap() = true;
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "DELETE",
+            "/v1/secrets/user:alice/google",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["sign_in"]["state"], "alive");
+        assert!(
+            json["sign_in"]["reason"]
+                .as_str()
+                .unwrap()
+                .ends_with("end it at https://myaccount.google.com/permissions"),
+            "{json}"
+        );
+        assert!(crate::secrets::spec(&read(&policy), &secret).is_err());
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_google_sign_in_goes_on_when_it_changes_meanwhile() {
+        use crate::google::tests::{store, user};
+        crate::secrets::test_vault();
+        let (fake, base) = crate::google_login::tests::fake_google().await;
+        let (router, policy, google_logins) = router_talking_to(
+            None,
+            Arc::new(crate::github::tests::test_minter()),
+            Arc::new(crate::google::tests::test_google(base)),
+        )
+        .await;
+        let client: mondenkind_core::SecretRef = "user:alice/google-login".parse().unwrap();
+        let secret: mondenkind_core::SecretRef = "user:alice/google".parse().unwrap();
+        store(
+            &policy,
+            &client,
+            mondenkind_store::SecretKind::GoogleOauthClient(crate::google_login::tests::client()),
+            "GOCSPX-secret",
+        );
+        store(
+            &policy,
+            &secret,
+            mondenkind_store::SecretKind::GoogleUser(user()),
+            "1//refresh-2",
+        );
+        let held = google_logins
+            .project_lock(crate::google_login::tests::CLIENT_ID)
+            .read_owned()
+            .await;
+        let deleting = {
+            let router = router.clone();
+            tokio::spawn(async move {
+                call(
+                    &router,
+                    LAPTOP,
+                    "DELETE",
+                    "/v1/secrets/user:alice/google",
+                    None,
+                )
+                .await
+            })
+        };
+        google_logins.before_revoking.notified().await;
+        store(
+            &policy,
+            &secret,
+            mondenkind_store::SecretKind::GoogleUser(user()),
+            "1//refresh-3",
+        );
+        drop(held);
+        let (status, json) = tokio::time::timeout(std::time::Duration::from_secs(10), deleting)
+            .await
+            .expect("rm finishes after the sign-in changed once")
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["sign_in"]["state"], "ended");
+        assert_eq!(*fake.revoked.lock().unwrap(), ["1//refresh-3"]);
+        assert!(crate::secrets::spec(&read(&policy), &secret).is_err());
     }
 
     #[tokio::test]
@@ -1831,7 +1998,7 @@ mod tests {
         crate::secrets::test_vault();
         let (fake, base) = fake_google().await;
         let google = Arc::new(crate::google::tests::test_google(base));
-        let (router, policy) =
+        let (router, policy, _) =
             router_talking_to(None, Arc::new(crate::github::tests::test_minter()), google).await;
         for (name, body) in [
             ("plain", json!({ "value": "x" })),
@@ -2242,6 +2409,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["kind"], "pagerduty-user");
         assert_eq!(json["sign_in"]["state"], "lapsing");
+        assert_eq!(json["sign_in"]["service"], "pagerduty");
         let reason = json["sign_in"]["reason"].as_str().unwrap();
         assert!(reason.contains("within a day"), "{reason}");
         assert!(reason.contains("Revoke All Tokens"), "{reason}");

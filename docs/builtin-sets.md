@@ -1,10 +1,10 @@
 # Built-in permission sets
 
 ProxyBox brings permission sets of its own for what every deployment needs alike:
-toolchains, package registries, distributions' mirrors, GitHub and PagerDuty. They live in
-[`sets/builtin.toml`](../sets/builtin.toml), compiled into ProxyBox, and definitions name them
-with the prefix `builtin:`. `mondenkind-proxybox builtin` prints them as this ProxyBox has
-them.
+toolchains, package registries, distributions' mirrors, GitHub, PagerDuty and Google
+Workspace. They live in [`sets/builtin.toml`](../sets/builtin.toml), compiled into ProxyBox,
+and definitions name them with the prefix `builtin:`. `mondenkind-proxybox builtin` prints
+them as this ProxyBox has them.
 
 | Set                          | What it lets through                                                   |
 | ---------------------------- | ---------------------------------------------------------------------- |
@@ -31,6 +31,16 @@ them.
 | `builtin:github`             | GitHub with the owner's token, put into the requests by ProxyBox       |
 | `builtin:github-enterprise`  | a GitHub Enterprise Server with the owner's token (needs `host`)       |
 | `builtin:pagerduty`          | PagerDuty's REST API with the owner's token, put in by ProxyBox        |
+| `builtin:google-apis`        | Workspace's REST APIs, as the person signed in to Google               |
+| `builtin:google-gmail`       | Gmail through Google's MCP server, as the person signed in             |
+| `builtin:google-calendar`    | Google Calendar through Google's MCP server                            |
+| `builtin:google-drive`       | Google Drive through Google's MCP server                               |
+| `builtin:google-docs`        | Google Docs through Google's MCP server                                |
+| `builtin:google-sheets`      | Google Sheets through Google's MCP server                              |
+| `builtin:google-slides`      | Google Slides through Google's MCP server                              |
+| `builtin:google-chat`        | Google Chat through Google's MCP server                                |
+| `builtin:google-tasks`       | Google Tasks through Google's MCP server                               |
+| `builtin:google-people`      | Google People (contacts, the directory) through Google's MCP server    |
 
 ## Naming them
 
@@ -201,12 +211,27 @@ permission_sets = ["builtin:pagerduty"] # sre's App, as the App
   ([secrets.md](secrets.md#pagerduty)).
 - The Events API (`events.pagerduty.com`) is not in it: it takes a routing key, not a token.
 
+## Google as the person signed in
+
+The `builtin:google-*` sets put the owner's Google sign-in (`google-user`, made by
+`mondenkind user google login`) into requests: `builtin:google-apis` into Workspace's REST
+APIs, for people's tools, and each of the others into one of Google's Workspace MCP servers,
+for agents. The sign-in is the owner's secret named `google`; `token` names another.
+[secrets.md](secrets.md#google-as-a-person-signing-in) has the sign-in, which sets to give
+agents, and how they meet GCP's pinned credentials.
+
 ## What they may hold
 
 Built-in sets hold what is the same everywhere: hosts, methods and paths, raw TCP, secrets by
-name and where they are injected, `env` and `gitconfig`. They hold no MCP servers, GCP roles or
-audiences (`jwt`), whose definitions differ per deployment, and they include no set but
-built-in ones. A test checks every built-in set against these rules.
+name and where they are injected, `env` and `gitconfig`, and MCP servers that are the same for
+every ProxyBox, Google's Workspace servers, declared in the same file (`[mcp_servers]`). They
+hold no other MCP servers, no GCP roles and no audiences (`jwt`), whose definitions differ per
+deployment, and they include no set but built-in ones. A test checks every built-in set
+against these rules.
+
+A built-in MCP server is taken into the definitions when a set names it: a built-in set, or a
+set of the definitions' own that lends fewer of its tools. Its name (`google-gmail`, and so
+on) is the built-in's: a definitions file may not declare a server under it.
 
 ## Updates
 

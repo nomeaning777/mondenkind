@@ -880,7 +880,7 @@ pub struct GenerateSshKey {
 pub struct DeletedSecret {
     pub owner: String,
     pub name: String,
-    /// For a sign-in (`github-user`, `pagerduty-user`): how ending it went.
+    /// For a sign-in (`github-user`, `google-user`, `pagerduty-user`): how ending it went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignInEnd>,
     /// For a sign-in: its kind, which says whose `sign_in` is. A ProxyBox from before
@@ -889,14 +889,29 @@ pub struct DeletedSecret {
     pub kind: Option<String>,
 }
 
-/// How ending a forgotten sign-in went: on GitHub, which revokes; for PagerDuty, which
-/// cannot, ProxyBox forgetting what it kept.
+/// How ending a sign-in, forgotten or replaced, went on the service it was a sign-in to: on
+/// GitHub and Google, which revoke; for PagerDuty, which cannot, ProxyBox forgetting what it
+/// kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignInEnd {
     pub state: SignInEndState,
     /// What did not go, for `lapsing` and `alive`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Where the sign-in was. A ProxyBox from before Google's sign-ins leaves it out: its
+    /// sign-ins are GitHub's, or PagerDuty's where `DeletedSecret::kind` says so.
+    #[serde(default)]
+    pub service: SignInService,
+}
+
+/// The service a sign-in is to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignInService {
+    #[default]
+    Github,
+    Google,
+    Pagerduty,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -907,9 +922,10 @@ pub enum SignInEndState {
     /// Its refresh token works no more, but a user token of it could not be revoked: it
     /// lapses on its own, within eight hours. Of PagerDuty, which has no way to revoke a
     /// token: ProxyBox forgot what it kept, and the access tokens it was given lapse within a
-    /// day; `reason` says how to end them sooner.
+    /// day; `reason` says how to end them sooner. Never Google's.
     Lapsing,
-    /// Its refresh token could not be used up, and may still work.
+    /// Its refresh token could not be used up (GitHub) or revoked (Google), and may still
+    /// work.
     Alive,
 }
 
@@ -1013,6 +1029,18 @@ pub struct GoogleLogin {
     /// Why it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The sign-in stored under the name before, and how ending it on Google went. One
+    /// through a client of the same Cloud project is ended when this one starts, and
+    /// forgotten however that went: Google keeps one grant for an account and a project, and
+    /// ending it later would end this one too. One of another grant (another account, or
+    /// another project) is ended once this one is stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<SignInEnd>,
+    /// Whether `replaced` is the sign-in ended once this one was stored, rather than the one
+    /// ended when this one started: one stored under the name meanwhile may be ended then,
+    /// after another was ended at the start.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaced_when_stored: bool,
 }
 
 /// Body of `POST /v1/google/logins/{id}/code`: what Google sent the person back with.

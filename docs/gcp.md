@@ -60,6 +60,19 @@ ca env` sets `CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE`, `PIP_CERT` and `HTTPLIB2_CA_C
 tools that keep roots of their own (gcloud, pip, httplib2 as in gsutil and the Google API
 clients); docker uses the system store, which `ca install --system` fills.
 
+A request is judged by what it sends on: the credential it brought, one ProxyBox put into
+`Authorization` in its place, or none where one was taken out. Where the outcome is clear
+before anything is made for the request, it is refused then: a token ProxyBox would mint for
+it (GitHub's, a JWT) is none of these credentials, while a stored value it would put in is
+judged by its value. Exactly one `Authorization` is looked at: two are refused, and so is
+one that is not text.
+
+One exception: a request whose `Authorization` ProxyBox fills with a person's Google
+sign-in (`google-user`, [secrets.md](secrets.md#with-gcps-pinned-credentials)), chosen over
+every other secret and token that wanted the header, is not held to the pinning. What goes
+to Google is then ProxyBox's own credential. It is never made on `sts`, `oauth2` and
+`iamcredentials.googleapis.com`.
+
 What stays: the Google tokens live in the environment for an hour, as they do on a GCE VM.
 
 ## Configuring ProxyBox

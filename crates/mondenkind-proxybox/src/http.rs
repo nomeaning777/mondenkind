@@ -5971,6 +5971,73 @@ addresses = ["{DEV_IP}/32"]
     }
 
     #[tokio::test]
+    async fn builtin_google_apis_puts_the_sign_in_into_workspace_alone() {
+        let text = format!(
+            r#"
+[permission_sets.google]
+includes = ["builtin:google-apis"]
+
+[users.alice]
+permission_sets = ["google"]
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["{DEV_IP}/32"]
+"#
+        );
+        let definitions = crate::definitions::DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        crate::secrets::test_vault();
+        let (fake, base) = crate::google_login::tests::fake_google().await;
+        let handler =
+            PolicyRequestHandler::new(crate::google::tests::signed_in(definitions), minter())
+                .with_google(Arc::new(crate::google::tests::test_google(base)));
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let asking = |method: &str, path: &str| {
+            let mut request = parts(method, path);
+            request.headers.insert(
+                "authorization",
+                "Bearer mondenkind-injected".parse().unwrap(),
+            );
+            request
+        };
+        const TOKEN: &str = "Bearer ya29.1-from-1//refresh-0";
+        for (host, method, path) in [
+            (
+                "gmail.googleapis.com",
+                "POST",
+                "/gmail/v1/users/me/messages/send",
+            ),
+            ("www.googleapis.com", "GET", "/drive/v3/files"),
+            ("www.googleapis.com", "POST", "/upload/drive/v3/files"),
+            (
+                "www.googleapis.com",
+                "GET",
+                "/calendar/v3/users/me/calendarList",
+            ),
+            ("people.googleapis.com", "GET", "/v1/people/me"),
+        ] {
+            let mut request = asking(method, path);
+            handler.inspect(peer, host, &mut request).await.unwrap();
+            assert_eq!(
+                request.headers.get("authorization").unwrap(),
+                TOKEN,
+                "{host}{path}"
+            );
+        }
+        // Cloud Storage beside Drive is not Workspace's: not lent by the set.
+        let mut storage = parts("GET", "/storage/v1/b/x/o");
+        let refused = handler
+            .inspect(peer, "www.googleapis.com", &mut storage)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{}", refused.reason);
+        assert_eq!(*fake.renewals.lock().unwrap(), 1);
+    }
+
+    #[tokio::test]
     async fn a_google_sign_in_that_cannot_serve_is_said() {
         let (handler, fake) = google_handler().await;
         *fake.refuse_refresh.lock().unwrap() = true;
