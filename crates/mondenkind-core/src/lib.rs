@@ -15,6 +15,7 @@ mod permission;
 mod permission_set;
 mod policy;
 mod principal;
+mod redirect;
 mod request;
 mod secret;
 mod ssh;
@@ -49,6 +50,7 @@ pub use policy::{
     PolicyError, ReachedEnvironment, RequestLimits, SecretLookupError, TemporarySecretProblem,
 };
 pub use principal::{Principal, PrincipalError};
+pub use redirect::{LoopbackError, LoopbackRedirect};
 pub use request::{DeclaredSecret, PermissionRequest, RequestError, RequestState, RequestedItem};
 pub use secret::{
     Asked, FormatError, InjectWhen, Injection, InjectionError, InjectionParts,

@@ -23,6 +23,7 @@ use mondenkind_store::{SecretKind, SecretSource};
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
+use crate::oauth::form_post;
 use crate::secrets::Secret;
 use crate::state::{PersistentPolicy, SharedPolicy, read, write};
 
@@ -469,22 +470,6 @@ fn refusal(status: http::StatusCode, bytes: &[u8]) -> Result<(), GoogleError> {
         });
     }
     Ok(())
-}
-
-/// A form POST asking for JSON back, as Google's OAuth endpoints take it.
-fn form_post(url: &str, pairs: &[(&str, &str)]) -> http::Request<Full<Bytes>> {
-    let body = form_urlencoded::Serializer::new(String::new())
-        .extend_pairs(pairs)
-        .finish();
-    http::Request::post(url)
-        .header(http::header::ACCEPT, "application/json")
-        .header(http::header::USER_AGENT, "mondenkind")
-        .header(
-            http::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
-        .body(Full::new(Bytes::from(body)))
-        .expect("static request parts")
 }
 
 #[cfg(test)]
