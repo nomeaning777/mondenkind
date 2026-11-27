@@ -161,10 +161,14 @@ The version of Rust or Go in `mise.toml` and the tag of its image in the `Docker
 one pull request, rust toolchain or go toolchain, together with `mise.lock`. Apart, both would
 fail CI: `mise run dockerfile-versions` fails while the two differ.
 
-Renovate learns of the two from different places: the version in `mise.toml` from the releases
-of Rust and of Go, the tag from Docker Hub. Should a run come when only one of them is 7 days
-old, the pull request has that one alone, and fails `dockerfile-versions`. Leave it: a later
-run adds the other, and CI passes then.
+Renovate learns of the two from different places, and they do not wait alike. The version in
+`mise.toml` comes from the releases of Rust and of Go, and waits its 7 days. The tag comes from
+Docker Hub, which tells when a tag was pushed only while it pages through the first 1000 tags
+of an image for anyone not signed in. `rust` and `golang` have more, so Renovate has no date
+for their tags, and they do not wait (an update without a date would otherwise wait for good).
+A toolchain pull request opened within the 7 days thus has the `Dockerfile` alone, and fails
+`dockerfile-versions`. Leave it: the first run after the 7 days adds `mise.toml` and
+`mise.lock` to it, and CI passes then. So a new Rust or Go is never merged before its 7 days.
 
 ### The base images
 
