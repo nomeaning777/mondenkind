@@ -23,8 +23,8 @@
   // merge themselves, and the fixes of vulnerabilities.
   schedule: ["* 0-5 * * 1"],
   // A release is taken once it is 7 days old, so that one replaced soon after it was
-  // published, a malicious one for instance, is never taken. Fixes of vulnerabilities do not
-  // wait.
+  // published, a malicious one for instance, is never taken. Fixes of vulnerabilities wait
+  // 3 days instead (vulnerabilityAlerts).
   minimumReleaseAge: "7 days",
   prHourlyLimit: 0,
   semanticCommits: "enabled",
@@ -32,8 +32,14 @@
   automergeStrategy: "squash",
   postUpdateOptions: ["gomodTidy"],
   osvVulnerabilityAlerts: true,
-  // A fix of a vulnerability makes a release (fix: is a type release-please releases on).
-  vulnerabilityAlerts: { semanticCommitType: "fix" },
+  vulnerabilityAlerts: {
+    // A fix of a vulnerability makes a release (fix: is a type release-please releases on).
+    semanticCommitType: "fix",
+    // A fix waits too, though less: most of them merge themselves (packageRules, the last
+    // rules), so nobody would look at a release that was published the same day. What is set
+    // here wins over every packageRule, in whatever order.
+    minimumReleaseAge: "3 days",
+  },
   // What Cargo.lock and mise.lock pin besides what Cargo.toml and mise.toml name, once a
   // month rather than config:best-practices' once a week.
   lockFileMaintenance: {
@@ -184,6 +190,29 @@
       matchUpdateTypes: ["minor", "patch"],
       groupName: "dev tools",
       automerge: true,
+    },
+
+    // The fixes of vulnerabilities in Cargo's dependencies and the Go modules merge themselves,
+    // the minor and patch ones: such a pull request changes the lock files and little else, so
+    // CI is what checks it, and what it brings is looked at when the release pull request is
+    // merged (docs/release.md). A major one, and one of an action or of a base image, is merged
+    // by hand. Renovate marks an update as the fix of a vulnerability with a rule it adds after
+    // these, so the mark is seen only when it applies the rules a second time, which it does
+    // for every update; automerge cannot go into vulnerabilityAlerts, where it would be for
+    // every manager and update type.
+    {
+      matchManagers: ["cargo", "gomod"],
+      matchUpdateTypes: ["minor", "patch"],
+      matchJsonata: ["isVulnerabilityAlert = true"],
+      automerge: true,
+    },
+    // As above, a minor update of a 0.x crate is not compatible: by hand.
+    {
+      matchManagers: ["cargo"],
+      matchCurrentVersion: "/^0\\./",
+      matchUpdateTypes: ["minor"],
+      matchJsonata: ["isVulnerabilityAlert = true"],
+      automerge: false,
     },
   ],
 }

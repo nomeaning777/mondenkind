@@ -2,7 +2,7 @@
 # "Keeping the dependencies up to date"). What it updates, and when, is .github/renovate.json5.
 # It runs every day, though it opens new pull requests on Mondays only: the other runs rebase
 # the open pull requests, merge those that merge themselves, and open the fixes of
-# vulnerabilities, which do not wait. It can be run by hand (Actions, "Renovate", "Run
+# vulnerabilities, which do not wait for Monday. It can be run by hand (Actions, "Renovate", "Run
 # workflow"), to have it open at once what was ticked on the Dependency Dashboard issue.
 #
 # The conventions are ci.yml's: every action is named by a commit hash, and each job has only
