@@ -1,0 +1,179 @@
+// Renovate (docs/release.md, "Keeping the dependencies up to date"), run by
+// .github/workflows/renovate.yml. It opens the pull requests that update the dependencies:
+// Cargo's, the Go modules, the actions, the tools of mise.toml (and mise.lock), the base
+// images of the Dockerfile (their tags and digests both) and cargo-chef, the dprint plugins,
+// and the versions named in the workflows (MISE_VERSION, RENOVATE_VERSION).
+//
+// Of packageRules, a later rule wins over an earlier one where both match: the order is
+// deliberate.
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+  extends: [
+    // Pins actions and images by digest, the new ones too, and keeps them pinned.
+    "config:best-practices",
+    // The `# renovate:` comment above MISE_VERSION (ci.yml) and RENOVATE_VERSION
+    // (renovate.yml), and above ARG CARGO_CHEF_VERSION (Dockerfile). The comment has to be the
+    // line right above the variable.
+    "customManagers:githubActionsVersions",
+    "customManagers:dockerfileVersions",
+  ],
+  timezone: "Asia/Tokyo",
+  // New pull requests are opened on Mondays only, from 0:00 to 6:00. The workflow runs every
+  // day, for what does not wait for this: rebasing the open pull requests, merging those that
+  // merge themselves, and the fixes of vulnerabilities.
+  schedule: ["* 0-5 * * 1"],
+  // A release is taken once it is 7 days old, so that one replaced soon after it was
+  // published, a malicious one for instance, is never taken. Fixes of vulnerabilities do not
+  // wait.
+  minimumReleaseAge: "7 days",
+  prHourlyLimit: 0,
+  semanticCommits: "enabled",
+  // The repository merges pull requests by squashing only (docs/release.md).
+  automergeStrategy: "squash",
+  postUpdateOptions: ["gomodTidy"],
+  osvVulnerabilityAlerts: true,
+  // A fix of a vulnerability makes a release (fix: is a type release-please releases on).
+  vulnerabilityAlerts: { semanticCommitType: "fix" },
+  // What Cargo.lock and mise.lock pin besides what Cargo.toml and mise.toml name, once a
+  // month rather than config:best-practices' once a week.
+  lockFileMaintenance: {
+    enabled: true,
+    schedule: ["* 0-5 1 * *"],
+    // Lock file maintenance has no release to date, so any age would hold it back for good.
+    minimumReleaseAge: null,
+    semanticCommitType: "build",
+  },
+  customManagers: [
+    {
+      // The plugins dprint downloads as Wasm: https://plugins.dprint.dev/markdown-0.28.2.wasm
+      customType: "regex",
+      managerFilePatterns: ["/(^|/)dprint\\.json$/"],
+      matchStrings: [
+        "https://plugins\\.dprint\\.dev/(?<name>[a-z]+)-(?<currentValue>\\d+\\.\\d+\\.\\d+)\\.wasm",
+      ],
+      depNameTemplate: "dprint/dprint-plugin-{{{name}}}",
+      datasourceTemplate: "github-releases",
+    },
+    {
+      // The process plugins, named with the SHA-256 of their plugin.json, which the release
+      // attaches: https://plugins.dprint.dev/exec-0.8.0.json@<checksum>
+      customType: "regex",
+      managerFilePatterns: ["/(^|/)dprint\\.json$/"],
+      matchStrings: [
+        "https://plugins\\.dprint\\.dev/(?<name>[a-z]+)-(?<currentValue>\\d+\\.\\d+\\.\\d+)\\.json@(?<currentDigest>[0-9a-f]{64})",
+      ],
+      depNameTemplate: "dprint/dprint-plugin-{{{name}}}",
+      datasourceTemplate: "github-release-attachments",
+    },
+  ],
+  packageRules: [
+    // The type of a pull request's title decides whether it makes a release
+    // (docs/release.md). Everything is chore: unless a rule below says otherwise;
+    // config:recommended would make the updates of Cargo's and Go's dependencies fix:.
+    { matchPackageNames: ["*"], semanticCommitType: "chore" },
+
+    // Cargo: one pull request for every update but the major ones. A minor update of a 0.x
+    // version is not compatible, so each is a pull request of its own.
+    { matchManagers: ["cargo"], semanticCommitType: "build" },
+    {
+      matchManagers: ["cargo"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "cargo dependencies",
+    },
+    {
+      matchManagers: ["cargo"],
+      matchCurrentVersion: "/^0\\./",
+      matchUpdateTypes: ["minor"],
+      groupName: null,
+    },
+
+    // Go modules: one pull request for every update but the major ones.
+    { matchManagers: ["gomod"], semanticCommitType: "build" },
+    {
+      matchManagers: ["gomod"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "go modules",
+    },
+
+    // Actions: one pull request for every update but the major ones.
+    { matchManagers: ["github-actions"], semanticCommitType: "ci" },
+    {
+      matchManagers: ["github-actions"],
+      matchUpdateTypes: ["minor", "patch", "digest"],
+      groupName: "github actions",
+    },
+
+    // Renovate itself, the action and the version it runs. It is released often, so once a
+    // month.
+    {
+      matchPackageNames: ["renovatebot/renovate", "renovatebot/github-action"],
+      groupName: "renovate",
+      semanticCommitType: "ci",
+      schedule: ["* 0-5 1 * *"],
+    },
+
+    // The base images (a new version of alpine, for one) and cargo-chef go into the image
+    // released: each is a pull request of its own, merged by hand.
+    { matchManagers: ["dockerfile"], semanticCommitType: "build" },
+    { matchDepNames: ["cargo-chef"], semanticCommitType: "build" },
+
+    // Rust and Go: mise.toml's version and the tag of the Dockerfile's image in one pull
+    // request. `mise run dockerfile-versions`, which CI runs, fails while the two differ, so
+    // either one alone would fail.
+    {
+      matchManagers: ["mise", "dockerfile"],
+      matchDepNames: ["rust"],
+      groupName: "rust toolchain",
+      semanticCommitType: "build",
+    },
+    {
+      matchManagers: ["mise", "dockerfile"],
+      matchDepNames: ["go", "golang"],
+      groupName: "go toolchain",
+      semanticCommitType: "build",
+    },
+
+    // A new digest of a base image under the same tag: the image built again, with Debian's
+    // fixes for one. Those of rust and golang come here too, rather than with the toolchains.
+    {
+      matchManagers: ["dockerfile"],
+      matchUpdateTypes: ["digest"],
+      groupName: "base image digests",
+      semanticCommitType: "build",
+      // A tag that is not a version, such as trixie-slim, has no release to date, so any age
+      // would hold it back for good.
+      minimumReleaseAge: null,
+      automerge: true,
+    },
+
+    // The tools of development: those of mise.toml, mise itself, and the dprint plugins. None
+    // goes into what is released, and CI fails on one that breaks the checks.
+    {
+      matchDepNames: [
+        "actionlint",
+        "dprint",
+        "pre-commit",
+        "zizmor",
+        "jdx/mise",
+        "dprint/dprint-plugin-markdown",
+        "dprint/dprint-plugin-toml",
+        "dprint/dprint-plugin-exec",
+      ],
+      groupName: "dev tools",
+    },
+    {
+      matchDepNames: [
+        "actionlint",
+        "dprint",
+        "pre-commit",
+        "zizmor",
+        "jdx/mise",
+        "dprint/dprint-plugin-markdown",
+        "dprint/dprint-plugin-toml",
+        "dprint/dprint-plugin-exec",
+      ],
+      matchUpdateTypes: ["minor", "patch"],
+      automerge: true,
+    },
+  ],
+}

@@ -1,8 +1,8 @@
 # Every base image is named by its tag and a digest, so that a commit builds from the same
 # images whenever it is built: tags are pushed again, the versioned ones too. The digest is the
 # one of the tag's multi-platform index, not one platform's, so that every platform a release
-# is built for finds its image. The tag is there to be read, and to be updated with the digest
-# (docs/release.md).
+# is built for finds its image. The tag is there to be read, and for Renovate to update along
+# with the digest (docs/release.md).
 
 # Rust is the version mise.toml names, so that a release is built with the toolchain the
 # checks ran with; change both together (`mise run dockerfile-versions` fails while they
@@ -12,6 +12,8 @@ FROM rust:1.99.1-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871
 
 # cargo-chef, which lets the dependencies be built in a layer of their own (cook below), at a
 # version named here: this layer is built again only when it or the base image changes.
+# Renovate updates it by the comment below, which has to be the line right above.
+# renovate: datasource=crate depName=cargo-chef
 ARG CARGO_CHEF_VERSION=0.1.78
 RUN cargo install --locked cargo-chef --version "$CARGO_CHEF_VERSION"
 WORKDIR /app
