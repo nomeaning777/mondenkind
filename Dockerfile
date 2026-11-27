@@ -31,13 +31,6 @@ RUN case "$TARGETARCH" in \
   && mkdir -p "dist/linux-$arch" \
   && cp "target/$arch-unknown-linux-musl/release/mondenkind" "dist/linux-$arch/mondenkind"
 
-# The static CLI builds alone, as <os>-<arch>/mondenkind: what a release attaches, the same
-# bytes as ProxyBox hands to environments. Written out rather than run:
-# `docker build --target dist --output type=local,dest=out .` puts them in out/.
-FROM scratch AS dist
-
-COPY --from=builder /app/dist /
-
 # The environment CLI on its own; also the source of the binary for the sandbox below.
 FROM debian:trixie-slim AS cli
 
@@ -96,7 +89,8 @@ RUN apt-get update \
 
 COPY --from=builder /app/target/release/mondenkind-proxybox /usr/local/bin/mondenkind-proxybox
 COPY --from=gobuilder /out/mondenkind-tailnetd /usr/local/bin/mondenkind-tailnetd
-# The CLI builds ProxyBox hands to environments ([api] dist_dir).
+# The CLI builds ProxyBox hands to environments ([api] dist_dir). A release attaches the one
+# of each architecture, taken out of here (.github/workflows/release.yml).
 COPY --from=builder /app/dist /usr/share/mondenkind/dist
 
 USER mondenkind
