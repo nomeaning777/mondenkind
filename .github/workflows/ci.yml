@@ -26,6 +26,9 @@ env:
   # which has to be the line right above.
   # renovate: datasource=github-releases depName=jdx/mise extractVersion=^v(?<version>.+)$
   MISE_VERSION: 2026.11.14
+  # A tool of mise.toml at a version mise.lock does not have fails to install, rather than
+  # being installed unchecked: an update of mise.toml whose mise.lock was left behind fails.
+  MISE_LOCKED: 1
 
 jobs:
   # Whether this change touches what the image is built from. A pull request that does not
