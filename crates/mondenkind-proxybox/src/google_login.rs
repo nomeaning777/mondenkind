@@ -14,18 +14,19 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+// The fake Google of the tests below makes PKCE challenges and ID tokens of its own.
+#[cfg(test)]
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jiff::{SignedDuration, Timestamp};
 use mondenkind_api as api;
-use mondenkind_core::{Principal, SecretName, SecretRef, UserId};
+use mondenkind_core::{LoopbackRedirect, Principal, SecretName, SecretRef, UserId};
 use mondenkind_store::google::{GoogleOauthClient, GoogleUser};
 use mondenkind_store::{OwnedSecret, SecretKind, SecretSource, SecretSpec};
-use ring::rand::SecureRandom;
 use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::google::{AUTHORIZATION_URL, Google};
+use crate::oauth::{Audience, Pkce, id_token_claims, random_token};
 use crate::secrets::Secret;
 use crate::state::{PersistentPolicy, SharedPolicy, read, write};
 
@@ -175,11 +176,10 @@ impl Logins {
         }
         let id = uuid::Uuid::new_v4().simple().to_string();
         let state = random_token();
-        let verifier = Secret::new(random_token());
-        let challenge = URL_SAFE_NO_PAD.encode(ring::digest::digest(
-            &ring::digest::SHA256,
-            verifier.expose().as_bytes(),
-        ));
+        let Pkce {
+            verifier,
+            challenge,
+        } = Pkce::new();
         let authorization_url = format!(
             "{AUTHORIZATION_URL}?{}",
             form_urlencoded::Serializer::new(String::new())
@@ -520,32 +520,13 @@ pub fn taken(secret: &SecretRef, kind: &str) -> String {
 /// Whether `redirect_uri` is one the CLI waits at: `http://127.0.0.1:<port>/<path>` or
 /// `http://[::1]:<port>/<path>`, with no query and no fragment.
 pub fn check_redirect_uri(redirect_uri: &str) -> Result<(), String> {
-    let refused = |why: &str| {
-        Err(format!(
-            "redirect_uri {redirect_uri:?}: {why}; write http://127.0.0.1:<port>/<path> or http://[::1]:<port>/<path>"
-        ))
-    };
-    let Some(rest) = redirect_uri
-        .strip_prefix("http://127.0.0.1:")
-        .or_else(|| redirect_uri.strip_prefix("http://[::1]:"))
-    else {
-        return refused("not plain HTTP to the loopback address");
-    };
-    let Some(slash) = rest.find('/') else {
-        return refused("no path");
-    };
-    let (port, path) = rest.split_at(slash);
-    let port_ok = !port.is_empty()
-        && port.len() <= 5
-        && port.bytes().all(|b| b.is_ascii_digit())
-        && port.parse::<u16>().is_ok_and(|port| port != 0);
-    if !port_ok {
-        return refused("no port between 1 and 65535");
-    }
-    if !path.bytes().all(|b| b.is_ascii_graphic()) || path.contains(['?', '#']) {
-        return refused("the path has a query, a fragment, or what is not printable ASCII");
-    }
-    Ok(())
+    LoopbackRedirect::parse(redirect_uri, false)
+        .map(|_| ())
+        .map_err(|why| {
+            format!(
+                "redirect_uri {redirect_uri:?}: {why}; write http://127.0.0.1:<port>/<path> or http://[::1]:<port>/<path>"
+            )
+        })
 }
 
 /// The scopes a sign-in asks for, written out: `openid` and `email` to know who signed in,
@@ -660,12 +641,6 @@ struct Identity {
 /// for `client_id` (`aud`). Its signature is not checked: it came from Google over TLS.
 fn identity(id_token: &str, client_id: &str) -> Result<Identity, String> {
     #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Audience {
-        One(String),
-        Several(Vec<String>),
-    }
-    #[derive(Deserialize)]
     struct Claims {
         iss: String,
         aud: Audience,
@@ -673,23 +648,11 @@ fn identity(id_token: &str, client_id: &str) -> Result<Identity, String> {
         #[serde(default)]
         email: Option<String>,
     }
-    let payload = id_token
-        .split('.')
-        .nth(1)
-        .ok_or_else(|| "the ID token is not a JWT".to_owned())?;
-    let bytes = URL_SAFE_NO_PAD
-        .decode(payload.trim_end_matches('='))
-        .map_err(|e| format!("the ID token is not a JWT: {e}"))?;
-    let claims: Claims =
-        serde_json::from_slice(&bytes).map_err(|e| format!("the ID token's claims: {e}"))?;
+    let claims: Claims = id_token_claims(id_token)?;
     if !ISSUERS.contains(&claims.iss.as_str()) {
         return Err(format!("the ID token is from {:?}, not Google", claims.iss));
     }
-    let for_client = match &claims.aud {
-        Audience::One(aud) => aud == client_id,
-        Audience::Several(auds) => auds.iter().any(|aud| aud == client_id),
-    };
-    if !for_client {
+    if !claims.aud.contains(client_id) {
         return Err("the ID token is for another client".to_owned());
     }
     if claims.sub.trim().is_empty() {
@@ -699,15 +662,6 @@ fn identity(id_token: &str, client_id: &str) -> Result<Identity, String> {
         sub: claims.sub,
         email: claims.email.filter(|email| !email.trim().is_empty()),
     })
-}
-
-/// 32 random bytes, for a `state` or a PKCE verifier (43 characters, as RFC 7636 asks).
-fn random_token() -> String {
-    let mut bytes = [0u8; 32];
-    ring::rand::SystemRandom::new()
-        .fill(&mut bytes)
-        .expect("system randomness");
-    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// Forgets sign-ins finished long enough ago, and those that waited too long for a code.

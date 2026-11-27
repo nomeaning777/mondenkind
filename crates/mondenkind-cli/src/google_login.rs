@@ -10,18 +10,19 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 
 use mondenkind_api as api;
+// The tests below play the browser with these.
+#[cfg(test)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::client::Client;
+#[cfg(test)]
+use crate::loopback::request_target;
+use crate::loopback::{Callback, answer, open_browser, pasted, read_pasted, state_of};
 use crate::user::UserError;
 
 /// The path Google sends the browser back to.
 const CALLBACK_PATH: &str = "/callback";
-/// The most of a request from the browser that is read: its head.
-const REQUEST_LIMIT: usize = 16 * 1024;
-/// How long a connection to the loopback has to say what it wants.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One of Google's MCP servers for Workspace, and the scopes Google's guide says it needs
 /// (https://developers.google.com/workspace/guides/configure-mcp-servers; People's,
@@ -181,174 +182,21 @@ fn reads_only(scope: &str) -> bool {
             .any(|(name, reads)| *reads && *name == short)
 }
 
-/// What Google sent the browser back with.
-#[derive(Debug, PartialEq, Eq)]
-enum Callback {
-    Code {
-        code: String,
-        state: String,
-    },
-    /// The person did not consent, or Google would not go on: its error code, and what it
-    /// said of it.
-    Error {
-        error: String,
-        description: Option<String>,
-        state: Option<String>,
-    },
-}
-
-/// What a query from Google says: a code, an error, or nothing of the kind.
-fn callback(query: &str) -> Option<Callback> {
-    let mut code = None;
-    let mut state = None;
-    let mut error = None;
-    let mut description = None;
-    for (key, value) in form_urlencoded::parse(query.as_bytes()) {
-        match key.as_ref() {
-            "code" => code = Some(value.into_owned()),
-            "state" => state = Some(value.into_owned()),
-            "error" => error = Some(value.into_owned()),
-            "error_description" => description = Some(value.into_owned()),
-            _ => {}
-        }
-    }
-    match (error, code, state) {
-        (Some(error), _, state) => Some(Callback::Error {
-            error,
-            description,
-            state,
-        }),
-        (None, Some(code), Some(state)) => Some(Callback::Code { code, state }),
-        _ => None,
-    }
-}
-
-/// The state a sign-in's authorization URL carries, which Google sends back.
-fn state_of(authorization_url: &str) -> Option<String> {
-    let (_, query) = authorization_url.split_once('?')?;
-    form_urlencoded::parse(query.as_bytes())
-        .find(|(key, _)| key == "state")
-        .map(|(_, value)| value.into_owned())
-}
-
-/// What a pasted address is a callback of: the address the browser was sent back to, or
-/// its query alone.
-fn pasted(text: &str) -> Option<Callback> {
-    let text = text.trim();
-    let query = text.split_once('?').map_or(text, |(_, query)| query);
-    let query = query.split_once('#').map_or(query, |(query, _)| query);
-    callback(query)
-}
-
-/// The path and query of a request's head, if it is a GET.
-fn request_target(head: &str) -> Option<&str> {
-    let line = head.lines().next()?;
-    let mut parts = line.split(' ');
-    match (parts.next()?, parts.next()?) {
-        ("GET", target) => Some(target),
-        _ => None,
-    }
-}
-
-/// Reads the head of a request, up to [`REQUEST_LIMIT`].
-async fn read_head(stream: &mut TcpStream) -> std::io::Result<String> {
-    let mut head = Vec::new();
-    let mut buffer = [0u8; 2048];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < REQUEST_LIMIT {
-        let read = stream.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        head.extend_from_slice(&buffer[..read]);
-    }
-    Ok(String::from_utf8_lossy(&head).into_owned())
-}
-
-/// Answers a request with a small page.
-async fn answer(stream: &mut TcpStream, status: &str, message: &str) {
-    let body = format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>mondenkind</title><p>{}</p>\n",
-        escape(message)
-    );
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
-}
-
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 /// Waits at `listener` for Google to send the browser back with `state`, until `within` is
-/// up; the callback, and the browser's connection to answer on. Anything else that comes
-/// is turned away.
+/// up; the callback, and the browser's connection to answer on.
 async fn wait_for_callback(
     listener: &TcpListener,
     state: &str,
     within: Duration,
 ) -> Result<(Callback, TcpStream), UserError> {
-    let waiting = async {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                continue;
-            };
-            let Ok(Ok(head)) = tokio::time::timeout(REQUEST_TIMEOUT, read_head(&mut stream)).await
-            else {
-                continue;
-            };
-            let found = request_target(&head).and_then(|target| {
-                let (path, query) = target.split_once('?').unwrap_or((target, ""));
-                (path == CALLBACK_PATH).then(|| callback(query)).flatten()
-            });
-            let ours = match &found {
-                Some(Callback::Code { state: given, .. }) => given == state,
-                Some(Callback::Error { state: given, .. }) => given.as_deref() == Some(state),
-                None => false,
-            };
-            match found {
-                Some(callback) if ours => return (callback, stream),
-                Some(_) => {
-                    answer(
-                        &mut stream,
-                        "400 Bad Request",
-                        "This is not the answer to the sign-in mondenkind is waiting for.",
-                    )
-                    .await;
-                }
-                None => answer(&mut stream, "404 Not Found", "Nothing here.").await,
-            }
-        }
-    };
-    tokio::time::timeout(within, waiting).await.map_err(|_| {
-        UserError::SignIn("Google did not send the browser back in time; sign in again".to_owned())
-    })
-}
-
-/// Opens `url` in the browser, as the system does.
-fn open_browser(url: &str) -> std::io::Result<()> {
-    let mut command = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else if cfg!(windows) {
-        let mut command = std::process::Command::new("rundll32");
-        command.arg("url.dll,FileProtocolHandler");
-        command
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    command
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
+    crate::loopback::wait_for_callback(
+        std::slice::from_ref(listener),
+        CALLBACK_PATH,
+        state,
+        within,
+        "Google",
+    )
+    .await
 }
 
 /// What a sign-in is to be.
@@ -400,16 +248,7 @@ pub async fn login(
                  Paste that address here:",
                 login.authorization_url
             );
-            let line = tokio::task::spawn_blocking(|| {
-                let mut line = String::new();
-                std::io::stdin().read_line(&mut line).map(|_| line)
-            })
-            .await
-            .expect("reading a line does not panic")
-            .map_err(|source| UserError::Read {
-                path: "standard input".to_owned(),
-                source,
-            })?;
+            let line = read_pasted().await?;
             let callback = pasted(&line).ok_or_else(|| {
                 UserError::SignIn(
                     "that is not an address Google sent the browser to: it has no code".into(),
@@ -477,24 +316,7 @@ fn unbound_port() -> u16 {
 /// The code Google sent back for this sign-in, the one whose state is `state`; or why there
 /// is none, as Google said it.
 fn code_of(callback: Callback, state: &str) -> Result<String, UserError> {
-    let not_this = || {
-        UserError::SignIn(
-            "that address is not from this sign-in (its state differs); sign in again".into(),
-        )
-    };
-    match callback {
-        Callback::Code { code, state: given } if given == state => Ok(code),
-        Callback::Code { .. } => Err(not_this()),
-        Callback::Error {
-            state: Some(given), ..
-        } if given != state => Err(not_this()),
-        Callback::Error {
-            error, description, ..
-        } => Err(UserError::SignIn(match description {
-            Some(description) => format!("Google said {error}: {description}"),
-            None => format!("Google said {error}"),
-        })),
-    }
+    crate::loopback::code_of(callback, state, "Google")
 }
 
 /// Hands ProxyBox what Google sent back, and waits for the sign-in to finish.

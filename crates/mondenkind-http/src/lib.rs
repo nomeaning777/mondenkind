@@ -127,6 +127,19 @@ pub trait RequestHandler: Send + Sync + 'static {
         Ok(())
     }
 
+    /// The status of the answer to a request [`inspect`](Self::inspect) let through, as soon
+    /// as the origin gives it and before the client gets it, whether or not the body was asked
+    /// for. Nothing, unless the handler says otherwise.
+    async fn answered(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        status: StatusCode,
+    ) {
+        let _ = (peer, host, request, status);
+    }
+
     /// The response to a request, when [`inspect`](Self::inspect) asked for its body: the
     /// status and the body, before the client gets them. The request went out asking for no
     /// content coding (`Accept-Encoding: identity`), so the body is as the origin meant it.
