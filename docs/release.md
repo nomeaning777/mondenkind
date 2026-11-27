@@ -112,10 +112,13 @@ is 7 days old, so that one replaced soon after it was published, a malicious one
 instance, is never taken. Renovate itself and the lock file maintenance (below) come once a
 month, on the 1st.
 
-The fixes of vulnerabilities wait for neither: Renovate opens one as soon as it learns of the
-vulnerability, from the OSV database or from the repository's Dependabot alerts. The runs on
-the other days are for those, and for the pull requests that are open, which Renovate keeps
-up to date with main and with what has come out since.
+The fixes of vulnerabilities do not wait for Monday: Renovate opens one on the day it learns of
+the vulnerability, from the OSV database or from the repository's Dependabot alerts, and takes
+the release that fixes it once that release is 3 days old rather than 7. Most of them merge
+themselves ([below](#the-pull-requests-that-merge-themselves)), so the 3 days are what keeps
+out a release nobody has had the time to look at. The runs on the other days are for those,
+and for the pull requests that are open, which Renovate keeps up to date with main and with
+what has come out since.
 
 ### The pull requests
 
@@ -133,7 +136,8 @@ The updates are grouped, so that a usual week brings a handful of pull requests:
 | renovate              | Renovate and its action, once a month                                                              | `ci(deps):`    | hand      |
 | lock file maintenance | What `Cargo.lock` and `mise.lock` pin besides what `Cargo.toml` and `mise.toml` name, once a month | `build(deps):` | hand      |
 | one of its own each   | A major update, a minor update of a 0.x crate, a new version of alpine, cargo-chef                 | by what it is  | hand      |
-| one of its own each   | The fix of a vulnerability                                                                         | `fix(deps):`   | hand      |
+| one of its own each   | The fix of a vulnerability in a crate or a Go module, a minor or patch update                      | `fix(deps):`   | itself    |
+| one of its own each   | The fix of any other vulnerability                                                                 | `fix(deps):`   | hand      |
 
 The type in the title follows the table of [Making a release](#making-a-release): what goes
 into the image or the CLI released is `build:`, the workflows `ci:`, the tools of development
@@ -144,16 +148,28 @@ request to `fix: ...` before merging it.
 
 ### The pull requests that merge themselves
 
-Two kinds of pull requests merge themselves: the new digests of the base images, and the minor
-and patch updates of the tools of development. A new digest is the same image built again,
-with Debian's fixes for one, and leaving it unmerged would only keep the fixes out of the next
-release. The tools of development go into nothing released, and one that breaks a check fails
-CI.
+Three kinds of pull requests merge themselves: the new digests of the base images, the minor
+and patch updates of the tools of development, and the fixes of vulnerabilities in Cargo's
+dependencies and the Go modules. A new digest is the same image built again, with Debian's
+fixes for one, and leaving it unmerged would only keep the fixes out of the next release. The
+tools of development go into nothing released, and one that breaks a check fails CI.
+
+The fix of a vulnerability merges itself when it is a minor or patch update of a crate or of a
+Go module. Such a pull request changes `Cargo.lock`, or `go.mod` and `go.sum`, and little
+else: there is nothing in it to review that CI does not check, and several open at once
+conflict with each other in `go.mod`. It does go into what is released, so it is looked at
+where the release is decided: a fix is `fix:` and makes a release pull request, which lists
+it, and nothing is released until someone merges that. **Before merging a release pull
+request, read the `fix(deps):` lines of its changelog**, and follow their links to see which
+versions came in. A fix that is a major update, a minor update of a 0.x crate, or the fix of
+an action or of a base image is merged by hand, like any other update of those.
 
 Renovate turns on GitHub's auto-merge on them, and GitHub squash-merges each once `ci-ok`
 passes, which [main's ruleset](#setting-up-renovate) requires of every pull request. One whose
-CI fails stays open, for someone to look at. Every other pull request is merged by hand: what
-it updates goes into what is released, or runs in the workflows that hold the secrets.
+CI fails stays open, for someone to look at. One that is open already when it becomes a kind
+that merges itself is merged by Renovate at its next run, if CI has passed. Every other pull
+request is merged by hand: what it updates goes into what is released, or runs in the
+workflows that hold the secrets.
 
 ### Rust and Go
 
@@ -203,7 +219,8 @@ behind fails rather than installing what was not checked. Should one fail that w
 
 Renovate keeps an issue titled "Dependency Dashboard" up to date. It lists every dependency
 Renovate found, the pull requests that are open, the updates waiting for Monday (under
-"Awaiting Schedule") and those waiting for their 7 days (under "Pending Status Checks"). To
+"Awaiting Schedule") and those waiting for their 7 days, or the 3 days of a fix of a
+vulnerability (under "Pending Status Checks"). To
 have one of those opened at once, tick its checkbox, then run the workflow by hand (Actions,
 "Renovate", "Run workflow"). A new tag of `rust` or `golang` that waits for `mise.toml` is
 listed under "Group Size Not Met" ([Rust and Go](#rust-and-go)).
