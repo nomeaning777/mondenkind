@@ -6136,7 +6136,7 @@ scopes = ["incidents.read", "services.read", "incidents.write"]
     }
 
     #[tokio::test]
-    async fn a_pagerduty_token_without_a_scope_asked_for_fails_the_request() {
+    async fn a_pagerduty_token_without_a_scope_asked_for_or_the_account_fails_the_request() {
         let (handler, fake, _policy) =
             pagerduty_handler(&pagerduty_set("incidents.read,services.read")).await;
         *fake.left_out.lock().unwrap() = vec!["services.read".to_owned()];
@@ -6154,6 +6154,25 @@ scopes = ["incidents.read", "services.read", "incidents.write"]
             refused
                 .reason
                 .contains("PagerDuty did not grant services.read"),
+            "{}",
+            refused.reason
+        );
+        // Every scope granted, but not the App's account: no token either.
+        *fake.left_out.lock().unwrap() = vec!["as_account-us.acme".to_owned()];
+        let mut asking = with_authorization("/incidents", Some("Bearer mondenkind-injected"));
+        let refused = handler
+            .inspect(
+                SocketAddr::from((OPS_IP, 40000)),
+                "api.pagerduty.com",
+                &mut asking,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status, StatusCode::BAD_GATEWAY);
+        assert!(
+            refused
+                .reason
+                .contains("PagerDuty did not grant the App's account (as_account-us.acme)"),
             "{}",
             refused.reason
         );

@@ -74,6 +74,11 @@ pub enum TokenError {
     /// The App cannot serve as it is.
     #[error("{0}")]
     App(String),
+    /// PagerDuty left out the App's account (`as_account-<region>.<subdomain>`).
+    #[error(
+        "PagerDuty did not grant the App's account ({0}); check that the App belongs to that account (its subdomain and region), and ProxyBox does not use a token without it"
+    )]
+    Account(String),
     /// PagerDuty left out scopes asked for, as it does those the App was not given.
     #[error(
         "PagerDuty did not grant {}; the App may not have them on PagerDuty, and ProxyBox does not use a token without them",
@@ -291,7 +296,8 @@ impl Pagerduty {
         }
         let client_secret = crate::secrets::read_source(secret, &source)
             .map_err(|e| TokenError::App(e.to_string()))?;
-        let scope = std::iter::once(app.account_scope())
+        let account = app.account_scope();
+        let scope = std::iter::once(account.clone())
             .chain(ask.scopes.iter().cloned())
             .collect::<Vec<_>>()
             .join(" ");
@@ -304,6 +310,11 @@ impl Pagerduty {
                 ("scope", &scope),
             ])
             .await?;
+        // The account first: a token of another account, or none, is no token of the App's.
+        if !missing(std::slice::from_ref(&account), tokens.scope.as_deref()).is_empty() {
+            warn!(%secret, %account, "PagerDuty left out the App's account; the App token is not used");
+            return Err(TokenError::Account(account));
+        }
         let missing = missing(&ask.scopes, tokens.scope.as_deref());
         if !missing.is_empty() {
             warn!(%secret, missing = missing.join(" "), "PagerDuty left out scopes asked for; the App token is not used");
@@ -1116,6 +1127,27 @@ pub(crate) mod tests {
         );
         assert!(locked(&pagerduty.apps).is_empty());
         assert_eq!(missing(&scopes(&["a", "b"]), None), ["a", "b"]);
+    }
+
+    #[tokio::test]
+    async fn an_app_token_without_the_apps_account_is_not_used() {
+        let (pagerduty, fake, policy) = pagerduty_with_alice().await;
+        *fake.left_out.lock().unwrap() = vec!["as_account-us.acme".to_owned()];
+        let error = pagerduty
+            .app_token(&policy, &app_ref(), &app(), &scopes(&["incidents.read"]))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, TokenError::Account(ref account) if account == "as_account-us.acme"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("PagerDuty did not grant the App's account (as_account-us.acme)"),
+            "{error}"
+        );
+        assert!(locked(&pagerduty.apps).is_empty());
     }
 
     #[tokio::test]

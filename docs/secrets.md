@@ -548,9 +548,10 @@ inject = [
 - `scopes` in a scope lists permission scopes, comma separated, all among the App's. One
   that is not is refused when the definitions are applied or the request is made.
 - PagerDuty answers a scope it does not grant by leaving it out, without an error. So
-  ProxyBox uses a token only when PagerDuty's answer holds every scope asked for; otherwise
-  the request fails (`502`), saying which were left out, which most often means the App was
-  not given them on PagerDuty.
+  ProxyBox uses a token only when PagerDuty's answer holds the App's account and every scope
+  asked for; otherwise the request fails (`502`), saying what was left out. A scope left out
+  most often means the App was not given it on PagerDuty; the account left out, that the
+  App's `subdomain` or `region` is not the App's.
 - A token is kept in memory alone, for the secret and the scopes asked for, until five
   minutes before it expires (PagerDuty's tokens last a day), and made once for requests that
   need it at the same time. An App stored again, or whose client ID, account or region
