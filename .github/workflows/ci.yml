@@ -22,8 +22,13 @@ permissions:
   contents: read
 
 env:
-  # mise itself is the one tool mise.toml cannot pin.
+  # mise itself is the one tool mise.toml cannot pin. Renovate updates it by the comment below,
+  # which has to be the line right above.
+  # renovate: datasource=github-releases depName=jdx/mise extractVersion=^v(?<version>.+)$
   MISE_VERSION: 2026.11.14
+  # A tool of mise.toml at a version mise.lock does not have fails to install, rather than
+  # being installed unchecked: an update of mise.toml whose mise.lock was left behind fails.
+  MISE_LOCKED: 1
 
 jobs:
   # Whether this change touches what the image is built from. A pull request that does not
@@ -158,9 +163,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-  # The one check to require, should the branch ever be protected: it passes only if every
-  # job above did, so jobs can come and go without the protection being touched. A skipped
-  # job counts as failed unless it is one that is skipped on purpose.
+  # The one check main's ruleset requires (docs/release.md): it passes only if every job above
+  # did, so jobs can come and go without the ruleset being touched. A skipped job counts as
+  # failed unless it is one that is skipped on purpose.
   ci-ok:
     if: always()
     needs: [changes, fmt, rust, go, integration, docker, workflow-lint]

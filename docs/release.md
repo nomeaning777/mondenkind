@@ -24,10 +24,7 @@ titles of the pull requests merged since the last release. Each release brings:
    `chore(main): release X.Y.Z`, or updates the one that is open. It sets the version
    in `Cargo.toml` and `Cargo.lock` and adds the release's section to `CHANGELOG.md`. CI runs
    on it like on any other pull request.
-2. Check the base images for new digests, and merge an update of them first if there are
-   ([below](#updating-the-base-images)). This comes before every release, as Debian's fixes
-   come out at any time; when no digest has changed, there is nothing to merge.
-3. Merge the release pull request when the release should be made. The push that merges it
+2. Merge the release pull request when the release should be made. The push that merges it
    makes the tag and the GitHub Release; the jobs after it build the image, push it and attach
    the CLI. The GitHub Release appears first; the image and the CLI follow when the build
    ends.
@@ -88,51 +85,193 @@ pull request.
 A release already made is not written again. To change what it says, edit the GitHub Release
 and `CHANGELOG.md`, the latter in a pull request of its own.
 
-## Updating the base images
+## Keeping the dependencies up to date
+
+[Renovate](https://docs.renovatebot.com/) opens the pull requests that update the
+dependencies. `.github/workflows/renovate.yml` runs it every day, and `.github/renovate.json5`
+says what it updates and when. It updates:
+
+- Cargo's dependencies (`Cargo.toml`, `Cargo.lock`) and the Go modules (`go.mod`, `go.sum`).
+- The actions of the workflows, each named by a commit hash with its release as a comment
+  (`uses: actions/checkout@<hash> # v7.0.1`): Renovate changes the hash and the comment
+  together. The runners (`runs-on: ubuntu-24.04`) too.
+- The tools of `mise.toml`, together with `mise.lock`, and mise itself (`MISE_VERSION` in
+  `ci.yml`).
+- The base images of the `Dockerfile`, their tags and digests together, and cargo-chef
+  (`CARGO_CHEF_VERSION`).
+- The dprint plugins of `dprint.json`, with the checksum that the `exec` plugin is named with.
+- Renovate itself (`RENOVATE_VERSION` in `renovate.yml`) and its action.
+
+What is under `examples/` is left out, as Renovate leaves out every `examples` directory by
+default.
+
+### When
+
+New pull requests are opened on Mondays, from 0:00 to 6:00 JST. A release is taken once it
+is 7 days old, so that one replaced soon after it was published, a malicious one for
+instance, is never taken. Renovate itself and the lock file maintenance (below) come once a
+month, on the 1st.
+
+The fixes of vulnerabilities wait for neither: Renovate opens one as soon as it learns of the
+vulnerability, from the OSV database or from the repository's Dependabot alerts. The runs on
+the other days are for those, and for the pull requests that are open, which Renovate keeps
+up to date with main and with what has come out since.
+
+### The pull requests
+
+The updates are grouped, so that a usual week brings a handful of pull requests:
+
+| Pull request          | What it updates                                                                                    | Title          | Merged by |
+| --------------------- | -------------------------------------------------------------------------------------------------- | -------------- | --------- |
+| cargo dependencies    | Cargo's dependencies, minor and patch updates, but not the minor ones of a 0.x version             | `build(deps):` | hand      |
+| go modules            | The Go modules, minor and patch updates                                                            | `build(deps):` | hand      |
+| github actions        | The actions, minor and patch updates                                                               | `ci(deps):`    | hand      |
+| rust toolchain        | `rust` of `mise.toml` and `mise.lock`, and the tag of the `rust` image                             | `build(deps):` | hand      |
+| go toolchain          | `go` of `mise.toml` and `mise.lock`, and the tag of the `golang` image                             | `build(deps):` | hand      |
+| base image digests    | A new digest of a base image under the same tag                                                    | `build(deps):` | itself    |
+| dev tools             | actionlint, dprint, pre-commit, zizmor, mise itself, the dprint plugins, minor and patch updates   | `chore(deps):` | itself    |
+| renovate              | Renovate and its action, once a month                                                              | `ci(deps):`    | hand      |
+| lock file maintenance | What `Cargo.lock` and `mise.lock` pin besides what `Cargo.toml` and `mise.toml` name, once a month | `build(deps):` | hand      |
+| one of its own each   | A major update, a minor update of a 0.x crate, a new version of alpine, cargo-chef                 | by what it is  | hand      |
+| one of its own each   | The fix of a vulnerability                                                                         | `fix(deps):`   | hand      |
+
+The type in the title follows the table of [Making a release](#making-a-release): what goes
+into the image or the CLI released is `build:`, the workflows `ci:`, the tools of development
+`chore:`. None of them makes a release pull request by itself; they are released with the
+next `feat:` or `fix:`. A fix of a vulnerability is `fix:` and makes one. To release because
+of an update, such as a fix in Debian that a new digest brings, change the title of its pull
+request to `fix: ...` before merging it.
+
+### The pull requests that merge themselves
+
+Two kinds of pull requests merge themselves: the new digests of the base images, and the minor
+and patch updates of the tools of development. A new digest is the same image built again,
+with Debian's fixes for one, and leaving it unmerged would only keep the fixes out of the next
+release. The tools of development go into nothing released, and one that breaks a check fails
+CI.
+
+Renovate turns on GitHub's auto-merge on them, and GitHub squash-merges each once `ci-ok`
+passes, which [main's ruleset](#setting-up-renovate) requires of every pull request. One whose
+CI fails stays open, for someone to look at. Every other pull request is merged by hand: what
+it updates goes into what is released, or runs in the workflows that hold the secrets.
+
+### Rust and Go
+
+The version of Rust or Go in `mise.toml` and the tag of its image in the `Dockerfile` go into
+one pull request, rust toolchain or go toolchain, together with `mise.lock`. Apart, both would
+fail CI: `mise run dockerfile-versions` fails while the two differ.
+
+Renovate learns of the two from different places, and they do not wait alike. The version in
+`mise.toml` comes from the releases of Rust and of Go, and waits its 7 days. The tag comes from
+Docker Hub, which tells when each tag was pushed, but pages through no more than the first 1000
+tags of an image for anyone not signed in. `rust` and `golang` have more, so Renovate has no
+date for their tags, and they do not wait (an update without a date would otherwise wait for
+good).
+The pull request is opened only once both are there (`minimumGroupSize`), that is once the
+version in `mise.toml` is 7 days old; until then the tag waits, listed on the Dependency
+Dashboard under "Group Size Not Met". Ticking it there would open a pull request with the
+`Dockerfile` alone, which fails CI.
+
+The two still part when a release follows another within 7 days, such as 1.100.1 a few days
+after 1.100.0. The tag goes to the newest release at once, while `mise.toml` goes to the newest
+that is 7 days old: the pull request has `rust:1.100.1-trixie` with 1.100.0 in `mise.toml`,
+and fails `dockerfile-versions`. A pull request already open for 1.100.0 fails the same way
+once 1.100.1 is out. Leave it: when 1.100.1 is 7 days old, Renovate moves `mise.toml` to it,
+and CI passes.
+
+### The base images
 
 The `Dockerfile` names each base image by its tag and a digest, as
 `debian:trixie-slim@sha256:...`, so that a commit builds from the same images whenever it is
-built. Nothing updates the digests automatically, so the images stay as they are until someone
-changes them, security fixes included: the runtime image is Debian's with `ca-certificates`
-added, and a fix to Debian's packages (glibc, OpenSSL) reaches it only through a new digest of
-`debian:trixie-slim`. Before each release, on a branch from an up-to-date main:
+built. Renovate changes the tag and the digest together, and the digest stays the one of the
+tag's multi-platform index, as the `Dockerfile` has it. The suffix of a tag stays as it is:
+`trixie-slim` gets new digests only, and `rust:1.99.1-trixie` becomes `rust:1.100.0-trixie`.
+A move to Debian's next release is made by hand. The digest to write then is the `Digest:` at
+the top of what `docker buildx imagetools inspect <tag>` prints; the ones listed under
+`Manifests:` are each one platform's, and with one of those a release would not build for the
+other platforms.
 
-1. Replace each digest in the `Dockerfile` with the one its tag points at now. This script does
-   it (with GNU sed). It gets every digest before it changes anything, and stops with the
-   `Dockerfile` as it was when it cannot get one:
+### mise.lock
 
-   ```sh
-   sh -eu <<'EOF'
-   updates=
-   for image in $(sed -n 's/^FROM \([^@ ]*\)@sha256:.*/\1/p' Dockerfile | sort -u); do
-     digest=$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')
-     if ! printf '%s\n' "$digest" | grep -qxE 'sha256:[0-9a-f]{64}'; then
-       echo "no digest for $image: '$digest'" >&2
-       exit 1
-     fi
-     updates="$updates $image@$digest"
-   done
-   for update in $updates; do
-     sed -i "s|^FROM ${update%@*}@sha256:[0-9a-f]*|FROM $update|" Dockerfile
-   done
-   EOF
-   ```
+When Renovate changes a version in `mise.toml`, it runs `mise lock` and commits `mise.lock`
+with it. CI sets `MISE_LOCKED`, under which a tool whose version `mise.lock` does not have
+fails to install (`is not in the lockfile`), so that a pull request whose `mise.lock` was left
+behind fails rather than installing what was not checked. Should one fail that way, run
+`mise lock` on its branch and push the result.
 
-   To do it by hand, take the `Digest:` at the top of what `docker buildx imagetools inspect
-   <tag>` prints. That is the digest of the multi-platform index; the ones listed under
-   `Manifests:` are each one platform's, and with one of those a release would not build for
-   the other platforms.
-2. See what changed: `git diff Dockerfile`. If nothing did, the images are up to date and there
-   is nothing more to do; go on with the release.
-3. Check that the image still builds: `docker build --target runtime .`.
-4. Open a pull request with the change and merge it before the release pull request. Title it
-   `build: ...`, which leaves it out of the changelog and makes no release by itself; when the
-   update is the reason for releasing, such as a security fix in Debian, title it `fix: ...`
-   so that it makes one.
+### The Dependency Dashboard
 
-The tags stay as they are. A newer Rust or Go is a new tag, and it goes in the same pull request
-as the same version in `mise.toml`: `mise run dockerfile-versions`, which CI runs, fails while
-the two differ.
+Renovate keeps an issue titled "Dependency Dashboard" up to date. It lists every dependency
+Renovate found, the pull requests that are open, the updates waiting for Monday (under
+"Awaiting Schedule") and those waiting for their 7 days (under "Pending Status Checks"). To
+have one of those opened at once, tick its checkbox, then run the workflow by hand (Actions,
+"Renovate", "Run workflow"). A new tag of `rust` or `golang` that waits for `mise.toml` is
+listed under "Group Size Not Met" ([Rust and Go](#rust-and-go)).
+
+### Setting up Renovate
+
+Once, by someone who administers the repository, before `renovate.yml` reaches main. Without
+steps 1 and 2 the workflow fails for want of the token; it can be re-run once they are done.
+
+1. **Create the token.** On GitHub: Settings → Developer settings → Personal access tokens →
+   Fine-grained tokens → Generate new token. Fill in these fields and leave the others as
+   they are:
+   - Token name: one that says what it is for, such as `mondenkind renovate`.
+   - Expiration: a date you will renew it by, such as 90 days.
+   - Resource owner: `nomeaning777`.
+   - Repository access: Only select repositories, then `nomeaning777/mondenkind` alone.
+   - Repository permissions: Commit statuses, Contents, Issues, Pull requests and Workflows
+     set to Read and write, and Dependabot alerts set to Read-only. Metadata stays Read-only
+     and every other permission stays No access.
+
+   Renovate uses Contents for its branches, Pull requests for its pull requests, Workflows to
+   change the workflows (an update of an action does), Commit statuses for the statuses it
+   puts on its commits, Issues for the Dependency Dashboard, and Dependabot alerts to learn of
+   vulnerabilities. A personal access token is used, not `GITHUB_TOKEN`, as `GITHUB_TOKEN`
+   cannot change workflows, and the runs of a pull request it opens wait for someone to
+   approve them. The token is not release-please's either, so that the release workflow does
+   not hold the right to change workflows.
+
+   When the token expires, the Renovate workflow fails. Generate a new token the same way and
+   replace the secret of step 2 with it.
+
+2. **Create the environment and store the token in it.** In the repository: Settings →
+   Environments → New environment, name it `renovate`, then Configure environment. There:
+   - Deployment branches: Selected branches and tags, then Add deployment branch or tag rule
+     with Ref type Branch and the name pattern `main`, then Add rule.
+   - Environment secrets: Add Secret, with the name `RENOVATE_TOKEN` and the token of step 1
+     as the value, then Add secret.
+
+   As with `release`, the secret is the environment's so that only a workflow on main reads
+   it. Set no required reviewers or wait timer: the workflow runs every day, and would wait
+   on them each time.
+
+3. **Turn on issues.** In the repository: Settings → General → Features, then Issues. The
+   Dependency Dashboard is an issue.
+
+4. **Protect main.** In the repository: Settings → Rules → Rulesets → New ruleset → New branch
+   ruleset. There:
+   - Ruleset name: one such as `main`. Enforcement status: Active.
+   - Bypass list: empty. When main must be pushed to in an emergency, disable the ruleset for
+     the while.
+   - Target branches: Add target, then Include default branch.
+   - Restrict deletions and Block force pushes: on.
+   - Require a pull request before merging: on, with Required approvals 0. An approval
+     required would keep the one who owns the repository from merging their own pull
+     requests.
+   - Require status checks to pass: on. Add checks, then `ci-ok` with GitHub Actions as its
+     source. Require branches to be up to date before merging: off. With it on, merging one
+     pull request would make every other one rebase and run CI again; CI runs on every push
+     to main as well, so a combination that breaks is seen there.
+
+   `ci-ok` passes only when every job of CI did, so jobs can come and go without the ruleset
+   being touched. Every pull request, a release pull request too, is merged only once it
+   passes. Auto-merge has to be allowed as well (Settings → General → Pull Requests → Allow
+   auto-merge), for the pull requests that merge themselves.
+
+5. **Turn on the alerts of vulnerabilities.** In the repository: Settings → Advanced Security,
+   then Dependency graph and Dependabot alerts on. Leave Dependabot security updates and
+   Dependabot version updates off: their pull requests would duplicate Renovate's.
 
 ## Building a release again
 
