@@ -94,6 +94,30 @@ enable <name>`).
 - Everything else, `initialize`, notifications, resources, prompts, the server's own event
   stream (`GET`) and session termination (`DELETE`), is passed through, with
   `Mcp-Session-Id` and `MCP-Protocol-Version` in both directions.
+- `Mcp-Method` and `Mcp-Name` are made by ProxyBox from the message it read, whatever the
+  client sent: the server hears of the tool, resource or prompt ProxyBox checked. A server
+  of protocol version 2026-07-28 checks them against the body, and refuses a request that
+  lacks one it wants (`-32020`). `Mcp-Method` goes with every request, and says its
+  `method`. `Mcp-Name` goes with these, and says:
+
+  | Method                                      | `Mcp-Name`      |
+  | ------------------------------------------- | --------------- |
+  | `tools/call`, `prompts/get`                 | `params.name`   |
+  | `resources/read`                            | `params.uri`    |
+  | `tasks/get`, `tasks/update`, `tasks/cancel` | `params.taskId` |
+
+  The last three are of the Tasks extension. A name that is not plain ASCII is
+  Base64-encoded, as the specification says (`=?base64?...?=`). Servers of earlier versions
+  get the headers too, and ignore them as they do any header they do not know.
+- The `Mcp-Param-*` headers, the arguments a tool marks with `x-mcp-header` (2026-07-28),
+  are passed on as the client sent them; the server checks them against the arguments. One
+  named like a header ProxyBox puts a credential into for the server's host is not: what
+  goes there is ProxyBox's to write.
+- A server that takes `POST` alone, as a stateless server of 2026-07-28 does, answers
+  `GET` and `DELETE` with `405`; that answer reaches the client as it is, `Allow` included.
+- `input_required` (2026-07-28) needs nothing of ProxyBox: the answer and the same call
+  sent again with `requestState` and `inputResponses` pass through, and the call is checked
+  again.
 - Every tool call, allowed or refused, is logged at `info` with the environment, the
   server, the tool and the grant: this is the access log. Nothing is kept in the store.
 - One JSON-RPC message per request; batches (removed from the protocol in 2025-06-18) are

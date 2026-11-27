@@ -4,6 +4,9 @@
 //! server. ProxyBox checks each `tools/call` against the policy, trims `tools/list` answers
 //! to the tools allowed, adds the credentials the policy injects for the server's host, and
 //! passes everything else through, streams included. Tool calls are the access log.
+//!
+//! The headers 2026-07-28 has a request carry beside its body, `Mcp-Method` and `Mcp-Name`,
+//! are made from the body ProxyBox read, so that the server is told what ProxyBox checked.
 
 use std::collections::BTreeSet;
 
@@ -11,6 +14,7 @@ use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use base64::Engine;
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
@@ -31,6 +35,21 @@ use crate::state::read;
 pub const TOOL_NOT_ALLOWED: i64 = -32001;
 /// Headers that belong to the MCP exchange and travel both ways.
 const MCP_HEADERS: [&str; 2] = ["mcp-session-id", "mcp-protocol-version"];
+/// The headers of a server's answer that reach the client: the MCP exchange's, the type of
+/// the body, and the methods a `405` says the endpoint takes.
+const ANSWER_HEADERS: [&str; 4] = [
+    "mcp-session-id",
+    "mcp-protocol-version",
+    "content-type",
+    "allow",
+];
+/// The start of the headers that mirror the arguments a tool marks with `x-mcp-header`
+/// (2026-07-28). The server checks them against the arguments; ProxyBox passes them on,
+/// but for those named like a header it puts credentials into.
+const MCP_PARAM_PREFIX: &str = "mcp-param-";
+/// What a header value Base64-encoded by 2026-07-28's rule starts and ends with.
+const BASE64_START: &str = "=?base64?";
+const BASE64_END: &str = "?=";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RelayError {
@@ -181,8 +200,17 @@ async fn relay_post(
         debug!(environment = %access.environment, server = %access.server, method = method.as_deref().unwrap_or("(response)"), "mcp message relayed");
     }
 
-    let request =
-        upstream_request(state, peer, &access, Method::POST, headers, Full::new(body)).await?;
+    let mirrored = mirrored_headers(&message);
+    let request = upstream_request(
+        state,
+        peer,
+        &access,
+        Method::POST,
+        headers,
+        &mirrored,
+        Full::new(body),
+    )
+    .await?;
     let response = state
         .mcp
         .client
@@ -199,12 +227,7 @@ async fn relay_post(
         ),
         _ => None,
     };
-    let mut response = Response::builder().status(parts.status);
-    for name in MCP_HEADERS.iter().chain([&"content-type"]) {
-        if let Some(value) = parts.headers.get(*name) {
-            response = response.header(*name, value.clone());
-        }
-    }
+    let response = answer(&parts);
     let content_type = parts.headers.get(header::CONTENT_TYPE).cloned();
     let body = if is_event_stream(content_type.as_ref()) {
         event_stream_body(upstream_body, filter)
@@ -268,6 +291,7 @@ async fn relay_plain(
         &access,
         method,
         headers,
+        &[],
         Full::new(Bytes::new()),
     )
     .await?;
@@ -278,25 +302,31 @@ async fn relay_plain(
         .await
         .map_err(|e| bad_gateway(state, &access, e))?;
     let (parts, body) = response.into_parts();
-    let mut response = Response::builder().status(parts.status);
-    for name in MCP_HEADERS.iter().chain([&"content-type"]) {
-        if let Some(value) = parts.headers.get(*name) {
-            response = response.header(*name, value.clone());
-        }
-    }
-    Ok(response
+    Ok(answer(&parts)
         .body(Body::new(body.map_err(std::io::Error::other)))
         .expect("static response parts"))
 }
 
-/// The request to the server: the client's MCP headers, ProxyBox's identity, and the
-/// credentials the policy injects for the server's host.
+/// The answer to the client: the server's status, and those of its headers it should see.
+fn answer(parts: &http::response::Parts) -> http::response::Builder {
+    let mut response = Response::builder().status(parts.status);
+    for name in ANSWER_HEADERS {
+        for value in parts.headers.get_all(name) {
+            response = response.header(name, value.clone());
+        }
+    }
+    response
+}
+
+/// The request to the server: the client's MCP headers, the headers `mirrored` from the
+/// body, ProxyBox's identity, and the credentials the policy injects for the server's host.
 async fn upstream_request(
     state: &ApiState,
     peer: SocketAddr,
     access: &Access,
     method: Method,
     headers: &HeaderMap,
+    mirrored: &[(&'static str, HeaderValue)],
     body: Full<Bytes>,
 ) -> Result<http::Request<Full<Bytes>>, ApiError> {
     let uri: Uri = access
@@ -319,9 +349,26 @@ async fn upstream_request(
             request = request.header(*name, value.clone());
         }
     }
+    let domain = DomainName::parse(&host).ok();
+    // The relay's requests are let off the check of credentials an environment brings of
+    // its own because they carry none of the client's headers but these. A header the
+    // policy puts credentials into is not taken from the client, then, even where the
+    // injection is not for this request and leaves it as it came.
+    let credentials = match &domain {
+        Some(domain) => injected_headers(state, &access.environment, domain),
+        None => BTreeSet::new(),
+    };
+    for (name, value) in headers {
+        if name.as_str().starts_with(MCP_PARAM_PREFIX) && !credentials.contains(name.as_str()) {
+            request = request.header(name, value.clone());
+        }
+    }
+    for (name, value) in mirrored {
+        request = request.header(*name, value.clone());
+    }
     let request = request.body(body).expect("static request parts");
     let (mut parts, body) = request.into_parts();
-    if let Ok(name) = DomainName::parse(&host) {
+    if let Some(name) = domain {
         state
             .injector
             .inject(peer, &access.environment, &name, &mut parts, true)
@@ -335,6 +382,76 @@ async fn upstream_request(
             })?;
     }
     Ok(http::Request::from_parts(parts, body))
+}
+
+/// `Mcp-Method` and `Mcp-Name` for a message, made from its body. A server of 2026-07-28
+/// refuses a request that lacks them or whose headers say something else than its body
+/// (`-32020`); made from what ProxyBox read, whatever the client sent, they name what
+/// ProxyBox checked. A response has neither; `Mcp-Name` is for the methods that act on
+/// something named: a tool, a resource or a prompt, and a task of the Tasks extension.
+/// Servers of earlier versions ignore both, as they do any header they do not know.
+fn mirrored_headers(message: &Value) -> Vec<(&'static str, HeaderValue)> {
+    let Some(method) = message["method"].as_str() else {
+        return Vec::new();
+    };
+    let mut headers = Vec::new();
+    // A method that cannot be put into a header as it is goes without one: the server says
+    // what it makes of that. 2026-07-28 encodes names, not methods.
+    if let Some(value) = plain_header_value(method) {
+        headers.push(("mcp-method", value));
+    }
+    let name = match method {
+        "tools/call" | "prompts/get" => message["params"]["name"].as_str(),
+        "resources/read" => message["params"]["uri"].as_str(),
+        "tasks/get" | "tasks/update" | "tasks/cancel" => message["params"]["taskId"].as_str(),
+        _ => None,
+    };
+    if let Some(name) = name {
+        headers.push(("mcp-name", encoded_header_value(name)));
+    }
+    headers
+}
+
+/// `value` as a header value by 2026-07-28's rule: as it is when it is plain ASCII, else
+/// its UTF-8 Base64-encoded between `=?base64?` and `?=`.
+fn encoded_header_value(value: &str) -> HeaderValue {
+    plain_header_value(value).unwrap_or_else(|| {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(value);
+        HeaderValue::try_from(format!("{BASE64_START}{encoded}{BASE64_END}"))
+            .expect("Base64 is a header value")
+    })
+}
+
+/// `value` as a header value, if it can be one as it is: printable ASCII and spaces, no
+/// space at either end, and nothing that would be taken for an encoded value. A tab, which
+/// HTTP allows, is a control character to 2026-07-28 and is encoded.
+fn plain_header_value(value: &str) -> Option<HeaderValue> {
+    let printable = value.bytes().all(|b| (b' '..=b'~').contains(&b));
+    let padded = value.starts_with(' ') || value.ends_with(' ');
+    let looks_encoded = value.starts_with(BASE64_START) && value.ends_with(BASE64_END);
+    if !printable || padded || looks_encoded {
+        return None;
+    }
+    HeaderValue::from_str(value).ok()
+}
+
+/// The headers, in lower case, the policy puts a secret or a token into on requests from
+/// `environment` to `name`, whatever the request's method and path.
+fn injected_headers(
+    state: &ApiState,
+    environment: &EnvironmentId,
+    name: &DomainName,
+) -> BTreeSet<String> {
+    let policy = read(&state.policy);
+    let now = Timestamp::now();
+    let secrets = policy.injections(environment, name, now);
+    let tokens = policy.jwt_injections(environment, name, now);
+    secrets
+        .iter()
+        .map(|i| &i.injection)
+        .chain(tokens.iter().map(|t| &t.injection))
+        .map(|injection| injection.header().to_ascii_lowercase())
+        .collect()
 }
 
 fn bad_gateway(state: &ApiState, access: &Access, error: impl std::fmt::Display) -> ApiError {
@@ -508,10 +625,31 @@ pub(crate) mod tests {
     const DEV_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
     const OTHER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 6);
 
-    /// What the fake server saw: (path, api key header, message) per POST.
+    /// What the fake server saw, POST by POST.
     #[derive(Default)]
     struct Seen {
-        posts: Mutex<Vec<(String, Option<String>, Value)>>,
+        posts: Mutex<Vec<Post>>,
+    }
+
+    struct Post {
+        path: String,
+        /// The `X-Api-Key` header, where credentials are injected.
+        key: Option<String>,
+        headers: HeaderMap,
+        message: Value,
+    }
+
+    impl Seen {
+        fn record(&self, uri: &Uri, headers: &HeaderMap, message: &Value) {
+            self.posts.lock().unwrap().push(Post {
+                path: uri.path().to_owned(),
+                key: headers
+                    .get("x-api-key")
+                    .map(|v| v.to_str().unwrap().to_owned()),
+                headers: headers.clone(),
+                message: message.clone(),
+            });
+        }
     }
 
     fn tools() -> Value {
@@ -529,13 +667,7 @@ pub(crate) mod tests {
         body: Bytes,
     ) -> Response {
         let message: Value = serde_json::from_slice(&body).unwrap();
-        let key = headers
-            .get("x-api-key")
-            .map(|v| v.to_str().unwrap().to_owned());
-        seen.posts
-            .lock()
-            .unwrap()
-            .push((uri.path().to_owned(), key, message.clone()));
+        seen.record(&uri, &headers, &message);
         let id = message["id"].clone();
         let result = match message["method"].as_str().unwrap_or("") {
             "initialize" => {
@@ -590,6 +722,123 @@ pub(crate) mod tests {
         StatusCode::NO_CONTENT
     }
 
+    /// A server of 2026-07-28, as Google's Workspace servers are: stateless, `POST` alone,
+    /// the headers checked against the body, and `resolve-library-id` asking the user first
+    /// (`input_required`, then the same call again with the answer).
+    async fn stateless_post(
+        State(seen): State<Arc<Seen>>,
+        uri: Uri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> Response {
+        let message: Value = serde_json::from_slice(&body).unwrap();
+        seen.record(&uri, &headers, &message);
+        let id = message["id"].clone();
+        if let Err(mismatch) = check_headers(&headers, &message) {
+            return (
+                StatusCode::BAD_REQUEST,
+                [(header::CONTENT_TYPE, "application/json")],
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32020, "message": mismatch}})
+                    .to_string(),
+            )
+                .into_response();
+        }
+        if id.is_null() {
+            return StatusCode::ACCEPTED.into_response();
+        }
+        let params = &message["params"];
+        let result = match message["method"].as_str().unwrap() {
+            "tools/list" => json!({"tools": tools()}),
+            "tools/call" if params["name"] == "resolve-library-id" => {
+                if params["requestState"].is_null() {
+                    json!({
+                        "resultType": "input_required",
+                        "inputRequests": {"approval_choice": {
+                            "method": "elicitation/create",
+                            "params": {"mode": "form", "message": "Allow?", "requestedSchema": {
+                                "type": "object",
+                                "properties": {"approval_choice": {"type": "string", "enum": ["ALLOW_ONCE", "DENY_ONCE"]}},
+                            }},
+                        }},
+                        "requestState": "opaque-1",
+                    })
+                } else if params["requestState"] == "opaque-1"
+                    && params["inputResponses"]["approval_choice"]["content"]["approval_choice"]
+                        == "ALLOW_ONCE"
+                {
+                    json!({"resultType": "complete", "content": [{"type": "text", "text": "resolved after approval"}]})
+                } else {
+                    json!({"resultType": "complete", "isError": true, "content": [{"type": "text", "text": "denied"}]})
+                }
+            }
+            "tools/call" => {
+                json!({"resultType": "complete", "content": [{"type": "text", "text": format!("called {}", params["name"].as_str().unwrap())}]})
+            }
+            "resources/read" => json!({"contents": [{"uri": params["uri"], "text": "read"}]}),
+            "prompts/get" => json!({"messages": []}),
+            _ => json!({}),
+        };
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+        )
+            .into_response()
+    }
+
+    /// The checks 2026-07-28 has a server make of a request's headers.
+    fn check_headers(headers: &HeaderMap, message: &Value) -> Result<(), String> {
+        if !headers.contains_key("mcp-protocol-version") {
+            return Err("Header mismatch: MCP-Protocol-Version is missing".to_owned());
+        }
+        let one = |name: &str| -> Result<String, String> {
+            let values: Vec<_> = headers.get_all(name).iter().collect();
+            match values[..] {
+                [value] => Ok(value.to_str().unwrap().to_owned()),
+                [] => Err(format!("Header mismatch: {name} is missing")),
+                _ => Err(format!("Header mismatch: {name} is given twice")),
+            }
+        };
+        let method = message["method"].as_str().unwrap();
+        if one("mcp-method")? != method {
+            return Err(format!("Header mismatch: Mcp-Method is not {method}"));
+        }
+        let name = match method {
+            "tools/call" | "prompts/get" => &message["params"]["name"],
+            "resources/read" => &message["params"]["uri"],
+            "tasks/get" | "tasks/update" | "tasks/cancel" => &message["params"]["taskId"],
+            _ => return Ok(()),
+        };
+        if decode_header_value(&one("mcp-name")?) != name.as_str().unwrap() {
+            return Err(format!("Header mismatch: Mcp-Name is not {name}"));
+        }
+        Ok(())
+    }
+
+    fn decode_header_value(value: &str) -> String {
+        match value
+            .strip_prefix("=?base64?")
+            .and_then(|v| v.strip_suffix("?="))
+        {
+            Some(encoded) => String::from_utf8(
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .unwrap(),
+            )
+            .unwrap(),
+            None => value.to_owned(),
+        }
+    }
+
+    async fn post_alone() -> Response {
+        (
+            StatusCode::METHOD_NOT_ALLOWED,
+            [(header::ALLOW, "POST")],
+            "POST only",
+        )
+            .into_response()
+    }
+
     async fn fake_server() -> (Arc<Seen>, u16) {
         let seen = Arc::new(Seen::default());
         let router = Router::new()
@@ -600,6 +849,12 @@ pub(crate) mod tests {
                     .delete(axum_delete(mcp_delete)),
             )
             .route("/sse", axum_post(mcp_post))
+            .route(
+                "/stateless",
+                axum_post(stateless_post)
+                    .get(axum_get(post_alone))
+                    .delete(axum_delete(post_alone)),
+            )
             .with_state(seen.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -829,18 +1084,20 @@ pub(crate) mod tests {
         assert_eq!(answer["id"], 4);
 
         // Every message that reached the server carried the injected key; the refused call
-        // never got there.
+        // never got there. A server of an earlier version is given Mcp-Method too.
         {
             let posts = seen.posts.lock().unwrap();
             let methods: Vec<&str> = posts
                 .iter()
-                .map(|(_, _, m)| m["method"].as_str().unwrap())
+                .map(|p| p.message["method"].as_str().unwrap())
                 .collect();
             assert_eq!(methods, ["initialize", "tools/list", "tools/call"]);
+            assert!(posts.iter().all(|p| p.key.as_deref() == Some("s3cret")));
+            assert!(posts.iter().all(|p| p.path == "/mcp"));
             assert!(
                 posts
                     .iter()
-                    .all(|(_, key, _)| key.as_deref() == Some("s3cret"))
+                    .all(|p| p.headers["mcp-method"] == p.message["method"].as_str().unwrap())
             );
         }
 
@@ -938,7 +1195,7 @@ addresses = ["{DEV_IP}/32"]
         assert_eq!(response.status(), StatusCode::OK);
 
         let posts = seen.posts.lock().unwrap();
-        let sent = posts[0].1.as_deref().unwrap();
+        let sent = posts[0].key.as_deref().unwrap();
         let claims = jwt
             .issuer()
             .verify(
@@ -1024,6 +1281,349 @@ addresses = ["{DEV_IP}/32"]
         std::fs::remove_file(key).unwrap();
     }
 
+    /// What 2026-07-28 has every request carry.
+    const PROTOCOL_VERSION: (&str, &str) = ("mcp-protocol-version", "2026-07-28");
+
+    #[tokio::test]
+    async fn a_stateless_server_is_told_the_method_and_name_the_relay_checked() {
+        let (seen, port) = fake_server().await;
+        let key = key_file("stateless");
+        let policy = policy(&format!("http://localhost:{port}/stateless"), &key);
+
+        // `_meta` reaches the server as it was, and the answer is trimmed.
+        let meta = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "agent", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+        });
+        let (status, _, body) = call(
+            &policy,
+            DEV_IP,
+            "POST",
+            "/v1/mcp/docs",
+            Some(rpc(1, "tools/list", json!({"_meta": meta}))),
+            &[PROTOCOL_VERSION],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        let names: Vec<&str> = answer["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["get-library-docs", "resolve-library-id"]);
+
+        // What the client says in the headers counts for nothing: the server hears of the
+        // tool the relay allowed.
+        let (status, _, body) = call(
+            &policy,
+            DEV_IP,
+            "POST",
+            "/v1/mcp/docs",
+            Some(rpc(
+                2,
+                "tools/call",
+                json!({"name": "get-library-docs", "arguments": {}, "_meta": meta}),
+            )),
+            &[
+                PROTOCOL_VERSION,
+                ("mcp-method", "tools/list"),
+                ("mcp-name", "delete-everything"),
+                ("mcp-param-library", "tokio"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            answer["result"]["content"][0]["text"],
+            "called get-library-docs"
+        );
+
+        // A resource is named by its URI; a name that is not plain ASCII goes Base64-encoded.
+        let (status, _, body) = call(
+            &policy,
+            DEV_IP,
+            "POST",
+            "/v1/mcp/docs",
+            Some(rpc(
+                3,
+                "resources/read",
+                json!({"uri": "file:///projects/myapp/config.json"}),
+            )),
+            &[PROTOCOL_VERSION],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _, body) = call(
+            &policy,
+            DEV_IP,
+            "POST",
+            "/v1/mcp/docs",
+            Some(rpc(4, "prompts/get", json!({"name": "要約"}))),
+            &[PROTOCOL_VERSION],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // A task of the Tasks extension is named by its id.
+        let (status, _, body) = call(
+            &policy,
+            DEV_IP,
+            "POST",
+            "/v1/mcp/docs",
+            Some(rpc(6, "tasks/get", json!({"taskId": "task-7"}))),
+            &[PROTOCOL_VERSION],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // A notification has its method said too.
+        let (status, _, body) = call(
+            &policy,
+            DEV_IP,
+            "POST",
+            "/v1/mcp/docs",
+            Some(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
+            &[PROTOCOL_VERSION],
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+        // A refused call is refused by the relay, as before.
+        let (status, _, body) = call(
+            &policy,
+            DEV_IP,
+            "POST",
+            "/v1/mcp/docs",
+            Some(rpc(
+                5,
+                "tools/call",
+                json!({"name": "delete-everything", "arguments": {}}),
+            )),
+            &[PROTOCOL_VERSION],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["error"]["code"], TOOL_NOT_ALLOWED);
+
+        let posts = seen.posts.lock().unwrap();
+        let sent: Vec<(&str, Option<&str>)> = posts
+            .iter()
+            .map(|p| {
+                (
+                    p.headers["mcp-method"].to_str().unwrap(),
+                    p.headers.get("mcp-name").map(|v| v.to_str().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                ("tools/list", None),
+                ("tools/call", Some("get-library-docs")),
+                ("resources/read", Some("file:///projects/myapp/config.json")),
+                ("prompts/get", Some("=?base64?6KaB57SE?=")),
+                ("tasks/get", Some("task-7")),
+                ("notifications/initialized", None),
+            ]
+        );
+        assert_eq!(posts[0].message["params"]["_meta"], meta);
+        assert_eq!(posts[1].message["params"]["_meta"], meta);
+        // An argument's header is the server's to check; it goes as the client sent it.
+        assert_eq!(posts[1].headers["mcp-param-library"], "tokio");
+        assert!(posts.iter().all(|p| p.key.as_deref() == Some("s3cret")));
+        std::fs::remove_file(key).unwrap();
+    }
+
+    /// alice's `dev` may use `docs`, whose host her `account` goes into as
+    /// `Mcp-Param-Account`, on `paths` when given.
+    fn account_policy(port: u16, dir: &std::path::Path, paths: Option<&str>) -> SharedPolicy {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("account"), "s3cret\n").unwrap();
+        let paths = paths
+            .map(|p| format!(", paths = [\"{p}\"]"))
+            .unwrap_or_default();
+        let text = format!(
+            r#"
+[mcp_servers.docs]
+url = "http://localhost:{port}/stateless"
+
+[permission_sets.docs]
+mcp = [{{ server = "docs" }}]
+secrets = ["account"]
+inject = [
+  {{ secret = "account", domain = "localhost", header = "Mcp-Param-Account"{paths} }},
+]
+
+[users.alice]
+permission_sets = ["docs"]
+
+[users.alice.secrets.account]
+file = "{dir}/account"
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["{DEV_IP}/32"]
+"#,
+            dir = dir.display(),
+        );
+        let definitions = crate::definitions::DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let policy = definitions.policy().unwrap();
+        crate::state::shared_in_memory_with(policy, definitions)
+    }
+
+    /// A call to `get-library-docs` with an argument's header and a value of the client's
+    /// own in `Mcp-Param-Account`.
+    async fn call_with_an_account_of_the_clients(policy: &SharedPolicy) {
+        let (status, _, body) = call(
+            policy,
+            DEV_IP,
+            "POST",
+            "/v1/mcp/docs",
+            Some(rpc(
+                1,
+                "tools/call",
+                json!({"name": "get-library-docs", "arguments": {}}),
+            )),
+            &[
+                PROTOCOL_VERSION,
+                ("mcp-param-library", "tokio"),
+                ("mcp-param-account", "someone-elses"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn argument_headers_pass_on_beside_an_injected_one() {
+        let (seen, port) = fake_server().await;
+        let dir = std::env::temp_dir().join(format!("mondenkind-mcp-{}", uuid::Uuid::new_v4()));
+        let policy = account_policy(port, &dir, None);
+        call_with_an_account_of_the_clients(&policy).await;
+        let posts = seen.posts.lock().unwrap();
+        assert_eq!(posts[0].headers["mcp-param-library"], "tokio");
+        let accounts: Vec<_> = posts[0]
+            .headers
+            .get_all("mcp-param-account")
+            .iter()
+            .collect();
+        assert_eq!(accounts, ["s3cret"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_header_credentials_go_into_does_not_carry_the_clients_value_where_none_is_injected()
+    {
+        let (seen, port) = fake_server().await;
+        let dir = std::env::temp_dir().join(format!("mondenkind-mcp-{}", uuid::Uuid::new_v4()));
+        // The injection is for other paths: nothing replaces what the client sent.
+        let policy = account_policy(port, &dir, Some("/elsewhere"));
+        call_with_an_account_of_the_clients(&policy).await;
+        let posts = seen.posts.lock().unwrap();
+        assert_eq!(posts[0].headers["mcp-param-library"], "tokio");
+        assert!(!posts[0].headers.contains_key("mcp-param-account"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn input_required_round_trips_pass_through() {
+        let (seen, port) = fake_server().await;
+        let key = key_file("input-required");
+        let policy = policy(&format!("http://localhost:{port}/stateless"), &key);
+        let meta = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+        });
+        let first = json!({
+            "name": "resolve-library-id",
+            "arguments": {"libraryName": "tokio"},
+            "_meta": meta,
+        });
+        let (status, _, body) = call(
+            &policy,
+            DEV_IP,
+            "POST",
+            "/v1/mcp/docs",
+            Some(rpc(2, "tools/call", first.clone())),
+            &[PROTOCOL_VERSION],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["result"]["resultType"], "input_required");
+        assert_eq!(answer["result"]["requestState"], "opaque-1");
+        assert_eq!(
+            answer["result"]["inputRequests"]["approval_choice"]["method"],
+            "elicitation/create"
+        );
+
+        // The same call again, with the state and the user's answer beside its arguments.
+        let mut again = first.clone();
+        again["requestState"] = answer["result"]["requestState"].clone();
+        again["inputResponses"] = json!({"approval_choice": {
+            "action": "accept",
+            "content": {"approval_choice": "ALLOW_ONCE"},
+        }});
+        let (status, _, body) = call(
+            &policy,
+            DEV_IP,
+            "POST",
+            "/v1/mcp/docs",
+            Some(rpc(3, "tools/call", again.clone())),
+            &[PROTOCOL_VERSION],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let answer: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(answer["result"]["resultType"], "complete");
+        assert_eq!(
+            answer["result"]["content"][0]["text"],
+            "resolved after approval"
+        );
+
+        let posts = seen.posts.lock().unwrap();
+        assert_eq!(posts.len(), 2);
+        assert_eq!(posts[0].message["params"], first);
+        assert_eq!(posts[1].message["params"], again);
+        assert!(
+            posts
+                .iter()
+                .all(|p| p.headers["mcp-name"] == "resolve-library-id")
+        );
+        std::fs::remove_file(key).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_takes_post_alone_has_get_and_delete_refused_with_its_allow() {
+        let (_seen, port) = fake_server().await;
+        let key = key_file("post-alone");
+        let policy = policy(&format!("http://localhost:{port}/stateless"), &key);
+        let (status, headers, body) = call(
+            &policy,
+            DEV_IP,
+            "GET",
+            "/v1/mcp/docs",
+            None,
+            &[PROTOCOL_VERSION, ("accept", "text/event-stream")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{body}");
+        assert_eq!(headers[header::ALLOW], "POST");
+        let (status, headers, body) =
+            call(&policy, DEV_IP, "DELETE", "/v1/mcp/docs", None, &[]).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{body}");
+        assert_eq!(headers[header::ALLOW], "POST");
+        std::fs::remove_file(key).unwrap();
+    }
+
     #[tokio::test]
     async fn the_servers_an_environment_may_use_are_listed_with_their_tools() {
         let key = key_file("list");
@@ -1048,6 +1648,62 @@ addresses = ["{DEV_IP}/32"]
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body, "[]");
         std::fs::remove_file(key).unwrap();
+    }
+
+    #[test]
+    fn header_values_are_encoded_as_2026_07_28_says() {
+        let encoded = |v: &str| encoded_header_value(v).to_str().unwrap().to_owned();
+        // The examples of the specification.
+        assert_eq!(encoded("us-west1"), "us-west1");
+        assert_eq!(encoded("Hello, 世界"), "=?base64?SGVsbG8sIOS4lueVjA==?=");
+        assert_eq!(encoded(" padded "), "=?base64?IHBhZGRlZCA=?=");
+        assert_eq!(encoded("line1\nline2"), "=?base64?bGluZTEKbGluZTI=?=");
+        // Spaces inside are plain; a tab, a DEL, and what looks encoded already are not.
+        assert_eq!(encoded("a b"), "a b");
+        assert_eq!(encoded("a\tb"), "=?base64?YQli?=");
+        assert_eq!(encoded("a\u{7f}"), "=?base64?YX8=?=");
+        assert_eq!(
+            encoded("=?base64?eA==?="),
+            "=?base64?PT9iYXNlNjQ/ZUE9PT89?="
+        );
+        assert_eq!(encoded("=?base64"), "=?base64");
+
+        let headers = |message: Value| -> Vec<(&str, String)> {
+            mirrored_headers(&message)
+                .into_iter()
+                .map(|(name, value)| (name, value.to_str().unwrap().to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            headers(rpc(1, "tools/call", json!({"name": "検索"}))),
+            [
+                ("mcp-method", "tools/call".to_owned()),
+                ("mcp-name", "=?base64?5qSc57Si?=".to_owned()),
+            ]
+        );
+        // A name that is not a string is not said; the server judges the message.
+        assert_eq!(
+            headers(rpc(1, "tools/call", json!({"name": 7}))),
+            [("mcp-method", "tools/call".to_owned())]
+        );
+        // A task is named by its id.
+        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
+            assert_eq!(
+                headers(rpc(1, method, json!({"taskId": "task-7"}))),
+                [
+                    ("mcp-method", method.to_owned()),
+                    ("mcp-name", "task-7".to_owned()),
+                ]
+            );
+        }
+        // Other methods have no name said.
+        assert_eq!(
+            headers(rpc(1, "completion/complete", json!({"name": "x"}))),
+            [("mcp-method", "completion/complete".to_owned())]
+        );
+        // A response has neither, and a method that cannot be a header goes without one.
+        assert!(headers(json!({"jsonrpc": "2.0", "id": 1, "result": {}})).is_empty());
+        assert!(headers(rpc(1, "検索", json!({}))).is_empty());
     }
 
     #[test]
