@@ -83,8 +83,10 @@ keeps requests, the address book and the records of secrets handed out.
 **Secret** — A credential a principal owns and lends through sets. Its **kind** says what it
 is: `opaque` (a plain value), `github-token`, `github-app` (installation tokens minted on
 demand, narrowed by a **scope**), `github-oauth-app` (a GitHub App people sign in through,
-lent by no set) and `github-user` (a person's **sign-in**, tokens acting as them minted from
-it, narrowed the same way). Its value is in a file the definitions name, read only when
+lent by no set), `github-user` (a person's **sign-in**, tokens acting as them minted from
+it, narrowed the same way), `pagerduty-app` (a PagerDuty Scoped OAuth App: its own tokens,
+narrowed by a scope to some of its permissions, and people sign in through it) and
+`pagerduty-user` (a person's sign-in to PagerDuty). Its value is in a file the definitions name, read only when
 used, or **stored by its owner** through the user API (`mondenkind user secret put`), sealed
 with ProxyBox's key. A secret is **injected**: put into requests to named hosts and headers
 by ProxyBox, so that the environment never sees it and tools get a **placeholder**
@@ -104,7 +106,11 @@ its environment is gone (`docs/secrets.md`).
 **Sign-in** (`mondenkind user github login`) — A person signing in to GitHub through a
 `github-oauth-app`, entering a code on GitHub. ProxyBox keeps the refresh token GitHub gives
 as the person's `github-user` secret, mints tokens acting as them from it, renews it while
-it is in use, and ends it on GitHub when it is removed or replaced (`docs/secrets.md`).
+it is in use, and ends it on GitHub when it is removed or replaced (`docs/secrets.md`). A
+sign-in to PagerDuty (`mondenkind user pagerduty login`) goes through a `pagerduty-app` in
+the person's browser, and is kept as their `pagerduty-user`; PagerDuty cannot revoke a
+token, so removing it forgets what ProxyBox kept, and the tokens already given lapse within
+a day.
 
 **Injection** — A rule of a set: this secret, on these hosts, in this header, in this
 format, optionally only on these paths. Hosts a secret is injected into are **intercepted**.
@@ -127,7 +133,7 @@ ProxyBox keeps in its state (`admin.token`).
 `gitconfig`, `secret`, `mcp`, `gcp`, `jwt`, `ssh`, `skill`, `ca`, `relay`, `watch`, `setup`. `mondenkind setup`
 makes a machine an environment from one bootstrap line. People run `mondenkind user` from
 their own devices, on the user API: the secrets they keep, the values of temporary secrets
-they give, and signing in to GitHub.
+they give, and signing in to GitHub, Google and PagerDuty.
 
 **Audit trail** — What ProxyBox keeps in its store of decisions (who, through what),
 definitions applied (what each set gained or lost), secrets read and put into requests, and

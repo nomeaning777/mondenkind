@@ -43,8 +43,8 @@ readable = true # handed out to the environments that hold it; left out, it is o
 - `readable = true` lets environments that hold the secret read its value. Without it the
   value is only ever put into requests, and reading it is refused (`secret_not_readable`).
   A set that gives such a secret as a variable (`env`, `exec_env`) is refused when the
-  definitions are applied, since the variable could never be filled. A `github-oauth-app`
-  and a sign-in are never readable.
+  definitions are applied, since the variable could never be filled. A `github-oauth-app`,
+  a `pagerduty-app` and a sign-in are never readable.
 
 A secret says what the value is. How tools in an environment see it (which variable, or a
 placeholder for a value ProxyBox injects) is the permission set's business: see
@@ -88,7 +88,8 @@ mondenkind user secret rm github
 - **Not there yet**: a set may name a secret its owner has not stored. The definitions apply;
   using the secret says it is missing, and how to store it.
 - **Signing in to GitHub** stores a secret too, a `github-user`, which cannot be stored by
-  hand ([GitHub as a person](#github-as-a-person-signing-in)).
+  hand ([GitHub as a person](#github-as-a-person-signing-in)); so does signing in to
+  PagerDuty, a `pagerduty-user` ([PagerDuty](#pagerduty)).
 - **On the audit trail**: `secret.stored`, `secret.concealed` and `secret.deleted`, with the
   person (`docs/audit.md`).
 
@@ -136,8 +137,8 @@ secrets = [{ name = "github-app", scope = { repositories = "nomeaning777/*" } }]
 ```
 
 Scopes are carried and shown as written; what they mean is up to the kind. `opaque` and
-`github-token` are plain values and take no scope; `github-app` and `github-user` derive
-tokens and do. A `github-oauth-app` is lent by no set
+`github-token` are plain values and take no scope; `github-app`, `github-user` and
+`pagerduty-app` derive tokens and do. A `github-oauth-app` is lent by no set
 ([GitHub as a person](#github-as-a-person-signing-in)).
 
 ### One secret for several principals
@@ -454,6 +455,194 @@ backups of its database included. The answer says how it went:
 So remove sign-ins before the App they were made through. A sign-in replaced by signing in
 again is ended the same way. People can also revoke the App on GitHub themselves, which ends
 every sign-in of theirs made through it.
+
+## PagerDuty
+
+A PagerDuty Scoped OAuth App gives two kinds of token with one client ID and one client
+secret: the App's own, which acts as the App in the account that registered it, and a
+person's, who signs in through the App and whose token acts as them. ProxyBox gets both and
+puts them into requests to PagerDuty's REST API; the environment sees neither. Two kinds of
+secret take part:
+
+- `pagerduty-app`: the App. Its value is the client secret; it says the client ID, the
+  account, and the permissions the App was given. A set that lends it gets the App's own
+  tokens. People sign in through it as well, when it says where PagerDuty sends them back
+  (`redirect_uri`).
+- `pagerduty-user`: a person's sign-in. Signing in makes it, as the person's own secret; it
+  is never stored by hand nor declared in the definitions. It holds the refresh token
+  PagerDuty gave, sealed like any stored value, and which App of which account it came
+  through.
+
+Neither is ever handed out: `secret get` and `secret exec` refuse them, and neither can be
+`readable`. Their tokens only go into requests. The Events API (`events.pagerduty.com`),
+which takes a routing key rather than a token, is not covered; a routing key is an `opaque`
+secret.
+
+### The App
+
+On PagerDuty, as an administrator of the account (Integrations, App Registration):
+
+1. Register a new App with OAuth 2.0, and choose Scoped OAuth for its authorization.
+2. Give it the permission scopes its tokens may ever need, and no more (`incidents.read`,
+   `services.read`, …): no token of the App, the App's own or a person's, goes beyond
+   them.
+3. For people to sign in, add a redirect URL: `http://127.0.0.1:<port>/<path>` (or
+   `http://localhost:…`), where the person's CLI waits on that port, such as
+   `http://127.0.0.1:8765/callback`. PagerDuty takes back only the exact URL, port included,
+   so pick a port that is free on people's machines. An `https://` URL works as well; the
+   address the browser is sent to is then pasted, within the 30 seconds PagerDuty's code
+   lasts.
+4. Copy the client ID and the client secret.
+
+Then keep it, as yourself or for a group:
+
+```sh
+cat > app.json <<'EOF'
+{
+  "client_id": "90b153bf-cfeb-4837-8b6a-864b7ff85656",
+  "subdomain": "acme",
+  "scopes": ["incidents.read", "services.read"],
+  "redirect_uri": "http://127.0.0.1:8765/callback"
+}
+EOF
+mondenkind user secret put pagerduty --owner group:sre \
+  --kind pagerduty-app --config app.json --value-file client-secret.txt
+```
+
+or in the definitions:
+
+```toml
+[groups.sre.secrets.pagerduty]
+kind = "pagerduty-app"
+file = "/etc/mondenkind/secrets/sre/pagerduty" # the client secret
+client_id = "90b153bf-cfeb-4837-8b6a-864b7ff85656"
+subdomain = "acme" # of acme.pagerduty.com
+region = "us" # us (the default) or eu
+scopes = ["incidents.read", "services.read"] # the App's permission scopes
+redirect_uri = "http://127.0.0.1:8765/callback" # optional: for people to sign in
+```
+
+- `subdomain` and `scopes` are needed. `scopes` lists the App's permission scopes as
+  PagerDuty names them; it is the most any token asks for. `openid` and
+  `as_account-<region>.<subdomain>` are ProxyBox's to ask for, and are refused there.
+- `region` is where the account lives: `us`, or `eu` for an account in PagerDuty's EU
+  service region.
+- Without `redirect_uri` nobody signs in through the App; its own tokens work all the same.
+
+### The App's own tokens
+
+A set that lends a `pagerduty-app` puts the App's token into the requests, as the App, in
+the account it belongs to. ProxyBox asks PagerDuty for it with the client credentials grant,
+for the App's account (`as_account-us.acme`) and the App's `scopes`, or fewer where the set's
+scope says:
+
+```toml
+[permission_sets.incidents]
+domains = ["api.pagerduty.com"]
+secrets = [{ name = "pagerduty", scope = { scopes = "incidents.read" } }]
+inject = [
+  { secret = "pagerduty", domain = "api.pagerduty.com", header = "Authorization", format = "Bearer {value}" },
+]
+```
+
+- `scopes` in a scope lists permission scopes, comma separated, all among the App's. One
+  that is not is refused when the definitions are applied or the request is made.
+- PagerDuty answers a scope it does not grant by leaving it out, without an error. So
+  ProxyBox uses a token only when PagerDuty's answer holds every scope asked for; otherwise
+  the request fails (`502`), saying which were left out, which most often means the App was
+  not given them on PagerDuty.
+- A token is kept in memory alone, for the secret and the scopes asked for, until five
+  minutes before it expires (PagerDuty's tokens last a day), and made once for requests that
+  need it at the same time. An App stored again, or whose client ID, account or region
+  changes, does not get the tokens made before.
+
+### Signing in
+
+```sh
+mondenkind user pagerduty login --app group:sre/pagerduty
+# mondenkind: sign in in the browser; if none opens, open
+#   https://identity.pagerduty.com/oauth/authorize?...
+# signed in as alice@example.com on acme; stored user:alice/pagerduty
+```
+
+- Anyone signs in through an App they keep or a group of theirs keeps, if the App has a
+  `redirect_uri`, in their own browser. Signing in goes through no Slack approval; what an
+  environment gets of it is decided by the sets, as for any secret.
+- Where the App's redirect URL is this machine's loopback, the CLI waits on its port. One
+  that another program holds is said, and the sign-in ends; stop that program, or use
+  `--no-browser`. With `--no-browser`, or an `https://` redirect URL, the address the
+  browser is sent to is pasted instead: quickly, as PagerDuty's code lasts 30 seconds.
+- The sign-in asks for the App's `scopes`, and `openid` to know who signs in. `--scope`
+  asks for fewer (given more than once), each among the App's: one that is not is refused
+  before PagerDuty is asked. `--readonly` asks only for those that read (`….read`). What
+  PagerDuty does not allow is said, and the sign-in is kept without it.
+- Who signed in is read from the ID token PagerDuty gives with the tokens, over TLS, from
+  PagerDuty itself: it must be PagerDuty's, for the App's client ID, of the App's account
+  (`subdomain`), in the App's region. A sign-in to another account, or one PagerDuty gives no
+  ID token or no refresh token for, is not stored.
+- The sign-in is stored as `user:<them>/pagerduty`, the name `builtin:pagerduty` uses;
+  `--name` picks another. A name that holds another kind of secret is left alone. Signing in
+  again under the name replaces the sign-in; one person may keep several, through one App
+  or several. `mondenkind user secret list` shows who signed in on which account
+  (`alice@example.com on acme`).
+- A sign-in waits for its code ten minutes at most, and a person has three at most waiting
+  at once.
+
+The refresh token never passes through the CLI: ProxyBox trades the code for tokens itself,
+with the client secret and the PKCE verifier it kept.
+
+With a set naming the sign-in, the person's environments get an access token acting as them.
+It is kept in memory alone and renewed from the refresh token once less than five minutes of
+it remain; PagerDuty gives a new refresh token with it, which takes the stored one's place.
+Nothing renews a sign-in in the background: one left unused for 30 days, or a year after
+signing in, has lapsed on PagerDuty, and a request with it says to sign in again
+(`mondenkind user pagerduty login`). A sign-in takes no scope: it does what the person
+allowed, at most the App's scopes, and the sets' `http` narrows the requests.
+
+Only the App the person signed in through is ever sent their tokens, and only while its
+secret is still that App: the same client ID, account and region. An App secret removed, or
+replaced by another App's, stops the sign-ins made through it from being used.
+
+### When PagerDuty refuses a token
+
+PagerDuty has no way to revoke a token but the App's **Revoke All Tokens**, after which a
+kept token would be refused until it expired, a day later. So when PagerDuty answers a
+request with `401`, the token ProxyBox put in is dropped, and the next request gets a new
+one. The `401` goes back to the environment as it came, and the request is not sent again.
+A secret's token is dropped once a minute at most, so that a token PagerDuty keeps refusing
+is not made anew on every request.
+
+### Ending a sign-in
+
+`mondenkind user secret rm pagerduty` forgets the refresh token and the token ProxyBox kept:
+
+```
+forgot user:alice/pagerduty and the tokens ProxyBox kept of it; PagerDuty has no way to revoke a token, ...
+```
+
+PagerDuty cannot revoke a token, so nothing ends on PagerDuty: the answer's `sign_in.state`
+is `lapsing`. The access tokens PagerDuty already gave lapse within a day. To end them now,
+use Revoke All Tokens in the App's settings on PagerDuty, which ends every token of the App,
+everyone's. The refresh token never left ProxyBox, so the one forgotten is nowhere else.
+
+### Putting them into requests
+
+`builtin:pagerduty` puts the owner's `pagerduty` secret into requests to
+`api.pagerduty.com` and `api.eu.pagerduty.com`, and gives tools the placeholder,
+`PAGERDUTY_TOKEN=mondenkind-injected`. A user who keeps the name has their sign-in used, a
+group that keeps it the App's own token ([builtin-sets.md](builtin-sets.md)).
+
+- Tools written for API keys send `Authorization: Token token=<key>`. Given the placeholder
+  as the key, they work: the placeholder is found wherever it stands in the header, and the
+  header is replaced whole with `Bearer <token>`.
+- One token serves both regions' hosts: either is PagerDuty's, and a host ProxyBox injects
+  into takes no credential of the environment's own, so no other account's credential can be
+  used there.
+- `identity.pagerduty.com`, where tokens are made, is ProxyBox's to call; environments are
+  not given it.
+- To use both in one environment, a person's sign-in and a group's App, write the sets
+  yourself, and have one of the two answer to a name (`placeholder =
+  "mondenkind-injected:user"`, [below](#injecting-them-into-requests)).
 
 ## Injecting them into requests
 

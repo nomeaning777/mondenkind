@@ -135,6 +135,15 @@ GitHub request that names no
 repository (GraphQL) must go to a particular account, set
 `GH_TOKEN=mondenkind-injected:<account>` for that command.
 
+PagerDuty's REST API (`builtin:pagerduty`): ProxyBox puts the owner's token into requests to
+`api.pagerduty.com` and `api.eu.pagerduty.com`, and `mondenkind env` sets
+`PAGERDUTY_TOKEN=mondenkind-injected`. Use it as the API key: `Authorization: Token
+token=$PAGERDUTY_TOKEN`, which tools written for API keys send, or `Authorization: Bearer
+$PAGERDUTY_TOKEN`. A `502` that says to sign in again (`mondenkind user pagerduty login`) is
+for the user to do on their own device, not you; tell them. A `401` from PagerDuty is passed
+on as it came: try once more a little later, as ProxyBox gets a new token for the next
+request. The Events API (`events.pagerduty.com`) takes a routing key, not this token.
+
 A set you request may carry secrets (the listing names them); you can also ask for one
 directly with `--secret NAME`, where a bare name means the environment owner's. When two
 groups provide a secret of the same name, use the full name shown by `secret list`, such as
