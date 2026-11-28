@@ -371,10 +371,12 @@ fn main() -> ExitCode {
     }
 }
 
-/// What the log shows: `RUST_LOG`, or `info`. The Matrix SDK says much at `info`, and logs the
-/// homeserver's ordinary answers that something is not there (no key backup, say) as errors
-/// of its HTTP client; what goes wrong for the bot is logged by ProxyBox. So the SDK's own log
-/// is held to warnings, and its HTTP client's left out, unless `RUST_LOG` names it.
+/// What the log shows: `RUST_LOG`, or `info`. The Matrix SDK says much at `info`, and logs as
+/// errors what is none: the homeserver's ordinary answers that something is not there (no key
+/// backup, say), from its HTTP client, and a room it has just made, from the part that follows
+/// rooms' latest events, which the bot does not use. What goes wrong for the bot is logged by
+/// ProxyBox. So the SDK's own log is held to warnings, and those two parts' left out, unless
+/// `RUST_LOG` names it.
 fn log_filter() -> EnvFilter {
     let spec = std::env::var(EnvFilter::DEFAULT_ENV).unwrap_or_default();
     let mut filter = match spec.trim() {
@@ -389,6 +391,7 @@ fn log_filter() -> EnvFilter {
             "matrix_sdk_crypto=warn",
             "matrix_sdk_sqlite=warn",
             "matrix_sdk::http_client=off",
+            "matrix_sdk::latest_events=off",
         ] {
             filter = filter.add_directive(directive.parse().expect("a valid directive"));
         }
