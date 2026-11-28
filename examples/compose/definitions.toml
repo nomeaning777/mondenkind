@@ -197,6 +197,7 @@ requestable_permission_sets = [
   "claude-code",
 ]
 # slack = "U0123ABCDE" # your Slack member ID, when using compose.slack.yaml
+# matrix = "@alice:example.org" # your Matrix user id, when using compose.matrix.yaml
 
 # A sample value, mounted from demo-secrets/; real ones belong in files only ProxyBox reads.
 [users.alice.secrets.demo-token]

@@ -35,9 +35,9 @@ which may carry something private.
 
 ## Who and through what
 
-`via` is one of `environment`, `slack`, `tailnet`, `admin-api`, `admin-operator`, `startup`
-and `system` (expiry). Over Slack and the tailnet, `actor` is the person those services say
-acted. Over the admin API it depends on the token:
+`via` is one of `environment`, `slack`, `matrix`, `tailnet`, `admin-api`, `admin-operator`,
+`startup` and `system` (expiry). Over Slack, Matrix and the tailnet, `actor` is the person
+those services say acted. Over the admin API it depends on the token:
 
 - **A person's own token** (`admin-api`): the actor is that person. A `by` naming someone else
   is refused, and `by` may be left out.
