@@ -14,4 +14,7 @@
 # ignore = [
 #   { id = "GO-2026-0000", reason = "...", expiry = "2026-12-31" },
 # ]
-ignore = []
+ignore = [
+  # For the check only: the vulnerability main has now, so that only that of the test fails.
+  { id = "GO-2026-6859", reason = "check of the workflow", expiry = "2026-12-14" },
+]
