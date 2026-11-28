@@ -11,8 +11,10 @@
 //! What each sync brings from the rooms the bot is in goes to the channel, one room after the
 //! other, through a queue that a single task works off: so the operations on a request are
 //! taken in the order of the room's timeline, and the sync does not wait for them. After a
-//! restart the first sync brings what happened while ProxyBox was down, and when a room had
-//! more than a sync brings, the channel fetches the rest ([`RoomUpdate::gap`]).
+//! restart the first sync brings what happened while ProxyBox was down. When a room had more
+//! than a sync brings, what it left out is fetched before anything of the sync is queued
+//! ([`MatrixChannel::prepare`]); when that fails, the bot syncs again from where the sync
+//! started, rather than take a later decision before an earlier one.
 //!
 //! The SDK keeps where the last sync ended before the channel has handled what it brought. If
 //! ProxyBox stops in between, what was not handled yet is not brought again.
@@ -50,7 +52,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
-use crate::channel::{Gap, HistoryPage, Matrix, MatrixChannel, RoomUpdate, edit_content};
+use crate::channel::{Gap, HistoryPage, Matrix, MatrixChannel, Prepared, RoomUpdate, edit_content};
 use crate::inbound::{self, Inbound};
 use crate::render::Message;
 
@@ -207,17 +209,23 @@ impl Bot {
         let named: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(named);
         Box::pin(async move {
             self.add_invite_handler(&named);
-            let (updates, mut queue) = mpsc::unbounded_channel::<RoomUpdate>();
+            let (queue, mut queued) = mpsc::unbounded_channel::<Prepared>();
             // One task takes what comes in, in order; the sync goes on meanwhile.
+            let worker = channel.clone();
             let work = async move {
-                while let Some(update) = queue.recv().await {
-                    channel.receive(update).await;
+                while let Some(prepared) = queued.recv().await {
+                    worker.receive(prepared).await;
                 }
             };
             let connect = async move {
+                // Where the last sync whose events were all handed over ended: read from the
+                // store once, and kept here from then on, across reconnections.
+                let mut since = None;
                 let mut delay = RETRY_FIRST;
                 loop {
-                    let error = self.session(&named, &updates, &mut delay).await;
+                    let error = self
+                        .session(&channel, &named, &queue, &mut since, &mut delay)
+                        .await;
                     self.ready.store(false, Ordering::SeqCst);
                     warn!(%error, retry_in = ?delay, "Matrix: not connected; requests cannot be posted there until it is");
                     tokio::time::sleep(delay).await;
@@ -231,50 +239,76 @@ impl Bot {
         })
     }
 
-    /// One go at being connected: returns what ended it.
-    async fn session(
+    /// One go at being connected: returns what ended it. `since` is where the next sync
+    /// starts: `None` until it is read from the store, then `Some(None)` for a session that
+    /// never synced, whose first sync brings history and is not handed over.
+    async fn session<H: DecisionHandler>(
         &self,
+        channel: &MatrixChannel<H, Bot>,
         named: &Arc<dyn Fn(&str) -> bool + Send + Sync>,
-        updates: &mpsc::UnboundedSender<RoomUpdate>,
+        queue: &mpsc::UnboundedSender<Prepared>,
+        since: &mut Option<Option<String>>,
         delay: &mut Duration,
     ) -> matrix_sdk::Error {
         if let Err(error) = self.log_in().await {
             return error;
         }
-        // Where the last sync ended, if the bot synced before: what came since is handled,
-        // as what happened while ProxyBox was down. A session just made has nothing to catch
-        // up on: what its first sync brings is history.
-        let mut since = match self.sync_token().await {
-            Ok(since) => since,
-            Err(error) => return error,
-        };
-        // The first sync does not wait for news: the bot is connected once it is done.
-        let first = sync_settings(since.as_deref()).timeout(Duration::ZERO);
-        match self.client.sync_once(first).await {
-            Ok(response) => {
-                self.hand_over(&response, since.as_deref(), updates);
-                since = Some(response.next_batch);
+        if since.is_none() {
+            match self.sync_token().await {
+                Ok(token) => *since = Some(token),
+                Err(error) => return error,
             }
-            Err(error) => return error,
         }
-        self.cross_sign().await;
-        self.join_named(named).await;
-        self.ready.store(true, Ordering::SeqCst);
-        *delay = RETRY_FIRST;
-        info!(user = %self.user, device = ?self.client.device_id(), "Matrix: connected; approvals over Matrix");
+        let mut connected = false;
+        let mut failures = 0;
         loop {
-            match self.client.sync_once(sync_settings(since.as_deref())).await {
-                Ok(response) => {
-                    self.hand_over(&response, since.as_deref(), updates);
-                    since = Some(response.next_batch);
-                }
+            let from = since.clone().flatten();
+            let mut settings = sync_settings(from.as_deref());
+            if !connected {
+                // The first sync does not wait for news: the bot is connected once it is done.
+                settings = settings.timeout(Duration::ZERO);
+            }
+            let response = match self.client.sync_once(settings).await {
+                Ok(response) => response,
                 Err(error) if is_session_lost(&error) => {
                     error!(%error, "Matrix: the homeserver no longer knows the bot's session; stop ProxyBox, remove the state directory and start it again to log in afresh");
                     return error;
                 }
+                Err(error) if !connected => return error,
                 Err(error) => {
                     warn!(%error, "Matrix: sync failed; trying again");
                     tokio::time::sleep(SYNC_RETRY).await;
+                    continue;
+                }
+            };
+            let prepared = channel.prepare(updates(&response, from.as_deref())).await;
+            if !connected {
+                self.cross_sign().await;
+                self.join_named(named).await;
+                self.ready.store(true, Ordering::SeqCst);
+                *delay = RETRY_FIRST;
+                connected = true;
+                info!(user = %self.user, device = ?self.client.device_id(), "Matrix: connected; approvals over Matrix");
+            }
+            match prepared {
+                Ok(prepared) => {
+                    failures = 0;
+                    for prepared in prepared {
+                        if queue.send(prepared).is_err() {
+                            warn!("Matrix: nothing takes what comes in; it is not handled");
+                        }
+                    }
+                    *since = Some(Some(response.next_batch));
+                }
+                Err(error) => {
+                    // Nothing of the sync was handed over; the same sync again, after a pause
+                    // that grows while it fails.
+                    failures += 1;
+                    let pause = SYNC_RETRY
+                        .saturating_mul(1 << failures.min(6))
+                        .min(RETRY_MAX);
+                    warn!(%error, retry_in = ?pause, "Matrix: could not fetch what a sync left out of a room requests were posted in; syncing again from where it started");
+                    tokio::time::sleep(pause).await;
                 }
             }
         }
@@ -288,45 +322,6 @@ impl Bot {
             .get_kv_data(StateStoreDataKey::SyncToken)
             .await?;
         Ok(value.and_then(|value| value.into_sync_token()))
-    }
-
-    /// Queues what a sync that started at `since` brought from the rooms the bot is in, for
-    /// the channel. A sync that started nowhere brings history, which is left alone.
-    fn hand_over(
-        &self,
-        response: &SyncResponse,
-        since: Option<&str>,
-        updates: &mpsc::UnboundedSender<RoomUpdate>,
-    ) {
-        let Some(since) = since else {
-            return;
-        };
-        for (room, joined) in &response.rooms.joined {
-            let timeline = &joined.timeline;
-            let gap = match (&timeline.prev_batch, timeline.limited) {
-                (Some(prev_batch), true) => Some(Gap {
-                    from: prev_batch.clone(),
-                    to: since.to_owned(),
-                }),
-                _ => None,
-            };
-            let events: Vec<Inbound> = timeline
-                .events
-                .iter()
-                .filter_map(|event| inbound::read(event.raw()))
-                .collect();
-            if gap.is_none() && events.is_empty() {
-                continue;
-            }
-            let update = RoomUpdate {
-                room: room.clone(),
-                gap,
-                events,
-            };
-            if updates.send(update).is_err() {
-                warn!(%room, "Matrix: nothing takes what comes in; it is not handled");
-            }
-        }
     }
 
     /// Restores the saved session, or logs in with the password and saves it. Once logged in,
@@ -522,6 +517,39 @@ async fn join(room: Room) {
     }
 }
 
+/// What a sync that started at `since` brought from the rooms the bot is in, that the channel
+/// may act on, and where it left events out. A sync that started nowhere brings history,
+/// which is left alone.
+fn updates(response: &SyncResponse, since: Option<&str>) -> Vec<RoomUpdate> {
+    let Some(since) = since else {
+        return Vec::new();
+    };
+    let mut updates = Vec::new();
+    for (room, joined) in &response.rooms.joined {
+        let timeline = &joined.timeline;
+        let gap = match (&timeline.prev_batch, timeline.limited) {
+            (Some(prev_batch), true) => Some(Gap {
+                from: prev_batch.clone(),
+                to: since.to_owned(),
+            }),
+            _ => None,
+        };
+        let events: Vec<Inbound> = timeline
+            .events
+            .iter()
+            .filter_map(|event| inbound::read(event.raw()))
+            .collect();
+        if gap.is_some() || !events.is_empty() {
+            updates.push(RoomUpdate {
+                room: room.clone(),
+                gap,
+                events,
+            });
+        }
+    }
+    updates
+}
+
 /// What a sync asks for, from `since`: the events of each room up to [`TIMELINE_LIMIT`],
 /// members as needed.
 fn sync_settings(since: Option<&str>) -> SyncSettings {
@@ -665,9 +693,8 @@ impl Matrix for Bot {
             .iter()
             .filter_map(|event| inbound::read(event.raw()))
             .collect();
-        // An empty page is the end, whatever token comes with it.
-        let next = messages.end.filter(|_| !messages.chunk.is_empty());
-        Ok((events, next))
+        // A page may be empty and the next one not: the end is where no token comes.
+        Ok((events, messages.end))
     }
 }
 

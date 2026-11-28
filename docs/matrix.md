@@ -177,8 +177,10 @@ own making, as it does in any message; such a link stays inside the quoted reaso
 ### Limits
 
 The bot follows each room through the homeserver's sync. When a room had more events than a
-sync brings (100), the bot fetches the rest before it handles the ones the sync brought, so
-a decision is taken however much was said after it.
+sync brings (100), the bot fetches the rest before it handles anything the sync brought, so
+a decision is taken however much was said after it. If fetching them fails, the bot handles
+none of that sync and syncs again from where it started, after a pause that grows while it
+fails: a later decision is never taken before an earlier one.
 
 Where a sync ended is saved by the SDK as soon as the sync arrives, before the bot has
 handled what it brought. If ProxyBox stops in between, for example when it is killed, the

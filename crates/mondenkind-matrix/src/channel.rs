@@ -10,9 +10,9 @@
 //! answered in a notice that mentions them alone.
 //!
 //! A sync brings a room's latest events only, up to a limit; when there were more, it says so,
-//! and the events it left out are fetched before the ones it brought. So a decision made while
-//! ProxyBox was down is taken however much was said in the room after it, and before any later
-//! one.
+//! and the events it left out are fetched before anything the sync brought is handled
+//! ([`MatrixChannel::prepare`]). So a decision made while ProxyBox was down is taken however
+//! much was said in the room after it, and before any later one.
 //!
 //! Everything that talks to the homeserver is behind [`Matrix`], so that the flow can be tested
 //! without one.
@@ -109,6 +109,14 @@ pub struct RoomUpdate {
     pub gap: Option<Gap>,
     /// The events it brought that the channel may act on, in the timeline's order.
     pub events: Vec<Inbound>,
+}
+
+/// What a sync brought from a room, with what it left out fetched: ready to be handled, in the
+/// timeline's order. Only [`MatrixChannel::prepare`] makes one.
+#[derive(Clone, Debug)]
+pub struct Prepared {
+    room: OwnedRoomId,
+    events: Vec<Inbound>,
 }
 
 /// Where the events a sync left out are: back from the start of what it brought (its
@@ -367,27 +375,34 @@ impl<H: DecisionHandler, M: Matrix> MatrixChannel<H, M> {
 
     // ---- inbound ----
 
-    /// Handles what a sync brought from a room: first the events it left out, fetched, then
-    /// those it brought, one after the other in the order of the room's timeline. An event
-    /// fetched twice is handled once. What a sync left out of a room no request was posted in
-    /// cannot decide one, and is not fetched: so it is with a room the bot has just joined.
-    pub async fn receive(&self, update: RoomUpdate) {
-        let RoomUpdate { room, gap, events } = update;
-        let mut all = Vec::new();
-        if let Some(gap) = gap.as_ref().filter(|_| self.has_posts(&room)) {
-            info!(%room, "fetching what a sync left out of a room requests were posted in");
-            match self.left_out(&room, gap).await {
-                Ok(left_out) => {
-                    debug!(%room, events = left_out.len(), "fetched what a sync left out");
-                    all = left_out;
+    /// Fetches what a sync left out of the rooms it brought events of, for each room that a
+    /// request was posted in: what the sync left out of other rooms cannot decide one, and is
+    /// not fetched (so it is with a room the bot has just joined). All or nothing: when one
+    /// room's cannot be fetched, none of the sync is to be handled, so that no later decision
+    /// is taken before an earlier one; the caller syncs again from where this sync started.
+    pub async fn prepare(&self, updates: Vec<RoomUpdate>) -> Result<Vec<Prepared>, ChannelError> {
+        let mut prepared = Vec::with_capacity(updates.len());
+        for RoomUpdate { room, gap, events } in updates {
+            let events = match gap.filter(|_| self.has_posts(&room)) {
+                None => events,
+                Some(gap) => {
+                    info!(%room, "fetching what a sync left out of a room requests were posted in");
+                    let mut all = self.left_out(&room, &gap).await?;
+                    debug!(%room, events = all.len(), "fetched what a sync left out");
+                    all.extend(events);
+                    all
                 }
-                Err(error) => {
-                    warn!(%room, %error, "could not fetch the events a sync left out; reactions and replies among them are not taken")
-                }
-            }
+            };
+            prepared.push(Prepared { room, events });
         }
-        all.extend(events);
-        for inbound in all {
+        Ok(prepared)
+    }
+
+    /// Handles what a sync brought from a room, what it left out included, one event after the
+    /// other in the order of the room's timeline. An event that comes twice is handled once.
+    pub async fn receive(&self, prepared: Prepared) {
+        let Prepared { room, events } = prepared;
+        for inbound in events {
             if self.first_sight(inbound.event()) {
                 self.handle(&room, inbound).await;
             }
@@ -405,6 +420,7 @@ impl<H: DecisionHandler, M: Matrix> MatrixChannel<H, M> {
         let mut events = Vec::new();
         loop {
             let (page, next) = self.inner.matrix.history(room, &from, &gap.to).await?;
+            debug!(%room, %from, events = page.len(), ?next, "a page of what a sync left out");
             events.extend(page);
             match next {
                 Some(next) if next != from => from = next,
@@ -758,6 +774,8 @@ mod tests {
         pages: StdMutex<HashMap<String, HistoryPage>>,
         /// How many pages were asked for.
         history_calls: std::sync::atomic::AtomicUsize,
+        /// How many of the next pages asked for fail.
+        history_failures: std::sync::atomic::AtomicUsize,
     }
 
     #[derive(Clone, Default)]
@@ -858,6 +876,14 @@ mod tests {
         ) -> Result<HistoryPage, ChannelError> {
             assert_eq!(to, "since");
             self.0.history_calls.fetch_add(1, Ordering::SeqCst);
+            if self
+                .0
+                .history_failures
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return Err("the homeserver did not answer".into());
+            }
             Ok(self
                 .0
                 .pages
@@ -1528,6 +1554,13 @@ mod tests {
         }
     }
 
+    /// Prepares `update` and handles it, as the bot does with what a sync brought.
+    async fn take(channel: &Channel, update: RoomUpdate) {
+        for prepared in channel.prepare(vec![update]).await.unwrap() {
+            channel.receive(prepared).await;
+        }
+    }
+
     fn update(gap: Option<&str>, events: Vec<Inbound>) -> RoomUpdate {
         RoomUpdate {
             room: dm(),
@@ -1556,17 +1589,21 @@ mod tests {
             );
             pages.insert("p2".into(), (vec![], Some("p2".into())));
         }
-        channel
-            .receive(update(Some("prev"), vec![reaction(2, &post.event, "✅")]))
-            .await;
+        take(
+            &channel,
+            update(Some("prev"), vec![reaction(2, &post.event, "✅")]),
+        )
+        .await;
         let made = decisions(&channel);
         assert_eq!(made.len(), 1, "{made:?}");
         assert!(matches!(made[0].action, Action::Deny { reason: None }));
 
         // The same events again, as a fetch that overlaps another: nothing more.
-        channel
-            .receive(update(Some("prev"), vec![reaction(1, &post.event, "❌")]))
-            .await;
+        take(
+            &channel,
+            update(Some("prev"), vec![reaction(1, &post.event, "❌")]),
+        )
+        .await;
         assert!(decisions(&channel).is_empty());
     }
 
@@ -1574,8 +1611,9 @@ mod tests {
     async fn the_operations_on_a_request_are_taken_in_the_timeline_s_order() {
         let (channel, matrix) = channel(vec![Ok(denied()), Ok(approved())]);
         let post = posted(&channel, &matrix).await;
-        channel
-            .receive(update(
+        take(
+            &channel,
+            update(
                 None,
                 vec![
                     reaction(1, &post.event, "❌"),
@@ -1587,8 +1625,9 @@ mod tests {
                         body: "approve".into(),
                     },
                 ],
-            ))
-            .await;
+            ),
+        )
+        .await;
         let made = decisions(&channel);
         assert_eq!(made.len(), 1, "{made:?}");
         assert!(matches!(made[0].action, Action::Deny { .. }));
@@ -1739,19 +1778,56 @@ mod tests {
     async fn what_a_sync_left_out_of_a_room_without_posts_is_not_fetched() {
         let (channel, matrix) = channel(vec![Ok(denied())]);
         posted(&channel, &matrix).await;
-        channel
-            .receive(RoomUpdate {
+        take(
+            &channel,
+            RoomUpdate {
                 room: owned_room_id!("!joined-just-now:example.org"),
                 gap: Some(Gap {
                     from: "prev".into(),
                     to: "since".into(),
                 }),
                 events: Vec::new(),
-            })
-            .await;
+            },
+        )
+        .await;
         assert_eq!(matrix.0.history_calls.load(Ordering::SeqCst), 0);
         // Where a request was posted, it is.
-        channel.receive(update(Some("prev"), Vec::new())).await;
+        take(&channel, update(Some("prev"), Vec::new())).await;
         assert_eq!(matrix.0.history_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn nothing_of_a_sync_is_handled_until_what_it_left_out_is_fetched() {
+        // An old ❌ in what the sync left out, a new ✅ in what it brought; and another room's
+        // update in the same sync.
+        let (channel, matrix) = channel(vec![Ok(denied()), Ok(approved())]);
+        let post = posted(&channel, &matrix).await;
+        matrix
+            .0
+            .pages
+            .lock()
+            .unwrap()
+            .insert("prev".into(), (vec![reaction(1, &post.event, "❌")], None));
+        matrix.0.history_failures.store(1, Ordering::SeqCst);
+        let sync = || {
+            vec![
+                update(Some("prev"), vec![reaction(2, &post.event, "✅")]),
+                RoomUpdate {
+                    room: owned_room_id!("!other:example.org"),
+                    gap: None,
+                    events: vec![reaction(3, &post.event, "✅")],
+                },
+            ]
+        };
+        // The fetch fails: nothing of the sync is to be handled.
+        assert!(channel.prepare(sync()).await.is_err());
+        assert!(decisions(&channel).is_empty());
+        // The same sync again: the ❌ first, and the ✅ after it changes nothing.
+        for prepared in channel.prepare(sync()).await.unwrap() {
+            channel.receive(prepared).await;
+        }
+        let made = decisions(&channel);
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert!(matches!(made[0].action, Action::Deny { .. }));
     }
 }
