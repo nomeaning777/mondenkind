@@ -22,4 +22,6 @@ unsound = "all"
 # Once the fix is in, remove the entry: one that no longer matches fails too (`--deny
 # advisory-not-detected` of rust-vuln). docs/release.md, "Advisories that cannot be fixed at
 # once".
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2026-0600", reason = "Only the openssl-tls connector is affected; kube is used with rustls-tls and openssl is not in Cargo.lock. Renovate's kube 5.2.0 update fixes it.", expiry = "2026-12-14" },
+]
