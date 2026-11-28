@@ -18,6 +18,11 @@ that clients do not warn that its messages come from an unverified device. If cr
 was set up from another client before, the bot cannot sign its device. It still works, and
 says so in the log.
 
+A homeserver whose logins go through the Matrix Authentication Service (MAS) works as well,
+as long as MAS accepts passwords (`passwords.enabled`, which is its default) and the login
+endpoints are routed to it, as MAS's setup does. Register the account in MAS
+(`mas-cli manage register-user`).
+
 ## 2. Store the password
 
 Write the password to a file readable only by the user ProxyBox runs as. The password is
