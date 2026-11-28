@@ -30,6 +30,7 @@ impl PolicyDecisionHandler {
     fn via(&self) -> mondenkind_store::Via {
         match self.channel {
             crate::definitions::SLACK_CHANNEL => mondenkind_store::Via::Slack,
+            crate::definitions::MATRIX_CHANNEL => mondenkind_store::Via::Matrix,
             _ => mondenkind_store::Via::System,
         }
     }
@@ -113,6 +114,11 @@ mod tests {
 
     /// alice owns `dev` and may request `prod` (max 1h); one pending request `r1` for it.
     fn handler() -> PolicyDecisionHandler {
+        handler_on("slack", ALICE_IN_SLACK)
+    }
+
+    /// As [`handler`], with alice known on `channel` as `contact`.
+    fn handler_on(channel: &'static str, contact: &str) -> PolicyDecisionHandler {
         let alice = UserId::new("alice").unwrap();
         let mut prod = PermissionSet::new(
             PermissionSetId::new("prod").unwrap(),
@@ -159,11 +165,11 @@ mod tests {
         let mut definitions = mondenkind_store::Definitions::default();
         definitions.contacts.insert(
             alice,
-            BTreeMap::from([("slack".to_owned(), ALICE_IN_SLACK.to_owned())]),
+            BTreeMap::from([(channel.to_owned(), contact.to_owned())]),
         );
         PolicyDecisionHandler::new(
             crate::state::shared_in_memory_with(policy, definitions),
-            "slack",
+            channel,
         )
     }
 
@@ -263,6 +269,49 @@ mod tests {
             "{:?}",
             request.state
         );
+    }
+
+    #[tokio::test]
+    async fn decisions_over_matrix_are_the_matrix_ids_and_recorded_as_made_there() {
+        let handler = handler_on(crate::definitions::MATRIX_CHANNEL, "@alice:example.org");
+        // Her Slack id means nothing here.
+        let error = handler
+            .decide(decision(
+                ALICE_IN_SLACK,
+                "r1",
+                Action::Deny { reason: None },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            DecisionError::UnknownActor(Actor::new(ALICE_IN_SLACK))
+        );
+        let request = handler
+            .decide(decision(
+                "@alice:example.org",
+                "r1",
+                Action::Approve {
+                    expires_in: Some("30m".parse().unwrap()),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&request.state, api::RequestState::Approved { by, .. } if by == "alice"),
+            "{:?}",
+            request.state
+        );
+        let trail = crate::state::read(&handler.policy)
+            .store()
+            .audit_since(Timestamp::UNIX_EPOCH, None)
+            .unwrap();
+        let approved = trail
+            .iter()
+            .find(|event| event.kind == "request.approved")
+            .expect("the approval is on the trail");
+        assert_eq!(approved.via.as_deref(), Some("matrix"));
+        assert_eq!(approved.actor.as_deref(), Some("alice"));
     }
 
     #[tokio::test]

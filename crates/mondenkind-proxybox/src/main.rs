@@ -33,7 +33,7 @@ use mondenkind_proxybox::tailnet::{
     JoinError, NodeListener, Nodes, Reachability, TailnetPeer, join_or_mint,
 };
 use mondenkind_proxybox::user_api;
-use mondenkind_slack::{CHANNEL_NAME, SlackChannel, SocketMode, Token, WebApi};
+use mondenkind_slack::{SlackChannel, SocketMode, Token, WebApi};
 use mondenkind_store::{Definitions, Store, StoreError};
 use mondenkind_tailnet::{Daemon, Launch, Node, NodeConfig};
 use tokio::net::{TcpListener, UdpSocket};
@@ -183,6 +183,8 @@ enum Error {
     EmptyToken { path: PathBuf },
     #[error("cannot set up the Slack client: {0}")]
     Slack(#[source] mondenkind_slack::WebApiError),
+    #[error("cannot set up the Matrix client: {0}")]
+    Matrix(#[from] mondenkind_matrix::sdk::OpenError),
     #[error("the tailnet daemon: {0}")]
     TailnetDaemon(#[source] mondenkind_tailnet::TailnetError),
     #[error("Tailscale API: {0}")]
@@ -249,6 +251,7 @@ struct Servers {
     secrets_key: Option<PathBuf>,
     api: ApiConfig,
     slack: Option<Slack>,
+    matrix: Option<mondenkind_matrix::Settings>,
     tailscale: Option<Tailscale>,
     issuer: Option<IssuerSettings>,
     warpgate: Option<Warpgate>,
@@ -331,7 +334,7 @@ fn main() -> ExitCode {
         tracing_subscriber::fmt::writer::BoxMakeWriter::new(std::io::stdout)
     };
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(log_filter())
         .with_writer(writer)
         .init();
 
@@ -368,6 +371,31 @@ fn main() -> ExitCode {
     }
 }
 
+/// What the log shows: `RUST_LOG`, or `info`. The Matrix SDK says much at `info`, and logs the
+/// homeserver's ordinary answers that something is not there (no key backup, say) as errors
+/// of its HTTP client; what goes wrong for the bot is logged by ProxyBox. So the SDK's own log
+/// is held to warnings, and its HTTP client's left out, unless `RUST_LOG` names it.
+fn log_filter() -> EnvFilter {
+    let spec = std::env::var(EnvFilter::DEFAULT_ENV).unwrap_or_default();
+    let mut filter = match spec.trim() {
+        "" => EnvFilter::new("info"),
+        spec => EnvFilter::try_new(spec).unwrap_or_else(|_| EnvFilter::new("info")),
+    };
+    if !spec.contains("matrix") {
+        for directive in [
+            "matrix_sdk=warn",
+            "matrix_sdk_base=warn",
+            "matrix_sdk_common=warn",
+            "matrix_sdk_crypto=warn",
+            "matrix_sdk_sqlite=warn",
+            "matrix_sdk::http_client=off",
+        ] {
+            filter = filter.add_directive(directive.parse().expect("a valid directive"));
+        }
+    }
+    filter
+}
+
 fn load(path: &Path) -> Result<Servers, Error> {
     let text = std::fs::read_to_string(path).map_err(|source| Error::Read {
         path: path.to_owned(),
@@ -380,6 +408,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
     let config = Config::parse(&text).map_err(config_error)?;
     config.check_tailscale().map_err(config_error)?;
     config.check_tcp().map_err(config_error)?;
+    config.check_approvals().map_err(config_error)?;
     let warpgate_checked = config.check_warpgate().map_err(config_error)?;
     let environment_names = config.environment_names().map_err(config_error)?;
     let issuer = config.check_issuer().map_err(config_error)?;
@@ -393,6 +422,18 @@ fn load(path: &Path) -> Result<Servers, Error> {
                 bot: read_token(&slack.bot_token_file)?,
                 app: read_token(&slack.app_token_file)?,
                 debug_reconnects: slack.debug_reconnects,
+            })
+        })
+        .transpose()?;
+    let matrix = config
+        .matrix
+        .as_ref()
+        .map(|matrix| {
+            Ok::<_, Error>(mondenkind_matrix::Settings {
+                homeserver: matrix.homeserver.clone(),
+                user: matrix.user.clone(),
+                password: read_password(&matrix.password_file)?,
+                state_dir: matrix.state_dir.clone(),
             })
         })
         .transpose()?;
@@ -444,6 +485,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
         secrets_key: config.secrets.key_file,
         api: config.api,
         slack,
+        matrix,
         tailscale,
         issuer,
         warpgate,
@@ -587,6 +629,25 @@ fn read_secret(path: &Path) -> Result<String, Error> {
     Ok(secret.to_owned())
 }
 
+/// Reads a file holding a password: all of it but the line break at its end, as a password
+/// may begin or end with spaces.
+fn read_password(path: &Path) -> Result<String, Error> {
+    let text = std::fs::read_to_string(path).map_err(|source| Error::Read {
+        path: path.to_owned(),
+        source,
+    })?;
+    let password = text
+        .strip_suffix('\n')
+        .map(|text| text.strip_suffix('\r').unwrap_or(text))
+        .unwrap_or(&text);
+    if password.is_empty() {
+        return Err(Error::EmptyToken {
+            path: path.to_owned(),
+        });
+    }
+    Ok(password.to_owned())
+}
+
 /// Opens the issuer's key, making it if there is none. A key that would be made at the
 /// default place while the one made before the place changed is still there is refused:
 /// the tokens would be signed with a key no verifier was given.
@@ -700,19 +761,7 @@ async fn run(
     if let Some(file) = apply {
         apply_offline(&store, file)?;
     }
-    let posted: BTreeMap<_, Vec<_>> = store
-        .channel_posts()?
-        .into_iter()
-        .map(|(id, posts)| {
-            let messages = posts
-                .into_iter()
-                .filter(|post| post.channel == CHANNEL_NAME)
-                .map(|post| MessageRef::new(post.message))
-                .collect::<Vec<_>>();
-            (id, messages)
-        })
-        .filter(|(_, messages)| !messages.is_empty())
-        .collect();
+    let posts = store.channel_posts()?;
     let tcp_addresses: SharedAddressBook = Arc::new(Mutex::new(AddressBook::load(
         store.clone(),
         servers.tcp.addresses,
@@ -875,8 +924,10 @@ async fn run(
             .expect("at least one listener")
     };
 
-    let (notifications, approval_channel, serve_slack) = match servers.slack {
-        Some(slack) => {
+    // One approval channel at most: the configuration's check refuses both.
+    let (notifications, approval_channel, serve_approvals) = match (servers.slack, servers.matrix) {
+        (Some(slack), _) => {
+            let posted = posted_on(&posts, mondenkind_slack::CHANNEL_NAME);
             let (notifications, channel, notifier, socket) =
                 start_slack(slack, posted, policy.clone())?;
             let serve = async move {
@@ -891,7 +942,19 @@ async fn run(
                 Box::pin(serve) as std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
             )
         }
-        None => {
+        (None, Some(matrix)) => {
+            let posted = posted_on(&posts, mondenkind_matrix::CHANNEL_NAME);
+            let (notifications, channel, notifier, bot) =
+                start_matrix(matrix, posted, policy.clone()).await?;
+            let serve = async move {
+                tokio::select! {
+                    _ = notifier => {},
+                    _ = bot => {},
+                }
+            };
+            (notifications, Some(channel), Box::pin(serve) as _)
+        }
+        (None, None) => {
             info!("no approval channel configured; requests are decided over the admin API");
             (
                 Notifications::none(),
@@ -1130,7 +1193,7 @@ async fn run(
 
     tokio::select! {
         _ = sweep => unreachable!("the sweep never ends"),
-        _ = serve_slack => unreachable!("the Slack tasks never end"),
+        _ = serve_approvals => unreachable!("the approval channel's tasks never end"),
         result = dns.block_until_done() => result.map_err(Error::Server)?,
         result = serve_http => result.expect("serve task panicked").map_err(Error::Proxy)?,
         result = serve_api => result.expect("api task panicked").map_err(Error::Api)?,
@@ -1292,18 +1355,18 @@ fn start_slack(
         .definitions()
         .contacts
         .values()
-        .filter(|contacts| contacts.contains_key(CHANNEL_NAME))
+        .filter(|contacts| contacts.contains_key(mondenkind_slack::CHANNEL_NAME))
         .count();
     let group_channels = state::read(&policy)
         .definitions()
         .group_contacts
         .values()
-        .filter(|contacts| contacts.contains_key(CHANNEL_NAME))
+        .filter(|contacts| contacts.contains_key(mondenkind_slack::CHANNEL_NAME))
         .count();
     let (notifications, events) = mondenkind_proxybox::notify::channel();
     let channel = SlackChannel::new(
         bot,
-        PolicyDecisionHandler::new(policy.clone(), CHANNEL_NAME)
+        PolicyDecisionHandler::new(policy.clone(), mondenkind_slack::CHANNEL_NAME)
             .with_notifications(notifications.clone()),
     );
     let notifier = Notifier::new(policy, Box::new(channel.clone()), events).with_posted(posted);
@@ -1315,6 +1378,88 @@ fn start_slack(
         notifier.run(),
         socket.run(Arc::new(channel)),
     ))
+}
+
+/// Where requests were posted over `channel`, as the store keeps it.
+fn posted_on(
+    posts: &BTreeMap<mondenkind_core::RequestId, Vec<mondenkind_store::ChannelPost>>,
+    channel: &str,
+) -> BTreeMap<mondenkind_core::RequestId, Vec<MessageRef>> {
+    posts
+        .iter()
+        .map(|(id, posts)| {
+            let messages = posts
+                .iter()
+                .filter(|post| post.channel == channel)
+                .map(|post| MessageRef::new(&post.message))
+                .collect::<Vec<_>>();
+            (id.clone(), messages)
+        })
+        .filter(|(_, messages)| !messages.is_empty())
+        .collect()
+}
+
+/// Builds the Matrix channel around the policy: the notifier that posts requests, and the bot
+/// that logs in, keeps in sync and brings decisions back. The channel knows the posts made
+/// before, so that reactions and replies to them are still taken. A store the bot cannot open
+/// stops ProxyBox here; the homeserver is asked only once ProxyBox serves, and what fails
+/// there is tried again while it does.
+async fn start_matrix(
+    settings: mondenkind_matrix::Settings,
+    posted: BTreeMap<mondenkind_core::RequestId, Vec<MessageRef>>,
+    policy: SharedPolicy,
+) -> Result<
+    (
+        Notifications,
+        Arc<dyn ApprovalChannel>,
+        impl std::future::Future<Output = ()>,
+        impl std::future::Future<Output = ()>,
+    ),
+    Error,
+> {
+    use mondenkind_matrix::{Bot, CHANNEL_NAME, MatrixChannel};
+    let homeserver = settings.homeserver.clone();
+    let user = settings.user.clone();
+    let bot = Bot::open(settings).await?;
+    let (users, group_rooms) = {
+        let policy = state::read(&policy);
+        let definitions = policy.definitions();
+        let on_matrix =
+            |contacts: &&mondenkind_store::Contacts| contacts.contains_key(CHANNEL_NAME);
+        (
+            definitions.contacts.values().filter(on_matrix).count(),
+            definitions
+                .group_contacts
+                .values()
+                .filter(on_matrix)
+                .count(),
+        )
+    };
+    let (notifications, events) = mondenkind_proxybox::notify::channel();
+    let channel = MatrixChannel::new(
+        bot.clone(),
+        PolicyDecisionHandler::new(policy.clone(), CHANNEL_NAME)
+            .with_notifications(notifications.clone()),
+    )
+    .with_posted(posted.iter().flat_map(|(id, messages)| {
+        messages
+            .iter()
+            .map(move |message| (id.to_string(), message.clone()))
+    }));
+    let notifier =
+        Notifier::new(policy.clone(), Box::new(channel.clone()), events).with_posted(posted);
+    // The rooms the bot accepts invites to: those the definitions name as groups', as they
+    // stand when the invite comes.
+    let named = move |room: &str| {
+        state::read(&policy)
+            .definitions()
+            .group_contacts
+            .values()
+            .any(|contacts| contacts.get(CHANNEL_NAME).map(String::as_str) == Some(room))
+    };
+    info!(%homeserver, %user, users, group_rooms, "approvals over Matrix");
+    let run = bot.run(channel.clone(), named);
+    Ok((notifications, Arc::new(channel), notifier.run(), run))
 }
 
 /// How often pending requests are checked against the pending timeout, and the values of

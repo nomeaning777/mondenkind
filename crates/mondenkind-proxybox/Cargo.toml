@@ -28,6 +28,7 @@ mondenkind-approval = { path = "../mondenkind-approval" }
 mondenkind-core = { path = "../mondenkind-core" }
 mondenkind-dns = { path = "../mondenkind-dns" }
 mondenkind-http = { path = "../mondenkind-http" }
+mondenkind-matrix = { path = "../mondenkind-matrix" }
 mondenkind-slack = { path = "../mondenkind-slack" }
 mondenkind-store = { path = "../mondenkind-store" }
 mondenkind-tailnet = { path = "../mondenkind-tailnet" }

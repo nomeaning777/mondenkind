@@ -30,6 +30,12 @@
 //! bot_token_file = "/etc/mondenkind/slack-bot-token"   # xoxb-…
 //! app_token_file = "/etc/mondenkind/slack-app-token"   # xapp-…, for Socket Mode
 //!
+//! # [matrix]                         # optional, instead of [slack]: approvals over Matrix
+//! # homeserver = "https://matrix.example.org"
+//! # user = "@mondenkind:example.org"   # an account of the bot's own, no other client logs in to
+//! # password_file = "/etc/mondenkind/matrix-password"
+//! # state_dir = "/var/lib/mondenkind/matrix"  # its session and keys (0700); back it up
+//!
 //! [tailscale]                        # optional: ProxyBox on a tailnet
 //! tailnet = "tail1234.ts.net"
 //! oauth_client_id = "k0123456CNTRL"   # scope auth_keys, allowed `tag`
@@ -121,6 +127,12 @@ pub enum ConfigError {
     Jwt(String),
     #[error("[warpgate]: {0}")]
     Warpgate(String),
+    #[error("[matrix]: {0}")]
+    Matrix(String),
+    #[error(
+        "[slack] and [matrix] are both configured; requests are decided over one of them, so keep one"
+    )]
+    TwoApprovalChannels,
     #[error(
         "[{section}] is a definition; definitions live in the store, apply them with `mondenkind-proxybox apply <file>`"
     )]
@@ -152,6 +164,9 @@ pub struct Config {
     /// Approvals over Slack; omit to run without.
     #[serde(default)]
     pub slack: Option<SlackConfig>,
+    /// Approvals over Matrix, instead of Slack; omit to run without.
+    #[serde(default)]
+    pub matrix: Option<MatrixConfig>,
     /// ProxyBox on a tailnet; omit to run without.
     #[serde(default)]
     pub tailscale: Option<TailscaleConfig>,
@@ -353,6 +368,23 @@ pub struct SlackConfig {
     /// Asks Slack to drop connections every few minutes, to exercise reconnection.
     #[serde(default)]
     pub debug_reconnects: bool,
+}
+
+/// The Matrix bot that approvals go over (`docs/matrix.md`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MatrixConfig {
+    /// The homeserver's address, where its client API is: `https://matrix.example.org`.
+    pub homeserver: String,
+    /// The bot's user id, `@mondenkind:example.org`: an account of its own, which no other
+    /// client logs in to.
+    pub user: String,
+    /// File holding the account's password.
+    pub password_file: PathBuf,
+    /// Where the bot keeps its session and its device's keys, among them the account's
+    /// cross-signing keys: kept nowhere else, and backed up as the password is. Made, readable
+    /// by ProxyBox's user alone, when it is not there.
+    pub state_dir: PathBuf,
 }
 
 /// ProxyBox's presence on a Tailscale network.
@@ -1011,6 +1043,45 @@ impl Config {
         Ok(Some((prefix, bastion)))
     }
 
+    /// The approval channel's sections: one of `[slack]` and `[matrix]` at most, and the
+    /// latter's own consistency. The homeserver's address is an https URL with nothing in it
+    /// but where the client API is: the password goes there, so it is not sent in the clear.
+    pub fn check_approvals(&self) -> Result<(), ConfigError> {
+        if self.slack.is_some() && self.matrix.is_some() {
+            return Err(ConfigError::TwoApprovalChannels);
+        }
+        let Some(matrix) = &self.matrix else {
+            return Ok(());
+        };
+        let homeserver = &matrix.homeserver;
+        let wrong = |why: &str| ConfigError::Matrix(format!("homeserver {homeserver:?} {why}"));
+        let parsed: http::Uri = homeserver.parse().map_err(|_| wrong("is no URL"))?;
+        if parsed.scheme_str() != Some("https") {
+            return Err(wrong("must be an https URL: the password goes there"));
+        }
+        let authority = parsed
+            .authority()
+            .map_or("", |authority| authority.as_str());
+        if authority.contains('@') {
+            return Err(wrong("must not carry a user or a password"));
+        }
+        if parsed.host().unwrap_or_default().is_empty() {
+            return Err(wrong("names no host"));
+        }
+        if homeserver.contains(['?', '#']) {
+            return Err(wrong(
+                "must be the homeserver's address alone, such as https://matrix.example.org",
+            ));
+        }
+        if !mondenkind_matrix::is_user_id(&matrix.user) {
+            return Err(ConfigError::Matrix(format!(
+                "user {:?} is not a Matrix user id, as in \"@mondenkind:example.org\"",
+                matrix.user
+            )));
+        }
+        Ok(())
+    }
+
     /// How long the audit trail is kept.
     pub fn audit_retention(&self) -> Result<jiff::SignedDuration, ConfigError> {
         duration("audit: retention", self.audit.retention)
@@ -1075,6 +1146,69 @@ path = "/tmp/proxybox.db"
 [tls]
 ca_dir = "/tmp/ca"
 "#;
+
+    const MATRIX: &str = r#"
+[matrix]
+homeserver = "https://matrix.example.org"
+user = "@mondenkind:example.org"
+password_file = "/run/secrets/matrix-password"
+state_dir = "/var/lib/mondenkind/matrix"
+"#;
+
+    #[test]
+    fn the_matrix_section_is_parsed_and_checked() {
+        let config = Config::parse(MATRIX).unwrap();
+        assert_eq!(
+            config.matrix,
+            Some(MatrixConfig {
+                homeserver: "https://matrix.example.org".into(),
+                user: "@mondenkind:example.org".into(),
+                password_file: "/run/secrets/matrix-password".into(),
+                state_dir: "/var/lib/mondenkind/matrix".into(),
+            })
+        );
+        config.check_approvals().unwrap();
+        // A path under the host is where some homeservers have their API.
+        Config::parse(&MATRIX.replace("https://matrix.example.org", "https://example.org/matrix/"))
+            .unwrap()
+            .check_approvals()
+            .unwrap();
+        for (homeserver, why) in [
+            ("http://matrix.example.org", "must be an https URL"),
+            ("https://bot:pw@matrix.example.org", "must not carry a user"),
+            ("https://matrix.example.org/?x=1", "address alone"),
+            ("matrix.example.org", "must be an https URL"),
+            ("not a url", "is no URL"),
+        ] {
+            let error = Config::parse(&MATRIX.replace("https://matrix.example.org", homeserver))
+                .unwrap()
+                .check_approvals()
+                .unwrap_err();
+            assert!(error.to_string().contains(why), "{homeserver}: {error}");
+        }
+        let error = Config::parse(&MATRIX.replace("@mondenkind:example.org", "mondenkind"))
+            .unwrap()
+            .check_approvals()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "[matrix]: user \"mondenkind\" is not a Matrix user id, as in \"@mondenkind:example.org\""
+        );
+        let error = Config::parse(&MATRIX.replace("state_dir", "store_dir")).unwrap_err();
+        assert!(error.to_string().contains("store_dir"), "{error}");
+    }
+
+    #[test]
+    fn slack_and_matrix_are_not_configured_together() {
+        let both = format!("{EXAMPLE}\n{MATRIX}");
+        let error = Config::parse(&both).unwrap().check_approvals().unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "[slack] and [matrix] are both configured; requests are decided over one of them, so keep one"
+        );
+        Config::parse(EXAMPLE).unwrap().check_approvals().unwrap();
+        Config::parse("").unwrap().check_approvals().unwrap();
+    }
 
     #[test]
     fn every_section_is_parsed() {
