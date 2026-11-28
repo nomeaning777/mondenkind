@@ -6,6 +6,7 @@ members = [
   "crates/mondenkind-core",
   "crates/mondenkind-dns",
   "crates/mondenkind-http",
+  "crates/mondenkind-matrix",
   "crates/mondenkind-proxybox",
   "crates/mondenkind-slack",
   "crates/mondenkind-store",
@@ -47,10 +48,16 @@ jiff = { version = "0.2.39", default-features = false, features = ["std", "serde
 k8s-openapi = { version = "0.29.0", features = ["v1_34"] }
 kube = { version = "5.0.0", features = ["runtime"] }
 libc = "0.2.191"
+# E2EE and the SQLite store only. TLS is rustls with ring, which the bot installs as the
+# process's provider: the default features would bring aws-lc-rs.
+matrix-sdk = { version = "0.20.0", default-features = false, features = ["e2e-encryption", "sqlite"] }
+# The SDK's own encryption, of the same release as matrix-sdk: tests measure encrypted events.
+matrix-sdk-crypto = "0.20.0"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "x509-parser"] }
 regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-case"] }
 ring = "0.17.14"
-rusqlite = { version = "0.38", features = ["bundled"] }
+# The SQLite matrix-sdk's store links: there is one in a build, so the two go together.
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 rustls-native-certs = "0.8.5"
 rustls-pki-types = "1.15.1"
