@@ -106,8 +106,9 @@ with the bot: the owner, or every member of the owning group who has a `matrix` 
 bot creates an encrypted direct chat the first time and invites the approver; accept the
 invitation. The invitation is what notifies you of that first request, which can be read
 once you accept it, on the devices you had when it was posted. Later requests notify you as
-any message in a direct chat does. A group that names a `matrix_room` gets one post there instead
-([in a room](#in-a-room)).
+any message in a direct chat does. A request for one person is posted only in a direct chat
+nobody else is in or invited to: if somebody else joins it, the bot makes a new one. A
+group that names a `matrix_room` gets one post there instead ([in a room](#in-a-room)).
 
 The message shows the environment, when the request was made, the time it asks for and the
 longest time allowed, what it asks for, and the reason. Times are in UTC. Under the message
@@ -125,9 +126,12 @@ the bot reacts with ✅ and ❌; tap either to add your own.
 - The bot leaves out its ✅ when the policy could not accept approving for the time asked,
   for example when it is longer than the permission set's `max_request_duration`. A reply
   with a shorter time still works.
-- A reply may be an ordinary reply to the request or a message in its thread. The first
+- A reply may be an ordinary reply to the request or a message in its thread, and is read
+  when it is text: a file sent as a reply is not a command, whatever its name. The first
   word may be in any case. A reply that starts with anything else is conversation, and the
   bot leaves it alone.
+- Reactions and replies to a request are taken in the order they were made in the room. A
+  ❌ followed by a ✅ denies the request, and the ✅ is ignored.
 - Only ✅ and ❌ decide, with or without the variation selector some clients add. Other
   reactions are ignored.
 - The reason of a denial can be read by the requester.
@@ -149,7 +153,8 @@ A reply the bot cannot decrypt is answered with a request to react instead. Noth
 its content is logged.
 
 Reactions and replies made while ProxyBox was stopped are handled when it starts again,
-under the same rules, up to the latest 100 events of each room.
+under the same rules and in the order they were made, however much was said in the room
+meanwhile ([limits](#limits)).
 
 A request that declares a temporary secret (`docs/secrets.md`) is approved by giving the
 secret's value, and the value is never given in Matrix. The bot does not react with ✅
@@ -165,8 +170,20 @@ Whatever a request says is shown as text. Most of it is written by the environme
 asks: the reason and what it asks for. All of it is HTML-escaped, and the message mentions
 nobody, so nothing a request says notifies anyone or turns into markup. Values are shown in
 code spans, in printable ASCII, and the reason is quoted line by line, so it cannot pass for
-a line of the message. A client may still show an address in the reason as a link; such a
-link shows the address itself.
+a line of the message. Nothing a request says becomes a link of its own, or a link under
+other words. A client may still turn an address written in the reason into a link of its
+own making, as it does in any message; such a link stays inside the quoted reason.
+
+### Limits
+
+The bot follows each room through the homeserver's sync. When a room had more events than a
+sync brings (100), the bot fetches the rest before it handles the ones the sync brought, so
+a decision is taken however much was said after it.
+
+Where a sync ended is saved by the SDK as soon as the sync arrives, before the bot has
+handled what it brought. If ProxyBox stops in between, for example when it is killed, the
+reactions and replies it had not handled yet are not brought again, and their requests stay
+pending. React or reply again then.
 
 ### Who decides
 
@@ -197,7 +214,10 @@ written in base64. At the limit, an encrypted edit takes about 60,000 bytes.
 
 A request that was taken before this limit, or while `[matrix]` was not configured, may be
 too long. Its message shows what fits, says what is left out and the request's id, and
-offers only ❌ and `deny`: what cannot be read whole cannot be approved in Matrix.
+offers only ❌ and `deny`: what cannot be read whole cannot be approved in Matrix. An
+approval by reaction or reply is answered that it cannot be, also after a restart; a
+request whose time is merely longer than allowed is not such a request, and is approved for
+a shorter time as usual.
 
 ### In a room
 
@@ -223,6 +243,11 @@ that user as before, also when the environment draws on such a group (`additiona
 - `Matrix: not connected; ...` in the log: the bot could not log in or sync, for the reason
   the line gives. `M_FORBIDDEN` at login: the user or the password is wrong. The bot tries
   again by itself.
+- `the session saved here is ...'s on ..., and the configuration names ...` at start-up:
+  `state_dir` holds the session of another account, or of another homeserver, than
+  `[matrix]` names. ProxyBox does not start rather than log in as somebody else or send
+  that session's token elsewhere. Give the bot a `state_dir` of its own, or remove this one
+  to log in afresh.
 - `the homeserver no longer knows the bot's session`: the session was logged out or its
   token revoked. Stop ProxyBox, remove `state_dir`, and start it again to log in afresh.
 - `the bot's device is not cross-signed`: cross-signing was set up for the account from
