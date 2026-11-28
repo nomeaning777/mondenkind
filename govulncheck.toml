@@ -17,4 +17,6 @@
 ignore = [
   # For the check only: the vulnerability main has now, so that only that of the test fails.
   { id = "GO-2026-6859", reason = "check of the workflow", expiry = "2026-12-14" },
+  # The vulnerability of jwt-go, the test's.
+  { id = "GO-2020-0017", reason = "check of the workflow", expiry = "2026-12-14" },
 ]
