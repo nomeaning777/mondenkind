@@ -17,11 +17,11 @@ alone, plus what its requests have been approved for. Its name is an `Environmen
 sets say so (`docs/environments.md`).
 
 **Principal** — Whoever a permission set is bound to and a secret belongs to: a **user**
-(`user:alice`, a person, reached over Slack or identified by a tailnet login) or a **group**
-(`group:infra`: sets and secrets kept in one place, with **members**, the users who keep its
-secrets and any of whom approves for the environments it owns). A group is also how an agent
-with credentials of its own is told from the people who answer for it. An environment's
-principals are its owner and the groups it draws on.
+(`user:alice`, a person, reached over Slack or Matrix or identified by a tailnet login) or a
+**group** (`group:infra`: sets and secrets kept in one place, with **members**, the users who
+keep its secrets and any of whom approves for the environments it owns). A group is also how
+an agent with credentials of its own is told from the people who answer for it. An
+environment's principals are its owner and the groups it draws on.
 
 **Additional groups** (`additional_groups`) — Groups whose sets and secrets are used besides
 the owner's. An environment names them for itself; a user or a group names them for every
@@ -62,9 +62,10 @@ otherwise, and nothing denies.
 **Permission request** (`mondenkind request`) — What an environment asks for when a grant is
 missing: requestable sets, single permissions, secrets, GCP roles, MCP tools, for a
 duration. The **approver** (the owner, or any member of the owning group) decides over an
-**approval channel**, Slack today, or the admin API. Approval grants at once; expiry,
-denial and revocation end it, and so does an environment giving back a request that
-declared a temporary secret. An approved set grants only while a principal of the
+**approval channel**, Slack or Matrix, whichever is configured (`docs/slack.md`,
+`docs/matrix.md`), or over the admin API. Approval grants at once; expiry, denial and
+revocation end it, and so does an environment giving back a request that declared a
+temporary secret. An approved set grants only while a principal of the
 environment still offers it, as requestable or selectable; an approved secret is lent only
 while its owner is still one of the environment's principals. A request is the
 environment's under the owner it had when the request was made: an environment that stops

@@ -189,6 +189,7 @@ requestable_permission_sets = [
 tailscale = "alice@example.com" # the login shown in the Tailscale admin console
 kubernetes_namespaces = ["dev-env"] # the VMs there may be alice's; a VM names its owner when several claim it
 # slack = "U0123ABCDE" # your Slack member ID, with [slack] in proxybox.toml
+# matrix = "@alice:example.org" # your Matrix user id, with [matrix] in proxybox.toml instead
 
 # The App's private key comes from the Secret (`--from-file=github-app.pem=...`, docs/kubevirt.md).
 # An App of a GitHub Enterprise Server adds `host = "ghe.example.com"` (docs/secrets.md).

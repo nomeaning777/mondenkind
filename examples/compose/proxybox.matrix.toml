@@ -1,0 +1,33 @@
+# How ProxyBox runs in the compose example, with approvals over Matrix (compose.matrix.yaml).
+
+[dns]
+listen = ["0.0.0.0:53"]
+upstream = ["1.1.1.1:53", "1.0.0.1:53"]
+
+[http]
+listen = ["0.0.0.0:3128"] # forward proxy, for clients that set HTTP_PROXY
+transparent_tls_listen = ["0.0.0.0:3443"] # port 443, redirected by the netfilter service
+transparent_http_listen = ["0.0.0.0:3080"] # port 80, likewise
+
+[tcp]
+# Hosts granted over raw TCP resolve to addresses in here (the default range); the netfilter
+# service redirects the sandbox's connections to them into transparent_listen.
+addresses = "198.18.0.0/16"
+transparent_listen = ["0.0.0.0:3940"]
+
+[api]
+listen = ["0.0.0.0:8080"]
+admin_listen = ["127.0.0.1:9090"] # loopback only: the sandbox must not approve its own requests
+
+[matrix]
+homeserver = "https://matrix.example.org" # your homeserver's client API
+user = "@mondenkind:example.org" # the bot's own account (docs/matrix.md)
+password_file = "/run/secrets/matrix-password"
+state_dir = "/var/lib/mondenkind/matrix" # on the state volume: the bot's session and keys
+
+[requests]
+pending_timeout = "30m"
+default_max_duration = "2h"
+
+[state]
+path = "/var/lib/mondenkind/proxybox.db"

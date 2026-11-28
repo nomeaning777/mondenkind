@@ -213,6 +213,18 @@ docker compose -f compose.yaml -f compose.slack.yaml up --build -d
 
 Requests then arrive as a direct message with approve and deny buttons.
 
+With Matrix instead, follow [matrix.md](matrix.md) to create the bot's account, put its
+password in `examples/compose/secrets/matrix-password`, set the homeserver and the bot's
+user id in `proxybox.matrix.toml` and your own Matrix id in `definitions.toml`
+(`users.alice.matrix`), and start with both files:
+
+```sh
+docker compose -f compose.yaml -f compose.matrix.yaml up --build -d
+```
+
+Requests then arrive in an encrypted direct chat with the bot; react with ✅ or ❌, or reply
+`approve` or `deny`.
+
 ## If the first HTTPS connection to a host hangs
 
 `compose.yaml` sets the MTU of ProxyBox's egress network to 1280 (`EGRESS_MTU` to change

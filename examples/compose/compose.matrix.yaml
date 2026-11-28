@@ -1,0 +1,14 @@
+# Adds approvals over Matrix. Put the bot's password in secrets/matrix-password, set the
+# homeserver and the bot's user id in proxybox.matrix.toml (see docs/matrix.md), set your
+# Matrix user id in definitions.toml (users.alice.matrix), then:
+#   docker compose -f compose.yaml -f compose.matrix.yaml up
+services:
+  proxybox:
+    volumes:
+      - ./proxybox.matrix.toml:/etc/mondenkind/proxybox.toml:ro
+    secrets:
+      - matrix-password
+
+secrets:
+  matrix-password:
+    file: ./secrets/matrix-password
