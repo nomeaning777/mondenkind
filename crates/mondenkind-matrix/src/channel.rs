@@ -11,7 +11,7 @@
 //!
 //! A sync brings a room's latest events only, up to a limit; when there were more, it says so,
 //! and the events it left out are fetched before anything the sync brought is handled
-//! ([`MatrixChannel::prepare`]). So a decision made while ProxyBox was down is taken however
+//! ([`MatrixChannel::prepare_all`]). So a decision made while ProxyBox was down is taken however
 //! much was said in the room after it, and before any later one.
 //!
 //! Everything that talks to the homeserver is behind [`Matrix`], so that the flow can be tested
@@ -23,6 +23,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use matrix_sdk::ruma::events::Mentions;
@@ -112,7 +113,7 @@ pub struct RoomUpdate {
 }
 
 /// What a sync brought from a room, with what it left out fetched: ready to be handled, in the
-/// timeline's order. Only [`MatrixChannel::prepare`] makes one.
+/// timeline's order. Only [`MatrixChannel::prepare_all`] makes one.
 #[derive(Clone, Debug)]
 pub struct Prepared {
     room: OwnedRoomId,
@@ -375,12 +376,34 @@ impl<H: DecisionHandler, M: Matrix> MatrixChannel<H, M> {
 
     // ---- inbound ----
 
+    /// Prepares what a sync brought, as [`prepare`](Self::prepare) does, and while what it
+    /// left out cannot be fetched, fetches it again after `pause(failures)`: nothing of the
+    /// sync is handed over before all of it can be, so no later decision is taken before an
+    /// earlier one. The sync itself is not done again, which the SDK would take as nothing new.
+    pub async fn prepare_all(
+        &self,
+        updates: Vec<RoomUpdate>,
+        pause: impl Fn(u32) -> Duration,
+    ) -> Vec<Prepared> {
+        let mut failures = 0;
+        loop {
+            match self.prepare(updates.clone()).await {
+                Ok(prepared) => return prepared,
+                Err(error) => {
+                    failures += 1;
+                    let pause = pause(failures);
+                    warn!(%error, retry_in = ?pause, "could not fetch what a sync left out of a room requests were posted in; fetching it again");
+                    tokio::time::sleep(pause).await;
+                }
+            }
+        }
+    }
+
     /// Fetches what a sync left out of the rooms it brought events of, for each room that a
     /// request was posted in: what the sync left out of other rooms cannot decide one, and is
     /// not fetched (so it is with a room the bot has just joined). All or nothing: when one
-    /// room's cannot be fetched, none of the sync is to be handled, so that no later decision
-    /// is taken before an earlier one; the caller syncs again from where this sync started.
-    pub async fn prepare(&self, updates: Vec<RoomUpdate>) -> Result<Vec<Prepared>, ChannelError> {
+    /// room's cannot be fetched, none of the sync is prepared.
+    async fn prepare(&self, updates: Vec<RoomUpdate>) -> Result<Vec<Prepared>, ChannelError> {
         let mut prepared = Vec::with_capacity(updates.len());
         for RoomUpdate { room, gap, events } in updates {
             let events = match gap.filter(|_| self.has_posts(&room)) {
@@ -1808,22 +1831,33 @@ mod tests {
             .lock()
             .unwrap()
             .insert("prev".into(), (vec![reaction(1, &post.event, "❌")], None));
+        let sync = vec![
+            update(Some("prev"), vec![reaction(2, &post.event, "✅")]),
+            RoomUpdate {
+                room: owned_room_id!("!other:example.org"),
+                gap: None,
+                events: vec![reaction(3, &post.event, "✅")],
+            },
+        ];
+        // One failure: none of the sync is prepared.
         matrix.0.history_failures.store(1, Ordering::SeqCst);
-        let sync = || {
-            vec![
-                update(Some("prev"), vec![reaction(2, &post.event, "✅")]),
-                RoomUpdate {
-                    room: owned_room_id!("!other:example.org"),
-                    gap: None,
-                    events: vec![reaction(3, &post.event, "✅")],
-                },
-            ]
-        };
-        // The fetch fails: nothing of the sync is to be handled.
-        assert!(channel.prepare(sync()).await.is_err());
+        assert!(channel.prepare(sync.clone()).await.is_err());
+
+        // Two failures: fetched again, after a pause each, until it is fetched.
+        matrix.0.history_failures.store(2, Ordering::SeqCst);
+        matrix.0.history_calls.store(0, Ordering::SeqCst);
+        let pauses = StdMutex::new(Vec::new());
+        let prepared = channel
+            .prepare_all(sync, |failures| {
+                pauses.lock().unwrap().push(failures);
+                std::time::Duration::ZERO
+            })
+            .await;
+        assert_eq!(*pauses.lock().unwrap(), [1, 2]);
+        assert_eq!(matrix.0.history_calls.load(Ordering::SeqCst), 3);
         assert!(decisions(&channel).is_empty());
-        // The same sync again: the ❌ first, and the ✅ after it changes nothing.
-        for prepared in channel.prepare(sync()).await.unwrap() {
+        // The ❌ first, and the ✅ after it changes nothing.
+        for prepared in prepared {
             channel.receive(prepared).await;
         }
         let made = decisions(&channel);

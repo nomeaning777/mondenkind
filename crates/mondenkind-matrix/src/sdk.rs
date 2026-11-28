@@ -13,8 +13,10 @@
 //! taken in the order of the room's timeline, and the sync does not wait for them. After a
 //! restart the first sync brings what happened while ProxyBox was down. When a room had more
 //! than a sync brings, what it left out is fetched before anything of the sync is queued
-//! ([`MatrixChannel::prepare`]); when that fails, the bot syncs again from where the sync
-//! started, rather than take a later decision before an earlier one.
+//! ([`MatrixChannel::prepare_all`]); while that fails, the bot keeps what the sync brought and
+//! fetches it again, and syncs on only once all of it is queued, rather than take a later
+//! decision before an earlier one. It does not do the sync again: the SDK takes a sync it has
+//! seen as nothing new.
 //!
 //! The SDK keeps where the last sync ended before the channel has handled what it brought. If
 //! ProxyBox stops in between, what was not handled yet is not brought again.
@@ -260,7 +262,6 @@ impl Bot {
             }
         }
         let mut connected = false;
-        let mut failures = 0;
         loop {
             let from = since.clone().flatten();
             let mut settings = sync_settings(from.as_deref());
@@ -281,7 +282,8 @@ impl Bot {
                     continue;
                 }
             };
-            let prepared = channel.prepare(updates(&response, from.as_deref())).await;
+            // What the sync brought, and where it ended, are kept until all of it is queued.
+            let updates = updates(&response, from.as_deref());
             if !connected {
                 self.cross_sign().await;
                 self.join_named(named).await;
@@ -290,27 +292,19 @@ impl Bot {
                 connected = true;
                 info!(user = %self.user, device = ?self.client.device_id(), "Matrix: connected; approvals over Matrix");
             }
-            match prepared {
-                Ok(prepared) => {
-                    failures = 0;
-                    for prepared in prepared {
-                        if queue.send(prepared).is_err() {
-                            warn!("Matrix: nothing takes what comes in; it is not handled");
-                        }
-                    }
-                    *since = Some(Some(response.next_batch));
-                }
-                Err(error) => {
-                    // Nothing of the sync was handed over; the same sync again, after a pause
-                    // that grows while it fails.
-                    failures += 1;
-                    let pause = SYNC_RETRY
+            let prepared = channel
+                .prepare_all(updates, |failures| {
+                    SYNC_RETRY
                         .saturating_mul(1 << failures.min(6))
-                        .min(RETRY_MAX);
-                    warn!(%error, retry_in = ?pause, "Matrix: could not fetch what a sync left out of a room requests were posted in; syncing again from where it started");
-                    tokio::time::sleep(pause).await;
+                        .min(RETRY_MAX)
+                })
+                .await;
+            for prepared in prepared {
+                if queue.send(prepared).is_err() {
+                    warn!("Matrix: nothing takes what comes in; it is not handled");
                 }
             }
+            *since = Some(Some(response.next_batch));
         }
     }
 
