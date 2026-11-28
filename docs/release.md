@@ -273,7 +273,7 @@ still waiting its 7 days, for instance, is ignored for a while: in `deny.toml` f
    (in UTC) the entry no longer applies, and the check fails again. To keep the advisory
    ignored for longer, look again at what it affects and change the expiry in a pull request.
 3. Once the fix is in, remove the entry. An entry that no longer matches anything fails the
-   check, so that it is not forgotten.
+   check, expired or not, so that it is not forgotten.
 
 ```toml
 # deny.toml
@@ -291,8 +291,9 @@ ignore = [
 ```
 
 cargo-deny reads `deny.toml` itself. govulncheck cannot ignore anything, so `mise run go-vuln`
-reads `govulncheck.toml` and decides from govulncheck's report; it fails as well on an entry
-without a `reason` or an `expiry`. Write the expiry in quotes, as `"2026-12-14"`, in both files.
+reads `govulncheck.toml` and decides from govulncheck's report, as cargo-deny would. It fails
+as well on an entry without a `reason`, or whose `expiry` is not a date. Write the expiry in
+quotes, as `"2026-12-14"`, in both files.
 After adding or removing an entry, run the workflow by hand, or let the pull request run it.
 
 ### Setting up Renovate
