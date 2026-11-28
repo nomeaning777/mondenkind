@@ -3,10 +3,16 @@
 //!
 //! One [`MatrixChannel`] serves both directions. As an [`ApprovalChannel`] it posts a request,
 //! puts ✅ and ❌ under it for approvers to tap, and edits the post when the request changes.
-//! Inbound, it is handed the reactions and replies to its posts, asks the [`DecisionHandler`]
-//! to decide, and reflects the result: on success the post is edited to say how the request
-//! ended and the bot's reactions are taken back; on failure the approver is answered in a
-//! notice that mentions them alone.
+//! Inbound, it is handed what each sync brought from a room ([`RoomUpdate`]), takes the
+//! reactions and replies to its posts in the order of the room's timeline, asks the
+//! [`DecisionHandler`] to decide, and reflects the result: on success the post is edited to say
+//! how the request ended and the bot's reactions are taken back; on failure the approver is
+//! answered in a notice that mentions them alone.
+//!
+//! A sync brings a room's latest events only, up to a limit; when there were more, it says so,
+//! and the events it left out are fetched before the ones it brought. So a decision made while
+//! ProxyBox was down is taken however much was said in the room after it, and before any later
+//! one.
 //!
 //! Everything that talks to the homeserver is behind [`Matrix`], so that the flow can be tested
 //! without one.
@@ -15,7 +21,7 @@
 //! before a restart ([`MatrixChannel::with_posted`]). A reaction or a reply is acted on only
 //! when it is to one of them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -24,7 +30,9 @@ use matrix_sdk::ruma::events::relation::{InReplyTo, Reply, Thread};
 use matrix_sdk::ruma::events::room::message::{
     Relation, ReplacementMetadata, RoomMessageEventContent,
 };
-use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedTransactionId, OwnedUserId, RoomId, UserId};
+use matrix_sdk::ruma::{
+    EventId, OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UserId,
+};
 use mondenkind_api::{ErrorCode, PermissionRequest, RequestState};
 use mondenkind_approval::{
     Action, Actor, ApprovalChannel, ChannelError, Decision, DecisionError, DecisionHandler,
@@ -33,6 +41,7 @@ use mondenkind_approval::{
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
+use crate::inbound::Inbound;
 use crate::post::Post;
 use crate::render::{APPROVE, DENY, Message, escape, fits, offers_approve, render};
 use crate::reply::{self, Command, Expiry, Reaction};
@@ -48,8 +57,7 @@ pub trait Matrix: Send + Sync + 'static {
 
     /// The room to post in for `to`, which is encrypted: the direct chat with a user (`@…`),
     /// made when there is none, or the room named (`!…`).
-    async fn room_for(&self, to: &Recipient)
-    -> Result<matrix_sdk::ruma::OwnedRoomId, ChannelError>;
+    async fn room_for(&self, to: &Recipient) -> Result<OwnedRoomId, ChannelError>;
 
     /// Sends a message; `txn` makes sending it again send nothing new.
     async fn send(
@@ -78,6 +86,37 @@ pub trait Matrix: Send + Sync + 'static {
 
     /// Takes back an event of the bot's.
     async fn redact(&self, room: &RoomId, event: &EventId) -> Result<(), ChannelError>;
+
+    /// A page of `room`'s events before `from`, newest first, going back no further than `to`:
+    /// those the channel may act on, and where the next page starts, if there is one.
+    async fn history(
+        &self,
+        room: &RoomId,
+        from: &str,
+        to: &str,
+    ) -> Result<HistoryPage, ChannelError>;
+}
+
+/// A page of a room's history: the events the channel may act on, newest first, and where
+/// the next page starts, if there is one.
+pub type HistoryPage = (Vec<Inbound>, Option<String>);
+
+/// What a sync brought from a room, for the channel to act on.
+#[derive(Clone, Debug)]
+pub struct RoomUpdate {
+    pub room: OwnedRoomId,
+    /// The events the sync left out, when there were more than it brings.
+    pub gap: Option<Gap>,
+    /// The events it brought that the channel may act on, in the timeline's order.
+    pub events: Vec<Inbound>,
+}
+
+/// Where the events a sync left out are: back from the start of what it brought (its
+/// `prev_batch`) to where the sync before ended (its `since`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Gap {
+    pub from: String,
+    pub to: String,
 }
 
 /// The content of an edit of a post: `message` in place of what it said. It mentions nobody,
@@ -117,6 +156,10 @@ pub fn notice_content(
 pub const UNDECRYPTABLE: &str = "Your reply could not be read here: it could not be decrypted. \
                                  React \u{2705} or \u{274c} to the request instead.";
 
+/// How many events the channel remembers having handled, so that one fetched twice is handled
+/// once.
+const SEEN: usize = 10_000;
+
 /// A post the channel knows.
 #[derive(Clone, Debug)]
 struct Entry {
@@ -125,8 +168,39 @@ struct Entry {
     post: Post,
     /// What the post says now, as far as the channel knows: an edit to the same is not sent.
     shown: Option<Message>,
-    /// Whether the request is no longer pending, and the bot's reactions were taken back.
-    settled: bool,
+    /// Whether the request is no longer pending.
+    decided: bool,
+    /// The bot's reactions under the post that were taken back.
+    taken_back: HashSet<OwnedEventId>,
+}
+
+impl Entry {
+    fn new(request: String, post: Post, decided: bool) -> Self {
+        Self {
+            request,
+            post,
+            shown: None,
+            decided,
+            taken_back: HashSet::new(),
+        }
+    }
+
+    /// Learns the bot's reactions from `post`, as another record of the same post has them.
+    fn learn(&mut self, post: &Post) {
+        if self.post.approve.is_none() {
+            self.post.approve.clone_from(&post.approve);
+        }
+        if self.post.deny.is_none() {
+            self.post.deny.clone_from(&post.deny);
+        }
+    }
+}
+
+/// The events handled lately.
+#[derive(Default)]
+struct Seen {
+    events: HashSet<OwnedEventId>,
+    order: VecDeque<OwnedEventId>,
 }
 
 /// Posts to approvers and handles their reactions and replies.
@@ -139,6 +213,7 @@ struct Inner<H, M> {
     handler: H,
     /// The posts, by their events.
     posts: Mutex<HashMap<OwnedEventId, Entry>>,
+    seen: Mutex<Seen>,
 }
 
 impl<H, M> Clone for MatrixChannel<H, M> {
@@ -156,6 +231,7 @@ impl<H: DecisionHandler, M: Matrix> MatrixChannel<H, M> {
                 matrix,
                 handler,
                 posts: Mutex::new(HashMap::new()),
+                seen: Mutex::new(Seen::default()),
             }),
         }
     }
@@ -168,15 +244,7 @@ impl<H: DecisionHandler, M: Matrix> MatrixChannel<H, M> {
             for (request, message) in posted {
                 match Post::from_ref(&message) {
                     Ok(post) => {
-                        posts.insert(
-                            post.event.clone(),
-                            Entry {
-                                request,
-                                post,
-                                shown: None,
-                                settled: false,
-                            },
-                        );
+                        posts.insert(post.event.clone(), Entry::new(request, post, false));
                     }
                     Err(error) => {
                         warn!(%request, %message, %error, "not a Matrix post; reactions and replies to it are not known")
@@ -210,30 +278,44 @@ impl<H: DecisionHandler, M: Matrix> MatrixChannel<H, M> {
         self.inner.matrix.me().as_deref() == Some(sender)
     }
 
+    /// Whether `event` is seen for the first time, and remembers it.
+    fn first_sight(&self, event: &EventId) -> bool {
+        let mut seen = self
+            .inner
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !seen.events.insert(event.to_owned()) {
+            return false;
+        }
+        seen.order.push_back(event.to_owned());
+        if seen.order.len() > SEEN
+            && let Some(oldest) = seen.order.pop_front()
+        {
+            seen.events.remove(&oldest);
+        }
+        true
+    }
+
     // ---- outbound ----
 
     /// Edits `post` to show `request` as it stands and, once the request is decided, takes the
     /// bot's reactions back. What the post already says is not sent again.
     async fn show(&self, post: &Post, request: &PermissionRequest) -> Result<(), ChannelError> {
         let message = render(request);
-        let pending = matches!(request.state, RequestState::Pending);
-        let (edit, settle) = {
+        let decided = !matches!(request.state, RequestState::Pending);
+        let edit = {
             let mut posts = self.posts();
-            let entry = posts.entry(post.event.clone()).or_insert_with(|| Entry {
-                request: request.id.clone(),
-                post: post.clone(),
-                shown: None,
-                settled: false,
-            });
+            let entry = posts
+                .entry(post.event.clone())
+                .or_insert_with(|| Entry::new(request.id.clone(), post.clone(), decided));
+            entry.learn(post);
+            entry.decided |= decided;
             let edit = entry.shown.as_ref() != Some(&message);
             if edit {
                 entry.shown = Some(message.clone());
             }
-            let settle = !pending && !entry.settled;
-            if settle {
-                entry.settled = true;
-            }
-            (edit, settle)
+            edit
         };
         let mut result = Ok(());
         if edit
@@ -249,20 +331,123 @@ impl<H: DecisionHandler, M: Matrix> MatrixChannel<H, M> {
             }
             result = Err(error);
         }
-        if settle {
-            for reaction in post.reactions() {
-                if let Err(error) = self.inner.matrix.redact(&post.room, reaction).await {
-                    warn!(request = %request.id, room = %post.room, %reaction, %error, "could not take back a reaction under the request");
+        self.take_back(&post.event).await;
+        result
+    }
+
+    /// Takes back the bot's reactions under the post `event`, once its request is decided:
+    /// those not taken back yet. One that could not be is tried again with the next update.
+    async fn take_back(&self, event: &EventId) {
+        let (request, room, reactions) = {
+            let posts = self.posts();
+            let Some(entry) = posts.get(event).filter(|entry| entry.decided) else {
+                return;
+            };
+            let reactions: Vec<OwnedEventId> = entry
+                .post
+                .reactions()
+                .filter(|reaction| !entry.taken_back.contains(*reaction))
+                .cloned()
+                .collect();
+            (entry.request.clone(), entry.post.room.clone(), reactions)
+        };
+        for reaction in reactions {
+            match self.inner.matrix.redact(&room, &reaction).await {
+                Ok(()) => {
+                    if let Some(entry) = self.posts().get_mut(event) {
+                        entry.taken_back.insert(reaction);
+                    }
+                }
+                Err(error) => {
+                    warn!(%request, %room, %reaction, %error, "could not take back a reaction under the request")
                 }
             }
         }
-        result
     }
 
     // ---- inbound ----
 
+    /// Handles what a sync brought from a room: first the events it left out, fetched, then
+    /// those it brought, one after the other in the order of the room's timeline. An event
+    /// fetched twice is handled once. What a sync left out of a room no request was posted in
+    /// cannot decide one, and is not fetched: so it is with a room the bot has just joined.
+    pub async fn receive(&self, update: RoomUpdate) {
+        let RoomUpdate { room, gap, events } = update;
+        let mut all = Vec::new();
+        if let Some(gap) = gap.as_ref().filter(|_| self.has_posts(&room)) {
+            info!(%room, "fetching what a sync left out of a room requests were posted in");
+            match self.left_out(&room, gap).await {
+                Ok(left_out) => {
+                    debug!(%room, events = left_out.len(), "fetched what a sync left out");
+                    all = left_out;
+                }
+                Err(error) => {
+                    warn!(%room, %error, "could not fetch the events a sync left out; reactions and replies among them are not taken")
+                }
+            }
+        }
+        all.extend(events);
+        for inbound in all {
+            if self.first_sight(inbound.event()) {
+                self.handle(&room, inbound).await;
+            }
+        }
+    }
+
+    /// Whether a request was posted in `room`.
+    fn has_posts(&self, room: &RoomId) -> bool {
+        self.posts().values().any(|entry| entry.post.room == room)
+    }
+
+    /// The events of `room` in `gap` that the channel may act on, oldest first.
+    async fn left_out(&self, room: &RoomId, gap: &Gap) -> Result<Vec<Inbound>, ChannelError> {
+        let mut from = gap.from.clone();
+        let mut events = Vec::new();
+        loop {
+            let (page, next) = self.inner.matrix.history(room, &from, &gap.to).await?;
+            events.extend(page);
+            match next {
+                Some(next) if next != from => from = next,
+                _ => break,
+            }
+        }
+        events.reverse();
+        Ok(events)
+    }
+
+    /// Acts on one event of `room`.
+    pub async fn handle(&self, room: &RoomId, inbound: Inbound) {
+        match inbound {
+            Inbound::Reaction {
+                sender,
+                target,
+                key,
+                ..
+            } => self.on_reaction(room, &sender, &target, &key).await,
+            Inbound::Reply {
+                sender,
+                event,
+                target,
+                in_thread,
+                body,
+            } => {
+                self.on_reply(room, &sender, &event, &target, in_thread, &body)
+                    .await
+            }
+            Inbound::Undecryptable {
+                sender,
+                event,
+                target,
+                in_thread,
+            } => {
+                self.on_undecryptable_reply(room, &sender, &event, &target, in_thread)
+                    .await
+            }
+        }
+    }
+
     /// A reaction `key` by `sender` to `target`, in `room`.
-    pub async fn on_reaction(&self, room: &RoomId, sender: &UserId, target: &EventId, key: &str) {
+    async fn on_reaction(&self, room: &RoomId, sender: &UserId, target: &EventId, key: &str) {
         if self.is_me(sender) {
             return;
         }
@@ -273,11 +458,17 @@ impl<H: DecisionHandler, M: Matrix> MatrixChannel<H, M> {
             return;
         };
         // A decided request is not decided again; nobody needs telling.
-        if entry.settled {
+        if entry.decided {
             debug!(request = %entry.request, %sender, "reaction to a decided request; ignoring");
             return;
         }
         let action = match reaction {
+            Reaction::Approve if entry.post.partial => {
+                info!(request = %entry.request, %sender, "approval of a request not shown whole refused");
+                return self
+                    .notice(&entry, sender, None, &not_whole(&entry.request))
+                    .await;
+            }
             Reaction::Approve => Action::Approve {
                 expires_in: entry.post.requested_for,
             },
@@ -294,7 +485,7 @@ impl<H: DecisionHandler, M: Matrix> MatrixChannel<H, M> {
 
     /// A reply by `sender` to `target`, in `room`: `event`, saying `body`. `in_thread` when it
     /// was written in the thread of `target`.
-    pub async fn on_reply(
+    async fn on_reply(
         &self,
         room: &RoomId,
         sender: &UserId,
@@ -318,12 +509,18 @@ impl<H: DecisionHandler, M: Matrix> MatrixChannel<H, M> {
             }
             reply::Reply::Command(command) => command,
         };
-        if entry.settled {
+        if entry.decided {
             return self
                 .notice(&entry, sender, thread, &no_longer_pending(&entry.request))
                 .await;
         }
         let action = match command {
+            Command::Approve(_) if entry.post.partial => {
+                info!(request = %entry.request, %sender, "approval of a request not shown whole refused");
+                return self
+                    .notice(&entry, sender, thread, &not_whole(&entry.request))
+                    .await;
+            }
             Command::Approve(Expiry::AsRequested) => Action::Approve {
                 expires_in: entry.post.requested_for,
             },
@@ -348,7 +545,7 @@ impl<H: DecisionHandler, M: Matrix> MatrixChannel<H, M> {
 
     /// A reply by `sender` to `target`, in `room`, that could not be decrypted: `event`.
     /// What it says is not known, and nothing of it is logged.
-    pub async fn on_undecryptable_reply(
+    async fn on_undecryptable_reply(
         &self,
         room: &RoomId,
         sender: &UserId,
@@ -413,6 +610,15 @@ fn no_longer_pending(request: &str) -> String {
     format!("Request {request} is no longer pending: it was decided already, or it ended.")
 }
 
+/// What an approval of a request whose post leaves part of it out is answered with.
+fn not_whole(request: &str) -> String {
+    format!(
+        "Request {request} is longer than a message holds, and part of it is not shown here, so \
+         it cannot be approved in Matrix. Deny it here, or decide it over the user API or the \
+         admin API."
+    )
+}
+
 /// A transaction id for what is sent about `request` to `to`: the same each time, so that a
 /// post sent again is the post sent before.
 fn transaction_id(request: &str, to: &Recipient, what: &str) -> OwnedTransactionId {
@@ -453,17 +659,14 @@ impl<H: DecisionHandler, M: Matrix> ApprovalChannel for MatrixChannel<H, M> {
             approve: None,
             deny: None,
             requested_for: request.requested_for,
+            partial: fits(request).is_err(),
         };
         // Known from now on: an approver may react before the bot has.
-        self.posts().insert(
-            post.event.clone(),
-            Entry {
-                request: request.id.clone(),
-                post: post.clone(),
-                shown: Some(message),
-                settled: !pending,
-            },
-        );
+        {
+            let mut entry = Entry::new(request.id.clone(), post.clone(), !pending);
+            entry.shown = Some(message);
+            self.posts().insert(post.event.clone(), entry);
+        }
         // The reactions are for approvers to tap. Without them a request is still decided by
         // a reaction of one's own, or a reply.
         let react = async |key: &str, what: &str| match matrix
@@ -488,8 +691,10 @@ impl<H: DecisionHandler, M: Matrix> ApprovalChannel for MatrixChannel<H, M> {
             post.deny = react(DENY, "deny").await;
         }
         if let Some(entry) = self.posts().get_mut(&post.event) {
-            entry.post = post.clone();
+            entry.learn(&post);
         }
+        // Decided while the bot was reacting: its reactions go at once.
+        self.take_back(&post.event).await;
         Ok(post.to_ref())
     }
 
@@ -507,6 +712,7 @@ impl<H: DecisionHandler, M: Matrix> ApprovalChannel for MatrixChannel<H, M> {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use jiff::Timestamp;
     use matrix_sdk::ruma::{OwnedRoomId, owned_event_id, owned_room_id, owned_user_id, user_id};
@@ -544,6 +750,14 @@ mod tests {
         broken_edits: bool,
         /// Fails every reaction.
         broken_reactions: bool,
+        /// Fails every redaction, while set.
+        broken_redactions: AtomicBool,
+        /// Holds every reaction until a permit is given, once set.
+        held_reactions: Option<tokio::sync::Semaphore>,
+        /// The pages of history, by where they start.
+        pages: StdMutex<HashMap<String, HistoryPage>>,
+        /// How many pages were asked for.
+        history_calls: std::sync::atomic::AtomicUsize,
     }
 
     #[derive(Clone, Default)]
@@ -612,6 +826,9 @@ mod tests {
             key: &str,
             txn: OwnedTransactionId,
         ) -> Result<OwnedEventId, ChannelError> {
+            if let Some(held) = &self.0.held_reactions {
+                held.acquire().await.unwrap().forget();
+            }
             if self.0.broken_reactions {
                 return Err("reactions fail".into());
             }
@@ -624,10 +841,31 @@ mod tests {
         }
 
         async fn redact(&self, _room: &RoomId, event: &EventId) -> Result<(), ChannelError> {
+            if self.0.broken_redactions.load(Ordering::SeqCst) {
+                return Err("redactions fail".into());
+            }
             self.0.calls.lock().unwrap().push(Call::Redact {
                 event: event.to_string(),
             });
             Ok(())
+        }
+
+        async fn history(
+            &self,
+            _room: &RoomId,
+            from: &str,
+            to: &str,
+        ) -> Result<HistoryPage, ChannelError> {
+            assert_eq!(to, "since");
+            self.0.history_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .0
+                .pages
+                .lock()
+                .unwrap()
+                .get(from)
+                .cloned()
+                .unwrap_or_default())
         }
     }
 
@@ -795,6 +1033,7 @@ mod tests {
                 approve: Some(owned_event_id!("$e2")),
                 deny: Some(owned_event_id!("$e3")),
                 requested_for: Some("1h".parse().unwrap()),
+                partial: false,
             }
         );
     }
@@ -1185,6 +1424,7 @@ mod tests {
             approve: Some(owned_event_id!("$yes")),
             deny: Some(owned_event_id!("$no")),
             requested_for: Some("1h".parse().unwrap()),
+            partial: false,
         };
         let matrix = FakeMatrix::default();
         let channel = channel_with(matrix.clone(), vec![Ok(approved())]).with_posted([
@@ -1269,5 +1509,249 @@ mod tests {
         let why = channel.fits(&long).unwrap_err();
         assert!(why.ends_with("shorten it"), "{why}");
         assert!(channel.fits(&request()).is_ok());
+    }
+
+    fn denied() -> RequestState {
+        RequestState::Denied {
+            by: "alice".into(),
+            at: Timestamp::UNIX_EPOCH,
+            denial_reason: None,
+        }
+    }
+
+    fn reaction(n: u32, target: &EventId, key: &str) -> Inbound {
+        Inbound::Reaction {
+            sender: alice(),
+            event: format!("$r{n}").try_into().unwrap(),
+            target: target.to_owned(),
+            key: key.into(),
+        }
+    }
+
+    fn update(gap: Option<&str>, events: Vec<Inbound>) -> RoomUpdate {
+        RoomUpdate {
+            room: dm(),
+            gap: gap.map(|from| Gap {
+                from: from.into(),
+                to: "since".into(),
+            }),
+            events,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_decision_a_sync_left_out_is_taken_once_and_before_what_came_after() {
+        // While ProxyBox was down alice denied, and then the room went on: more than a sync
+        // brings. What it brought is conversation, then her ✅ by mistake, after the ❌.
+        let (channel, matrix) = channel(vec![Ok(denied()), Ok(approved())]);
+        let post = posted(&channel, &matrix).await;
+        {
+            // Newest first, as the homeserver pages back: conversation (none of it kept),
+            // the ❌, then more conversation, page after page.
+            let mut pages = matrix.0.pages.lock().unwrap();
+            pages.insert("prev".into(), (vec![], Some("p1".into())));
+            pages.insert(
+                "p1".into(),
+                (vec![reaction(1, &post.event, "❌")], Some("p2".into())),
+            );
+            pages.insert("p2".into(), (vec![], Some("p2".into())));
+        }
+        channel
+            .receive(update(Some("prev"), vec![reaction(2, &post.event, "✅")]))
+            .await;
+        let made = decisions(&channel);
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert!(matches!(made[0].action, Action::Deny { reason: None }));
+
+        // The same events again, as a fetch that overlaps another: nothing more.
+        channel
+            .receive(update(Some("prev"), vec![reaction(1, &post.event, "❌")]))
+            .await;
+        assert!(decisions(&channel).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_operations_on_a_request_are_taken_in_the_timeline_s_order() {
+        let (channel, matrix) = channel(vec![Ok(denied()), Ok(approved())]);
+        let post = posted(&channel, &matrix).await;
+        channel
+            .receive(update(
+                None,
+                vec![
+                    reaction(1, &post.event, "❌"),
+                    Inbound::Reply {
+                        sender: alice(),
+                        event: owned_event_id!("$reply"),
+                        target: post.event.clone(),
+                        in_thread: false,
+                        body: "approve".into(),
+                    },
+                ],
+            ))
+            .await;
+        let made = decisions(&channel);
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert!(matches!(made[0].action, Action::Deny { .. }));
+        // The approval after it is answered that the request was decided.
+        assert!(
+            notices(&matrix.calls())
+                .iter()
+                .any(|(_, body, _)| body.contains("no longer pending"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_not_shown_whole_is_not_approved_here_but_may_be_denied() {
+        let (channel, matrix) = channel(vec![Ok(denied())]);
+        let mut long = request();
+        long.reason = "x".repeat(crate::render::ROOM);
+        let message = channel
+            .post(&Recipient::new("@alice:example.org"), &long)
+            .await
+            .unwrap();
+        let post = Post::from_ref(&message).unwrap();
+        assert!(post.partial);
+        assert_eq!(post.approve, None);
+        matrix.calls();
+
+        let reply = owned_event_id!("$reply");
+        channel
+            .on_reaction(&dm(), &alice(), &post.event, "✅")
+            .await;
+        for body in ["approve", "approve 30m", "approve forever"] {
+            channel
+                .on_reply(&dm(), &alice(), &reply, &post.event, false, body)
+                .await;
+        }
+        assert!(decisions(&channel).is_empty());
+        let notices = notices(&matrix.calls());
+        assert_eq!(notices.len(), 4);
+        assert!(
+            notices[0].1.contains("cannot be approved in Matrix"),
+            "{}",
+            notices[0].1
+        );
+
+        // So it is after a restart, from what ProxyBox kept.
+        let matrix = FakeMatrix::default();
+        let restarted = channel_with(matrix.clone(), vec![Ok(denied())])
+            .with_posted([("r1".to_owned(), message.clone())]);
+        restarted
+            .on_reaction(&dm(), &alice(), &post.event, "✅")
+            .await;
+        assert!(decisions(&restarted).is_empty());
+        assert!(notices_of(&matrix)[0].contains("cannot be approved in Matrix"));
+
+        // Denying is offered, and works.
+        restarted
+            .on_reply(&dm(), &alice(), &reply, &post.event, false, "deny too long")
+            .await;
+        assert!(matches!(
+            &decisions(&restarted)[0].action,
+            Action::Deny { reason: Some(reason) } if reason == "too long"
+        ));
+    }
+
+    fn notices_of(matrix: &FakeMatrix) -> Vec<String> {
+        notices(&matrix.calls())
+            .into_iter()
+            .map(|(_, body, _)| body)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_request_decided_while_the_bot_reacts_loses_the_reactions_once_they_are_known() {
+        let matrix = FakeMatrix(Arc::new(Fake {
+            held_reactions: Some(tokio::sync::Semaphore::new(0)),
+            ..Fake::default()
+        }));
+        let channel = channel_with(matrix.clone(), vec![Ok(approved())]);
+        let posting = {
+            let channel = channel.clone();
+            tokio::spawn(async move {
+                channel
+                    .post(&Recipient::new("@alice:example.org"), &request())
+                    .await
+                    .unwrap()
+            })
+        };
+        // The post is sent; the bot's reactions are not yet.
+        let post = loop {
+            if let Some(Call::Send { .. }) = matrix.0.calls.lock().unwrap().first() {
+                break owned_event_id!("$e1");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        channel.on_reaction(&dm(), &alice(), &post, "✅").await;
+        assert_eq!(decisions(&channel).len(), 1);
+        matrix.0.held_reactions.as_ref().unwrap().add_permits(2);
+        let message = posting.await.unwrap();
+        let reactions: Vec<String> = Post::from_ref(&message)
+            .unwrap()
+            .reactions()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(reactions.len(), 2);
+        let redacted: Vec<String> = matrix
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Redact { event } => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(redacted, reactions);
+    }
+
+    #[tokio::test]
+    async fn a_reaction_that_could_not_be_taken_back_is_tried_again() {
+        let (channel, matrix) = channel(vec![Ok(approved())]);
+        let post = posted(&channel, &matrix).await;
+        matrix.0.broken_redactions.store(true, Ordering::SeqCst);
+        let mut expired = request();
+        expired.state = RequestState::Expired;
+        channel.update(&post.to_ref(), &expired).await.unwrap();
+        assert!(
+            !matrix
+                .calls()
+                .iter()
+                .any(|call| matches!(call, Call::Redact { .. }))
+        );
+        matrix.0.broken_redactions.store(false, Ordering::SeqCst);
+        channel.update(&post.to_ref(), &expired).await.unwrap();
+        assert_eq!(
+            matrix.calls(),
+            [
+                Call::Redact {
+                    event: "$e2".into()
+                },
+                Call::Redact {
+                    event: "$e3".into()
+                }
+            ]
+        );
+        // Taken back once.
+        channel.update(&post.to_ref(), &expired).await.unwrap();
+        assert!(matrix.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn what_a_sync_left_out_of_a_room_without_posts_is_not_fetched() {
+        let (channel, matrix) = channel(vec![Ok(denied())]);
+        posted(&channel, &matrix).await;
+        channel
+            .receive(RoomUpdate {
+                room: owned_room_id!("!joined-just-now:example.org"),
+                gap: Some(Gap {
+                    from: "prev".into(),
+                    to: "since".into(),
+                }),
+                events: Vec::new(),
+            })
+            .await;
+        assert_eq!(matrix.0.history_calls.load(Ordering::SeqCst), 0);
+        // Where a request was posted, it is.
+        channel.receive(update(Some("prev"), Vec::new())).await;
+        assert_eq!(matrix.0.history_calls.load(Ordering::SeqCst), 1);
     }
 }

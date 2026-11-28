@@ -1,14 +1,21 @@
 //! The bot: `matrix-sdk`'s client, logged in and syncing, as the channel's [`Matrix`].
 //!
 //! [`Bot::open`] opens the store in the state directory, which fails only for what is wrong
-//! on this machine. [`Bot::run`] does the rest, and never ends: it restores the saved session
-//! or logs in with the password and saves it, syncs once, sets up cross-signing when the
-//! account has none, joins the rooms it is invited to that the definitions name, and keeps
+//! on this machine: among it, a saved session of another account or homeserver than the
+//! configuration names. [`Bot::run`] does the rest, and never ends: it restores the saved
+//! session or logs in with the password and saves it, syncs once, sets up cross-signing when
+//! the account has none, joins the rooms it is invited to that the definitions name, and keeps
 //! syncing. Whatever of that fails is tried again later, with a growing pause, while ProxyBox
 //! serves on; posts made meanwhile fail, and the notifier logs them.
 //!
-//! The reactions and replies that come in with a sync are handed to the channel. After a
-//! restart they include what happened while ProxyBox was down, and they are handled alike.
+//! What each sync brings from the rooms the bot is in goes to the channel, one room after the
+//! other, through a queue that a single task works off: so the operations on a request are
+//! taken in the order of the room's timeline, and the sync does not wait for them. After a
+//! restart the first sync brings what happened while ProxyBox was down, and when a room had
+//! more than a sync brings, the channel fetches the rest ([`RoomUpdate::gap`]).
+//!
+//! The SDK keeps where the last sync ended before the channel has handled what it brought. If
+//! ProxyBox stops in between, what was not handled yet is not brought again.
 
 use std::fs;
 use std::future::Future;
@@ -23,25 +30,28 @@ use std::time::Duration;
 use async_trait::async_trait;
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
+use matrix_sdk::room::MessagesOptions;
+use matrix_sdk::ruma::api::Direction;
 use matrix_sdk::ruma::api::client::filter::FilterDefinition;
 use matrix_sdk::ruma::api::client::sync::sync_events::v3::Filter;
 use matrix_sdk::ruma::api::client::uiaa;
-use matrix_sdk::ruma::events::reaction::{OriginalSyncReactionEvent, ReactionEventContent};
+use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::relation::Annotation;
-use matrix_sdk::ruma::events::room::encrypted::{self, OriginalSyncRoomEncryptedEvent};
 use matrix_sdk::ruma::events::room::member::{MembershipState, StrippedRoomMemberEvent};
-use matrix_sdk::ruma::events::room::message::{
-    OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
-};
+use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
 use matrix_sdk::ruma::{
     EventId, OwnedEventId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UInt, UserId,
 };
-use matrix_sdk::store::RoomLoadSettings;
-use matrix_sdk::{Client, LoopCtrl, Room, RoomState};
+use matrix_sdk::store::{RoomLoadSettings, StateStoreDataKey};
+use matrix_sdk::sync::SyncResponse;
+use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
 use mondenkind_approval::{ChannelError, DecisionHandler, Recipient};
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
-use crate::channel::{Matrix, MatrixChannel, edit_content};
+use crate::channel::{Gap, HistoryPage, Matrix, MatrixChannel, RoomUpdate, edit_content};
+use crate::inbound::{self, Inbound};
 use crate::render::Message;
 
 /// How the bot logs in, and where it keeps its state. Not `Debug`: the password must not end
@@ -68,12 +78,46 @@ pub enum OpenError {
     },
     #[error("user {0:?} is not a Matrix user id, as in @mondenkind:example.org")]
     User(String),
+    #[error("{path}: {source}")]
+    Session {
+        path: PathBuf,
+        #[source]
+        source: SessionError,
+    },
     #[error("the Matrix store in {path}: {source}")]
     Store {
         path: PathBuf,
         #[source]
         source: Box<matrix_sdk::ClientBuildError>,
     },
+}
+
+/// What is wrong with a saved session.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionError {
+    #[error("{0}")]
+    Read(#[from] io::Error),
+    #[error("not a saved session: {0}")]
+    Malformed(#[from] serde_json::Error),
+    /// The session is another account's, or another homeserver's: restoring it would log in
+    /// as somebody else, or send its token to a server it is not for.
+    #[error(
+        "the session saved here is {saved_user}'s on {saved_homeserver}, and the configuration names {user} on {homeserver}; give the bot a state directory of its own, or remove this one to log in afresh"
+    )]
+    Mismatch {
+        saved_user: String,
+        saved_homeserver: String,
+        user: String,
+        homeserver: String,
+    },
+}
+
+/// The session as it is saved: the SDK's, and the homeserver it is for.
+#[derive(Serialize, Deserialize)]
+struct SavedSession {
+    homeserver: String,
+    #[serde(flatten)]
+    session: MatrixSession,
 }
 
 /// The name the bot's device is given when it logs in.
@@ -83,14 +127,17 @@ const RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 /// The pause after a sync that failed, while the session itself holds.
 const SYNC_RETRY: Duration = Duration::from_secs(5);
-/// How many events of a room a sync brings at most. What happened while ProxyBox was down
-/// comes with the first sync after it, and a room's events beyond these are not seen.
+/// How many events of a room a sync brings at most. When a room had more, the sync says so,
+/// and the channel fetches the rest.
 const TIMELINE_LIMIT: u32 = 100;
+/// How many events a page of a room's history has, when what a sync left out is fetched.
+const HISTORY_PAGE: u32 = 100;
 
 /// The bot's client. Cheap to clone.
 #[derive(Clone)]
 pub struct Bot {
     client: Client,
+    homeserver: String,
     user: OwnedUserId,
     password: Arc<str>,
     state_dir: PathBuf,
@@ -100,7 +147,8 @@ pub struct Bot {
 
 impl Bot {
     /// Opens the store in the state directory, making the directory, readable by ProxyBox's
-    /// user alone, when it is not there. Nothing is asked of the homeserver yet.
+    /// user alone, when it is not there. Nothing is asked of the homeserver yet. A session
+    /// saved there must be the configured account's, on the configured homeserver.
     pub async fn open(settings: Settings) -> Result<Self, OpenError> {
         // The SDK's HTTP client brings no TLS provider of its own: ring is ProxyBox's.
         if rustls::crypto::CryptoProvider::get_default().is_none() {
@@ -118,6 +166,13 @@ impl Bot {
             .create(dir)
             .map_err(dir_error)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(dir_error)?;
+        let session = dir.join("session.json");
+        read_session(&session, &settings.homeserver, &user).map_err(|source| {
+            OpenError::Session {
+                path: session,
+                source,
+            }
+        })?;
         let store = dir.join("store");
         let client = Client::builder()
             .homeserver_url(&settings.homeserver)
@@ -130,6 +185,7 @@ impl Bot {
             })?;
         Ok(Self {
             client,
+            homeserver: settings.homeserver,
             user,
             password: settings.password.into(),
             state_dir: settings.state_dir,
@@ -150,90 +206,148 @@ impl Bot {
     ) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let named: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(named);
         Box::pin(async move {
-            let mut handlers = false;
-            let mut delay = RETRY_FIRST;
-            loop {
-                let error = self
-                    .session(&channel, &named, &mut handlers, &mut delay)
-                    .await;
-                self.ready.store(false, Ordering::SeqCst);
-                warn!(%error, retry_in = ?delay, "Matrix: not connected; requests cannot be posted there until it is");
-                tokio::time::sleep(delay).await;
-                delay = (delay * 2).min(RETRY_MAX);
+            self.add_invite_handler(&named);
+            let (updates, mut queue) = mpsc::unbounded_channel::<RoomUpdate>();
+            // One task takes what comes in, in order; the sync goes on meanwhile.
+            let work = async move {
+                while let Some(update) = queue.recv().await {
+                    channel.receive(update).await;
+                }
+            };
+            let connect = async move {
+                let mut delay = RETRY_FIRST;
+                loop {
+                    let error = self.session(&named, &updates, &mut delay).await;
+                    self.ready.store(false, Ordering::SeqCst);
+                    warn!(%error, retry_in = ?delay, "Matrix: not connected; requests cannot be posted there until it is");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(RETRY_MAX);
+                }
+            };
+            tokio::select! {
+                () = work => unreachable!("the queue's sender is the connection's"),
+                () = connect => {}
             }
         })
     }
 
     /// One go at being connected: returns what ended it.
-    async fn session<H: DecisionHandler>(
+    async fn session(
         &self,
-        channel: &MatrixChannel<H, Bot>,
         named: &Arc<dyn Fn(&str) -> bool + Send + Sync>,
-        handlers: &mut bool,
+        updates: &mpsc::UnboundedSender<RoomUpdate>,
         delay: &mut Duration,
     ) -> matrix_sdk::Error {
-        let restored = match self.log_in().await {
-            Ok(restored) => restored,
-            Err(error) => return error,
-        };
-        // What came in while ProxyBox was down is handled as if it came now. A session just
-        // made has nothing to catch up on: what its first sync brings is history.
-        if restored && !*handlers {
-            self.add_handlers(channel, named);
-            *handlers = true;
-        }
-        if let Err(error) = self.client.sync_once(sync_settings()).await {
+        if let Err(error) = self.log_in().await {
             return error;
         }
-        if !*handlers {
-            self.add_handlers(channel, named);
-            *handlers = true;
+        // Where the last sync ended, if the bot synced before: what came since is handled,
+        // as what happened while ProxyBox was down. A session just made has nothing to catch
+        // up on: what its first sync brings is history.
+        let mut since = match self.sync_token().await {
+            Ok(since) => since,
+            Err(error) => return error,
+        };
+        // The first sync does not wait for news: the bot is connected once it is done.
+        let first = sync_settings(since.as_deref()).timeout(Duration::ZERO);
+        match self.client.sync_once(first).await {
+            Ok(response) => {
+                self.hand_over(&response, since.as_deref(), updates);
+                since = Some(response.next_batch);
+            }
+            Err(error) => return error,
         }
         self.cross_sign().await;
         self.join_named(named).await;
         self.ready.store(true, Ordering::SeqCst);
         *delay = RETRY_FIRST;
         info!(user = %self.user, device = ?self.client.device_id(), "Matrix: connected; approvals over Matrix");
-        let result = self
-            .client
-            .sync_with_result_callback(sync_settings(), |result| async move {
-                match result {
-                    Ok(_) => Ok(LoopCtrl::Continue),
-                    Err(error) if is_session_lost(&error) => {
-                        error!(%error, "Matrix: the homeserver no longer knows the bot's session; stop ProxyBox, remove the state directory and start it again to log in afresh");
-                        Err(error)
-                    }
-                    Err(error) => {
-                        warn!(%error, "Matrix: sync failed; trying again");
-                        tokio::time::sleep(SYNC_RETRY).await;
-                        Ok(LoopCtrl::Continue)
-                    }
+        loop {
+            match self.client.sync_once(sync_settings(since.as_deref())).await {
+                Ok(response) => {
+                    self.hand_over(&response, since.as_deref(), updates);
+                    since = Some(response.next_batch);
                 }
-            })
-            .await;
-        match result {
-            Err(error) => error,
-            Ok(()) => matrix_sdk::Error::UnknownError("the sync stopped".into()),
+                Err(error) if is_session_lost(&error) => {
+                    error!(%error, "Matrix: the homeserver no longer knows the bot's session; stop ProxyBox, remove the state directory and start it again to log in afresh");
+                    return error;
+                }
+                Err(error) => {
+                    warn!(%error, "Matrix: sync failed; trying again");
+                    tokio::time::sleep(SYNC_RETRY).await;
+                }
+            }
         }
     }
 
-    /// Restores the saved session, or logs in with the password and saves it. Whether the
-    /// session was restored. Once logged in, the client stays so.
-    async fn log_in(&self) -> Result<bool, matrix_sdk::Error> {
-        let auth = self.client.matrix_auth();
-        if auth.session().is_some() {
-            return Ok(true);
+    /// Where the last sync ended, as the SDK's store keeps it.
+    async fn sync_token(&self) -> Result<Option<String>, matrix_sdk::Error> {
+        let value = self
+            .client
+            .state_store()
+            .get_kv_data(StateStoreDataKey::SyncToken)
+            .await?;
+        Ok(value.and_then(|value| value.into_sync_token()))
+    }
+
+    /// Queues what a sync that started at `since` brought from the rooms the bot is in, for
+    /// the channel. A sync that started nowhere brings history, which is left alone.
+    fn hand_over(
+        &self,
+        response: &SyncResponse,
+        since: Option<&str>,
+        updates: &mpsc::UnboundedSender<RoomUpdate>,
+    ) {
+        let Some(since) = since else {
+            return;
+        };
+        for (room, joined) in &response.rooms.joined {
+            let timeline = &joined.timeline;
+            let gap = match (&timeline.prev_batch, timeline.limited) {
+                (Some(prev_batch), true) => Some(Gap {
+                    from: prev_batch.clone(),
+                    to: since.to_owned(),
+                }),
+                _ => None,
+            };
+            let events: Vec<Inbound> = timeline
+                .events
+                .iter()
+                .filter_map(|event| inbound::read(event.raw()))
+                .collect();
+            if gap.is_none() && events.is_empty() {
+                continue;
+            }
+            let update = RoomUpdate {
+                room: room.clone(),
+                gap,
+                events,
+            };
+            if updates.send(update).is_err() {
+                warn!(%room, "Matrix: nothing takes what comes in; it is not handled");
+            }
         }
+    }
+
+    /// Restores the saved session, or logs in with the password and saves it. Once logged in,
+    /// the client stays so; a session that could not be saved is saved the next time.
+    async fn log_in(&self) -> Result<(), matrix_sdk::Error> {
+        let auth = self.client.matrix_auth();
         let path = self.session_file();
-        match fs::read_to_string(&path) {
-            Ok(json) => {
-                let session: MatrixSession = serde_json::from_str(&json)?;
+        if let Some(session) = auth.session() {
+            if !path.exists() {
+                self.save(&path, session)?;
+            }
+            return Ok(());
+        }
+        match read_session(&path, &self.homeserver, &self.user) {
+            Ok(Some(session)) => {
                 auth.restore_session(session, RoomLoadSettings::default())
                     .await?;
                 info!(path = %path.display(), "Matrix: session restored");
-                Ok(true)
+                Ok(())
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(None) => {
                 auth.login_username(&self.user, &self.password)
                     .initial_device_display_name(DEVICE_NAME)
                     .send()
@@ -241,12 +355,25 @@ impl Bot {
                 let session = auth.session().ok_or_else(|| {
                     matrix_sdk::Error::UnknownError("no session after login".into())
                 })?;
-                save_session(&path, &session)?;
                 info!(user = %session.meta.user_id, device = %session.meta.device_id, "Matrix: logged in, with a device of its own");
-                Ok(false)
+                self.save(&path, session)
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(matrix_sdk::Error::UnknownError(
+                format!("{}: {error}", path.display()).into(),
+            )),
         }
+    }
+
+    fn save(&self, path: &Path, session: MatrixSession) -> Result<(), matrix_sdk::Error> {
+        let saved = SavedSession {
+            homeserver: self.homeserver.clone(),
+            session,
+        };
+        save_session(path, &saved).map_err(|error| {
+            matrix_sdk::Error::UnknownError(
+                format!("could not save the session in {}: {error}", path.display()).into(),
+            )
+        })
     }
 
     fn session_file(&self) -> PathBuf {
@@ -299,84 +426,8 @@ impl Bot {
         }
     }
 
-    fn add_handlers<H: DecisionHandler>(
-        &self,
-        channel: &MatrixChannel<H, Bot>,
-        named: &Arc<dyn Fn(&str) -> bool + Send + Sync>,
-    ) {
-        // Each event is handled in a task of its own: the sync waits for its handlers, and
-        // deciding sends messages of its own.
-        let replies = channel.clone();
-        self.client
-            .add_event_handler(move |event: OriginalSyncRoomMessageEvent, room: Room| {
-                let channel = replies.clone();
-                async move {
-                    let (target, in_thread) = match &event.content.relates_to {
-                        Some(Relation::Reply(reply)) => (reply.in_reply_to.event_id.clone(), false),
-                        Some(Relation::Thread(thread)) => (thread.event_id.clone(), true),
-                        _ => return,
-                    };
-                    tokio::spawn(async move {
-                        channel
-                            .on_reply(
-                                room.room_id(),
-                                &event.sender,
-                                &event.event_id,
-                                &target,
-                                in_thread,
-                                event.content.body(),
-                            )
-                            .await;
-                    });
-                }
-            });
-        let reactions = channel.clone();
-        self.client
-            .add_event_handler(move |event: OriginalSyncReactionEvent, room: Room| {
-                let channel = reactions.clone();
-                async move {
-                    tokio::spawn(async move {
-                        let relation = &event.content.relates_to;
-                        channel
-                            .on_reaction(
-                                room.room_id(),
-                                &event.sender,
-                                &relation.event_id,
-                                &relation.key,
-                            )
-                            .await;
-                    });
-                }
-            });
-        // An event that could not be decrypted comes as it was sent. What it relates to is
-        // not encrypted, so a reply to a post is told from anything else.
-        let undecryptable = channel.clone();
-        self.client
-            .add_event_handler(move |event: OriginalSyncRoomEncryptedEvent, room: Room| {
-                let channel = undecryptable.clone();
-                async move {
-                    let (target, in_thread) = match &event.content.relates_to {
-                        Some(encrypted::Relation::Reply(reply)) => {
-                            (reply.in_reply_to.event_id.clone(), false)
-                        }
-                        Some(encrypted::Relation::Thread(thread)) => {
-                            (thread.event_id.clone(), true)
-                        }
-                        _ => return,
-                    };
-                    tokio::spawn(async move {
-                        channel
-                            .on_undecryptable_reply(
-                                room.room_id(),
-                                &event.sender,
-                                &event.event_id,
-                                &target,
-                                in_thread,
-                            )
-                            .await;
-                    });
-                }
-            });
+    /// Accepts the invites, as they come, to the rooms the definitions name.
+    fn add_invite_handler(&self, named: &Arc<dyn Fn(&str) -> bool + Send + Sync>) {
         let named = named.clone();
         let me = self.user.clone();
         self.client.add_event_handler(
@@ -384,7 +435,8 @@ impl Bot {
                 let named = named.clone();
                 let me = me.clone();
                 async move {
-                    if event.state_key != me || event.content.membership != MembershipState::Invite {
+                    if event.state_key != me || event.content.membership != MembershipState::Invite
+                    {
                         return;
                     }
                     if named(room.room_id().as_str()) {
@@ -417,20 +469,20 @@ impl Bot {
         }
     }
 
-    /// The direct chat with `user`: one the account data (`m.direct`) names, which the bot is
-    /// in, is encrypted, and `user` is in or invited to; or a new one.
+    /// The direct chat with `user`: one the account data (`m.direct`) names, which is
+    /// encrypted, and which nobody but the bot and `user` is in or invited to; or a new one.
+    /// A request for one person is not posted where somebody else would read it.
     async fn direct_room(&self, user: &UserId) -> Result<Room, ChannelError> {
         for room in self.client.get_dm_rooms(user) {
             if !room.latest_encryption_state().await?.is_encrypted() {
                 continue;
             }
-            let member = room.get_member(user).await?;
-            if member.is_some_and(|member| {
-                matches!(
-                    member.membership(),
-                    MembershipState::Join | MembershipState::Invite
-                )
-            }) {
+            let members = room.members(RoomMemberships::ACTIVE).await?;
+            let mut others = members
+                .iter()
+                .map(|member| member.user_id())
+                .filter(|member| *member != self.user);
+            if others.next() == Some(user) && others.next().is_none() {
                 return Ok(room);
             }
         }
@@ -470,11 +522,16 @@ async fn join(room: Room) {
     }
 }
 
-/// What a sync asks for: the events of each room up to [`TIMELINE_LIMIT`], members as needed.
-fn sync_settings() -> SyncSettings {
+/// What a sync asks for, from `since`: the events of each room up to [`TIMELINE_LIMIT`],
+/// members as needed.
+fn sync_settings(since: Option<&str>) -> SyncSettings {
     let mut filter = FilterDefinition::with_lazy_loading();
     filter.room.timeline.limit = Some(UInt::from(TIMELINE_LIMIT));
-    SyncSettings::default().filter(Filter::FilterDefinition(filter))
+    let settings = SyncSettings::default().filter(Filter::FilterDefinition(filter));
+    match since {
+        Some(since) => settings.token(since),
+        None => settings,
+    }
 }
 
 /// Whether the homeserver says the session is gone: logged out, or its token revoked.
@@ -486,8 +543,32 @@ fn is_session_lost(error: &matrix_sdk::Error) -> bool {
     )
 }
 
+/// The session saved at `path`, if there is one, as long as it is `user`'s on `homeserver`.
+fn read_session(
+    path: &Path,
+    homeserver: &str,
+    user: &UserId,
+) -> Result<Option<MatrixSession>, SessionError> {
+    let json = match fs::read_to_string(path) {
+        Ok(json) => json,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let saved: SavedSession = serde_json::from_str(&json)?;
+    let same_server = saved.homeserver.trim_end_matches('/') == homeserver.trim_end_matches('/');
+    if !same_server || saved.session.meta.user_id != user {
+        return Err(SessionError::Mismatch {
+            saved_user: saved.session.meta.user_id.to_string(),
+            saved_homeserver: saved.homeserver,
+            user: user.to_string(),
+            homeserver: homeserver.to_owned(),
+        });
+    }
+    Ok(Some(saved.session))
+}
+
 /// Writes the session to `path`, readable by ProxyBox's user alone, all at once.
-fn save_session(path: &Path, session: &MatrixSession) -> io::Result<()> {
+fn save_session(path: &Path, session: &SavedSession) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -568,6 +649,26 @@ impl Matrix for Bot {
         self.joined(room)?.redact(event, None, None).await?;
         Ok(())
     }
+
+    async fn history(
+        &self,
+        room: &RoomId,
+        from: &str,
+        to: &str,
+    ) -> Result<HistoryPage, ChannelError> {
+        let mut options = MessagesOptions::new(Direction::Backward).from(Some(from));
+        options.to = Some(to.to_owned());
+        options.limit = UInt::from(HISTORY_PAGE);
+        let messages = self.joined(room)?.messages(options).await?;
+        let events = messages
+            .chunk
+            .iter()
+            .filter_map(|event| inbound::read(event.raw()))
+            .collect();
+        // An empty page is the end, whatever token comes with it.
+        let next = messages.end.filter(|_| !messages.chunk.is_empty());
+        Ok((events, next))
+    }
 }
 
 #[cfg(test)]
@@ -646,23 +747,105 @@ mod tests {
         fs::remove_file(&file).unwrap();
     }
 
+    fn saved(user: &str, homeserver: &str) -> SavedSession {
+        SavedSession {
+            homeserver: homeserver.into(),
+            session: serde_json::from_value(serde_json::json!({
+                "user_id": user,
+                "device_id": "ABCDEFGHIJ",
+                "access_token": "token",
+            }))
+            .unwrap(),
+        }
+    }
+
     #[test]
     fn a_saved_session_is_readable_by_its_owner_alone() {
         let dir = temp_dir("session");
         fs::create_dir_all(&dir).unwrap();
-        let session: MatrixSession = serde_json::from_value(serde_json::json!({
-            "user_id": "@bot:example.org",
-            "device_id": "ABCDEFGHIJ",
-            "access_token": "token",
-        }))
-        .unwrap();
         let path = dir.join("session.json");
-        save_session(&path, &session).unwrap();
+        save_session(
+            &path,
+            &saved("@bot:example.org", "https://matrix.example.org"),
+        )
+        .unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        let read: MatrixSession = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(read.meta.device_id, session.meta.device_id);
         assert!(!dir.join("session.tmp").exists());
+        let user = UserId::parse("@bot:example.org").unwrap();
+        // A slash at the end says the same address.
+        let read = read_session(&path, "https://matrix.example.org/", &user)
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.meta.device_id, "ABCDEFGHIJ");
+        assert!(
+            read_session(&dir.join("none.json"), "https://matrix.example.org", &user)
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_session_of_another_account_or_homeserver_keeps_the_bot_from_opening() {
+        let dir = temp_dir("mismatch");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        save_session(&path, &saved("@old:example.org", "https://127.0.0.1:1")).unwrap();
+        let error = Bot::open(settings("https://127.0.0.1:1", "@bot:example.org", &dir))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                &error,
+                OpenError::Session {
+                    source: SessionError::Mismatch { .. },
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(
+            error.to_string().ends_with(
+                "the session saved here is @old:example.org's on https://127.0.0.1:1, and the configuration names @bot:example.org on https://127.0.0.1:1; give the bot a state directory of its own, or remove this one to log in afresh"
+            ),
+            "{error}"
+        );
+
+        // Another homeserver, whose token it is not.
+        save_session(&path, &saved("@bot:example.org", "https://old.example.org")).unwrap();
+        let error = Bot::open(settings("https://127.0.0.1:1", "@bot:example.org", &dir))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("https://old.example.org"),
+            "{error}"
+        );
+
+        // What is not a session at all.
+        fs::write(&path, "{}").unwrap();
+        let error = Bot::open(settings("https://127.0.0.1:1", "@bot:example.org", &dir))
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                &error,
+                OpenError::Session {
+                    source: SessionError::Malformed(_),
+                    ..
+                }
+            ),
+            "{error}"
+        );
+
+        // The same account on the same homeserver opens.
+        save_session(&path, &saved("@bot:example.org", "https://127.0.0.1:1")).unwrap();
+        Bot::open(settings("https://127.0.0.1:1", "@bot:example.org", &dir))
+            .await
+            .unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }

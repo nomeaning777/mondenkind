@@ -11,6 +11,7 @@
 
 pub mod channel;
 pub mod ids;
+pub mod inbound;
 pub mod post;
 pub mod render;
 pub mod reply;
