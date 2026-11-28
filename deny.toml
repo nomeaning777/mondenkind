@@ -27,8 +27,8 @@ ignore = [
   { id = "RUSTSEC-2026-0459", reason = "check of the workflow", expiry = "2026-12-14" },
   { id = "RUSTSEC-2026-0600", reason = "check of the workflow", expiry = "2026-12-14" },
   # The advisories of tar 0.4.15, the test's.
-  { id = "RUSTSEC-2018-0002", reason = "check of the workflow", expiry = "2026-11-27" },
-  { id = "RUSTSEC-2021-0080", reason = "check of the workflow", expiry = "2026-11-27" },
-  { id = "RUSTSEC-2026-0067", reason = "check of the workflow", expiry = "2026-11-27" },
-  { id = "RUSTSEC-2026-0068", reason = "check of the workflow", expiry = "2026-11-27" },
+  { id = "RUSTSEC-2018-0002", reason = "check of the workflow", expiry = "2026-12-14" },
+  { id = "RUSTSEC-2021-0080", reason = "check of the workflow", expiry = "2026-12-14" },
+  { id = "RUSTSEC-2026-0067", reason = "check of the workflow", expiry = "2026-12-14" },
+  { id = "RUSTSEC-2026-0068", reason = "check of the workflow", expiry = "2026-12-14" },
 ]

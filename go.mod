@@ -3,7 +3,6 @@ module github.com/nomeaning777/mondenkind
 go 1.27.3
 
 require (
-	github.com/dgrijalva/jwt-go v3.2.0+incompatible
 	golang.org/x/net v0.62.0
 	golang.org/x/sys v0.50.0
 	tailscale.com v1.104.5
