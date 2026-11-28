@@ -225,6 +225,9 @@ have one of those opened at once, tick its checkbox, then run the workflow by ha
 "Renovate", "Run workflow"). A new tag of `rust` or `golang` that waits for `mise.toml` is
 listed under "Group Size Not Met" ([Rust and Go](#rust-and-go)).
 
+When Renovate leaves a pull request unmerged or a branch as it was, its log says why at the
+debug level only: run the workflow by hand with "How much Renovate logs" set to `debug`.
+
 ### Setting up Renovate
 
 Once, by someone who administers the repository, before `renovate.yml` reaches main. Without
