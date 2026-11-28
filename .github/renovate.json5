@@ -11,9 +11,9 @@
   extends: [
     // Pins actions and images by digest, the new ones too, and keeps them pinned.
     "config:best-practices",
-    // The `# renovate:` comment above MISE_VERSION (ci.yml) and RENOVATE_VERSION
-    // (renovate.yml), and above ARG CARGO_CHEF_VERSION (Dockerfile). The comment has to be the
-    // line right above the variable.
+    // The `# renovate:` comment above MISE_VERSION (ci.yml, vulnerabilities.yml) and
+    // RENOVATE_VERSION (renovate.yml), and above ARG CARGO_CHEF_VERSION (Dockerfile). The
+    // comment has to be the line right above the variable.
     "customManagers:githubActionsVersions",
     "customManagers:dockerfileVersions",
   ],
@@ -180,7 +180,9 @@
       matchDepNames: [
         "actionlint",
         "dprint",
+        "go:golang.org/x/vuln/cmd/govulncheck",
         "pre-commit",
+        "yq",
         "zizmor",
         "jdx/mise",
         "dprint/dprint-plugin-markdown",
@@ -188,6 +190,15 @@
         "dprint/dprint-plugin-exec",
       ],
       matchUpdateTypes: ["minor", "patch"],
+      groupName: "dev tools",
+      automerge: true,
+    },
+    // cargo-deny is a tool of development too, but a 0.x one, whose minor updates may change
+    // how deny.toml is written: its patch updates go with the dev tools, and each minor update
+    // is a pull request of its own, merged by hand.
+    {
+      matchDepNames: ["cargo-deny"],
+      matchUpdateTypes: ["patch"],
       groupName: "dev tools",
       automerge: true,
     },

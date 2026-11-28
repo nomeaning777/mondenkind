@@ -1,0 +1,17 @@
+# The vulnerabilities that `mise run go-vuln` ignores, as `[advisories] ignore` of deny.toml
+# does for cargo-deny. govulncheck itself cannot ignore anything: go-vuln reads this file
+# (mise.toml).
+#
+# An entry is for a vulnerability that cannot be fixed at once: it has the vulnerability's ID
+# (GO-YYYY-NNNN), a reason (why it cannot be fixed yet, what it affects, and where its fix is
+# followed: a Multica issue or a Renovate pull request), and an expiry, a quoted "YYYY-MM-DD" no
+# more than 30 days after the day it is added. After that day, in UTC, the entry counts as not
+# written and the vulnerability fails again; to keep it ignored, look at it again and change the
+# expiry in a pull request. Once the fix is in, remove the entry: one that matches none of the
+# vulnerabilities govulncheck finds called fails too. docs/release.md, "Advisories that cannot
+# be fixed at once".
+#
+# ignore = [
+#   { id = "GO-2026-0000", reason = "...", expiry = "2026-12-31" },
+# ]
+ignore = []

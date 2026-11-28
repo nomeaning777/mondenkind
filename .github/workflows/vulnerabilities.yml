@@ -1,0 +1,91 @@
+# Known vulnerabilities in the dependencies: cargo-deny checks Cargo.lock against the RustSec
+# advisory database (job rust), and govulncheck checks the Go modules and Go itself against Go's
+# vulnerability database, failing only on what the code calls (job go). Each job runs a mise
+# task (mise.toml), so `mise run vuln` does locally what this workflow does here.
+#
+# This is not part of CI (ci.yml), and main's ruleset does not require it: what it finds changes
+# with the advisory databases, from one day to the next, so it would fail pull requests that
+# have nothing to do with a new advisory, and would hold back the fixes that merge themselves
+# (docs/release.md). A failed run is told by GitHub's notification, which goes to whoever last
+# changed the cron line below. An advisory that cannot be fixed at once is ignored for a while:
+# docs/release.md, "Advisories that cannot be fixed at once".
+#
+# Every action is named by a commit hash, with the release it is as a comment, as in ci.yml.
+name: Vulnerabilities
+
+on:
+  # Mondays at 09:23 JST, after Renovate has opened the week's pull requests (0:00 to 6:00):
+  # what Renovate does not fix is seen at the start of the week.
+  schedule:
+    - cron: "23 0 * * 1"
+  # The pull requests that can change what is found. govulncheck fails only on what the code
+  # calls, so a change to the Go code alone can; mise.toml and mise.lock name the Go whose
+  # standard library is checked, and the versions of cargo-deny and govulncheck.
+  pull_request:
+    paths:
+      - Cargo.lock
+      - go.mod
+      - go.sum
+      - cmd/**
+      - internal/**
+      - mise.toml
+      - mise.lock
+      - deny.toml
+      - govulncheck.toml
+      - .github/workflows/vulnerabilities.yml
+  # By hand: after an ignore is added, or when a new advisory is heard of.
+  workflow_dispatch:
+
+# As in ci.yml: a newer push to a pull request replaces the run of an older one, and the runs on
+# main are all kept.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  # As in ci.yml, and updated by Renovate with it, by the comment right below.
+  # renovate: datasource=github-releases depName=jdx/mise extractVersion=^v(?<version>.+)$
+  MISE_VERSION: 2026.11.14
+  MISE_LOCKED: 1
+  # Each job installs only the tools it uses (install_args); `mise run` would otherwise install
+  # every other tool of mise.toml before running the task.
+  MISE_TASK_RUN_AUTO_INSTALL: false
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+          # cargo-deny reads the crate graph with `cargo metadata`.
+          install_args: rust cargo-deny
+      - run: mise run rust-vuln
+
+  go:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+          install_args: go go:golang.org/x/vuln/cmd/govulncheck yq
+      # The modules, under the same key as ci.yml's go job.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles('mise.lock', 'go.sum') }}
+          restore-keys: go-${{ runner.os }}-
+      - run: mise run go-vuln

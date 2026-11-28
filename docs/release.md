@@ -96,7 +96,7 @@ says what it updates and when. It updates:
   (`uses: actions/checkout@<hash> # v7.0.1`): Renovate changes the hash and the comment
   together. The runners (`runs-on: ubuntu-24.04`) too.
 - The tools of `mise.toml`, together with `mise.lock`, and mise itself (`MISE_VERSION` in
-  `ci.yml`).
+  `ci.yml` and `vulnerabilities.yml`).
 - The base images of the `Dockerfile`, their tags and digests together, and cargo-chef
   (`CARGO_CHEF_VERSION`).
 - The dprint plugins of `dprint.json`, with the checksum that the `exec` plugin is named with.
@@ -132,10 +132,10 @@ The updates are grouped, so that a usual week brings a handful of pull requests:
 | rust toolchain        | `rust` of `mise.toml` and `mise.lock`, and the tag of the `rust` image                             | `build(deps):` | hand      |
 | go toolchain          | `go` of `mise.toml` and `mise.lock`, and the tag of the `golang` image                             | `build(deps):` | hand      |
 | base image digests    | A new digest of a base image under the same tag                                                    | `build(deps):` | itself    |
-| dev tools             | actionlint, dprint, pre-commit, zizmor, mise itself, the dprint plugins, minor and patch updates   | `chore(deps):` | itself    |
+| dev tools             | The other tools of `mise.toml`, mise itself, the dprint plugins, minor and patch updates           | `chore(deps):` | itself    |
 | renovate              | Renovate and its action, once a month                                                              | `ci(deps):`    | hand      |
 | lock file maintenance | What `Cargo.lock` and `mise.lock` pin besides what `Cargo.toml` and `mise.toml` name, once a month | `build(deps):` | hand      |
-| one of its own each   | A major update, a minor update of a 0.x crate, a new version of alpine, cargo-chef                 | by what it is  | hand      |
+| one of its own each   | A major update, a minor update of a 0.x crate or cargo-deny, a new version of alpine, cargo-chef   | by what it is  | hand      |
 | one of its own each   | The fix of a vulnerability in a crate or a Go module, a minor or patch update                      | `fix(deps):`   | itself    |
 | one of its own each   | The fix of any other vulnerability                                                                 | `fix(deps):`   | hand      |
 
@@ -149,10 +149,11 @@ request to `fix: ...` before merging it.
 ### The pull requests that merge themselves
 
 Three kinds of pull requests merge themselves: the new digests of the base images, the minor
-and patch updates of the tools of development, and the fixes of vulnerabilities in Cargo's
-dependencies and the Go modules. A new digest is the same image built again, with Debian's
-fixes for one, and leaving it unmerged would only keep the fixes out of the next release. The
-tools of development go into nothing released, and one that breaks a check fails CI.
+and patch updates of the tools of development (the patch updates only, for cargo-deny), and the
+fixes of vulnerabilities in Cargo's dependencies and the Go modules. A new digest is the same
+image built again, with Debian's fixes for one, and leaving it unmerged would only keep the
+fixes out of the next release. The tools of development go into nothing released, and one that
+breaks a check fails CI.
 
 The fix of a vulnerability merges itself when it is a minor or patch update of a crate or of a
 Go module. Such a pull request changes `Cargo.lock`, or `go.mod` and `go.sum`, and little
@@ -227,6 +228,72 @@ listed under "Group Size Not Met" ([Rust and Go](#rust-and-go)).
 
 When Renovate leaves a pull request unmerged or a branch as it was, its log says why at the
 debug level only: run the workflow by hand with "How much Renovate logs" set to `debug`.
+
+### Known vulnerabilities
+
+Renovate's fixes of vulnerabilities do not cover every dependency. A vulnerable crate that
+another crate brings in, and Go's standard library, get no pull request of that kind: their
+updates wait for Monday and their 7 days like any other, with nothing to say that they fix a
+vulnerability. `.github/workflows/vulnerabilities.yml` looks for what is left:
+
+- The job `rust` runs `mise run rust-vuln`: cargo-deny's advisories check, configured in
+  `deny.toml`, of `Cargo.lock` against the RustSec advisory database, with every feature and
+  for every target.
+- The job `go` runs `mise run go-vuln`: govulncheck, of the Go modules and of the standard
+  library of the Go in `mise.toml` (which releases are built with), against Go's vulnerability
+  database. Only a vulnerability whose code is called fails; one in a package that is imported
+  or a module that is required, but whose vulnerable code is not called, is reported only.
+
+It runs on Mondays at 9:23 JST, after Renovate has opened the week's pull requests; on a pull
+request that changes `Cargo.lock`, `go.mod`, `go.sum`, the Go code (`cmd/`, `internal/`),
+`mise.toml`, `mise.lock`, `deny.toml`, `govulncheck.toml` or the workflow; and by hand
+(Actions, "Vulnerabilities", "Run workflow"). `mise run vuln` runs both checks locally.
+
+It is not part of CI, and `ci-ok` does not wait for it: what it finds changes when an advisory
+is published, not only when the code does. A pull request that fails it can still be merged,
+and the pull requests that merge themselves do not wait for it. When the weekly run fails,
+GitHub sends its usual notification of a failed run to whoever last changed the workflow's
+`cron` line; no issue is opened. The log names each advisory, with what it is about and its
+link; govulncheck's also gives the version that fixes it, and cargo-deny's gives it when the
+crates that depend on it allow the update, or else lists those that do not.
+
+When it fails, update the dependency to the release that fixes the advisory. If Renovate has
+that update on the Dependency Dashboard, tick it there to have it opened at once. An advisory
+that cannot be fixed at once is ignored for a while (below).
+
+#### Advisories that cannot be fixed at once
+
+An advisory that cannot be fixed at once, because no release fixes it yet or the release is
+still waiting its 7 days, for instance, is ignored for a while: in `deny.toml` for a crate, in
+`govulncheck.toml` for Go. The two are written alike, and the rules are the same:
+
+1. `reason` says why it cannot be fixed yet, what it affects here, and where its fix is
+   followed: a Multica issue or a Renovate pull request.
+2. `expiry` is a date no more than 30 days after the day the entry is added. After that day
+   (in UTC) the entry no longer applies, and the check fails again. To keep the advisory
+   ignored for longer, look again at what it affects and change the expiry in a pull request.
+3. Once the fix is in, remove the entry. An entry that no longer matches anything fails the
+   check, so that it is not forgotten.
+
+```toml
+# deny.toml
+[advisories]
+ignore = [
+  { id = "RUSTSEC-2026-0600", reason = "...", expiry = "2026-12-14" },
+]
+```
+
+```toml
+# govulncheck.toml
+ignore = [
+  { id = "GO-2026-6859", reason = "...", expiry = "2026-12-14" },
+]
+```
+
+cargo-deny reads `deny.toml` itself. govulncheck cannot ignore anything, so `mise run go-vuln`
+reads `govulncheck.toml` and decides from govulncheck's report; it fails as well on an entry
+without a `reason` or an `expiry`. Write the expiry in quotes, as `"2026-12-14"`, in both files.
+After adding or removing an entry, run the workflow by hand, or let the pull request run it.
 
 ### Setting up Renovate
 
