@@ -371,32 +371,53 @@ fn main() -> ExitCode {
     }
 }
 
-/// What the log shows: `RUST_LOG`, or `info`. The Matrix SDK says much at `info`, and logs as
-/// errors what is none: the homeserver's ordinary answers that something is not there (no key
-/// backup, say), from its HTTP client, and a room it has just made, from the part that follows
-/// rooms' latest events, which the bot does not use. What goes wrong for the bot is logged by
-/// ProxyBox. So the SDK's own log is held to warnings, and those two parts' left out, unless
-/// `RUST_LOG` names it.
+/// What the log shows: `RUST_LOG`, or `info`, and what [`quiet_sdk`] holds back.
 fn log_filter() -> EnvFilter {
     let spec = std::env::var(EnvFilter::DEFAULT_ENV).unwrap_or_default();
     let mut filter = match spec.trim() {
         "" => EnvFilter::new("info"),
         spec => EnvFilter::try_new(spec).unwrap_or_else(|_| EnvFilter::new("info")),
     };
-    if !spec.contains("matrix") {
-        for directive in [
+    for directive in quiet_sdk(&spec) {
+        filter = filter.add_directive(directive.parse().expect("a valid directive"));
+    }
+    filter
+}
+
+/// What the Matrix SDK's log is held to, under `RUST_LOG` as `spec` says. The SDK says much at
+/// `info`, and logs as errors what is none: the homeserver's ordinary answers that something
+/// is not there (no key backup, say), from its HTTP client, and a room it has just made, from
+/// the part that follows rooms' latest events, which the bot does not use. What goes wrong for
+/// the bot is logged by ProxyBox. So those two parts are left out, and the rest held to
+/// warnings where more would be shown; nothing is shown that `spec` would not show. A `spec`
+/// that names the SDK is taken as it is.
+fn quiet_sdk(spec: &str) -> Vec<&'static str> {
+    if spec.contains("matrix") {
+        return Vec::new();
+    }
+    let mut directives = vec![
+        "matrix_sdk::http_client=off",
+        "matrix_sdk::latest_events=off",
+    ];
+    // The level for whatever no directive names: the last bare level, `info` without one; a
+    // `spec` of directives for some targets alone shows nothing of the others.
+    let default = match spec.trim() {
+        "" => Some(tracing_subscriber::filter::LevelFilter::INFO),
+        spec => spec
+            .split(',')
+            .filter_map(|directive| directive.trim().parse().ok())
+            .next_back(),
+    };
+    if default.is_some_and(|level| level > tracing_subscriber::filter::LevelFilter::WARN) {
+        directives.extend([
             "matrix_sdk=warn",
             "matrix_sdk_base=warn",
             "matrix_sdk_common=warn",
             "matrix_sdk_crypto=warn",
             "matrix_sdk_sqlite=warn",
-            "matrix_sdk::http_client=off",
-            "matrix_sdk::latest_events=off",
-        ] {
-            filter = filter.add_directive(directive.parse().expect("a valid directive"));
-        }
+        ]);
     }
-    filter
+    directives
 }
 
 fn load(path: &Path) -> Result<Servers, Error> {
@@ -1499,4 +1520,46 @@ fn name_server(address: SocketAddr) -> NameServerConfig {
     let mut tcp = ConnectionConfig::tcp();
     tcp.port = address.port();
     NameServerConfig::new(address.ip(), true, vec![udp, tcp])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sdk_is_held_back_and_never_shown_more_than_rust_log_asks() {
+        let warn = |spec: &str| quiet_sdk(spec).contains(&"matrix_sdk=warn");
+        let off = |spec: &str| quiet_sdk(spec).contains(&"matrix_sdk::http_client=off");
+        // Unset, or at info and above: warnings only, two parts left out.
+        for spec in [
+            "",
+            "info",
+            "debug",
+            "warn,info",
+            "mondenkind_proxybox=trace,debug",
+        ] {
+            assert!(warn(spec), "{spec:?}");
+            assert!(off(spec), "{spec:?}");
+        }
+        // At warn or below, or for some targets alone: nothing raised, the two parts left out.
+        for spec in [
+            "warn",
+            "error",
+            "off",
+            "info,error",
+            "mondenkind_proxybox=debug",
+        ] {
+            assert!(!warn(spec), "{spec:?}");
+            assert!(off(spec), "{spec:?}");
+        }
+        // Naming the SDK, as it is.
+        assert!(quiet_sdk("info,matrix_sdk=debug").is_empty());
+        for spec in ["", "error", "info,matrix_sdk_crypto=trace"] {
+            for directive in quiet_sdk(spec) {
+                directive
+                    .parse::<tracing_subscriber::filter::Directive>()
+                    .unwrap();
+            }
+        }
+    }
 }
