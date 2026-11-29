@@ -172,9 +172,9 @@ url = "https://github.com/pre-commit/pre-commit/releases/download/v4.5.1/pre-com
 url_api = "https://api.github.com/repos/pre-commit/pre-commit/releases/assets/329503374"
 
 [[tools.rust]]
-version = "1.99.1"
+version = "1.100.0"
 backend = "core:rust"
-specifiers = ["1.99.1"]
+specifiers = ["1.100.0"]
 
 [tools.rust.options]
 components = "clippy,rustfmt"
