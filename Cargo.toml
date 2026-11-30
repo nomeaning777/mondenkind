@@ -58,7 +58,7 @@ rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pe
 regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-case"] }
 ring = "0.17.14"
 # The SQLite matrix-sdk's store links: there is one in a build, so the two go together.
-rusqlite = { version = "0.41.1", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 rustls-native-certs = "0.8.5"
 rustls-pki-types = "1.15.1"
