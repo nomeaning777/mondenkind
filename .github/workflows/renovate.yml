@@ -40,7 +40,7 @@ jobs:
   # someone approving each run. It is a secret of the renovate environment, which only main
   # may deploy to.
   renovate:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     environment: renovate
     permissions: {}
