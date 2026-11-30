@@ -117,3 +117,14 @@ run = ["actionlint", "zizmor ."]
 [tasks.integration]
 description = "Run the integration tests (#[ignore]): needs OpenSSH's client and server, and docker"
 run = ["cargo build --locked -p mondenkind-cli", "cargo test --workspace --locked -- --ignored"]
+
+# rust-check and integration at once, as CI's rust job runs them: one `cargo test` runs the
+# tests marked #[ignore] along with the others, so the tests are compiled once, not twice.
+# Needs what integration needs.
+[tasks.rust-check-all]
+description = "Lint and test the Rust workspace, the integration tests (#[ignore]) included"
+run = [
+  { task = "clippy" },
+  "cargo build --locked -p mondenkind-cli",
+  "cargo test --workspace --locked -- --include-ignored",
+]

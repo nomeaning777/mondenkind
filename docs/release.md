@@ -285,7 +285,10 @@ steps 1 and 2 the workflow fails for want of the token; it can be re-run once th
      to main as well, so a combination that breaks is seen there.
 
    `ci-ok` passes only when every job of CI did, so jobs can come and go without the ruleset
-   being touched. Every pull request, a release pull request too, is merged only once it
+   being touched. Of a draft pull request, CI checks nothing and `ci-ok` fails; marking it
+   ready for review runs CI. The image is built on main, and on a pull request only when it
+   is labelled `ci:docker`, as Renovate labels its updates of the base images, cargo-chef,
+   Rust and Go. Every pull request, a release pull request too, is merged only once it
    passes. Auto-merge has to be allowed as well (Settings → General → Pull Requests → Allow
    auto-merge), for the pull requests that merge themselves.
 
