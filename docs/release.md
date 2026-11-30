@@ -115,10 +115,11 @@ The fixes of vulnerabilities do not wait for Monday: Renovate opens one on the d
 the vulnerability, from the OSV database or from the repository's Dependabot alerts, and takes
 the release that fixes it once that release is 3 days old rather than 7. Most of them merge
 themselves ([below](#the-pull-requests-that-merge-themselves)), so the 3 days are what keeps
-out a release nobody has had the time to look at. Mend runs Renovate every few hours, any day
-of the week, and at once when a checkbox is ticked ([below](#the-dependency-dashboard)). The
-runs outside Monday's hours are for those fixes, and for the pull requests that are open,
-which Renovate keeps up to date with main and with what has come out since.
+out a release nobody has had the time to look at. Mend runs Renovate any day of the week:
+every 4 hours once one of the App's pull requests has been merged, once a day until then, and
+at once when a checkbox is ticked ([below](#the-dependency-dashboard)). The runs outside
+Monday's hours are for those fixes, and for the pull requests that are open, which Renovate
+keeps up to date with main and with what has come out since.
 
 ### The pull requests
 
