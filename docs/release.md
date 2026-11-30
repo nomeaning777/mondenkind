@@ -88,8 +88,9 @@ and `CHANGELOG.md`, the latter in a pull request of its own.
 ## Keeping the dependencies up to date
 
 [Renovate](https://docs.renovatebot.com/) opens the pull requests that update the
-dependencies. `.github/workflows/renovate.yml` runs it every day, and `.github/renovate.json5`
-says what it updates and when. It updates:
+dependencies. It is run by Mend's Renovate GitHub App
+([Setting up Renovate](#setting-up-renovate)), and `.github/renovate.json5` says what it
+updates and when. It updates:
 
 - Cargo's dependencies (`Cargo.toml`, `Cargo.lock`) and the Go modules (`go.mod`, `go.sum`).
 - The actions of the workflows, each named by a commit hash with its release as a comment
@@ -100,25 +101,24 @@ says what it updates and when. It updates:
 - The base images of the `Dockerfile`, their tags and digests together, and cargo-chef
   (`CARGO_CHEF_VERSION`).
 - The dprint plugins of `dprint.json`, with the checksum that the `exec` plugin is named with.
-- Renovate itself (`RENOVATE_VERSION` in `renovate.yml`) and its action.
 
 What is under `examples/` is left out, as Renovate leaves out every `examples` directory by
-default.
+default. Renovate itself is not among them: the App runs the version Mend chooses.
 
 ### When
 
 New pull requests are opened on Mondays, from 0:00 to 6:00 JST. A release is taken once it
 is 7 days old, so that one replaced soon after it was published, a malicious one for
-instance, is never taken. Renovate itself and the lock file maintenance (below) come once a
-month, on the 1st.
+instance, is never taken. The lock file maintenance (below) comes once a month, on the 1st.
 
 The fixes of vulnerabilities do not wait for Monday: Renovate opens one on the day it learns of
 the vulnerability, from the OSV database or from the repository's Dependabot alerts, and takes
 the release that fixes it once that release is 3 days old rather than 7. Most of them merge
 themselves ([below](#the-pull-requests-that-merge-themselves)), so the 3 days are what keeps
-out a release nobody has had the time to look at. The runs on the other days are for those,
-and for the pull requests that are open, which Renovate keeps up to date with main and with
-what has come out since.
+out a release nobody has had the time to look at. Mend runs Renovate every few hours, any day
+of the week, and at once when a checkbox is ticked ([below](#the-dependency-dashboard)). The
+runs outside Monday's hours are for those fixes, and for the pull requests that are open,
+which Renovate keeps up to date with main and with what has come out since.
 
 ### The pull requests
 
@@ -133,7 +133,6 @@ The updates are grouped, so that a usual week brings a handful of pull requests:
 | go toolchain          | `go` of `mise.toml` and `mise.lock`, and the tag of the `golang` image                             | `build(deps):` | hand      |
 | base image digests    | A new digest of a base image under the same tag                                                    | `build(deps):` | itself    |
 | dev tools             | actionlint, dprint, pre-commit, zizmor, mise itself, the dprint plugins, minor and patch updates   | `chore(deps):` | itself    |
-| renovate              | Renovate and its action, once a month                                                              | `ci(deps):`    | hand      |
 | lock file maintenance | What `Cargo.lock` and `mise.lock` pin besides what `Cargo.toml` and `mise.toml` name, once a month | `build(deps):` | hand      |
 | one of its own each   | A major update, a minor update of a 0.x crate, a new version of alpine, cargo-chef                 | by what it is  | hand      |
 | one of its own each   | The fix of a vulnerability in a crate or a Go module, a minor or patch update                      | `fix(deps):`   | itself    |
@@ -220,56 +219,39 @@ behind fails rather than installing what was not checked. Should one fail that w
 Renovate keeps an issue titled "Dependency Dashboard" up to date. It lists every dependency
 Renovate found, the pull requests that are open, the updates waiting for Monday (under
 "Awaiting Schedule") and those waiting for their 7 days, or the 3 days of a fix of a
-vulnerability (under "Pending Status Checks"). To
-have one of those opened at once, tick its checkbox, then run the workflow by hand (Actions,
-"Renovate", "Run workflow"). A new tag of `rust` or `golang` that waits for `mise.toml` is
-listed under "Group Size Not Met" ([Rust and Go](#rust-and-go)).
+vulnerability (under "Pending Status Checks"). To have one of those opened at once, tick its
+checkbox: Mend runs Renovate as soon as a box is ticked, rather than at its next scheduled
+run. The checkbox at the end of a pull request's description, which rebases the pull request
+or tries it again, works the same way. A new tag of `rust` or `golang` that waits for
+`mise.toml` is listed under "Group Size Not Met" ([Rust and Go](#rust-and-go)).
 
 When Renovate leaves a pull request unmerged or a branch as it was, its log says why at the
-debug level only: run the workflow by hand with "How much Renovate logs" set to `debug`.
+debug level only. The logs of the last 2 weeks are on Mend's Developer Portal, at
+<https://developer.mend.io/github/nomeaning777/mondenkind>, which the end of each pull
+request's description links to ("View the repository job log"). Sign in there with GitHub,
+open a job, and set the log level to `DEBUG`.
 
 ### Setting up Renovate
 
-Once, by someone who administers the repository, before `renovate.yml` reaches main. Without
-steps 1 and 2 the workflow fails for want of the token; it can be re-run once they are done.
+Once, by someone who administers the repository. Renovate finds `.github/renovate.json5` on
+main and starts from it, without opening a pull request to add a configuration.
 
-1. **Create the token.** On GitHub: Settings → Developer settings → Personal access tokens →
-   Fine-grained tokens → Generate new token. Fill in these fields and leave the others as
-   they are:
-   - Token name: one that says what it is for, such as `mondenkind renovate`.
-   - Expiration: a date you will renew it by, such as 90 days.
-   - Resource owner: `nomeaning777`.
-   - Repository access: Only select repositories, then `nomeaning777/mondenkind` alone.
-   - Repository permissions: Commit statuses, Contents, Issues, Pull requests and Workflows
-     set to Read and write, and Dependabot alerts set to Read-only. Metadata stays Read-only
-     and every other permission stays No access.
+1. **Install the App.** Open <https://github.com/apps/renovate>, then Install (Configure, if
+   the App is installed on the account already). Choose the account `nomeaning777`, then Only
+   select repositories with `nomeaning777/mondenkind` alone, then Install.
 
-   Renovate uses Contents for its branches, Pull requests for its pull requests, Workflows to
-   change the workflows (an update of an action does), Commit statuses for the statuses it
-   puts on its commits, Issues for the Dependency Dashboard, and Dependabot alerts to learn of
-   vulnerabilities. A personal access token is used, not `GITHUB_TOKEN`, as `GITHUB_TOKEN`
-   cannot change workflows, and the runs of a pull request it opens wait for someone to
-   approve them. The token is not release-please's either, so that the release workflow does
-   not hold the right to change workflows.
+   Mend runs Renovate on its own servers, with a copy of the repository. The branches, the
+   pull requests and the Dependency Dashboard are the App's (`renovate[bot]`), and CI runs on
+   its pull requests without anyone approving the runs. The App can write the workflows, as
+   an update of an action changes one, besides the contents, the pull requests, the issues,
+   the commit statuses and the checks; it reads the Dependabot alerts, to learn of
+   vulnerabilities, and the rules of main. There is no token or secret of Renovate's in the
+   repository, and nothing to renew.
 
-   When the token expires, the Renovate workflow fails. Generate a new token the same way and
-   replace the secret of step 2 with it.
-
-2. **Create the environment and store the token in it.** In the repository: Settings →
-   Environments → New environment, name it `renovate`, then Configure environment. There:
-   - Deployment branches: Selected branches and tags, then Add deployment branch or tag rule
-     with Ref type Branch and the name pattern `main`, then Add rule.
-   - Environment secrets: Add Secret, with the name `RENOVATE_TOKEN` and the token of step 1
-     as the value, then Add secret.
-
-   As with `release`, the secret is the environment's so that only a workflow on main reads
-   it. Set no required reviewers or wait timer: the workflow runs every day, and would wait
-   on them each time.
-
-3. **Turn on issues.** In the repository: Settings → General → Features, then Issues. The
+2. **Turn on issues.** In the repository: Settings → General → Features, then Issues. The
    Dependency Dashboard is an issue.
 
-4. **Protect main.** In the repository: Settings → Rules → Rulesets → New ruleset → New branch
+3. **Protect main.** In the repository: Settings → Rules → Rulesets → New ruleset → New branch
    ruleset. There:
    - Ruleset name: one such as `main`. Enforcement status: Active.
    - Bypass list: empty. When main must be pushed to in an emergency, disable the ruleset for
@@ -292,7 +274,7 @@ steps 1 and 2 the workflow fails for want of the token; it can be re-run once th
    passes. Auto-merge has to be allowed as well (Settings → General → Pull Requests → Allow
    auto-merge), for the pull requests that merge themselves.
 
-5. **Turn on the alerts of vulnerabilities.** In the repository: Settings → Advanced Security,
+4. **Turn on the alerts of vulnerabilities.** In the repository: Settings → Advanced Security,
    then Dependency graph and Dependabot alerts on. Leave Dependabot security updates and
    Dependabot version updates off: their pull requests would duplicate Renovate's.
 
