@@ -25,25 +25,36 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
 
-COPY --from=planner /app/recipe.json recipe.json
-RUN cargo chef cook --release --locked --recipe-path recipe.json
-
-COPY . .
-RUN cargo build --release --locked -p mondenkind-proxybox -p mondenkind-cli
-
-# The CLI once more as a static musl binary, for ProxyBox to hand to environments whatever
-# their libc: placed as dist/<os>-<arch>/mondenkind, which is how `GET /v1/cli/<os>/<arch>`
-# finds it. TARGETARCH is Docker's name for the platform being built (amd64, arm64).
+# The CLI is built a second time below, as a static musl binary, for ProxyBox to hand to
+# environments whatever their libc. Its target follows the platform being built: TARGETARCH
+# is Docker's name for it (amd64, arm64). Written down here once, with the target added: this
+# layer depends on the platform alone, not on the recipe or the source.
 ARG TARGETARCH
 RUN case "$TARGETARCH" in \
       amd64|"") arch=x86_64 ;; \
       arm64) arch=aarch64 ;; \
       *) echo "no musl target known for $TARGETARCH" >&2; exit 1 ;; \
     esac \
-  && rustup target add "$arch-unknown-linux-musl" \
-  && cargo build --release --locked --target "$arch-unknown-linux-musl" -p mondenkind-cli \
-  && mkdir -p "dist/linux-$arch" \
-  && cp "target/$arch-unknown-linux-musl/release/mondenkind" "dist/linux-$arch/mondenkind"
+  && echo "$arch-unknown-linux-musl" > /musl-target \
+  && rustup target add "$arch-unknown-linux-musl"
+
+# The dependencies, of the workspace and of the musl CLI, each in a layer of its own, which is
+# built again only when the recipe changes (Cargo.toml and Cargo.lock, that is), not the
+# source.
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json \
+      --target "$(cat /musl-target)" -p mondenkind-cli
+
+COPY . .
+RUN cargo build --release --locked -p mondenkind-proxybox -p mondenkind-cli
+
+# The musl CLI, placed as dist/<os>-<arch>/mondenkind, which is how `GET /v1/cli/<os>/<arch>`
+# finds it.
+RUN target=$(cat /musl-target) \
+  && cargo build --release --locked --target "$target" -p mondenkind-cli \
+  && mkdir -p "dist/linux-${target%%-*}" \
+  && cp "target/$target/release/mondenkind" "dist/linux-${target%%-*}/mondenkind"
 
 # The environment CLI on its own; also the source of the binary for the sandbox below.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS cli

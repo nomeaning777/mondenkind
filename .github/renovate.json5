@@ -122,6 +122,17 @@
     // released: each is a pull request of its own, merged by hand.
     { matchManagers: ["dockerfile"], semanticCommitType: "build" },
     { matchDepNames: ["cargo-chef"], semanticCommitType: "build" },
+    // Their pull requests, those of Rust and Go too, are labelled ci:docker, for CI to build
+    // the image (the docker job of ci.yml, which a pull request without the label skips).
+    // The digests of the base images merge themselves (below), so it is CI that checks them.
+    {
+      matchManagers: ["dockerfile"],
+      addLabels: ["ci:docker"],
+    },
+    {
+      matchDepNames: ["cargo-chef", "rust", "go", "golang"],
+      addLabels: ["ci:docker"],
+    },
 
     // Rust and Go: mise.toml's version and the tag of the Dockerfile's image in one pull
     // request. `mise run dockerfile-versions`, which CI runs, fails while the two differ, so

@@ -1,13 +1,20 @@
 # The checks themselves are mise tasks (mise.toml), so that a job here and the same task run
 # locally do the same thing, and the versions of the tools are those of mise.toml and
-# mise.lock. `mise run check` runs locally what fmt, rust and go run here.
+# mise.lock. `mise run check` runs locally what fmt, rust and go run here, but for the
+# integration tests (`mise run integration`), which rust runs too.
 #
 # Every action is named by a commit hash, with the release it is as a comment; `zizmor`
 # (workflow-lint, configured in .github/zizmor.yml) fails the build on one that is not.
 name: CI
 
+# Of a pull request, CI checks what is ready for review: a draft is not checked (its ci-ok
+# fails at once, see there) until it is marked ready, which runs CI. The image is built on
+# main and on a pull request labelled ci:docker only (the docker job); adding that label runs
+# CI again, with it. Adding any other label does too, since a run cannot tell whether a label
+# is ci:docker before it starts: such a run replaces one in progress, so it checks everything.
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
   push:
     branches: [main]
 
@@ -31,36 +38,9 @@ env:
   MISE_LOCKED: 1
 
 jobs:
-  # Whether this change touches what the image is built from. A pull request that does not
-  # skips the docker job; a push to main never does. This is decided here rather than by
-  # `paths` under `on`, which would keep the whole workflow, ci-ok included, from reporting.
-  changes:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      docker: ${{ steps.paths.outputs.docker }}
-    steps:
-      # Of a pull request, what is checked out is its merge into the base, whose first parent
-      # is the base: two commits are enough to see what the pull request changes. A renamed
-      # file is listed under both its names (--no-renames), so one moved away from a path
-      # below still counts; and the diff is not piped, so that its failing fails the job.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 2
-      - id: paths
-        env:
-          EVENT: ${{ github.event_name }}
-        run: |
-          docker=true
-          if [ "$EVENT" = pull_request ]; then
-            git diff --no-renames --name-only HEAD^1 HEAD > changed
-            cat changed
-            grep -qE '^(Dockerfile|\.dockerignore|Cargo\.(toml|lock)|go\.(mod|sum)|\.github/workflows/ci\.yml)$|^(crates|cmd|internal)/' changed || docker=false
-          fi
-          echo "docker=$docker" | tee -a "$GITHUB_OUTPUT"
-
   fmt:
+    # Not on a draft (see `on`). On a push there is no pull request, and this holds.
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -75,20 +55,33 @@ jobs:
       # runs here rather than in a job of its own.
       - run: mise run dockerfile-versions
 
+  # Lint, the tests, and the tests marked #[ignore] with them (mise run rust-check-all): one
+  # `cargo test` compiles the tests once for both. Those marked #[ignore] run a real sshd and
+  # a real Warpgate (pulled from ghcr.io by docker, which the runner has). uv is left out, so
+  # the part of ssh_for_real that tries paramiko is skipped; the part that tries Go's SSH runs.
   rust:
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The tests start sshd themselves, as the user they run as; the service the package
+      # starts is not wanted.
+      - name: Install sshd
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openssh-server
+          sudo systemctl disable --now ssh.service ssh.socket
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           version: ${{ env.MISE_VERSION }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: mise run rust-check
+      - run: mise run rust-check-all
 
   go:
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -107,33 +100,21 @@ jobs:
           restore-keys: go-${{ runner.os }}-
       - run: mise run go-check
 
-  # The tests marked #[ignore]: they run a real sshd and a real Warpgate (pulled from ghcr.io
-  # by docker, which the runner has). uv is left out, so the part of ssh_for_real that tries
-  # paramiko is skipped; the part that tries Go's SSH runs.
-  integration:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The tests start sshd themselves, as the user they run as; the service the package
-      # starts is not wanted.
-      - name: Install sshd
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends openssh-server
-          sudo systemctl disable --now ssh.service ssh.socket
-      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
-        with:
-          version: ${{ env.MISE_VERSION }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: mise run integration
-
-  # That the image ProxyBox ships as still builds. Nothing is pushed.
+  # That the image ProxyBox ships as still builds. Nothing is pushed. On main, and on a pull
+  # request labelled ci:docker that is not a draft: the image takes long to build, and one
+  # that no longer builds is seen on main, after the merge, at worst. Label a pull request
+  # that changes how the image is built (the Dockerfile, or what goes into the musl CLI);
+  # Renovate labels its updates of the base images and the toolchains (.github/renovate.json5).
+  #
+  # The build cache is written on main only, and a pull request reads main's. Actions keeps
+  # 10GB of caches per repository, and those a pull request writes serve that pull request
+  # alone (GitHub scopes them to its ref): written from every pull request, they pushed main's
+  # out, and with them most of what a build could reuse.
   docker:
-    needs: changes
-    if: needs.changes.outputs.docker == 'true'
+    if: >-
+      github.event_name == 'push'
+      || (github.event.pull_request.draft == false
+          && contains(github.event.pull_request.labels.*.name, 'ci:docker'))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -147,9 +128,10 @@ jobs:
           target: runtime
           push: false
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ github.event_name == 'push' && 'type=gha,mode=max' || '' }}
 
   workflow-lint:
+    if: github.event.pull_request.draft != true
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -165,18 +147,29 @@ jobs:
 
   # The one check main's ruleset requires (docs/release.md): it passes only if every job above
   # did, so jobs can come and go without the ruleset being touched. A skipped job counts as
-  # failed unless it is one that is skipped on purpose.
+  # failed unless it is one that is skipped on purpose: docker, on a pull request without the
+  # label. Of a draft it fails without looking, the jobs above not having run: had it passed,
+  # the pull request could be merged unchecked the moment it is marked ready, before the run
+  # that marking starts reports.
   ci-ok:
     if: always()
-    needs: [changes, fmt, rust, go, integration, docker, workflow-lint]
+    needs: [fmt, rust, go, docker, workflow-lint]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Every job succeeded
         env:
           NEEDS: ${{ toJSON(needs) }}
-          MAY_BE_SKIPPED: '["docker"]'
+          DRAFT: ${{ github.event.pull_request.draft == true }}
+          MAY_BE_SKIPPED: >-
+            ${{ github.event_name == 'pull_request'
+                && !contains(github.event.pull_request.labels.*.name, 'ci:docker')
+                && '["docker"]' || '[]' }}
         run: |
+          if [ "$DRAFT" = true ]; then
+            echo "::error::A draft pull request is not checked. Mark it ready for review, and CI runs."
+            exit 1
+          fi
           echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
           echo "$NEEDS" | jq -e --argjson skippable "$MAY_BE_SKIPPED" '
             to_entries | all(
