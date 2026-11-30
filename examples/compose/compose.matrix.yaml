@@ -1,6 +1,8 @@
-# Adds approvals over Matrix. Put the bot's password in secrets/matrix-password, set the
-# homeserver and the bot's user id in proxybox.matrix.toml (see docs/matrix.md), set your
-# Matrix user id in definitions.toml (users.alice.matrix), then:
+# Adds approvals over Matrix. Put the bot's password in secrets/matrix-password, and the
+# account's recovery key, if it has one, in secrets/matrix-recovery-key with the lines for it
+# below and in proxybox.matrix.toml uncommented. Set the homeserver and the bot's user id in
+# proxybox.matrix.toml (see docs/matrix.md), set your Matrix user id in definitions.toml
+# (users.alice.matrix), then:
 #   docker compose -f compose.yaml -f compose.matrix.yaml up
 services:
   proxybox:
@@ -8,7 +10,10 @@ services:
       - ./proxybox.matrix.toml:/etc/mondenkind/proxybox.toml:ro
     secrets:
       - matrix-password
+      # - matrix-recovery-key
 
 secrets:
   matrix-password:
     file: ./secrets/matrix-password
+  # matrix-recovery-key:
+  #   file: ./secrets/matrix-recovery-key

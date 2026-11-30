@@ -458,6 +458,11 @@ fn load(path: &Path) -> Result<Servers, Error> {
                 user: matrix.user.clone(),
                 password: read_password(&matrix.password_file)?,
                 state_dir: matrix.state_dir.clone(),
+                recovery_key: matrix
+                    .recovery_key_file
+                    .as_deref()
+                    .map(read_password)
+                    .transpose()?,
             })
         })
         .transpose()?;
@@ -653,8 +658,8 @@ fn read_secret(path: &Path) -> Result<String, Error> {
     Ok(secret.to_owned())
 }
 
-/// Reads a file holding a password: all of it but the line break at its end, as a password
-/// may begin or end with spaces.
+/// Reads a file holding a password, or a recovery key: all of it but the line break at its
+/// end, as a password may begin or end with spaces.
 fn read_password(path: &Path) -> Result<String, Error> {
     let text = std::fs::read_to_string(path).map_err(|source| Error::Read {
         path: path.to_owned(),

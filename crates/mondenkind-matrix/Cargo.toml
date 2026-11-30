@@ -7,6 +7,8 @@ edition = "2024"
 async-trait = { workspace = true }
 jiff = { workspace = true }
 matrix-sdk = { workspace = true }
+# The SDK's own encryption: what is wrong with a recovery key is told by its errors' kinds.
+matrix-sdk-crypto = { workspace = true }
 mondenkind-api = { path = "../mondenkind-api" }
 mondenkind-approval = { path = "../mondenkind-approval" }
 rustls = { workspace = true, features = ["ring"] }
@@ -18,6 +20,4 @@ tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
-# The SDK's own encryption, to measure what an encrypted edit of the longest message takes.
-matrix-sdk-crypto = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

@@ -32,9 +32,11 @@
 //!
 //! # [matrix]                         # optional, instead of [slack]: approvals over Matrix
 //! # homeserver = "https://matrix.example.org"
-//! # user = "@mondenkind:example.org"   # an account of the bot's own, no other client logs in to
+//! # user = "@mondenkind:example.org"   # an account of the bot's own
 //! # password_file = "/etc/mondenkind/matrix-password"
 //! # state_dir = "/var/lib/mondenkind/matrix"  # its session and keys (0700); back it up
+//! # recovery_key_file = "/etc/mondenkind/matrix-recovery-key"  # optional: the account's recovery
+//! #                                  # key, which the bot signs its device with
 //!
 //! [tailscale]                        # optional: ProxyBox on a tailnet
 //! tailnet = "tail1234.ts.net"
@@ -376,15 +378,20 @@ pub struct SlackConfig {
 pub struct MatrixConfig {
     /// The homeserver's address, where its client API is: `https://matrix.example.org`.
     pub homeserver: String,
-    /// The bot's user id, `@mondenkind:example.org`: an account of its own, which no other
-    /// client logs in to.
+    /// The bot's user id, `@mondenkind:example.org`: an account of its own.
     pub user: String,
     /// File holding the account's password.
     pub password_file: PathBuf,
     /// Where the bot keeps its session and its device's keys, among them the account's
-    /// cross-signing keys: kept nowhere else, and backed up as the password is. Made, readable
-    /// by ProxyBox's user alone, when it is not there.
+    /// cross-signing keys when the bot set them up: kept nowhere else, and backed up as the
+    /// password is. Made, readable by ProxyBox's user alone, when it is not there.
     pub state_dir: PathBuf,
+    /// File holding the account's recovery key (or the passphrase set up in its place), with
+    /// which the bot takes the account's cross-signing keys from the homeserver's secret
+    /// storage and signs its own device: so it does whoever set the account up, and after
+    /// `state_dir` is lost. Without it, the bot signs its device only with keys it made.
+    #[serde(default)]
+    pub recovery_key_file: Option<PathBuf>,
 }
 
 /// ProxyBox's presence on a Tailscale network.
@@ -1165,9 +1172,19 @@ state_dir = "/var/lib/mondenkind/matrix"
                 user: "@mondenkind:example.org".into(),
                 password_file: "/run/secrets/matrix-password".into(),
                 state_dir: "/var/lib/mondenkind/matrix".into(),
+                recovery_key_file: None,
             })
         );
         config.check_approvals().unwrap();
+        // The recovery key is optional.
+        let with_key = Config::parse(&format!(
+            "{MATRIX}recovery_key_file = \"/run/secrets/matrix-recovery-key\"\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            with_key.matrix.unwrap().recovery_key_file,
+            Some("/run/secrets/matrix-recovery-key".into())
+        );
         // A path under the host is where some homeservers have their API.
         Config::parse(&MATRIX.replace("https://matrix.example.org", "https://example.org/matrix/"))
             .unwrap()

@@ -51,7 +51,8 @@ libc = "0.2.191"
 # E2EE and the SQLite store only. TLS is rustls with ring, which the bot installs as the
 # process's provider: the default features would bring aws-lc-rs.
 matrix-sdk = { version = "0.20.0", default-features = false, features = ["e2e-encryption", "sqlite"] }
-# The SDK's own encryption, of the same release as matrix-sdk: tests measure encrypted events.
+# The SDK's own encryption, of the same release as matrix-sdk: what is wrong with a recovery
+# key is told by its errors, and tests measure encrypted events with it.
 matrix-sdk-crypto = "0.20.0"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem", "x509-parser"] }
 regex = { version = "1.13.1", default-features = false, features = ["std", "perf", "unicode-case"] }

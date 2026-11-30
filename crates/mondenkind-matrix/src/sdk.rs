@@ -3,9 +3,10 @@
 //! [`Bot::open`] opens the store in the state directory, which fails only for what is wrong
 //! on this machine: among it, a saved session of another account or homeserver than the
 //! configuration names. [`Bot::run`] does the rest, and never ends: it restores the saved
-//! session or logs in with the password and saves it, syncs once, sets up cross-signing when
-//! the account has none, joins the rooms it is invited to that the definitions name, and keeps
-//! syncing. Whatever of that fails is tried again later, with a growing pause, while ProxyBox
+//! session or logs in with the password and saves it, syncs once, signs its device (with the
+//! account's cross-signing keys from the secret storage, given the recovery key, or with keys
+//! it sets up when the account has none), joins the rooms it is invited to that the
+//! definitions name, and keeps syncing. Whatever of that fails is tried again later, with a growing pause, while ProxyBox
 //! serves on; posts made meanwhile fail, and the notifier logs them.
 //!
 //! What each sync brings from the rooms the bot is in goes to the channel, one room after the
@@ -21,6 +22,7 @@
 //! The SDK keeps where the last sync ended before the channel has handled what it brought. If
 //! ProxyBox stops in between, what was not handled yet is not brought again.
 
+use std::borrow::Cow;
 use std::fs;
 use std::future::Future;
 use std::io::{self, Write};
@@ -34,6 +36,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
+use matrix_sdk::encryption::recovery::RecoveryError;
+use matrix_sdk::encryption::secret_storage::SecretStorageError;
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::api::Direction;
 use matrix_sdk::ruma::api::client::filter::FilterDefinition;
@@ -49,6 +53,7 @@ use matrix_sdk::ruma::{
 use matrix_sdk::store::{RoomLoadSettings, StateStoreDataKey};
 use matrix_sdk::sync::SyncResponse;
 use matrix_sdk::{Client, Room, RoomMemberships, RoomState};
+use matrix_sdk_crypto::secret_storage::DecodeError;
 use mondenkind_approval::{ChannelError, DecisionHandler, Recipient};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -69,6 +74,9 @@ pub struct Settings {
     /// Where the session and the SDK's store are kept, the keys of the bot's device among
     /// them.
     pub state_dir: PathBuf,
+    /// The account's recovery key, or the passphrase set up in its place: it opens the
+    /// homeserver's secret storage, where the account's cross-signing keys are.
+    pub recovery_key: Option<String>,
 }
 
 /// What keeps the bot from being opened: what is wrong on this machine.
@@ -144,6 +152,7 @@ pub struct Bot {
     homeserver: String,
     user: OwnedUserId,
     password: Arc<str>,
+    recovery_key: Option<Arc<str>>,
     state_dir: PathBuf,
     /// Whether it is logged in and has synced, so that posting may work.
     ready: Arc<AtomicBool>,
@@ -192,6 +201,7 @@ impl Bot {
             homeserver: settings.homeserver,
             user,
             password: settings.password.into(),
+            recovery_key: settings.recovery_key.map(Into::into),
             state_dir: settings.state_dir,
             ready: Arc::new(AtomicBool::new(false)),
         })
@@ -369,11 +379,42 @@ impl Bot {
         self.state_dir.join("session.json")
     }
 
-    /// Signs the bot's device with the account's cross-signing keys, setting them up when the
-    /// account has none, so that clients do not warn about the bot's messages. Without it the
-    /// bot still works.
+    /// Signs the bot's device with the account's cross-signing keys, so that clients do not
+    /// warn about the bot's messages. Without it the bot still works.
+    ///
+    /// Given the recovery key, the bot takes the keys from the homeserver's secret storage,
+    /// where whoever set the account up keeps them, every time it connects: so its device is
+    /// signed when another client set up cross-signing, after `state_dir` is lost, and after
+    /// the keys were replaced. The bot makes neither a secret storage nor a key backup of its
+    /// own; where the account has a key backup, taking the keys turns it on for the bot too.
+    /// Without the recovery key, or where it does not open the secret storage, the bot sets
+    /// up cross-signing when the account has none.
+    ///
+    /// Whether the device ended up signed is told by the device itself, as other clients see
+    /// it: the secret storage may open and hold no keys, and a signature may fail to upload.
     async fn cross_sign(&self) {
         let encryption = self.client.encryption();
+        if let Some(recovery_key) = &self.recovery_key {
+            // Nothing of the key, or of what it opens, is logged: not even a character of it
+            // that a mistake in its form would point at.
+            match encryption.recovery().recover(recovery_key).await {
+                Err(error) => {
+                    warn!(why = %recovery_failure(&error), "Matrix: the recovery key could not be used")
+                }
+                // Opened, and nothing to sign with in it.
+                Ok(())
+                    if !encryption
+                        .cross_signing_status()
+                        .await
+                        .is_some_and(|status| status.has_self_signing) =>
+                {
+                    warn!(
+                        "Matrix: the recovery key opened the account's secret storage, and the cross-signing keys are not in it; turn recovery on again from a client that has them"
+                    )
+                }
+                Ok(()) => {}
+            }
+        }
         if let Err(error) = encryption.bootstrap_cross_signing_if_needed(None).await {
             match error.as_uiaa_response() {
                 Some(info) => {
@@ -394,13 +435,22 @@ impl Bot {
                 None => warn!(%error, "Matrix: could not set up cross-signing"),
             }
         }
-        // Without the self-signing key the device cannot be signed. So it is when the account
-        // was set up for cross-signing elsewhere, by logging in to it with another client.
-        let status = encryption.cross_signing_status().await;
-        if !status.is_some_and(|status| status.has_self_signing) {
-            warn!(
-                "Matrix: the bot's device is not cross-signed, and clients may warn about its messages; use an account of its own, which no other client logs in to (docs/matrix.md)"
-            );
+        // What cannot be told is not said one way or the other: a device that is signed is not
+        // to be called unsigned because the store could not be read.
+        match encryption.get_own_device().await {
+            Ok(Some(device)) if device.is_cross_signed_by_owner() => {
+                info!("Matrix: the bot's device is cross-signed");
+            }
+            Ok(Some(_)) => warn!(
+                "Matrix: the bot's device is not cross-signed, and clients may warn about its messages; give the bot the account's recovery key (recovery_key_file), or use an account that no other client set up (docs/matrix.md)"
+            ),
+            Ok(None) => warn!(
+                "Matrix: could not tell whether the bot's device is cross-signed: its store does not know the device"
+            ),
+            Err(error) => warn!(
+                %error,
+                "Matrix: could not tell whether the bot's device is cross-signed"
+            ),
         }
     }
 
@@ -508,6 +558,25 @@ async fn join(room: Room) {
                 delay *= 2;
             }
         }
+    }
+}
+
+/// Why the recovery key could not be used, in words that hold nothing of the key: what is
+/// wrong with its form is said once for every way it can be, as the SDK's words for some
+/// point at a character of it.
+fn recovery_failure(error: &RecoveryError) -> Cow<'static, str> {
+    match error {
+        RecoveryError::SecretStorage(SecretStorageError::SecretStorageKey(DecodeError::Mac(_))) => {
+            "it is not the key, or the passphrase, that the account's secret storage was set up with"
+                .into()
+        }
+        RecoveryError::SecretStorage(SecretStorageError::SecretStorageKey(_)) => {
+            "it is not written as a recovery key; copy it again from where it was kept".into()
+        }
+        RecoveryError::SecretStorage(SecretStorageError::MissingKeyInfo { .. }) => {
+            "the account has no secret storage: recovery was not turned on for it".into()
+        }
+        other => other.to_string().into(),
     }
 }
 
@@ -704,6 +773,7 @@ mod tests {
             user: user.into(),
             password: "secret".into(),
             state_dir: dir.into(),
+            recovery_key: None,
         }
     }
 
@@ -868,5 +938,53 @@ mod tests {
             .await
             .unwrap();
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn why_a_recovery_key_could_not_be_used_holds_nothing_of_it() {
+        use matrix_sdk_crypto::secret_storage::SecretStorageKey;
+        let key = SecretStorageKey::new();
+        let content = key.event_content().clone();
+        let failure = |input: &str| {
+            let error = SecretStorageKey::from_account_data(input, content.clone()).unwrap_err();
+            recovery_failure(&RecoveryError::SecretStorage(
+                SecretStorageError::SecretStorageKey(error),
+            ))
+            .into_owned()
+        };
+        // The key itself opens it.
+        SecretStorageKey::from_account_data(&key.to_base58(), content.clone()).unwrap();
+        // Another key, or a passphrase that was never set: not the account's.
+        let other = SecretStorageKey::new().to_base58();
+        assert_eq!(
+            failure(&other),
+            "it is not the key, or the passphrase, that the account's secret storage was set up with"
+        );
+        // A key mistyped, each in a way that is sure to be found before the key is tried: a
+        // character Base58 has not, a key cut short, and one whose last byte, its parity, is
+        // not what the rest makes it (the prefix, 32 bytes of zeros, and a parity of 0 where it
+        // is 0x8a).
+        let parity = "EsSz ygLv VP1b xF1C v7kE eBQx MxDP buG5 w25T L3b6 hfyG KkpF";
+        assert!(matches!(
+            SecretStorageKey::from_account_data(parity, content.clone()),
+            Err(DecodeError::Parity(0x00, 0x8a))
+        ));
+        for input in [
+            "EsTc 0OIl aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj",
+            "EsTc aaaa bbbb",
+            parity,
+        ] {
+            let why = failure(input);
+            assert_eq!(
+                why, "it is not written as a recovery key; copy it again from where it was kept",
+                "{input}"
+            );
+        }
+        assert_eq!(
+            recovery_failure(&RecoveryError::SecretStorage(
+                SecretStorageError::MissingKeyInfo { key_id: None }
+            )),
+            "the account has no secret storage: recovery was not turned on for it"
+        );
     }
 }

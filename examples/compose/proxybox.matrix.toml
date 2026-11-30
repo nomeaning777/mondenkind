@@ -24,6 +24,7 @@ homeserver = "https://matrix.example.org" # your homeserver's client API
 user = "@mondenkind:example.org" # the bot's own account (docs/matrix.md)
 password_file = "/run/secrets/matrix-password"
 state_dir = "/var/lib/mondenkind/matrix" # on the state volume: the bot's session and keys
+# recovery_key_file = "/run/secrets/matrix-recovery-key" # the account's recovery key, if it has one
 
 [requests]
 pending_timeout = "30m"

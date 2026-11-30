@@ -12,26 +12,70 @@ refused. Matrix has no buttons and no dialogs, so the bot uses reactions and rep
 ## 1. Create the bot's account
 
 Register an account for the bot on the homeserver, such as `@mondenkind:example.org`, with a
-password. Use it for the bot alone, and do not log in to it with any other client. When the
-bot first logs in, it sets up cross-signing for the account and signs its own device, so
-that clients do not warn that its messages come from an unverified device. If cross-signing
-was set up from another client before, the bot cannot sign its device. It still works, and
-says so in the log.
+password, and use it for the bot alone. The bot signs its own device with the account's
+cross-signing keys, so that clients do not warn that its messages come from an unverified
+device. The keys come from one of two places:
+
+- **The account's recovery (recommended).** Log in to the account once with a client such as
+  Element, and turn on recovery there (in Element, **Settings** → **Encryption**). This sets
+  up cross-signing and keeps its keys on the homeserver, encrypted with the recovery key the
+  client shows you. Give the bot that key ([step 2](#2-store-the-password-and-the-recovery-key)).
+  The bot takes the keys from the homeserver with it each time it connects, so it signs a
+  new device too, after `state_dir` is lost. You may log out of the client afterwards.
+- **The bot's own.** Do not log in to the account with any other client. When the bot first
+  logs in, it sets up cross-signing itself and keeps the keys in `state_dir` alone. If
+  `state_dir` is lost, the bot cannot sign its new device.
+
+Each time it connects, the bot says in the log whether its device is cross-signed:
+`the bot's device is cross-signed`, `the bot's device is not cross-signed`, or, when its
+store cannot tell, `could not tell whether the bot's device is cross-signed`. On an account
+whose cross-signing was set up from another client, a bot without the recovery key cannot
+sign its device. It still works then, but clients may warn about its messages.
 
 A homeserver whose logins go through the Matrix Authentication Service (MAS) works as well,
 as long as MAS accepts passwords (`passwords.enabled`, which is its default) and the login
 endpoints are routed to it, as MAS's setup does. Register the account in MAS
 (`mas-cli manage register-user`).
 
-## 2. Store the password
+### When the recovery key is used
+
+The bot uses the recovery key when it connects: when ProxyBox starts, and when it connects
+again after logging in or its first sync failed, but not after a sync fails while it is
+connected. It reads the key's file only when ProxyBox starts. After the recovery key is
+replaced from a client, or when the log says that the key could not be used because the
+homeserver could not be reached, put the right key in the file and restart ProxyBox.
+
+### The key backup
+
+The bot never sets up recovery or a key backup for the account; that is done from a client,
+so that the recovery key is shown only to a person, who keeps it outside `state_dir`. Where
+the account has a key backup, as turning on recovery in Element makes one, the bot stores its
+room keys there once it has the recovery key: those of every room it is in, the keys that
+open approvers' replies as well as the bot's own posts. They are encrypted for the recovery
+key, so whoever holds it can read those rooms' messages since the bot joined, on a new device
+as well.
+
+The backup stays on for the bot as long as it keeps its `state_dir`, also when
+`recovery_key_file` is taken out of the configuration. To stop it, either turn the key
+backup off from a client, or take `recovery_key_file` out and give the bot a new
+`state_dir`. A new `state_dir` alone is not enough: with the key still given, the bot turns
+the backup on again the next time it connects.
+
+## 2. Store the password and the recovery key
 
 Write the password to a file readable only by the user ProxyBox runs as. The password is
-the whole content of the file, without the line break at its end.
+the whole content of the file, without the line break at its end. The recovery key, if you
+give the bot one, goes into a file of its own the same way, with its spaces as the client
+shows it. A passphrase set up in place of a recovery key works too.
 
 ```sh
 umask 077
 printf '%s\n' '...' > /etc/mondenkind/matrix-password
+printf '%s\n' 'EsTc ...' > /etc/mondenkind/matrix-recovery-key
 ```
+
+The recovery key opens everything the account keeps encrypted on the homeserver. Neither
+it nor what it opens is logged.
 
 ## 3. Configure ProxyBox
 
@@ -43,6 +87,7 @@ homeserver = "https://matrix.example.org"
 user = "@mondenkind:example.org"
 password_file = "/etc/mondenkind/matrix-password"
 state_dir = "/var/lib/mondenkind/matrix"
+recovery_key_file = "/etc/mondenkind/matrix-recovery-key" # optional
 ```
 
 - `homeserver` is the https address where the homeserver's client API is: what a client is
@@ -51,9 +96,12 @@ state_dir = "/var/lib/mondenkind/matrix"
   password is sent there.
 - `state_dir` holds the bot's session (`session.json`) and its store: its device's keys,
   the room keys it shares, and the account's cross-signing keys. ProxyBox creates it,
-  readable by its own user alone (0700), when it does not exist. **Back it up as you
-  would the password**: the cross-signing keys are kept nowhere else. If it is lost, the
-  bot logs in again as a new device and cannot sign that device.
+  readable by its own user alone (0700), when it does not exist. If it is lost, the bot
+  logs in again as a new device. With a recovery key, it signs that device as before.
+  Without one, **back `state_dir` up as you would the password**: the cross-signing keys
+  the bot set up are kept nowhere else, and the new device cannot be signed.
+- `recovery_key_file` is optional: the file holding the account's recovery key. Leave it
+  out for an account whose cross-signing the bot sets up itself.
 - In a container, `state_dir` must be on a volume, as the state database is. The compose
   example keeps `/var/lib/mondenkind` on one, so a directory below it, as above, is kept.
 
@@ -93,7 +141,8 @@ matrix_room = "!abcdefg:example.org" # requests from infra's environments are po
   name the same room.
 
 Run `mondenkind-proxybox --config ... check` to validate the configuration; it also checks
-that the password file is readable, and refuses `[slack]` and `[matrix]` together.
+that the password file, and the recovery key file if one is named, are readable, and
+refuses `[slack]` and `[matrix]` together.
 
 If logging in or syncing fails, ProxyBox keeps serving the proxies and the APIs, and the bot
 tries again later, with longer pauses up to 5 minutes. Requests submitted meanwhile are not
@@ -255,8 +304,25 @@ that user as before, also when the environment draws on such a group (`additiona
 - `the homeserver no longer knows the bot's session`: the session was logged out or its
   token revoked. Stop ProxyBox, remove `state_dir`, and start it again to log in afresh.
 - `the bot's device is not cross-signed`: cross-signing was set up for the account from
-  another client. The bot works, but clients may warn about its messages. Use an account
-  of its own, as in step 1.
+  another client, and the bot has no recovery key that opens what it needs, or signing the
+  device failed. The bot works, but clients may warn about its messages. Give it the
+  account's recovery key (`recovery_key_file`), as in step 1; if a line before says why the
+  key could not be used, see `the recovery key could not be used` below.
+- `could not tell whether the bot's device is cross-signed`: the bot's store could not be
+  read, for the reason the line gives, or it has no record of the bot's device. Nothing is
+  said of the device either way; it is told again when the bot next connects.
+- `the recovery key could not be used`: the bot could not open the account's secret storage
+  with its key, for the reason the line gives (`why`), which holds nothing of the key.
+  `it is not written as a recovery key`: it is mistyped or cut short; copy it again from
+  where it was kept. `it is not the key, or the passphrase, ...`: it is another account's,
+  or one that was replaced. `the account has no secret storage`: turn recovery on from a
+  client, or leave `recovery_key_file` out to let the bot set cross-signing up itself, as it
+  then does. Other reasons, such as the homeserver not answering, are given as the Matrix
+  library reports them. Whether the device was signed all the same is said in a line after it. Put
+  the right key in the file and restart ProxyBox.
+- `the recovery key opened the account's secret storage, and the cross-signing keys are not
+  in it`: the key is right, and recovery was set up without the keys. Turn it on again from
+  a client that has them, such as the one that set cross-signing up, and restart ProxyBox.
 - `none of the approvers has a contact on the channel`: neither the environment's owner nor
   any member of its owning group has a `matrix` id in the definitions, and the group names
   no `matrix_room`. The request still exists and can be decided over the admin API.
