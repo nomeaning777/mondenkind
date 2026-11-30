@@ -64,7 +64,8 @@ Examples
 ## User Permission Request
 
 If environements requests any permission, requests are sent by messaging client.
-Support messagenger is Slack / Matrix.
+Support messagenger is Slack ([docs/slack.md](docs/slack.md)) / Matrix, in end-to-end
+encrypted rooms ([docs/matrix.md](docs/matrix.md)); one of them at a time.
 
 ## Environment Client
 

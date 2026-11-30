@@ -28,6 +28,14 @@ admin_listen = ["127.0.0.1:9090"] # loopback only: `kubectl exec` is the operato
 # bot_token_file = "/etc/mondenkind/secrets/slack-bot-token"
 # app_token_file = "/etc/mondenkind/secrets/slack-app-token"
 
+# Or Matrix instead of Slack (docs/matrix.md). The bot's state is kept on the state volume.
+# [matrix]
+# homeserver = "https://matrix.example.org"
+# user = "@mondenkind:example.org"
+# password_file = "/etc/mondenkind/secrets/matrix-password"
+# state_dir = "/var/lib/mondenkind/matrix"
+# recovery_key_file = "/etc/mondenkind/secrets/matrix-recovery-key"  # the account's, if it has one
+
 # The way in: ProxyBox and every environment get a node on your tailnet (docs/tailscale.md).
 [tailscale]
 tailnet = "tail1234.ts.net"

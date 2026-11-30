@@ -1,0 +1,23 @@
+[package]
+name = "mondenkind-matrix"
+version.workspace = true
+edition = "2024"
+
+[dependencies]
+async-trait = { workspace = true }
+jiff = { workspace = true }
+matrix-sdk = { workspace = true }
+# The SDK's own encryption: what is wrong with a recovery key is told by its errors' kinds.
+matrix-sdk-crypto = { workspace = true }
+mondenkind-api = { path = "../mondenkind-api" }
+mondenkind-approval = { path = "../mondenkind-approval" }
+rustls = { workspace = true, features = ["ring"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }

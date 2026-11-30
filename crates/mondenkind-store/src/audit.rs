@@ -18,6 +18,8 @@ pub enum Via {
     Environment,
     /// Slack, as the person Slack says clicked.
     Slack,
+    /// Matrix, as the person the homeserver says reacted or replied.
+    Matrix,
     /// The user API on the tailnet, as the person the tailnet says the device is.
     Tailnet,
     /// The admin API with a person's own token: the actor is that person.
@@ -36,6 +38,7 @@ impl Via {
         match self {
             Via::Environment => "environment",
             Via::Slack => "slack",
+            Via::Matrix => "matrix",
             Via::Tailnet => "tailnet",
             Via::AdminApi => "admin-api",
             Via::AdminOperator => "admin-operator",

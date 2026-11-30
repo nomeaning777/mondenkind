@@ -72,6 +72,7 @@
 //! selectable_permission_sets = ["context7"]  # each of alice's environments may be given these
 //!                                            # on its own (its `permission_sets`)
 //! slack = "U0ALICE"                  # requests for alice's environments are sent here
+//! # matrix = "@alice:example.org"    # or here, with [matrix] instead of [slack]
 //! tailscale = "alice@example.com"    # who alice is when she comes over the tailnet
 //! kubernetes_namespaces = ["dev-env"]  # VMs labelled mondenkind/environment there may be alice's
 //!                                      # (one user and any groups may claim a namespace; a VM then
@@ -100,6 +101,8 @@
 //! members = ["alice", "bob"]       # any member approves requests from the group's environments
 //! slack_channel = "C0123ABCDE"     # those requests are posted in this Slack channel, once,
 //!                                  # and not to each member; the channel's ID, not its name
+//! # matrix_room = "!abcdefg:example.org"  # or in this Matrix room, with [matrix]; its ID,
+//!                                  # not an alias
 //! kubernetes_namespaces = ["infra-env"]
 //! additional_groups = ["notes"]    # so does every environment infra is a principal of; a
 //!                                  # group so drawn on may draw on others; circles are refused
@@ -150,6 +153,8 @@ use crate::duration::{DurationError, span_to_duration};
 
 /// The channel name under which a user's Slack id is kept: the Slack channel's own name.
 pub const SLACK_CHANNEL: &str = mondenkind_slack::CHANNEL_NAME;
+/// The channel name under which a user's Matrix id and a group's room are kept.
+pub const MATRIX_CHANNEL: &str = mondenkind_matrix::CHANNEL_NAME;
 /// The contact channel holding a user's Tailscale login.
 pub const TAILSCALE_CHANNEL: &str = "tailscale";
 
@@ -283,6 +288,12 @@ pub enum DefinitionsError {
         "group {group}: slack_channel {channel:?} is not a Slack channel id: C or G, then capital letters and digits, as in \"C0123ABCDE\"; a channel's name and a person's id are not taken"
     )]
     SlackChannel { group: String, channel: String },
+    #[error("user {user}: matrix {id:?} is not a Matrix user id, as in \"@alice:example.org\"")]
+    MatrixUser { user: String, id: String },
+    #[error(
+        "group {group}: matrix_room {room:?} is not a Matrix room id: \"!\", then the room's own id, as in \"!abcdefg:example.org\"; an alias (#infra:example.org) is not taken"
+    )]
+    MatrixRoom { group: String, room: String },
     #[error("{owner}: secret name {name:?}: {source}")]
     SecretName {
         owner: String,
@@ -882,6 +893,10 @@ pub struct UserConfig {
     /// The user's Slack id (`U…`): who they are when they click, and where their requests go.
     #[serde(default)]
     pub slack: Option<String>,
+    /// The user's Matrix id (`@alice:example.org`): who they are when they react or reply,
+    /// and whom their requests are sent to, in a direct chat.
+    #[serde(default)]
+    pub matrix: Option<String>,
     /// The user's Tailscale login (`alice@example.com`): who they are when they reach
     /// ProxyBox over the tailnet from a device of their own.
     #[serde(default)]
@@ -912,6 +927,11 @@ pub struct GroupConfig {
     /// same channel.
     #[serde(default)]
     pub slack_channel: Option<String>,
+    /// The id of the Matrix room (`!…`) that requests from the group's environments are
+    /// posted in, once, for its members: a place, as `slack_channel` is. Several groups may
+    /// name the same room.
+    #[serde(default)]
+    pub matrix_room: Option<String>,
     /// Kubernetes namespaces whose workloads labelled `mondenkind/environment` are the
     /// group's environments, kept in step by the `kubernetes` subcommand.
     #[serde(default)]
@@ -1098,8 +1118,17 @@ impl DefinitionsFile {
                 let owner = Principal::User(id.clone());
                 secrets.insert(owner.clone(), secret_specs(&owner, user.secrets)?);
             }
+            if let Some(id) = &user.matrix
+                && !mondenkind_matrix::is_user_id(id)
+            {
+                return Err(DefinitionsError::MatrixUser {
+                    user: name,
+                    id: id.clone(),
+                });
+            }
             for (channel, contact) in [
                 (SLACK_CHANNEL, user.slack),
+                (MATRIX_CHANNEL, user.matrix),
                 (TAILSCALE_CHANNEL, user.tailscale),
             ] {
                 let Some(contact) = contact else {
@@ -1160,10 +1189,20 @@ impl DefinitionsFile {
                         channel,
                     });
                 }
-                group_contacts.insert(
-                    id.clone(),
-                    Contacts::from([(SLACK_CHANNEL.to_owned(), channel)]),
-                );
+                group_contacts
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(SLACK_CHANNEL.to_owned(), channel);
+            }
+            if let Some(room) = group.matrix_room {
+                // An id and nothing else: an alias may be pointed at another room later.
+                if !mondenkind_matrix::is_room_id(&room) {
+                    return Err(DefinitionsError::MatrixRoom { group: name, room });
+                }
+                group_contacts
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(MATRIX_CHANNEL.to_owned(), room);
             }
             let owner = Principal::Group(id);
             let drawn_on = group_ids(group.additional_groups)?;
@@ -4158,6 +4197,105 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
         let error =
             DefinitionsFile::parse("[users.alice]\nslack_channel = \"C0123ABCDE\"\n").unwrap_err();
         assert!(error.to_string().contains("slack_channel"), "{error}");
+    }
+
+    #[test]
+    fn users_are_known_on_matrix_by_their_ids_and_groups_name_rooms() {
+        let defs = definitions(
+            "[users.alice]\nmatrix = \"@alice:example.org\"\nslack = \"U0ALICE\"\n\
+             [users.bob]\nmatrix = \"@bob:example.org\"\n\
+             [groups.infra]\nmembers = [\"alice\", \"bob\"]\nmatrix_room = \"!abcdefg:example.org\"\n\
+             [groups.ops]\nmatrix_room = \"!abcdefg:example.org\"\nslack_channel = \"C0OPS\"\n",
+        )
+        .unwrap();
+        let contact = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(channel, id)| ((*channel).to_owned(), (*id).to_owned()))
+                .collect::<Contacts>()
+        };
+        assert_eq!(
+            defs.contacts,
+            BTreeMap::from([
+                (
+                    UserId::new("alice").unwrap(),
+                    contact(&[("matrix", "@alice:example.org"), ("slack", "U0ALICE")])
+                ),
+                (
+                    UserId::new("bob").unwrap(),
+                    contact(&[("matrix", "@bob:example.org")])
+                ),
+            ])
+        );
+        // Two groups may name the same room, and a group a room and a Slack channel both.
+        assert_eq!(
+            defs.group_contacts,
+            BTreeMap::from([
+                (
+                    GroupId::new("infra").unwrap(),
+                    contact(&[("matrix", "!abcdefg:example.org")])
+                ),
+                (
+                    GroupId::new("ops").unwrap(),
+                    contact(&[("matrix", "!abcdefg:example.org"), ("slack", "C0OPS")])
+                ),
+            ])
+        );
+
+        // Two users may not share an id.
+        let error = definitions(
+            "[users.alice]\nmatrix = \"@x:example.org\"\n[users.bob]\nmatrix = \"@x:example.org\"\n",
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "users alice and bob share the matrix contact \"@x:example.org\""
+        );
+
+        // A user id and nothing else.
+        for id in [
+            "alice",
+            "alice:example.org",
+            "!room:example.org",
+            "@alice",
+            "",
+        ] {
+            let error = definitions(&format!("[users.alice]\nmatrix = \"{id}\"\n")).unwrap_err();
+            assert!(
+                matches!(&error, DefinitionsError::MatrixUser { user, id: found } if user == "alice" && found == id),
+                "{id:?}: {error}"
+            );
+        }
+        assert_eq!(
+            definitions("[users.alice]\nmatrix = \"alice\"\n")
+                .unwrap_err()
+                .to_string(),
+            "user alice: matrix \"alice\" is not a Matrix user id, as in \"@alice:example.org\""
+        );
+
+        // A room's id and nothing else: an alias may be pointed at another room later.
+        for room in ["#infra:example.org", "@alice:example.org", "infra", "!", ""] {
+            let error =
+                definitions(&format!("[groups.infra]\nmatrix_room = \"{room}\"\n")).unwrap_err();
+            assert!(
+                matches!(&error, DefinitionsError::MatrixRoom { group, room: found } if group == "infra" && found == room),
+                "{room:?}: {error}"
+            );
+        }
+        assert_eq!(
+            definitions("[groups.infra]\nmatrix_room = \"#infra:example.org\"\n")
+                .unwrap_err()
+                .to_string(),
+            "group infra: matrix_room \"#infra:example.org\" is not a Matrix room id: \"!\", then the room's own id, as in \"!abcdefg:example.org\"; an alias (#infra:example.org) is not taken"
+        );
+
+        // Each key is where it belongs.
+        let error = DefinitionsFile::parse("[users.alice]\nmatrix_room = \"!a:example.org\"\n")
+            .unwrap_err();
+        assert!(error.to_string().contains("matrix_room"), "{error}");
+        let error =
+            DefinitionsFile::parse("[groups.infra]\nmatrix = \"@a:example.org\"\n").unwrap_err();
+        assert!(error.to_string().contains("matrix"), "{error}");
     }
 
     #[test]
