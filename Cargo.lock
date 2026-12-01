@@ -2831,7 +2831,7 @@ dependencies = [
 
 [[package]]
 name = "mondenkind-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "serde",
@@ -2840,7 +2840,7 @@ dependencies = [
 
 [[package]]
 name = "mondenkind-approval"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "derive_more 2.1.1",
@@ -2851,7 +2851,7 @@ dependencies = [
 
 [[package]]
 name = "mondenkind-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2877,7 +2877,7 @@ dependencies = [
 
 [[package]]
 name = "mondenkind-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "derive_more 2.1.1",
@@ -2889,7 +2889,7 @@ dependencies = [
 
 [[package]]
 name = "mondenkind-dns"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "hickory-proto",
@@ -2901,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "mondenkind-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2924,7 +2924,7 @@ dependencies = [
 
 [[package]]
 name = "mondenkind-matrix"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "jiff",
@@ -2943,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "mondenkind-proxybox"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "mondenkind-slack"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "mondenkind-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ipnet",
  "jiff",
@@ -3030,7 +3030,7 @@ dependencies = [
 
 [[package]]
 name = "mondenkind-tailnet"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "mondenkind-tls"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rcgen",
  "rustls",
@@ -3068,7 +3068,7 @@ dependencies = [
 
 [[package]]
 name = "mondenkind-warpgate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",
