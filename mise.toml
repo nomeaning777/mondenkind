@@ -1,14 +1,21 @@
 [tools]
 actionlint = "1.7.12"
+# cargo-deny and govulncheck look for known vulnerabilities in the dependencies (rust-vuln and
+# go-vuln below); yq reads govulncheck's findings and govulncheck.toml for go-vuln.
+cargo-deny = "0.22.1"
 dprint = "0.65.0"
 # The Dockerfile's Go image, which releases are built with, names the same version; change
 # both together (dockerfile-versions below fails while they differ).
 go = "1.27.4"
+# Not in aqua, so `go install`ed: mise.lock has its version only, and Go's checksum database
+# checks what is downloaded.
+"go:golang.org/x/vuln/cmd/govulncheck" = "1.10.0"
 pre-commit = "4.7.0"
 # The components are named because a machine whose rustup profile is minimal, as a CI runner's
 # is, would otherwise get a toolchain without them. The Dockerfile's Rust image, which releases
 # are built with, names the same version; change both together.
 rust = { version = "1.99.1", components = "clippy,rustfmt" }
+yq = "4.54.3"
 zizmor = "1.33.1"
 
 [settings]
@@ -103,6 +110,123 @@ run = "go vet ./..."
 [tasks.go-check]
 description = "Vet and test the Go daemon"
 run = [{ task = "go-vet" }, "go test ./..."]
+
+# Known vulnerabilities in the dependencies, which .github/workflows/vulnerabilities.yml looks
+# for every week and on the pull requests that could change what is found. Neither `check` nor
+# the pre-commit hooks run these: what they find changes with the advisory databases, from one
+# day to the next, rather than with the change being made. An advisory that cannot be fixed at
+# once is ignored in deny.toml or govulncheck.toml, for a while (docs/release.md, "Advisories
+# that cannot be fixed at once").
+[tasks.vuln]
+description = "Look for known vulnerabilities in the Rust and Go dependencies"
+# Both checks run, even when the first one fails, so that one run shows what each finds.
+run = """
+status=0
+mise run rust-vuln || status=1
+mise run go-vuln || status=1
+exit "$status"
+"""
+
+# Cargo.lock against the RustSec advisory database, configured in deny.toml. An ignore there
+# that no longer matches any advisory fails (advisory-not-detected), so that it is removed once
+# the fix is in.
+[tasks.rust-vuln]
+description = "Look for known vulnerabilities in Cargo.lock (cargo-deny)"
+run = "cargo deny --locked check --deny advisory-not-detected advisories"
+
+# The Go modules and Go itself (the standard library of mise.toml's Go, which releases are built
+# with) against Go's vulnerability database. govulncheck reports a vulnerability as called when
+# the code reaches a vulnerable function, and only those fail; a vulnerable package that is
+# imported, or a module that is required, but whose vulnerable code is not called is in the
+# report and does not fail. Tests are left out, as they are not shipped.
+#
+# govulncheck cannot ignore anything, so govulncheck.toml lists the ignores, as deny.toml does,
+# and yq decides from govulncheck's JSON report (with -format json, govulncheck exits with 0
+# whatever it finds). It fails when:
+#
+# - a called vulnerability is not ignored, or its ignore has expired;
+# - an ignore, expired or not, matches none of the called vulnerabilities;
+# - an ignore has no id, no reason, or no expiry that is a date written "YYYY-MM-DD".
+#
+# The first two are what cargo-deny does with deny.toml; cargo-deny does not insist on a reason
+# and an expiry, though. An ignore is good through the day of its expiry, in UTC.
+[tasks.go-vuln]
+description = "Look for known vulnerabilities in the Go modules and Go (govulncheck)"
+run = """
+set -eu
+config=govulncheck.toml
+today=$(date -u +%Y-%m-%d)
+
+# The report as govulncheck writes it, for people to read. Its exit status is not what decides.
+govulncheck ./... || true
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+report=$tmp/report.json
+ignores=$tmp/ignores.json
+govulncheck -format json ./... > "$report"
+yq -p toml -o json '.ignore // []' "$config" > "$ignores"
+
+# The entries without an id, a reason, or an expiry written YYYY-MM-DD, then those whose expiry
+# is no date, such as 2026-02-30.
+yq -p json -o yaml '.[] | select(
+  (.id // "") == "" or (.reason // "") == "" or
+  ((.expiry // "") | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$") | not)
+) | .id // "(no id)"' "$ignores" > "$tmp/invalid"
+yq -p json -o yaml '.[] | select(
+  (.id // "") != "" and ((.expiry // "") | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"))
+) | .id + " " + .expiry' "$ignores" | while read -r id expiry; do
+  E=$expiry yq -n 'strenv(E) | with_dtf("2006-01-02"; to_unix)' > /dev/null 2>&1 ||
+    echo "$id" >> "$tmp/invalid"
+done
+if [ -s "$tmp/invalid" ]; then
+  need="needs an id, a reason, and an expiry that is a date written YYYY-MM-DD"
+  sed "s|.*|$config: the ignore of & $need|" "$tmp/invalid" >&2
+  exit 1
+fi
+all=$(yq -p json -o yaml '.[].id' "$ignores")
+ignored=$(TODAY=$today yq -p json -o yaml '.[] | select(.expiry >= strenv(TODAY)) | .id' \\
+  "$ignores")
+expired=$(TODAY=$today yq -p json -o yaml '.[] | select(.expiry < strenv(TODAY)) |
+  "the ignore of " + .id + " expired on " + .expiry + ", and no longer applies"' "$ignores")
+
+# A finding whose trace starts at a function is a call; one at a package or a module is not.
+called=$(yq ea -p json -o yaml '
+  [select(.finding.trace[0].function) | .finding.osv] | unique | .[]' "$report")
+
+echo
+if [ -n "$expired" ]; then
+  printf '%s\\n' "$expired" | sed "s|^|$config: |"
+fi
+status=0
+for id in $called; do
+  if printf '%s\\n' "$ignored" | grep -qxF "$id"; then
+    echo "$id: called, and ignored in $config"
+    continue
+  fi
+  # The modules whose vulnerable functions are called, each with its version and the version
+  # that fixes it: an advisory can name several modules, not all of them called.
+  ID=$id yq ea -p json -o yaml '[.] |
+    (map(select(.finding.osv == strenv(ID) and .finding.trace[0].function)) |
+      map(.finding | .trace[0].module + "@" + .trace[0].version +
+        ", fixed in " + (.fixed_version // "no version yet")) |
+      unique | join("; ")) as $called |
+    (map(select(.osv.id == strenv(ID))) | .[0].osv.summary) as $summary |
+    strenv(ID) + ": " + $summary + " (" + $called + ") https://pkg.go.dev/vuln/" + strenv(ID)
+  ' "$report" >&2
+  status=1
+done
+for id in $all; do
+  if ! printf '%s\\n' "$called" | grep -qxF "$id"; then
+    echo "$config: $id is ignored, but not called (or no longer found); remove its ignore" >&2
+    status=1
+  fi
+done
+if [ "$status" -eq 0 ]; then
+  echo "go-vuln: no called vulnerability that is not ignored"
+fi
+exit "$status"
+"""
 
 # What CI checks of its own workflows. zizmor asks GitHub about the actions used (whether a
 # commit hash really belongs to the repository it is named under, for one) when GH_TOKEN is

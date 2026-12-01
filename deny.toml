@@ -1,0 +1,25 @@
+# cargo-deny's configuration. Only its advisories check is used: `mise run rust-vuln`, which
+# .github/workflows/vulnerabilities.yml runs, checks Cargo.lock against the RustSec advisory
+# database. Licenses, duplicate crates and sources are not checked.
+
+# Every feature of every crate of the workspace, and every target: whatever Cargo.lock can bring
+# in is checked. An advisory that applies only to a platform nothing is shipped for is ignored
+# below, like any other.
+[graph]
+all-features = true
+
+[advisories]
+# An unmaintained crate fails only when a crate of the workspace depends on it directly: one
+# further down cannot be replaced from here.
+unmaintained = "workspace"
+# An unsound crate fails wherever it is in the graph. cargo-deny's default would be "workspace",
+# as above.
+unsound = "all"
+# An advisory that cannot be fixed at once. Each entry has a reason (why it cannot be fixed yet,
+# what it affects, and where its fix is followed: an issue or a Renovate pull request)
+# and an expiry no more than 30 days after the day it is added. After that day the advisory
+# fails again; to keep it ignored, look at it again and change the expiry in a pull request.
+# Once the fix is in, remove the entry: one that no longer matches fails too (`--deny
+# advisory-not-detected` of rust-vuln). docs/release.md, "Advisories that cannot be fixed at
+# once".
+ignore = []
