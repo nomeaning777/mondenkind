@@ -921,19 +921,24 @@ pub fn redirect_rules(setup: &api::Setup, address: &str) -> Option<String> {
         rules.push(format!("tcp dport 80 dnat to {address}:{port}"));
     }
     // Raw TCP: to ProxyBox's own listener where it is the gateway, else to the relay here.
-    match setup.tcp_transparent_port {
-        Some(port) => rules.push(format!(
-            "ip daddr {} meta l4proto tcp dnat to {address}:{port}",
-            setup.tcp_addresses
-        )),
-        None => rules.push(format!(
-            "ip daddr {} meta l4proto tcp redirect to :{}",
-            setup.tcp_addresses,
+    let raw_tcp = match setup.tcp_transparent_port {
+        Some(port) => format!("dnat to {address}:{port}"),
+        None => format!(
+            "redirect to :{}",
             crate::relay::DEFAULT_LISTEN
                 .rsplit(':')
                 .next()
                 .unwrap_or("3940")
-        )),
+        ),
+    };
+    rules.push(format!(
+        "ip daddr {} meta l4proto tcp {raw_tcp}",
+        setup.tcp_addresses
+    ));
+    // Cloud SQL's connectors connect to an instance's address, whichever it is, on the server
+    // side proxy's port: ProxyBox knows the addresses the Admin API gave, and decides.
+    if let Some(port) = setup.cloudsql_port {
+        rules.push(format!("tcp dport {port} {raw_tcp}"));
     }
     if rules.is_empty() {
         return None;
@@ -1251,6 +1256,7 @@ mod tests {
             transparent_http_port: Some(3080),
             tcp_addresses: "198.18.0.0/16".into(),
             tcp_transparent_port: None,
+            cloudsql_port: None,
         }
     }
 
@@ -1353,6 +1359,16 @@ mod tests {
                 .contains("table ip mondenkind\ndelete table ip mondenkind\ntable ip mondenkind {"),
             "{rules}"
         );
+        // Cloud SQL's port leads where ProxyBox says it carries connections to instances,
+        // to the relay here, or to ProxyBox's own listener where it is the gateway.
+        assert!(!rules.contains("dport 3307"), "{rules}");
+        let mut cloudsql = setup();
+        cloudsql.cloudsql_port = Some(3307);
+        let rules = redirect_rules(&cloudsql, "10.43.0.53").unwrap();
+        assert!(
+            rules.contains("tcp dport 3307 redirect to :3940"),
+            "{rules}"
+        );
         // Where ProxyBox is the gateway, the range goes to its own listener.
         let mut gateway = setup();
         gateway.tcp_transparent_port = Some(3940);
@@ -1360,6 +1376,12 @@ mod tests {
             redirect_rules(&gateway, "10.43.0.53")
                 .unwrap()
                 .contains("dnat to 10.43.0.53:3940")
+        );
+        gateway.cloudsql_port = Some(3307);
+        assert!(
+            redirect_rules(&gateway, "10.43.0.53")
+                .unwrap()
+                .contains("tcp dport 3307 dnat to 10.43.0.53:3940")
         );
         // No transparent listeners: nothing to redirect.
         let mut none = setup();

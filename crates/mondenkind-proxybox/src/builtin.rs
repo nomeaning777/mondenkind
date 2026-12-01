@@ -30,7 +30,7 @@ use crate::definitions::{DefinitionsError, McpServerConfig, PermissionSetConfig}
 pub const SOURCE: &str = include_str!("../../../sets/builtin.toml");
 
 /// What a built-in set may not have: what only one ProxyBox's definitions can say.
-const LOCAL_ONLY: [&str; 3] = ["gcp", "gcp_hosts", "jwt"];
+const LOCAL_ONLY: [&str; 4] = ["gcp", "gcp_hosts", "jwt", "cloudsql"];
 
 /// A parameter of a built-in set.
 #[derive(Debug, Deserialize)]

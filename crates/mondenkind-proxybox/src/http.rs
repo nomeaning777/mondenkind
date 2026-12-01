@@ -125,6 +125,9 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     /// The environments' own tailnet nodes, the one way an environment reaches a name that
     /// lives on the tailnet; none without a tailnet, or in tests that need none.
     nodes: Option<Arc<Nodes>>,
+    /// The addresses of Cloud SQL instances, learnt from the Admin API: a connection to the
+    /// server side proxy's port of one is a connection to its instance.
+    cloudsql: Arc<crate::cloudsql::Addresses>,
 }
 
 /// How origins are reached by name: the safeguarded resolver and the host's network for
@@ -313,6 +316,18 @@ enum Road {
         other: EnvironmentId,
         to: SocketAddr,
     },
+    /// To a Cloud SQL instance's server side proxy, at the address the Admin API gave for
+    /// it, over the host's network.
+    CloudSql {
+        instance: mondenkind_core::CloudSqlInstance,
+        to: SocketAddr,
+    },
+}
+
+/// What a connection to a Cloud SQL instance is called where a name is wanted, in ProxyBox's
+/// own log: no host has it (`.invalid`, RFC 2606), and the instance is said beside it.
+fn cloudsql_name() -> DomainName {
+    DomainName::parse("cloudsql.invalid").expect("a valid name")
 }
 
 /// Whether an environment can reach the tailnet now.
@@ -359,7 +374,16 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             pagerduty: None,
             environment_names: EnvironmentNames::default(),
             nodes: None,
+            cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
         }
+    }
+
+    /// Learns the addresses of Cloud SQL instances in `addresses`, and takes connections to
+    /// them from there: shared with the other handlers, so that what one learns serves all.
+    /// Before [`with_tls`](Self::with_tls), which is where the Admin API is looked into.
+    pub fn with_cloudsql(mut self, addresses: Arc<crate::cloudsql::Addresses>) -> Self {
+        self.cloudsql = addresses;
+        self
     }
 
     /// Names environments under `names` rather than under the default domain; the origins
@@ -462,6 +486,22 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             }
         }
         info!(%peer, %host, "rejected: IP literal");
+        // An instance's connector connects by address, which is known once ProxyBox saw the
+        // Admin API give it.
+        if crate::cloudsql::is_server_port(target.port) {
+            self.note(
+                peer.ip(),
+                Event::refused(What::Connect, subject, "connected by address")
+                    .advice(format!(
+                        "connect by name; or, to a Cloud SQL instance through its connector, have the connector ask {} for the instance with this environment's GCP credentials (`mondenkind gcp adc`), where {} is granted with `gcp_hosts`, then connect again",
+                        crate::cloudsql::ADMIN_HOST,
+                        crate::cloudsql::ADMIN_HOST
+                    )),
+            );
+            return Err(refused(
+                "connect by name, not by address; a Cloud SQL instance's address is known once its connector has asked the Admin API for it through ProxyBox",
+            ));
+        }
         self.note(
             peer.ip(),
             Event::refused(What::Connect, subject, "connected by address")
@@ -484,6 +524,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 jwt: self.jwt.clone(),
                 google: self.google.clone(),
                 pagerduty: self.pagerduty.clone(),
+                cloudsql: self.cloudsql.clone(),
             }),
             // The host's network; a connection to a name on the tailnet gets its
             // environment's node's route when it is allowed.
@@ -493,6 +534,9 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     }
 
     fn authorize(&self, target: &Target) -> Result<Authorized, Rejection> {
+        if let Some(decided) = self.authorize_cloudsql(target) {
+            return decided;
+        }
         let peer = target.peer;
         let host = &self.host_name(target)?;
         // Whether the client came with an address rather than the name: it then cannot be
@@ -616,6 +660,105 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         }
     }
 
+    /// A connection to an address the Admin API gave for a Cloud SQL instance: allowed to
+    /// the server side proxy's port when the environment is granted the instance, refused
+    /// otherwise; `None` when the address stands for no instance, for the other rules to
+    /// decide. Nothing inside is looked at: it is TLS between the connector and the
+    /// instance.
+    fn authorize_cloudsql(&self, target: &Target) -> Option<Result<Authorized, Rejection>> {
+        if target.kind != TargetKind::Tunnel {
+            return None;
+        }
+        let address = target
+            .host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .ok()?;
+        // ProxyBox's own addresses stand for names, whatever an instance's network uses.
+        if let (IpAddr::V4(v4), Some(book)) = (address, &self.tcp_addresses)
+            && addresses::lock(book).is_in_range(v4)
+        {
+            return None;
+        }
+        let now = Timestamp::now();
+        let instances = self.cloudsql.instances_at(address, now);
+        let first = instances.first()?.clone();
+        let (peer, port) = (target.peer, target.port);
+        let (environment, granted) = {
+            let policy = read(&self.policy);
+            let Some(environment) = policy.identify(peer.ip()).map(|e| e.id.clone()) else {
+                warn!(%peer, %address, port, "rejected: {}", AccessDenied::UnknownEnvironment);
+                return Some(Err(forbidden(AccessDenied::UnknownEnvironment.to_string())));
+            };
+            let granted = instances.iter().find_map(|instance| {
+                match policy.cloudsql_decision(&environment, instance, now) {
+                    mondenkind_core::Decision::Allow(grant) => Some((instance.clone(), grant)),
+                    mondenkind_core::Decision::Deny(_) => None,
+                }
+            });
+            (environment, granted)
+        };
+        Some(match granted {
+            Some((instance, grant)) if crate::cloudsql::is_server_port(port) => {
+                info!(
+                    %environment,
+                    %peer,
+                    %instance,
+                    %address,
+                    port,
+                    provenance = ?grant.provenance,
+                    "allowed: cloud sql"
+                );
+                Ok(Authorized {
+                    access: Access {
+                        environment,
+                        name: cloudsql_name(),
+                        grant,
+                    },
+                    interception: None,
+                    road: Road::CloudSql {
+                        instance,
+                        to: SocketAddr::new(address, port),
+                    },
+                })
+            }
+            Some((instance, _)) => {
+                info!(%environment, %peer, %instance, %address, port, "rejected: a Cloud SQL instance is reached on its server side proxy's port alone");
+                self.env_log.record(
+                    &environment,
+                    Event::refused(
+                        What::Connect,
+                        Subject::CloudSql(instance.clone()),
+                        "port is not the server side proxy's",
+                    )
+                    .example(format!("port {port}"))
+                    .advice(format!(
+                        "a Cloud SQL instance is reached through its connectors, on port {}; use the Cloud SQL Auth Proxy or a connector",
+                        mondenkind_core::CLOUDSQL_SERVER_PORT
+                    )),
+                );
+                Err(refused(format!(
+                    "port {port} of Cloud SQL instance {instance} is not reached; its connectors connect to port {}",
+                    mondenkind_core::CLOUDSQL_SERVER_PORT
+                )))
+            }
+            None => {
+                info!(%environment, %peer, instance = %first, %address, port, "rejected: cloud sql instance not granted");
+                self.env_log.record(
+                    &environment,
+                    Event::refused(
+                        What::Connect,
+                        Subject::CloudSql(first.clone()),
+                        "not granted",
+                    ),
+                );
+                Err(refused(format!(
+                    "Cloud SQL instance {first} is not granted; it takes a cloudsql grant for the instance"
+                )))
+            }
+        })
+    }
+
     /// A raw TCP tunnel: allowed when a `tcp` grant covers the host and the port, and never
     /// intercepted, since there is nothing inside to look at.
     fn authorize_tcp(&self, target: &Target, host: &str) -> Result<Authorized, Rejection> {
@@ -682,6 +825,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             Road::Host => self.origins.dial_public(name, port).await,
             Road::Tailnet(node) => dial_from_node(node, name, port).await,
             Road::Environment { to, .. } => self.origins.dial_environment(name, *to).await,
+            Road::CloudSql { instance, to } => self.origins.dial_cloudsql(instance, *to).await,
         }
     }
 
@@ -869,6 +1013,26 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
         }
     }
 
+    /// Connects to the server side proxy of the Cloud SQL instance `instance`, at `to`: the
+    /// address the Admin API gave for it, which the policy let the environment reach. Over
+    /// the host's network, which must reach a private address when that is the one used.
+    pub async fn dial_cloudsql(
+        &self,
+        instance: &mondenkind_core::CloudSqlInstance,
+        to: SocketAddr,
+    ) -> Result<UpstreamStream, DialError> {
+        match self.dial.dial(to).await {
+            Ok(stream) => {
+                debug!(%instance, %to, "connected to the cloud sql instance");
+                Ok(upstream_stream(stream))
+            }
+            Err(error) => {
+                warn!(%instance, %to, %error, "rejected: could not connect to the cloud sql instance");
+                Err(DialError::Unreachable)
+            }
+        }
+    }
+
     /// ProxyBox's own connection to `name` (the GitHub token minter's): a name that lives on
     /// the tailnet from ProxyBox's node, which resolves it there; any other through the
     /// safeguarded resolver, to the first address that answers. Never for an environment,
@@ -1007,6 +1171,7 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             Road::Environment { other, .. } => {
                 Subject::environment(other.clone(), access.name.clone(), Some(target.port))
             }
+            Road::CloudSql { instance, .. } => Subject::CloudSql(instance.clone()),
         };
         match interception {
             // The proxy connects to intercepted hosts itself, as requests come, from its pool:
@@ -1082,6 +1247,8 @@ pub struct PolicyRequestHandler {
     google: Option<Arc<Google>>,
     /// Makes the tokens of PagerDuty Apps and sign-ins that are injected.
     pagerduty: Option<Arc<Pagerduty>>,
+    /// Where the addresses of Cloud SQL instances that the Admin API answers are learnt.
+    cloudsql: Arc<crate::cloudsql::Addresses>,
 }
 
 /// The PagerDuty tokens put into a request, by secret: kept on the request, so that the
@@ -1238,7 +1405,14 @@ impl PolicyRequestHandler {
             jwt: None,
             google: None,
             pagerduty: None,
+            cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
         }
+    }
+
+    /// Learns the addresses of Cloud SQL instances the Admin API answers in `addresses`.
+    pub fn with_cloudsql(mut self, addresses: Arc<crate::cloudsql::Addresses>) -> Self {
+        self.cloudsql = addresses;
+        self
     }
 
     /// Notes what becomes of requests in `log`, the environments' own.
@@ -2665,17 +2839,22 @@ impl RequestHandler for PolicyRequestHandler {
         let Ok(name) = DomainName::parse(host) else {
             return Ok(());
         };
-        self.pinning
-            .check_exchange(&environment, body, Timestamp::now())
-            .map_err(|refusal| {
-                self.pin_refused(
-                    &environment,
-                    &name,
-                    request.method.as_str(),
-                    request.uri.path(),
-                    refusal,
-                )
-            })?;
+        let now = Timestamp::now();
+        let judged = match crate::cloudsql::admin_call(host, &request.method, request.uri.path()) {
+            Some(crate::cloudsql::AdminCall::EphemeralCert { .. }) => {
+                self.pinning.check_login_token(&environment, body, now)
+            }
+            _ => self.pinning.check_exchange(&environment, body, now),
+        };
+        judged.map_err(|refusal| {
+            self.pin_refused(
+                &environment,
+                &name,
+                request.method.as_str(),
+                request.uri.path(),
+                refusal,
+            )
+        })?;
         if let Some(uncounted) = request.extensions.get::<Uncounted>() {
             self.count_used(&environment, &name, &uncounted.used);
         }
@@ -2711,7 +2890,7 @@ impl RequestHandler for PolicyRequestHandler {
         &self,
         peer: SocketAddr,
         host: &str,
-        _request: &http::request::Parts,
+        request: &http::request::Parts,
         status: StatusCode,
         body: &[u8],
     ) {
@@ -2719,6 +2898,12 @@ impl RequestHandler for PolicyRequestHandler {
             return;
         };
         let now = Timestamp::now();
+        if let Some(crate::cloudsql::AdminCall::ConnectSettings { project, instance }) =
+            crate::cloudsql::admin_call(host, &request.method, request.uri.path())
+        {
+            self.learn_cloudsql(&environment, &project, &instance, status, body, now);
+            return;
+        }
         match self.pinning.learn(&environment, status, body, now) {
             crate::gcp::Learned::Unreadable => self.credential_unlearned(
                 &environment,
@@ -2765,6 +2950,43 @@ impl RequestHandler for PolicyRequestHandler {
                 "the host did not answer; not a matter of permission: try again later, or tell the user",
             ),
         );
+    }
+}
+
+impl PolicyRequestHandler {
+    /// Learns the addresses of an instance from the Admin API's answer of its settings, for
+    /// connections to them to be let through for the environments granted the instance.
+    /// Learnt whoever asked: Google's answer says what the addresses are, and who may
+    /// connect to them is decided on each connection.
+    fn learn_cloudsql(
+        &self,
+        environment: &EnvironmentId,
+        project: &str,
+        instance: &str,
+        status: StatusCode,
+        body: &[u8],
+        now: Timestamp,
+    ) {
+        if !status.is_success() {
+            return;
+        }
+        match crate::cloudsql::connect_settings(project, instance, body) {
+            Ok((instance, addresses)) => {
+                info!(%environment, %instance, addresses = ?addresses, "learnt where a Cloud SQL instance is");
+                self.cloudsql.learn(&instance, &addresses, now);
+            }
+            Err(reason) => {
+                warn!(%environment, project, instance, reason, "the settings of a Cloud SQL instance could not be read");
+                if let Ok(name) = DomainName::parse(crate::cloudsql::ADMIN_HOST) {
+                    self.env_log.record(
+                        environment,
+                        Event::failed(What::Http, Subject::host(name, None), reason).advice(
+                            "connections to the instance will be refused, its address unknown; ProxyBox's log has the details, tell the owner",
+                        ),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -3235,6 +3457,7 @@ mod tests {
             jwt: None,
             google: None,
             pagerduty: None,
+            cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -4293,6 +4516,7 @@ addresses = ["{DEV_IP}/32"]
             jwt: None,
             google: None,
             pagerduty: None,
+            cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
         };
         let graphql = |credential: &str| {
             let mut request = parts("POST", "/graphql");
@@ -4658,6 +4882,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -4894,6 +5119,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -5087,6 +5313,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
         };
         (handler, fake)
     }
@@ -5202,6 +5429,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: Some(Arc::new(crate::google::tests::test_google(base))),
             pagerduty: None,
+            cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
         };
         (handler, fake)
     }
@@ -5474,6 +5702,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
         };
         let mut bare = exchange(None);
         assert_eq!(
@@ -6440,6 +6669,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -6517,6 +6747,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -6566,6 +6797,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         handler
@@ -7774,5 +8006,223 @@ members = ["alice"]
         }
         assert!(f.dialed.lock().unwrap().is_empty());
         assert!(f.handler.origins.resolver.seen.lock().unwrap().is_empty());
+    }
+
+    /// A Cloud SQL connector, end to end at ProxyBox: the settings it asks the Admin API for
+    /// teach ProxyBox the instance's addresses; a certificate's login token is held to the
+    /// pinning; the environment granted the instance connects to the server side proxy's
+    /// port of an address learnt, and nothing else does.
+    #[tokio::test]
+    async fn a_cloud_sql_instance_is_reached_at_the_addresses_the_admin_api_gave() {
+        use crate::env_log::Outcome;
+        use mondenkind_core::{
+            Attachment, DomainMatcher, IsolatedEnvironment, Permission, PermissionSet,
+            PermissionSetId, UserId,
+        };
+        use mondenkind_store::Definitions;
+
+        const OTHER_IP: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
+        let main: mondenkind_core::CloudSqlInstance = "proj:asia-northeast1:main".parse().unwrap();
+        // alice's dev holds the instance, with Google's hosts pinned; bob's other holds the
+        // pinned hosts alone.
+        let google: DomainMatcher = "*.googleapis.com".parse().unwrap();
+        let sets = vec![
+            PermissionSet::new(
+                PermissionSetId::new("db").unwrap(),
+                vec![
+                    Permission::GcpHost(google.clone()),
+                    Permission::CloudSql(main.clone()),
+                ],
+            ),
+            PermissionSet::new(
+                PermissionSetId::new("gcp").unwrap(),
+                vec![Permission::GcpHost(google)],
+            ),
+        ];
+        let attach = |set: &str| Attachment {
+            granted: vec![PermissionSetId::new(set).unwrap()],
+            requestable: Vec::new(),
+            selectable: Vec::new(),
+        };
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        let bob = Principal::User(UserId::new("bob").unwrap());
+        let environment = |name: &str, owner: &Principal, address: Ipv4Addr| {
+            let mut environment =
+                IsolatedEnvironment::new(EnvironmentId::new(name).unwrap(), owner.clone());
+            environment
+                .addresses
+                .insert(format!("{address}/32").parse().unwrap());
+            environment
+        };
+        let definitions = Definitions {
+            permission_sets: sets,
+            attachments: BTreeMap::from([
+                (alice.clone(), attach("db")),
+                (bob.clone(), attach("gcp")),
+            ]),
+            environments: vec![
+                environment("dev", &alice, DEV_IP),
+                environment("other", &bob, OTHER_IP),
+            ],
+            ..Definitions::default()
+        };
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let addresses = Arc::new(crate::cloudsql::Addresses::new());
+        let requests =
+            PolicyRequestHandler::new(policy.clone(), minter()).with_cloudsql(addresses.clone());
+        let requests = PolicyRequestHandler {
+            pinning: Arc::new(gcp_issuing()),
+            ..requests
+        };
+        let dev = EnvironmentId::new("dev").unwrap();
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let now = Timestamp::now();
+        for token in ["ya29.known", "ya29.login"] {
+            requests
+                .pinning
+                .remember(&dev, token, now + jiff::SignedDuration::from_hours(1), now);
+        }
+        let call = |method: &str, path: &str| {
+            let mut request = parts(method, path);
+            request
+                .headers
+                .insert("authorization", "Bearer ya29.known".parse().unwrap());
+            request
+        };
+
+        // The settings: the answer is watched, and teaches the addresses.
+        let settings_path = "/sql/v1beta4/projects/proj/instances/main/connectSettings";
+        let mut settings = call("GET", settings_path);
+        let inspection = requests
+            .inspect(peer, crate::cloudsql::ADMIN_HOST, &mut settings)
+            .await
+            .unwrap();
+        assert_eq!(
+            inspection,
+            Inspection {
+                request_body: None,
+                response_body: Some(crate::gcp::EXCHANGE_BODY_LIMIT),
+            }
+        );
+        requests
+            .response(
+                peer,
+                crate::cloudsql::ADMIN_HOST,
+                &settings,
+                StatusCode::OK,
+                br#"{"region": "asia-northeast1", "ipAddresses": [{"type": "PRIMARY", "ipAddress": "34.84.1.2"}, {"type": "OUTGOING", "ipAddress": "34.84.9.9"}]}"#,
+            )
+            .await;
+        assert_eq!(
+            addresses.instances_at("34.84.1.2".parse().unwrap(), Timestamp::now()),
+            std::slice::from_ref(&main)
+        );
+        assert!(
+            addresses
+                .instances_at("34.84.9.9".parse().unwrap(), Timestamp::now())
+                .is_empty()
+        );
+
+        // A certificate: its body is looked at, and a login token from elsewhere refused.
+        let cert_path = "/sql/v1beta4/projects/proj/instances/main:generateEphemeralCert";
+        let mut cert = call("POST", cert_path);
+        let inspection = requests
+            .inspect(peer, crate::cloudsql::ADMIN_HOST, &mut cert)
+            .await
+            .unwrap();
+        assert_eq!(
+            inspection.request_body,
+            Some(crate::gcp::EXCHANGE_BODY_LIMIT)
+        );
+        for body in [
+            &br#"{"public_key": "k"}"#[..],
+            br#"{"public_key": "k", "access_token": "ya29.login"}"#,
+        ] {
+            requests
+                .inspect_body(peer, crate::cloudsql::ADMIN_HOST, &cert, body)
+                .await
+                .unwrap();
+        }
+        let refused = requests
+            .inspect_body(
+                peer,
+                crate::cloudsql::ADMIN_HOST,
+                &cert,
+                br#"{"public_key": "k", "access_token": "ya29.elsewhere"}"#,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .reason
+                .contains("a database login token ProxyBox did not see made"),
+            "{}",
+            refused.reason
+        );
+
+        // The connections: the granted environment reaches the server side proxy's port
+        // of the address learnt, at that address.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dialed = Arc::new(Mutex::new(Vec::new()));
+        let dial = Redirect {
+            to: listener.local_addr().unwrap(),
+            fail: Vec::new(),
+            hang: Vec::new(),
+            seen: dialed.clone(),
+        };
+        let log = Arc::new(EnvLog::new());
+        let handler = PolicyConnectHandler::with_dial(policy, FakeResolver::new([]), dial)
+            .with_env_log(log.clone())
+            .with_cloudsql(addresses);
+        let connection = handler
+            .connect(target(DEV_IP, "34.84.1.2", 3307))
+            .await
+            .unwrap();
+        assert!(
+            matches!(connection, Connection::Tunnel(_)),
+            "{connection:?}"
+        );
+        assert_eq!(
+            *dialed.lock().unwrap(),
+            [SocketAddr::from(([34, 84, 1, 2], 3307))]
+        );
+        // Another port of it, another environment, an address nobody learnt: refused, and
+        // nothing dialled.
+        for (peer, host, port, why) in [
+            (DEV_IP, "34.84.1.2", 5432, "is not reached"),
+            (OTHER_IP, "34.84.1.2", 3307, "is not granted"),
+            (DEV_IP, "34.84.1.99", 3307, "Admin API"),
+        ] {
+            let rejection = handler.connect(target(peer, host, port)).await.unwrap_err();
+            assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{host}:{port}");
+            assert!(
+                rejection.reason.contains(why),
+                "{host}:{port}: {}",
+                rejection.reason
+            );
+        }
+        assert_eq!(dialed.lock().unwrap().len(), 1);
+        let instance = "cloudsql:proj:asia-northeast1:main".to_owned();
+        assert_eq!(
+            logged(&log, "dev"),
+            [
+                (
+                    Outcome::Refused,
+                    "34.84.1.99:3307".to_owned(),
+                    "connected by address".to_owned()
+                ),
+                (
+                    Outcome::Refused,
+                    instance.clone(),
+                    "port is not the server side proxy's".to_owned()
+                ),
+                (Outcome::Allowed, instance.clone(), String::new()),
+            ]
+        );
+        assert_eq!(
+            logged(&log, "other"),
+            [(Outcome::Refused, instance, "not granted".to_owned())]
+        );
     }
 }

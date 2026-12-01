@@ -167,6 +167,11 @@ struct RequestArgs {
     /// roles you hold.
     #[arg(long = "gcp", value_name = "ROLE", group = "items")]
     gcp: Vec<String>,
+    /// A Cloud SQL instance to connect to through its connectors, by its connection name
+    /// (`project:region:instance`); repeatable. Who logs in to it as whom is IAM's to say,
+    /// through the GCP roles you hold.
+    #[arg(long = "cloudsql", value_name = "INSTANCE", group = "items")]
+    cloudsql: Vec<String>,
     /// An audience to have tokens for, the name the program checking them expects;
     /// repeatable. Such a token says who this environment is and nothing a set adds. See
     /// `mondenkind jwt` for the audiences you hold.
@@ -1408,6 +1413,11 @@ fn submission(args: &RequestArgs) -> Result<api::SubmitRequest, Error> {
             .chain(args.gcp.iter().map(|role| {
                 api::RequestedItem::Permission(api::Permission::Gcp { role: role.clone() })
             }))
+            .chain(args.cloudsql.iter().map(|instance| {
+                api::RequestedItem::Permission(api::Permission::Cloudsql {
+                    instance: instance.clone(),
+                })
+            }))
             .chain(args.jwt.iter().map(|audience| {
                 api::RequestedItem::Permission(api::Permission::Jwt {
                     audience: audience.clone(),
@@ -1690,6 +1700,9 @@ fn render_items(items: &[api::RequestedItem]) -> Vec<String> {
                 format!("tcp {domain}:{}", ports.join(","))
             }
             api::RequestedItem::Permission(api::Permission::Gcp { role }) => format!("gcp {role}"),
+            api::RequestedItem::Permission(api::Permission::Cloudsql { instance }) => {
+                format!("cloudsql {instance}")
+            }
             api::RequestedItem::Permission(api::Permission::GcpHost { domain }) => {
                 format!("gcp host {domain}")
             }
@@ -2207,6 +2220,7 @@ mod tests {
             mcp: vec![],
             tcp: Vec::new(),
             gcp: vec![],
+            cloudsql: vec![],
             jwt: vec![],
             scope: vec!["repositories=nomeaning777/tot".into()],
             temporary_secret: None,
@@ -2539,6 +2553,7 @@ mod tests {
             mcp: vec!["context7".into(), "github:list_issues,get_issue".into()],
             tcp: Vec::new(),
             gcp: vec![],
+            cloudsql: vec![],
             jwt: vec![],
             scope: vec![],
             temporary_secret: None,

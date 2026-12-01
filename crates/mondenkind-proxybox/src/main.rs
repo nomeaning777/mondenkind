@@ -891,6 +891,9 @@ async fn run(
         origins.clone(),
     )?);
     let environment_nodes = tailscale.as_ref().map(|up| up.nodes.clone());
+    // What the forward proxy learns of Cloud SQL instances' addresses serves the transparent
+    // listeners too, and the other way round.
+    let cloudsql = Arc::new(mondenkind_proxybox::cloudsql::Addresses::new());
     let connect_handler = |tls| {
         let mut handler = PolicyConnectHandler::with_origins(policy.clone(), origins.clone())
             .with_environment_names(environment_names.clone())
@@ -907,6 +910,7 @@ async fn run(
         handler
             .with_google(google.clone())
             .with_pagerduty(pagerduty.clone())
+            .with_cloudsql(cloudsql.clone())
             .with_tls(tls, github.clone())
             .with_tcp_addresses(tcp_addresses.clone())
     };
@@ -1020,6 +1024,10 @@ async fn run(
         let logins = Arc::new(Logins::new(bastion, prefix, keeper.keys()));
         (keeper, logins)
     });
+    // Connections to Cloud SQL instances, at the addresses the Admin API gives for them:
+    // learnt by watching that API where Google's credentials are pinned, which takes the
+    // environments' own GCP tokens.
+    let cloudsql_port = gcp.as_ref().map(|_| mondenkind_core::CLOUDSQL_SERVER_PORT);
     let api_state = api::ApiState {
         policy: policy.clone(),
         notifications: notifications.clone(),
@@ -1060,6 +1068,7 @@ async fn run(
                 .map(|a| a.port()),
             tcp_transparent: servers.tcp.transparent_listen.first().map(|a| a.port()),
             tcp_addresses: servers.tcp.addresses.to_string(),
+            cloudsql: cloudsql_port,
         },
         environment_names: environment_names.clone(),
         warpgate: warpgate.as_ref().map(|(_, logins)| logins.clone()),

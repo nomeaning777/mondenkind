@@ -53,6 +53,7 @@
 //! gcp = ["deploy"] # roles towards GCP, for the tokens of workload identity federation
 //! gcp_hosts = ["*.googleapis.com", "*.pkg.dev"] # Google's hosts, credentials pinned to those tokens
 //! warpgate = ["staging", "DB Admins"] # roles at the Warpgate bastion, by their names there
+//! cloudsql = ["proj:asia-northeast1:main"] # Cloud SQL instances, through their connectors
 //! # tokens ProxyBox signs that say who the environment is, for a program that checks them:
 //! # the audience it expects, what the set adds (a text, or a list that adds up with other
 //! # sets'), and where the proxy puts a fresh token into requests (one table, or a list)
@@ -216,6 +217,12 @@ pub enum DefinitionsError {
         set: String,
         #[source]
         source: mondenkind_core::WarpgateRoleError,
+    },
+    #[error("permission set {set}: cloudsql: {source}")]
+    CloudSqlInstance {
+        set: String,
+        #[source]
+        source: mondenkind_core::CloudSqlInstanceError,
     },
     #[error("{field}: {source}")]
     Duration {
@@ -638,6 +645,10 @@ pub struct PermissionSetConfig {
     /// a role reaches is said at Warpgate; the set says who is to hold the role.
     #[serde(default)]
     pub warpgate: Vec<String>,
+    /// Cloud SQL instances, by their connection names (`project:region:instance`), reached
+    /// through their connectors at the addresses the Admin API gives for them.
+    #[serde(default)]
+    pub cloudsql: Vec<String>,
     /// Tokens ProxyBox signs that say who the environment is, each for an audience.
     #[serde(default)]
     pub jwt: Vec<JwtRuleConfig>,
@@ -1868,6 +1879,15 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
         })?;
         permissions.push(Permission::Warpgate(role));
     }
+    for instance in &set.cloudsql {
+        let instance = instance
+            .parse::<mondenkind_core::CloudSqlInstance>()
+            .map_err(|source| DefinitionsError::CloudSqlInstance {
+                set: name.to_owned(),
+                source,
+            })?;
+        permissions.push(Permission::CloudSql(instance));
+    }
     for rule in &set.jwt {
         let jwt_error = |source| DefinitionsError::Jwt {
             set: name.to_owned(),
@@ -3018,6 +3038,41 @@ env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_USER_TOKEN = "mondenkind-
         assert_eq!(
             error.to_string(),
             "permission set x: warpgate: Warpgate role \" staging\" begins or ends with a space; write the name without it"
+        );
+    }
+
+    #[test]
+    fn cloudsql_rules_name_instances_by_their_connection_names() {
+        let read = definitions(
+            r#"
+[permission_sets.db-reader]
+gcp = ["db-reader"]
+cloudsql = ["proj:asia-northeast1:main", "example.com:proj:us-central1:other"]
+"#,
+        )
+        .unwrap();
+        let shown: Vec<String> = read.permission_sets[0]
+            .permissions
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "gcp db-reader",
+                "cloudsql proj:asia-northeast1:main",
+                "cloudsql example.com:proj:us-central1:other"
+            ]
+        );
+
+        let error = definitions("[permission_sets.x]\ncloudsql = [\"main\"]\n").unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::CloudSqlInstance { .. }),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "permission set x: cloudsql: \"main\" is not an instance's connection name, which is written project:region:instance"
         );
     }
 
