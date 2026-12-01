@@ -83,7 +83,9 @@ name from the connection, so nothing changes for HTTP(S).
 - The redirect and the relay are a convenience, not the boundary: a root who removes them
   reaches nothing, since the network lets the environment reach only ProxyBox.
 - UDP is not carried. Neither is anything to an address rather than a name, or to a port a
-  grant does not name: there is no way to tell what it is.
+  grant does not name: there is no way to tell what it is. The one exception is Cloud SQL's
+  server side proxy, at an address the Admin API was seen giving for an instance
+  ([cloudsql.md](cloudsql.md)).
 - Nothing inside a raw TCP connection is checked or logged; the grant is for the host and the
   port. Secrets are not injected, since there is no request to put them into.
 - IPv4 only: the addresses handed out are IPv4, and so is what the transparent listener and

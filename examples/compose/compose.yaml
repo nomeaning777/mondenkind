@@ -3,8 +3,9 @@
 # The `isolated` network is internal: the sandbox has no route anywhere but ProxyBox, which is
 # its default gateway. Connections to ports 80 and 443 are redirected into ProxyBox's
 # transparent proxy by netfilter rules, and connections to 198.18.0.0/16, the addresses
-# ProxyBox answers for hosts granted over raw TCP, into its raw TCP listener; everything else
-# is dropped. ProxyBox also sits on a normal network, through which it reaches upstream DNS
+# ProxyBox answers for hosts granted over raw TCP, into its raw TCP listener, as are connections
+# to port 3307 at any address, where Cloud SQL's connectors connect (docs/cloudsql.md);
+# everything else is dropped. ProxyBox also sits on a normal network, through which it reaches upstream DNS
 # and the sites the policy allows.
 
 services:
@@ -49,6 +50,7 @@ services:
         iptables -t nat -A PREROUTING -s 10.90.0.0/24 -p tcp --dport 443 -j REDIRECT --to-ports 3443
         iptables -t nat -A PREROUTING -s 10.90.0.0/24 -p tcp --dport 80 -j REDIRECT --to-ports 3080
         iptables -t nat -A PREROUTING -s 10.90.0.0/24 -d 198.18.0.0/16 -p tcp -j REDIRECT --to-ports 3940
+        iptables -t nat -A PREROUTING -s 10.90.0.0/24 -p tcp --dport 3307 -j REDIRECT --to-ports 3940
         iptables -P FORWARD DROP
         iptables -t nat -S PREROUTING
 

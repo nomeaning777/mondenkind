@@ -21,6 +21,8 @@ mondenkind provides:
 - Inbound access to isolated environments (SSH or other methods)
 - Connections from one environment to another, such as agents calling agents, where the
   one opens a port and the other's permission sets reach it ([docs/environments.md](docs/environments.md))
+- Cloud SQL through its connectors, with IAM database authentication: the instances a
+  permission set names, at the addresses the Admin API gives for them ([docs/cloudsql.md](docs/cloudsql.md))
 
 # Architecture
 
