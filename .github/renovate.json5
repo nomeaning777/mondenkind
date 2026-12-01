@@ -1,8 +1,8 @@
-// Renovate (docs/release.md, "Keeping the dependencies up to date"), run by
-// .github/workflows/renovate.yml. It opens the pull requests that update the dependencies:
-// Cargo's, the Go modules, the actions, the tools of mise.toml (and mise.lock), the base
-// images of the Dockerfile (their tags and digests both) and cargo-chef, the dprint plugins,
-// and the versions named in the workflows (MISE_VERSION, RENOVATE_VERSION).
+// Renovate (docs/release.md, "Keeping the dependencies up to date"), run by Mend's Renovate
+// GitHub App, which reads this file from main. It opens the pull requests that update the
+// dependencies: Cargo's, the Go modules, the actions, the tools of mise.toml (and mise.lock),
+// the base images of the Dockerfile (their tags and digests both) and cargo-chef, the dprint
+// plugins, and mise itself (MISE_VERSION in ci.yml).
 //
 // Of packageRules, a later rule wins over an earlier one where both match: the order is
 // deliberate.
@@ -11,16 +11,16 @@
   extends: [
     // Pins actions and images by digest, the new ones too, and keeps them pinned.
     "config:best-practices",
-    // The `# renovate:` comment above MISE_VERSION (ci.yml) and RENOVATE_VERSION
-    // (renovate.yml), and above ARG CARGO_CHEF_VERSION (Dockerfile). The comment has to be the
-    // line right above the variable.
+    // The `# renovate:` comment above MISE_VERSION (ci.yml) and above ARG CARGO_CHEF_VERSION
+    // (Dockerfile). The comment has to be the line right above the variable.
     "customManagers:githubActionsVersions",
     "customManagers:dockerfileVersions",
   ],
   timezone: "Asia/Tokyo",
-  // New pull requests are opened on Mondays only, from 0:00 to 6:00. The workflow runs every
-  // day, for what does not wait for this: rebasing the open pull requests, merging those that
-  // merge themselves, and the fixes of vulnerabilities.
+  // New pull requests are opened on Mondays only, from 0:00 to 6:00. The App runs on the other
+  // days too, for what does not wait for this: rebasing the open pull requests, merging those
+  // that merge themselves, the fixes of vulnerabilities, and what is ticked on the Dependency
+  // Dashboard.
   schedule: ["* 0-5 * * 1"],
   // A release is taken once it is 7 days old, so that one replaced soon after it was
   // published, a malicious one for instance, is never taken. Fixes of vulnerabilities wait
@@ -107,15 +107,6 @@
       matchManagers: ["github-actions"],
       matchUpdateTypes: ["minor", "patch", "digest"],
       groupName: "github actions",
-    },
-
-    // Renovate itself, the action and the version it runs. It is released often, so once a
-    // month.
-    {
-      matchPackageNames: ["renovatebot/renovate", "renovatebot/github-action"],
-      groupName: "renovate",
-      semanticCommitType: "ci",
-      schedule: ["* 0-5 1 * *"],
     },
 
     // The base images (a new version of alpine, for one) and cargo-chef go into the image
