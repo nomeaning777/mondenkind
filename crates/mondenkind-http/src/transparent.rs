@@ -208,6 +208,7 @@ async fn splice_tls<H: ConnectHandler>(
         host,
         port: TLS_PORT,
         kind: TargetKind::Tunnel,
+        egress: None,
     };
     let mut upstream = match connect(&*handler, &target).await {
         Ok(Connection::Tunnel(upstream)) => upstream,
@@ -255,6 +256,7 @@ async fn splice_tcp<H: ConnectHandler>(
         host: destination.ip().to_string(),
         port: destination.port(),
         kind: TargetKind::Tunnel,
+        egress: None,
     };
     let upstream = match connect(&*handler, &target).await {
         Ok(Connection::Tunnel(upstream)) => upstream,

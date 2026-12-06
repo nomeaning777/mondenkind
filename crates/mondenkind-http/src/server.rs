@@ -41,6 +41,12 @@ const HOP_BY_HOP: [HeaderName; 9] = [
 /// How long a tunnel stays half open after one side has closed, unless configured.
 pub const DEFAULT_HALF_CLOSE_GRACE: Duration = Duration::from_secs(30);
 
+/// What the user of a request's proxy credentials begins with when it names an egress:
+/// `HTTPS_PROXY=http://egress-jp@proxybox:3128` chooses the egress `jp`. Clients that send
+/// credentials before they are asked (curl, Go, Python's requests, Node's undici) choose
+/// this way; the password, and any other user, mean nothing here.
+pub const EGRESS_USER_PREFIX: &str = "egress-";
+
 /// An HTTP forward proxy serving `CONNECT` tunnels and plain HTTP requests.
 ///
 /// Cloning shares the handler, so one proxy can serve several listeners.
@@ -86,13 +92,35 @@ impl<H: ConnectHandler> HttpProxy<H> {
     /// Each connection is handled in its own task; dropping this future stops accepting but does
     /// not close tunnels that are already established.
     pub async fn serve(&self, listener: TcpListener) -> std::io::Result<()> {
+        self.serve_choosing(listener, None).await
+    }
+
+    /// Serves connections accepted on `listener`, every one of which chooses `egress`
+    /// ([`Target::egress`]), for clients that cannot name it any other way. A request whose
+    /// proxy credentials name another is refused.
+    pub async fn serve_through(
+        &self,
+        listener: TcpListener,
+        egress: impl Into<Arc<str>>,
+    ) -> std::io::Result<()> {
+        self.serve_choosing(listener, Some(egress.into())).await
+    }
+
+    async fn serve_choosing(
+        &self,
+        listener: TcpListener,
+        egress: Option<Arc<str>>,
+    ) -> std::io::Result<()> {
         loop {
             let (stream, peer) = listener.accept().await?;
             let handler = self.handler.clone();
             let grace = self.half_close_grace;
             let upstream = self.upstream.clone();
+            let egress = egress.clone();
             tokio::spawn(async move {
-                if let Err(error) = serve_connection(stream, peer, handler, grace, upstream).await {
+                if let Err(error) =
+                    serve_connection(stream, peer, handler, grace, upstream, egress).await
+                {
                     debug!(%peer, %error, "connection ended with an error");
                 }
             });
@@ -106,11 +134,17 @@ async fn serve_connection<H: ConnectHandler>(
     handler: Arc<H>,
     grace: Duration,
     upstream: UpstreamClients<H>,
+    egress: Option<Arc<str>>,
 ) -> hyper::Result<()> {
     let service = service_fn(move |request| {
         let handler = handler.clone();
         let upstream = upstream.clone();
-        async move { Ok::<_, Infallible>(handle(request, peer, handler, grace, upstream).await) }
+        let egress = egress.clone();
+        async move {
+            Ok::<_, Infallible>(
+                handle(request, peer, handler, grace, upstream, egress.as_deref()).await,
+            )
+        }
     });
     server::Builder::new()
         .preserve_header_case(true)
@@ -126,13 +160,55 @@ async fn handle<H: ConnectHandler>(
     handler: Arc<H>,
     grace: Duration,
     upstream: UpstreamClients<H>,
+    listener_egress: Option<&str>,
 ) -> Response<Body> {
-    let result = if request.method() == Method::CONNECT {
-        tunnel(request, peer, handler, grace, upstream).await
-    } else {
-        forward(request, peer, handler).await
+    let result = match chosen_egress(&request, listener_egress) {
+        Err(rejection) => Err(rejection),
+        Ok(egress) if request.method() == Method::CONNECT => {
+            tunnel(request, peer, handler, grace, upstream, egress).await
+        }
+        Ok(egress) => forward(request, peer, handler, egress).await,
     };
     result.unwrap_or_else(reply)
+}
+
+/// The egress a request chooses: the one of the listener it came to, or the one the user of
+/// its proxy credentials names (`egress-<name>`); refused when the two name different ones.
+/// Credentials that name none, or are not HTTP Basic, choose nothing.
+fn chosen_egress(
+    request: &Request<Incoming>,
+    listener: Option<&str>,
+) -> Result<Option<String>, Rejection> {
+    let named = request
+        .headers()
+        .get(header::PROXY_AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(egress_of_credentials);
+    match (listener, named) {
+        (Some(listener), Some(named)) if listener != named => Err(bad_request(&format!(
+            "this port goes out through egress {listener}, and the proxy credentials name egress {named}"
+        ))),
+        (Some(listener), _) => Ok(Some(listener.to_owned())),
+        (None, named) => Ok(named),
+    }
+}
+
+/// The egress the user of `Basic` credentials names, `egress-<name>`.
+fn egress_of_credentials(value: &str) -> Option<String> {
+    use base64::Engine;
+    let (scheme, encoded) = value.trim().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    let decoded = String::from_utf8(decoded).ok()?;
+    let user = decoded
+        .split_once(':')
+        .map_or(decoded.as_str(), |(user, _)| user);
+    let name = user.strip_prefix(EGRESS_USER_PREFIX)?;
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 async fn tunnel<H: ConnectHandler>(
@@ -141,8 +217,12 @@ async fn tunnel<H: ConnectHandler>(
     handler: Arc<H>,
     grace: Duration,
     upstream: UpstreamClients<H>,
+    egress: Option<String>,
 ) -> Result<Response<Body>, Rejection> {
-    let target = connect_target(&request, peer)?;
+    let target = Target {
+        egress,
+        ..connect_target(&request, peer)?
+    };
     let connection = connect(&*handler, &target).await?;
     debug!(%peer, host = %target.host, port = target.port, "tunnel opened");
 
@@ -284,8 +364,12 @@ async fn forward<H: ConnectHandler>(
     request: Request<Incoming>,
     peer: SocketAddr,
     handler: Arc<H>,
+    egress: Option<String>,
 ) -> Result<Response<Body>, Rejection> {
-    let target = forward_target(&request, peer)?;
+    let target = Target {
+        egress,
+        ..forward_target(&request, peer)?
+    };
     forward_to(request, target, peer, handler).await
 }
 
@@ -425,6 +509,7 @@ fn connect_target(request: &Request<Incoming>, peer: SocketAddr) -> Result<Targe
         host: authority.host().to_owned(),
         port,
         kind: TargetKind::Tunnel,
+        egress: None,
     })
 }
 
@@ -441,6 +526,7 @@ pub(crate) fn transparent_target(
             host: authority.host().to_owned(),
             port: authority.port_u16().unwrap_or(80),
             kind: TargetKind::Http,
+            egress: None,
         });
     }
     let host = request
@@ -457,6 +543,7 @@ pub(crate) fn transparent_target(
         host: authority.host().to_owned(),
         port: authority.port_u16().unwrap_or(80),
         kind: TargetKind::Http,
+        egress: None,
     })
 }
 
@@ -479,6 +566,7 @@ fn forward_target(request: &Request<Incoming>, peer: SocketAddr) -> Result<Targe
         host: authority.host().to_owned(),
         port: authority.port_u16().unwrap_or(80),
         kind: TargetKind::Http,
+        egress: None,
     })
 }
 
