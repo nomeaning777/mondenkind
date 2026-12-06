@@ -1708,6 +1708,9 @@ fn render_items(items: &[api::RequestedItem]) -> Vec<String> {
             api::RequestedItem::Permission(api::Permission::Warpgate { role }) => {
                 format!("warpgate role {role:?}")
             }
+            api::RequestedItem::Permission(api::Permission::Egress { name }) => {
+                format!("egress {name}")
+            }
             api::RequestedItem::TemporarySecret {
                 name,
                 readable,

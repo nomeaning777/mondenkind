@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,7 +34,9 @@ use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::{Listener, Node, NodeConfig, Peer, Stream, Tailnet, TailnetError, Target};
+use crate::{
+    ExitNodeState, Listener, Node, NodeConfig, Peer, Stream, Tailnet, TailnetError, Target,
+};
 
 /// How the daemon is started.
 #[derive(Clone, Debug)]
@@ -86,6 +89,35 @@ struct State {
     nodes: BTreeMap<String, JoinRequest>,
     /// Where connections to (node, port) are handed.
     listeners: HashMap<(String, u16), mpsc::Sender<Accepted>>,
+    /// Of each egress node, whether the daemon that runs now joined it as one
+    /// ([`EgressJoin`]): a daemon that does not know exit nodes joins an egress node as an
+    /// ordinary one, and says nothing of one.
+    egress: HashMap<String, Arc<AtomicU8>>,
+}
+
+/// Whether the daemon that runs now joined an egress node as one: what it answered the join
+/// with says. Kept as an `AtomicU8` that the node's handles share.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum EgressJoin {
+    /// Not by the daemon that runs now: the one that did has exited, and this one has not
+    /// joined the node back yet, or could not.
+    Unconfirmed = 0,
+    /// As an egress node: it said how the exit node stands.
+    Confirmed = 1,
+    /// As an ordinary node: it said nothing of an exit node, and would resolve and dial for
+    /// the node over the host's network.
+    Ordinary = 2,
+}
+
+impl EgressJoin {
+    fn of(flag: &AtomicU8) -> Self {
+        match flag.load(Ordering::SeqCst) {
+            1 => Self::Confirmed,
+            2 => Self::Ordinary,
+            _ => Self::Unconfirmed,
+        }
+    }
 }
 
 type Accepted = (Stream, SocketAddr);
@@ -103,6 +135,15 @@ struct JoinRequest {
     udp_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     static_endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_node: Option<ExitNodeRequest>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ExitNodeRequest {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,6 +153,22 @@ struct NodeStatus {
     ipv4: Option<String>,
     #[serde(default)]
     ipv6: Option<String>,
+    #[serde(default)]
+    exit_node: Option<ExitNodeStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExitNodeStatus {
+    up: bool,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    fqdn: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Resolved {
+    addresses: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -394,7 +451,11 @@ impl Daemon {
             )
         };
         for (hostname, request) in nodes {
-            match self.put_node(&hostname, &request).await {
+            let joined = self.put_node(&hostname, &request).await;
+            if request.exit_node.is_some() {
+                self.egress_joined(&hostname, joined.as_ref().ok());
+            }
+            match joined {
                 Ok(status) => info!(%hostname, state = %status.state, "node is back"),
                 Err(error) => warn!(
                     %hostname, %error,
@@ -406,6 +467,44 @@ impl Daemon {
             if let Err(error) = self.put_listen(&hostname, port).await {
                 warn!(%hostname, port, %error, "the node does not listen again");
             }
+        }
+    }
+
+    /// Notes whether the daemon took the egress node `hostname` as one, by what its join
+    /// answered (`None` when it failed): it says how the exit node stands if it did. The
+    /// node's flag, shared with its handles.
+    fn egress_joined(&self, hostname: &str, status: Option<&NodeStatus>) -> Arc<AtomicU8> {
+        let joined = match status {
+            Some(status) if status.exit_node.is_some() => EgressJoin::Confirmed,
+            Some(_) => {
+                warn!(
+                    %hostname,
+                    "the tailnet daemon joined an egress node without its exit node: it does not know exit nodes, and may be older than ProxyBox; nothing goes out through the node"
+                );
+                EgressJoin::Ordinary
+            }
+            None => EgressJoin::Unconfirmed,
+        };
+        let flag = self
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .egress
+            .entry(hostname.to_owned())
+            .or_default()
+            .clone();
+        flag.store(joined as u8, Ordering::SeqCst);
+        flag
+    }
+
+    /// The daemon exited: what it joined the egress nodes as is nothing to go by any more.
+    /// Until the next one joins each back as an egress node, nothing is resolved or dialed
+    /// through them: the next one might be one that does not know exit nodes.
+    fn daemon_exited(&self) {
+        let state = self.inner.state.lock().unwrap();
+        for flag in state.egress.values() {
+            flag.store(EgressJoin::Unconfirmed as u8, Ordering::SeqCst);
         }
     }
 
@@ -423,6 +522,7 @@ impl Daemon {
         let message = reply.message.unwrap_or_default();
         Err(match reply.error.as_deref() {
             Some("unknown_node") => TailnetError::UnknownPeer(node.to_owned()),
+            Some("exit_node_not_up") => TailnetError::ExitNodeNotUp(message),
             _ => TailnetError::Backend(format!("dialing {target} from {node}: {message}")),
         })
     }
@@ -446,6 +546,7 @@ fn error_from(status: StatusCode, body: &[u8], context: &str) -> TailnetError {
                     .unwrap_or_else(|| "(no URL: the login flow did not start)".to_owned()),
             ),
             "unknown_node" | "unknown_peer" => TailnetError::UnknownPeer(error.message),
+            "exit_node_not_up" => TailnetError::ExitNodeNotUp(error.message),
             code => TailnetError::Backend(format!("{context}: {} ({code})", error.message)),
         },
         Err(_) => TailnetError::Backend(format!("{context}: the tailnet daemon answered {status}")),
@@ -488,6 +589,7 @@ async fn supervise(daemon: Daemon, launch: Launch, mut child: Child) {
     let mut failures = 0usize;
     loop {
         let status = child.wait().await;
+        daemon.daemon_exited();
         warn!(?status, "the tailnet daemon exited; starting it again");
         let delay = RESTART_BACKOFF[failures.min(RESTART_BACKOFF.len() - 1)];
         failures += 1;
@@ -659,8 +761,16 @@ impl Tailnet for Daemon {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            exit_node: config.exit_node.as_ref().map(|exit| ExitNodeRequest {
+                name: exit.name.clone(),
+                tag: exit.tag.clone(),
+            }),
         };
         let status = self.put_node(&config.hostname, &request).await?;
+        let egress = request
+            .exit_node
+            .is_some()
+            .then(|| self.egress_joined(&config.hostname, Some(&status)));
         self.inner.state.lock().unwrap().nodes.insert(
             config.hostname.clone(),
             JoinRequest {
@@ -672,6 +782,7 @@ impl Tailnet for Daemon {
         Ok(Arc::new(DaemonNode {
             daemon: self.clone(),
             hostname: config.hostname,
+            egress,
         }))
     }
 
@@ -682,6 +793,9 @@ impl Tailnet for Daemon {
         {
             let mut state = self.inner.state.lock().unwrap();
             state.nodes.remove(&config.hostname);
+            if let Some(flag) = state.egress.remove(&config.hostname) {
+                flag.store(EgressJoin::Unconfirmed as u8, Ordering::SeqCst);
+            }
             state
                 .listeners
                 .retain(|(hostname, _), _| hostname != &config.hostname);
@@ -702,6 +816,44 @@ impl Tailnet for Daemon {
 struct DaemonNode {
     daemon: Daemon,
     hostname: String,
+    /// For an egress node, whether the daemon that runs now joined it as one
+    /// (`Daemon::egress_joined`); none for any other node.
+    egress: Option<Arc<AtomicU8>>,
+}
+
+/// What an egress node that the daemon runs without its exit node is answered with.
+const NOT_AN_EGRESS_NODE: &str =
+    "the tailnet daemon runs this node without its exit node; it may be older than ProxyBox";
+/// What an egress node is answered with between a daemon's exit and the next one joining it
+/// back as one.
+const NOT_JOINED_BACK: &str =
+    "the tailnet daemon restarted, and has not joined this node back as an egress node yet";
+
+impl DaemonNode {
+    /// Refuses what an egress node must not do unless the daemon that runs now joined it as
+    /// one: an older daemon would resolve and connect as for an ordinary node, over the
+    /// host's network.
+    fn check_egress(&self) -> Result<(), TailnetError> {
+        let Some(flag) = &self.egress else {
+            return Ok(());
+        };
+        match EgressJoin::of(flag) {
+            EgressJoin::Confirmed => Ok(()),
+            EgressJoin::Ordinary => Err(TailnetError::ExitNodeNotUp(NOT_AN_EGRESS_NODE.to_owned())),
+            EgressJoin::Unconfirmed => Err(TailnetError::ExitNodeNotUp(NOT_JOINED_BACK.to_owned())),
+        }
+    }
+
+    async fn status(&self) -> Result<NodeStatus, TailnetError> {
+        self.daemon
+            .call_json::<(), _>(
+                Method::GET,
+                &format!("/nodes/{}", self.hostname),
+                None,
+                &format!("status of {}", self.hostname),
+            )
+            .await
+    }
 }
 
 fn parse_v4(address: Option<&str>) -> Option<Ipv4Addr> {
@@ -719,15 +871,7 @@ impl Node for DaemonNode {
     }
 
     async fn addresses(&self) -> Result<(Ipv4Addr, Ipv6Addr), TailnetError> {
-        let status: NodeStatus = self
-            .daemon
-            .call_json::<(), _>(
-                Method::GET,
-                &format!("/nodes/{}", self.hostname),
-                None,
-                &format!("status of {}", self.hostname),
-            )
-            .await?;
+        let status = self.status().await?;
         match (
             parse_v4(status.ipv4.as_deref()),
             parse_v6(status.ipv6.as_deref()),
@@ -769,11 +913,16 @@ impl Node for DaemonNode {
     }
 
     async fn connect(&self, target: &Target, port: u16) -> Result<Stream, TailnetError> {
+        self.check_egress()?;
         let target = match target {
             Target::Name(name) => format!("{name}:{port}"),
             Target::Address(address) => SocketAddr::new(*address, port).to_string(),
         };
-        self.daemon.dial(&self.hostname, &target).await
+        let stream = self.daemon.dial(&self.hostname, &target).await?;
+        // A daemon that exited while the dial went on may have given way to one that joined
+        // the node otherwise: nothing is sent over a connection it made.
+        self.check_egress()?;
+        Ok(stream)
     }
 
     async fn peer(&self, address: IpAddr) -> Result<Option<Peer>, TailnetError> {
@@ -810,6 +959,58 @@ impl Node for DaemonNode {
         Ok(suffixes.suffixes)
     }
 
+    async fn resolve(&self, name: &str) -> Result<Vec<IpAddr>, TailnetError> {
+        self.check_egress()?;
+        let name_query: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+        let resolved: Resolved = self
+            .daemon
+            .call_json::<(), _>(
+                Method::GET,
+                &format!("/nodes/{}/resolve?name={name_query}", self.hostname),
+                None,
+                &format!("resolving {name}"),
+            )
+            .await?;
+        resolved
+            .addresses
+            .iter()
+            .map(|address| {
+                address.parse().map_err(|_| {
+                    backend(format!("resolving {name}: {address:?} is not an address"))
+                })
+            })
+            .collect()
+    }
+
+    async fn exit_node(&self) -> Result<Option<ExitNodeState>, TailnetError> {
+        let status = self.status().await?;
+        match (&self.egress, status.exit_node) {
+            (_, Some(exit)) => Ok(Some(match self.check_egress() {
+                Ok(()) => ExitNodeState {
+                    up: exit.up,
+                    reason: exit.reason.filter(|reason| !reason.is_empty()),
+                    device: exit.fqdn.filter(|fqdn| !fqdn.is_empty()),
+                },
+                Err(TailnetError::ExitNodeNotUp(reason)) => ExitNodeState {
+                    up: false,
+                    reason: Some(reason),
+                    device: exit.fqdn.filter(|fqdn| !fqdn.is_empty()),
+                },
+                Err(error) => ExitNodeState {
+                    up: false,
+                    reason: Some(error.to_string()),
+                    device: None,
+                },
+            })),
+            (Some(_), None) => Ok(Some(ExitNodeState {
+                up: false,
+                reason: Some(NOT_AN_EGRESS_NODE.to_owned()),
+                device: None,
+            })),
+            (None, None) => Ok(None),
+        }
+    }
+
     /// The daemon keeps the node up; `leave` is what takes it down. ProxyBox's exit takes
     /// the daemon, and the nodes, with it.
     async fn shutdown(&self) {
@@ -844,5 +1045,226 @@ impl Listener for DaemonListener {
 impl Drop for DaemonListener {
     fn drop(&mut self) {
         self.daemon.unlisten_later(self.hostname.clone(), self.port);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use axum::Router;
+    use axum::extract::{Path as UrlPath, State};
+    use axum::routing::{get, put};
+
+    use super::*;
+    use crate::ExitNode;
+
+    /// A stand-in for the daemon's control and dial sockets in `dir`. It answers every join
+    /// and status with `exit_node`, when given; the joins it gets are counted, and held
+    /// unanswered while `hold` says so; the dials it is asked for are counted.
+    pub(super) struct StandIn {
+        pub(super) dials: Arc<AtomicUsize>,
+        pub(super) exit_node: Arc<Mutex<Option<serde_json::Value>>>,
+        pub(super) joins: Arc<AtomicUsize>,
+        pub(super) hold: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    /// What a daemon that knows exit nodes says of one that is up.
+    pub(super) static EXIT_NODE_UP: std::sync::LazyLock<serde_json::Value> =
+        std::sync::LazyLock::new(
+            || serde_json::json!({"name": "jp-exit", "up": true, "fqdn": "jp-exit.tail1234.ts.net"}),
+        );
+
+    #[derive(Clone)]
+    struct Answers {
+        exit_node: Arc<Mutex<Option<serde_json::Value>>>,
+        joins: Arc<AtomicUsize>,
+        hold: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    fn node_status(answers: &Answers, hostname: &str) -> axum::Json<serde_json::Value> {
+        let mut status = serde_json::json!({
+            "hostname": hostname, "state": "Running",
+            "ipv4": "100.64.0.9", "ipv6": "fd7a:115c:a1e0::9",
+        });
+        if let Some(exit) = answers.exit_node.lock().unwrap().clone() {
+            status["exit_node"] = exit;
+        }
+        axum::Json(status)
+    }
+
+    pub(super) async fn stand_in(dir: &Path, exit_node: Option<serde_json::Value>) -> StandIn {
+        let answers = Answers {
+            exit_node: Arc::new(Mutex::new(exit_node)),
+            joins: Arc::new(AtomicUsize::new(0)),
+            hold: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let join = |State(answers): State<Answers>, UrlPath(hostname): UrlPath<String>| async move {
+            answers.joins.fetch_add(1, Ordering::SeqCst);
+            while answers.hold.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            node_status(&answers, &hostname)
+        };
+        let status = |State(answers): State<Answers>, UrlPath(hostname): UrlPath<String>| async move {
+            node_status(&answers, &hostname)
+        };
+        let router = Router::new()
+            .route("/health", get(|| async { axum::Json(serde_json::json!({"ok": true})) }))
+            .route("/nodes/{hostname}", put(join).get(status))
+            .route(
+                "/nodes/{hostname}/resolve",
+                get(|| async {
+                    axum::Json(serde_json::json!({"name": "example.com", "addresses": ["93.184.216.34"], "routed": false}))
+                }),
+            )
+            .with_state(answers.clone());
+        let control = tokio::net::UnixListener::bind(dir.join("control.sock")).unwrap();
+        tokio::spawn(async move { axum::serve(control, router).await.unwrap() });
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial = UnixListener::bind(dir.join("dial.sock")).unwrap();
+        let counted = dials.clone();
+        tokio::spawn(async move {
+            while let Ok((_stream, _)) = dial.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        StandIn {
+            dials,
+            exit_node: answers.exit_node,
+            joins: answers.joins,
+            hold: answers.hold,
+        }
+    }
+
+    pub(super) fn egress_config() -> NodeConfig {
+        NodeConfig {
+            hostname: "mondenkind-egress-jp".to_owned(),
+            tags: vec!["tag:mondenkind-egress".to_owned()],
+            ephemeral: true,
+            control_url: None,
+            udp_port: None,
+            static_endpoints: Vec::new(),
+            exit_node: Some(ExitNode {
+                name: "jp-exit".to_owned(),
+                tag: None,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_egress_node_a_daemon_joins_without_its_exit_node_goes_nowhere() {
+        let dir = std::env::temp_dir().join(format!("mk-tailnetd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A daemon from before egress nodes: it takes the join, says nothing of an exit node.
+        let daemon_side = stand_in(&dir_made(&dir), None).await;
+        let daemon = Daemon::connect(&dir).await.unwrap();
+        let node = daemon.join(egress_config(), None).await.unwrap();
+
+        // Nothing is resolved or dialed through it: the daemon would do both as an ordinary
+        // node, over the host's network.
+        let refused = |result: Result<(), TailnetError>| matches!(result, Err(TailnetError::ExitNodeNotUp(reason)) if reason == NOT_AN_EGRESS_NODE);
+        assert!(refused(node.resolve("example.com").await.map(|_| ())));
+        let public = Target::Address([93, 184, 216, 34].into());
+        assert!(refused(node.connect(&public, 443).await.map(|_| ())));
+        assert_eq!(daemon_side.dials.load(Ordering::SeqCst), 0);
+        let state = node.exit_node().await.unwrap().unwrap();
+        assert!(!state.up);
+        assert_eq!(state.reason.as_deref(), Some(NOT_AN_EGRESS_NODE));
+
+        // Joined again by a daemon that knows exit nodes: it is one.
+        *daemon_side.exit_node.lock().unwrap() = Some(
+            serde_json::json!({"name": "jp-exit", "up": true, "fqdn": "jp-exit.tail1234.ts.net"}),
+        );
+        daemon.join(egress_config(), None).await.unwrap();
+        assert_eq!(
+            node.resolve("example.com").await.unwrap(),
+            [IpAddr::from([93, 184, 216, 34])]
+        );
+        assert!(node.exit_node().await.unwrap().unwrap().up);
+        // And again, after the daemon restarted as the old one: the handle follows.
+        *daemon_side.exit_node.lock().unwrap() = None;
+        daemon.rejoin().await;
+        assert!(refused(node.resolve("example.com").await.map(|_| ())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dir_made(dir: &Path) -> PathBuf {
+        make_private_dir(dir).unwrap();
+        dir.to_owned()
+    }
+}
+
+/// The daemon restarted under a ProxyBox that supervises it.
+#[cfg(test)]
+mod restart {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::tests::{EXIT_NODE_UP, egress_config, stand_in};
+    use super::*;
+
+    #[tokio::test]
+    async fn no_egress_node_dials_until_the_next_daemon_joined_it_back_as_one() {
+        let dir = std::env::temp_dir().join(format!("mk-tailnetd-r-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        make_private_dir(&dir).unwrap();
+        // The daemon's process: the first exits a moment after it starts, as one that
+        // crashes; the next stays. The sockets are the stand-in's, in this process.
+        let marker = dir.join("started");
+        let script = dir.join("tailnetd.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nif [ -e {m} ]; then exec sleep 60; fi\ntouch {m}\nsleep 0.3\n",
+                m = marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let daemon_side = stand_in(&dir, Some(EXIT_NODE_UP.clone())).await;
+        let daemon = Daemon::spawn(Launch {
+            binary: script,
+            socket_dir: dir.clone(),
+            state_dir: dir.join("state"),
+            verbose: false,
+            mtu: None,
+        })
+        .await
+        .unwrap();
+        let node = daemon.join(egress_config(), None).await.unwrap();
+        node.resolve("example.com").await.unwrap();
+
+        // The next daemon is to answer the rejoin as it likes, later.
+        daemon_side.hold.store(true, Ordering::SeqCst);
+        let joins = daemon_side.joins.load(Ordering::SeqCst);
+        let public = Target::Address([93, 184, 216, 34].into());
+        let refused = |result: Result<(), TailnetError>| matches!(result, Err(TailnetError::ExitNodeNotUp(reason)) if reason == NOT_JOINED_BACK);
+        // Once the first has exited, nothing goes through the node...
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !refused(node.resolve("example.com").await.map(|_| ())) {
+            assert!(
+                Instant::now() < deadline,
+                "still resolving after the daemon exited"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // ...while the next one joins it back and has not answered yet, either...
+        while daemon_side.joins.load(Ordering::SeqCst) == joins {
+            assert!(Instant::now() < deadline, "the node was not joined back");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(refused(node.connect(&public, 443).await.map(|_| ())));
+        assert!(refused(node.resolve("example.com").await.map(|_| ())));
+        assert_eq!(daemon_side.dials.load(Ordering::SeqCst), 0);
+        let state = node.exit_node().await.unwrap().unwrap();
+        assert!(!state.up);
+        assert_eq!(state.reason.as_deref(), Some(NOT_JOINED_BACK));
+        // ...and once it answered as one that knows exit nodes, it goes through again.
+        daemon_side.hold.store(false, Ordering::SeqCst);
+        while node.resolve("example.com").await.is_err() {
+            assert!(Instant::now() < deadline, "the node never came back");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1059,6 +1059,7 @@ mod tests {
             nodes: BTreeMap::new(),
             kubernetes_namespaces: BTreeMap::new(),
             secrets: BTreeMap::new(),
+            egress: BTreeMap::new(),
         };
         definitions.contacts.insert(
             alice(),

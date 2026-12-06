@@ -77,6 +77,10 @@ pub enum Permission {
     /// A role at the Warpgate bastion, by its name there. Permission sets carry this; a
     /// request that asks for it by itself is refused.
     Warpgate { role: String },
+    /// An egress to go out to the internet through, a Tailscale exit node, by the name
+    /// ProxyBox's configuration gives it. Permission sets carry this; a request that asks for
+    /// it by itself is refused.
+    Egress { name: String },
 }
 
 /// One thing a request asks for.

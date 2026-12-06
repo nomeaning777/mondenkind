@@ -225,6 +225,7 @@ impl From<PolicyError> for ApiError {
             | PolicyError::SecretNotAvailable { .. }
             | PolicyError::EnvironmentNotRequestable(_)
             | PolicyError::WarpgateRoleNotRequestable(_)
+            | PolicyError::EgressNotRequestable(_)
             | PolicyError::TemporarySecretRequested { .. } => (S::FORBIDDEN, Code::NotRequestable),
             PolicyError::TemporarySecret { .. } | PolicyError::NoTemporarySecret(_) => {
                 (S::UNPROCESSABLE_ENTITY, Code::InvalidRequest)
@@ -2260,6 +2261,11 @@ fn requested_item(
                 .map_err(|e| ApiError::invalid(format!("warpgate: {e}")))?;
             RequestedItem::Permission(Permission::Warpgate(role))
         }
+        api::RequestedItem::Permission(api::Permission::Egress { name }) => {
+            let name = mondenkind_core::EgressName::new(name.as_str())
+                .map_err(|e| ApiError::invalid(format!("egress: {e}")))?;
+            RequestedItem::Permission(Permission::Egress(name))
+        }
         // Read as written; what makes a declaration one to take is the policy's to say.
         api::RequestedItem::TemporarySecret {
             name,
@@ -2348,6 +2354,11 @@ fn item_view(item: &RequestedItem) -> api::RequestedItem {
         RequestedItem::Permission(Permission::Warpgate(role)) => {
             api::RequestedItem::Permission(api::Permission::Warpgate {
                 role: role.to_string(),
+            })
+        }
+        RequestedItem::Permission(Permission::Egress(name)) => {
+            api::RequestedItem::Permission(api::Permission::Egress {
+                name: name.to_string(),
             })
         }
         RequestedItem::TemporarySecret {
@@ -2636,6 +2647,7 @@ mod tests {
                     )]),
                 ),
             ]),
+            egress: BTreeMap::new(),
         };
         let policy = definitions.policy().unwrap();
         (

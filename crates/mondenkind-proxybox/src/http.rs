@@ -2915,6 +2915,7 @@ mod tests {
                     control_url: None,
                     udp_port: None,
                     static_endpoints: Vec::new(),
+                    exit_node: None,
                 },
                 None,
             )
@@ -3160,6 +3161,7 @@ mod tests {
                     Secrets::from([(SecretName::new("shared").unwrap(), spec("shared"))]),
                 ),
             ]),
+            egress: BTreeMap::new(),
         };
         let policy = definitions.policy().unwrap();
         (
@@ -4875,6 +4877,7 @@ additional_groups = ["docs"]
             nodes: BTreeMap::new(),
             kubernetes_namespaces: BTreeMap::new(),
             secrets: BTreeMap::from([(alice, secrets)]),
+            egress: BTreeMap::new(),
         };
         let policy = definitions.policy().unwrap();
         crate::state::shared_in_memory_with(policy, definitions)

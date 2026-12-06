@@ -1316,6 +1316,7 @@ async fn start_tailscale(
             (Some(reach), Some(port)) => reach.endpoints(port),
             _ => Vec::new(),
         },
+        exit_node: None,
     };
     if let Some(port) = own_port {
         info!(hostname = %config.hostname, udp_port = port, endpoints = ?node_config.static_endpoints, "the node binds a fixed UDP port");

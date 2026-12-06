@@ -345,6 +345,11 @@ const MIGRATIONS: &[&str] = &[
          filled_at TEXT NOT NULL,
          filled_by TEXT NOT NULL
      );",
+    // 30: the egress each environment goes out through, for the ones that name one
+    "CREATE TABLE environment_egress (
+         environment_id TEXT PRIMARY KEY REFERENCES environments(id) ON DELETE CASCADE,
+         egress TEXT NOT NULL
+     );",
 ];
 
 /// The schema version this build writes.

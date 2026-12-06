@@ -53,6 +53,7 @@
 //! gcp = ["deploy"] # roles towards GCP, for the tokens of workload identity federation
 //! gcp_hosts = ["*.googleapis.com", "*.pkg.dev"] # Google's hosts, credentials pinned to those tokens
 //! warpgate = ["staging", "DB Admins"] # roles at the Warpgate bastion, by their names there
+//! egress = ["jp"] # egresses to go out through: Tailscale exit nodes, [tailscale.egress.<name>]
 //! # tokens ProxyBox signs that say who the environment is, for a program that checks them:
 //! # the audience it expects, what the set adds (a text, or a list that adds up with other
 //! # sets'), and where the proxy puts a fresh token into requests (one table, or a list)
@@ -122,6 +123,9 @@
 //! # ports it opens to other environments, each leading to an address inside it; reached
 //! # under the environment's name, by environments whose sets say so (`environments`)
 //! serve = [{ port = 9900, to = "10.0.0.5:9900" }]
+//! # every connection to the internet goes out through this egress, or fails; a set of the
+//! # environment's must give it (`egress`)
+//! egress = "jp"
 //! ```
 //!
 //! A domain is matched exactly, unless it starts with `*.`, which also matches every name below
@@ -216,6 +220,20 @@ pub enum DefinitionsError {
         set: String,
         #[source]
         source: mondenkind_core::WarpgateRoleError,
+    },
+    #[error("permission set {set}: egress {egress:?}: {source}")]
+    Egress {
+        set: String,
+        egress: String,
+        #[source]
+        source: mondenkind_core::IdError,
+    },
+    #[error("environment {environment}: egress {egress:?}: {source}")]
+    EnvironmentEgress {
+        environment: String,
+        egress: String,
+        #[source]
+        source: mondenkind_core::IdError,
     },
     #[error("{field}: {source}")]
     Duration {
@@ -638,6 +656,10 @@ pub struct PermissionSetConfig {
     /// a role reaches is said at Warpgate; the set says who is to hold the role.
     #[serde(default)]
     pub warpgate: Vec<String>,
+    /// Egresses an environment may go out through, by the names ProxyBox's configuration
+    /// gives them (`[tailscale.egress.<name>]`). They reach no host by themselves.
+    #[serde(default)]
+    pub egress: Vec<String>,
     /// Tokens ProxyBox signs that say who the environment is, each for an audience.
     #[serde(default)]
     pub jwt: Vec<JwtRuleConfig>,
@@ -1039,6 +1061,11 @@ pub struct EnvironmentConfig {
     /// when a set of theirs says so (`environments`).
     #[serde(default)]
     pub serve: Vec<ServeConfig>,
+    /// The egress every connection of the environment's to the internet goes out through,
+    /// unless it asks for another: while a set of the environment's gives it, and never
+    /// directly instead.
+    #[serde(default)]
+    pub egress: Option<String>,
 }
 
 /// A port of an environment's name and the address inside the environment it leads to.
@@ -1229,10 +1256,23 @@ impl DefinitionsFile {
 
         let mut environments = Vec::new();
         let mut nodes = BTreeMap::new();
+        let mut egress = BTreeMap::new();
         let mut hostnames: BTreeMap<String, String> = BTreeMap::new();
         for (name, mut env) in self.environments {
             let tailnet = env.tailnet.take();
+            let way_out = env.egress.take();
             let environment = environment(&name, env)?;
+            if let Some(way_out) = way_out {
+                let way_out =
+                    mondenkind_core::EgressName::new(way_out.as_str()).map_err(|source| {
+                        DefinitionsError::EnvironmentEgress {
+                            environment: name.clone(),
+                            egress: way_out.clone(),
+                            source,
+                        }
+                    })?;
+                egress.insert(environment.id.clone(), way_out);
+            }
             if let Some(tailnet) = tailnet {
                 let hostname = node_hostname(&name, tailnet.hostname)?;
                 if let Some(first) = hostnames.insert(hostname.clone(), name.clone()) {
@@ -1295,6 +1335,7 @@ impl DefinitionsFile {
             mcp_servers,
             nodes,
             kubernetes_namespaces,
+            egress,
         };
         definitions.policy()?;
         definitions.check_scopes()?;
@@ -1867,6 +1908,16 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
             }
         })?;
         permissions.push(Permission::Warpgate(role));
+    }
+    for egress in &set.egress {
+        let egress = mondenkind_core::EgressName::new(egress.as_str()).map_err(|source| {
+            DefinitionsError::Egress {
+                set: name.to_owned(),
+                egress: egress.clone(),
+                source,
+            }
+        })?;
+        permissions.push(Permission::Egress(egress));
     }
     for rule in &set.jwt {
         let jwt_error = |source| DefinitionsError::Jwt {
@@ -2954,6 +3005,59 @@ env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_USER_TOKEN = "mondenkind-
             .into_definitions()
             .unwrap_err();
         assert!(matches!(error, DefinitionsError::GcpRole { .. }), "{error}");
+    }
+
+    #[test]
+    fn egresses_are_given_by_sets_and_named_by_environments() {
+        let text = r#"
+            [permission_sets.egress-jp]
+            egress = ["jp"]
+
+            [permission_sets.egress-vultr]
+            egress = ["vultr-sgp"]
+
+            [users.alice]
+            permission_sets = ["egress-jp"]
+            requestable_permission_sets = ["egress-vultr"]
+
+            [environments.dev]
+            owner = "user:alice"
+            addresses = ["10.0.0.5/32"]
+            egress = "jp"
+
+            [environments.web]
+            owner = "user:alice"
+            addresses = ["10.0.0.6/32"]
+        "#;
+        let read = definitions(text).unwrap();
+        let shown: Vec<String> = read
+            .permission_sets
+            .iter()
+            .flat_map(|set| set.permissions.iter().map(ToString::to_string))
+            .collect();
+        assert_eq!(shown, ["egress jp", "egress vultr-sgp"]);
+        let egress = |name: &str| mondenkind_core::EgressName::new(name).unwrap();
+        assert_eq!(
+            read.egress,
+            BTreeMap::from([("dev".parse().unwrap(), egress("jp"))])
+        );
+        let policy = policy(text).unwrap();
+        let dev = policy.environment(&"dev".parse().unwrap()).unwrap();
+        assert_eq!(
+            policy.egresses(dev, Timestamp::now()),
+            BTreeSet::from([egress("jp")])
+        );
+
+        let error = definitions("[permission_sets.x]\negress = [\"JP\"]\n").unwrap_err();
+        assert!(matches!(error, DefinitionsError::Egress { .. }), "{error}");
+        let error = definitions(
+            "[users.alice]\n[environments.dev]\nowner = \"user:alice\"\negress = \"j p\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, DefinitionsError::EnvironmentEgress { .. }),
+            "{error}"
+        );
     }
 
     #[test]
