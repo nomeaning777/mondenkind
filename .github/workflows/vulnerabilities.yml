@@ -48,7 +48,7 @@ permissions:
 env:
   # As in ci.yml, and updated by Renovate with it, by the comment right below.
   # renovate: datasource=github-releases depName=jdx/mise extractVersion=^v(?<version>.+)$
-  MISE_VERSION: 2026.11.14
+  MISE_VERSION: 2026.11.15
   MISE_LOCKED: 1
   # Each job installs only the tools it uses (install_args); `mise run` would otherwise install
   # every other tool of mise.toml before running the task.
