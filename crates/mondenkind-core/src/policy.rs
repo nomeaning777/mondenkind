@@ -7,11 +7,11 @@ use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::{
-    BastionAddress, Claims, DomainMatcher, DomainName, EnvironmentAccess, EnvironmentId, GcpRole,
-    Grant, GroupId, Injection, IsolatedEnvironment, JwtAudience, McpServerId, Permission,
-    PermissionRequest, PermissionSet, PermissionSetId, Principal, Provenance, RequestError,
-    RequestId, RequestState, RequestedItem, Scope, SecretName, SecretRef, TEMPORARY_SECRET_PREFIX,
-    Tools, UserId, WarpgateRole, merge_claims,
+    BastionAddress, Claims, DomainMatcher, DomainName, EgressName, EnvironmentAccess,
+    EnvironmentId, GcpRole, Grant, GroupId, Injection, IsolatedEnvironment, JwtAudience,
+    McpServerId, Permission, PermissionRequest, PermissionSet, PermissionSetId, Principal,
+    Provenance, RequestError, RequestId, RequestState, RequestedItem, Scope, SecretName, SecretRef,
+    TEMPORARY_SECRET_PREFIX, Tools, UserId, WarpgateRole, merge_claims,
 };
 
 /// The permission sets a principal uses.
@@ -184,6 +184,8 @@ pub enum PolicyError {
         "request {0}: a role at Warpgate comes with a permission set and is not asked for by itself"
     )]
     WarpgateRoleNotRequestable(RequestId),
+    #[error("request {0}: an egress comes with a permission set and is not asked for by itself")]
+    EgressNotRequestable(RequestId),
     /// A request asks for a secret whose name is a temporary secret's: such a secret is
     /// declared with the request that brings it, and is that environment's alone.
     #[error(
@@ -900,6 +902,11 @@ impl Policy {
                 // ask for which roles is written in the sets.
                 RequestedItem::Permission(Permission::Warpgate(_)) => {
                     return Err(PolicyError::WarpgateRoleNotRequestable(request.id.clone()));
+                }
+                // Which egresses an environment may go out through, and which it may ask
+                // for, is written in the sets: an egress is asked for with its set.
+                RequestedItem::Permission(Permission::Egress(_)) => {
+                    return Err(PolicyError::EgressNotRequestable(request.id.clone()));
                 }
                 RequestedItem::Permission(
                     Permission::Http(_)
@@ -1670,6 +1677,33 @@ impl Policy {
         roles
     }
 
+    /// The egresses `environment` may go out through at `now`, in name order: those the
+    /// sets of its principals give, those chosen for it, and those approvals in force give.
+    pub fn egresses(
+        &self,
+        environment: &IsolatedEnvironment,
+        now: Timestamp,
+    ) -> BTreeSet<EgressName> {
+        self.effective_grants(environment, now)
+            .filter_map(|grant| grant.permission.egress().cloned())
+            .collect()
+    }
+
+    /// Whether `environment` may go out through `egress` now: the first grant that gives it.
+    pub fn check_egress(
+        &self,
+        environment: &EnvironmentId,
+        egress: &EgressName,
+        now: Timestamp,
+    ) -> Decision {
+        let Some(environment) = self.environment(environment) else {
+            return Decision::Deny(DenyReason::UnknownEnvironment);
+        };
+        self.effective_grants(environment, now)
+            .find(|grant| grant.permission.egress() == Some(egress))
+            .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
+    }
+
     /// Whether `environment` holds the GCP role `role` now.
     pub fn check_gcp_role(
         &self,
@@ -2110,6 +2144,7 @@ fn permission_kind(permission: &Permission) -> &'static str {
         Permission::Jwt(_) => "a jwt audience",
         Permission::Environment(_) => "other environments",
         Permission::Warpgate(_) => "a Warpgate role",
+        Permission::Egress(_) => "an egress",
     }
 }
 
@@ -4527,6 +4562,78 @@ mod tests {
         );
         assert!(policy.request(&request_id("r1")).is_none());
         assert!(!policy.warpgate_roles(&dev, now()).contains_key(&role));
+    }
+
+    #[test]
+    fn an_egress_is_held_through_a_set_always_or_once_approved_and_never_asked_for_alone() {
+        let egress = |name: &str| EgressName::new(name).unwrap();
+        let gives = |id: &str, name: &str| {
+            PermissionSet::new(set_id(id), vec![Permission::Egress(egress(name))])
+        };
+        let mut dev = IsolatedEnvironment::new(env_id("dev"), user("alice"));
+        dev.addresses.insert("10.0.0.5/32".parse().unwrap());
+        let mut policy = Policy::new(
+            vec![gives("egress-jp", "jp"), gives("egress-vultr", "vultr-sgp")],
+            BTreeMap::from([(
+                user("alice"),
+                Attachment {
+                    granted: vec![set_id("egress-jp")],
+                    requestable: vec![set_id("egress-vultr")],
+                    selectable: Vec::new(),
+                },
+            )]),
+            vec![dev.clone()],
+        )
+        .unwrap();
+        assert_eq!(policy.egresses(&dev, now()), BTreeSet::from([egress("jp")]));
+        assert!(
+            policy
+                .check_egress(&dev.id, &egress("jp"), now())
+                .is_allowed()
+        );
+        assert!(
+            !policy
+                .check_egress(&dev.id, &egress("vultr-sgp"), now())
+                .is_allowed()
+        );
+        assert_eq!(
+            policy.check_egress(&env_id("nowhere"), &egress("jp"), now()),
+            Decision::Deny(DenyReason::UnknownEnvironment)
+        );
+
+        // Not by itself: it comes with its set.
+        let error = policy
+            .submit_request(request(
+                "r1",
+                "dev",
+                vec![RequestedItem::Permission(Permission::Egress(egress(
+                    "vultr-sgp",
+                )))],
+            ))
+            .unwrap_err();
+        assert_eq!(error, PolicyError::EgressNotRequestable(request_id("r1")));
+
+        // The set asked for and approved for an hour: held until then.
+        let until = now() + jiff::SignedDuration::from_hours(1);
+        policy
+            .submit_request(request(
+                "r2",
+                "dev",
+                vec![RequestedItem::Set(set_id("egress-vultr"))],
+            ))
+            .unwrap();
+        policy
+            .approve_request(&request_id("r2"), &alice(), now(), Some(until))
+            .unwrap();
+        assert!(
+            policy
+                .check_egress(&dev.id, &egress("vultr-sgp"), now())
+                .is_allowed()
+        );
+        assert_eq!(
+            policy.egresses(&dev, until + jiff::SignedDuration::from_secs(1)),
+            BTreeSet::from([egress("jp")])
+        );
     }
 
     #[test]

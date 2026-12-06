@@ -263,6 +263,7 @@ impl Nodes {
                 control_url: None,
                 udp_port,
                 static_endpoints,
+                exit_node: None,
             };
             let tailnet = self.tailnet.clone();
             let keys = self.keys.clone();
@@ -550,6 +551,7 @@ mod tests {
             control_url: None,
             udp_port: None,
             static_endpoints: Vec::new(),
+            exit_node: None,
         }
     }
 

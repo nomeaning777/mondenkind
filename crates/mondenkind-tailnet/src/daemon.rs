@@ -33,7 +33,9 @@ use tokio::process::{Child, ChildStderr, Command};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::{Listener, Node, NodeConfig, Peer, Stream, Tailnet, TailnetError, Target};
+use crate::{
+    ExitNodeState, Listener, Node, NodeConfig, Peer, Stream, Tailnet, TailnetError, Target,
+};
 
 /// How the daemon is started.
 #[derive(Clone, Debug)]
@@ -103,6 +105,15 @@ struct JoinRequest {
     udp_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     static_endpoints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exit_node: Option<ExitNodeRequest>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ExitNodeRequest {
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tag: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,6 +123,22 @@ struct NodeStatus {
     ipv4: Option<String>,
     #[serde(default)]
     ipv6: Option<String>,
+    #[serde(default)]
+    exit_node: Option<ExitNodeStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExitNodeStatus {
+    up: bool,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    fqdn: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Resolved {
+    addresses: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -423,6 +450,7 @@ impl Daemon {
         let message = reply.message.unwrap_or_default();
         Err(match reply.error.as_deref() {
             Some("unknown_node") => TailnetError::UnknownPeer(node.to_owned()),
+            Some("exit_node_not_up") => TailnetError::ExitNodeNotUp(message),
             _ => TailnetError::Backend(format!("dialing {target} from {node}: {message}")),
         })
     }
@@ -446,6 +474,7 @@ fn error_from(status: StatusCode, body: &[u8], context: &str) -> TailnetError {
                     .unwrap_or_else(|| "(no URL: the login flow did not start)".to_owned()),
             ),
             "unknown_node" | "unknown_peer" => TailnetError::UnknownPeer(error.message),
+            "exit_node_not_up" => TailnetError::ExitNodeNotUp(error.message),
             code => TailnetError::Backend(format!("{context}: {} ({code})", error.message)),
         },
         Err(_) => TailnetError::Backend(format!("{context}: the tailnet daemon answered {status}")),
@@ -659,6 +688,10 @@ impl Tailnet for Daemon {
                 .iter()
                 .map(ToString::to_string)
                 .collect(),
+            exit_node: config.exit_node.as_ref().map(|exit| ExitNodeRequest {
+                name: exit.name.clone(),
+                tag: exit.tag.clone(),
+            }),
         };
         let status = self.put_node(&config.hostname, &request).await?;
         self.inner.state.lock().unwrap().nodes.insert(
@@ -704,6 +737,19 @@ struct DaemonNode {
     hostname: String,
 }
 
+impl DaemonNode {
+    async fn status(&self) -> Result<NodeStatus, TailnetError> {
+        self.daemon
+            .call_json::<(), _>(
+                Method::GET,
+                &format!("/nodes/{}", self.hostname),
+                None,
+                &format!("status of {}", self.hostname),
+            )
+            .await
+    }
+}
+
 fn parse_v4(address: Option<&str>) -> Option<Ipv4Addr> {
     address?.parse().ok()
 }
@@ -719,15 +765,7 @@ impl Node for DaemonNode {
     }
 
     async fn addresses(&self) -> Result<(Ipv4Addr, Ipv6Addr), TailnetError> {
-        let status: NodeStatus = self
-            .daemon
-            .call_json::<(), _>(
-                Method::GET,
-                &format!("/nodes/{}", self.hostname),
-                None,
-                &format!("status of {}", self.hostname),
-            )
-            .await?;
+        let status = self.status().await?;
         match (
             parse_v4(status.ipv4.as_deref()),
             parse_v6(status.ipv6.as_deref()),
@@ -808,6 +846,36 @@ impl Node for DaemonNode {
             )
             .await?;
         Ok(suffixes.suffixes)
+    }
+
+    async fn resolve(&self, name: &str) -> Result<Vec<IpAddr>, TailnetError> {
+        let name_query: String = url::form_urlencoded::byte_serialize(name.as_bytes()).collect();
+        let resolved: Resolved = self
+            .daemon
+            .call_json::<(), _>(
+                Method::GET,
+                &format!("/nodes/{}/resolve?name={name_query}", self.hostname),
+                None,
+                &format!("resolving {name}"),
+            )
+            .await?;
+        resolved
+            .addresses
+            .iter()
+            .map(|address| {
+                address.parse().map_err(|_| {
+                    backend(format!("resolving {name}: {address:?} is not an address"))
+                })
+            })
+            .collect()
+    }
+
+    async fn exit_node(&self) -> Result<Option<ExitNodeState>, TailnetError> {
+        Ok(self.status().await?.exit_node.map(|exit| ExitNodeState {
+            up: exit.up,
+            reason: exit.reason.filter(|reason| !reason.is_empty()),
+            device: exit.fqdn.filter(|fqdn| !fqdn.is_empty()),
+        }))
     }
 
     /// The daemon keeps the node up; `leave` is what takes it down. ProxyBox's exit takes

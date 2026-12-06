@@ -3,8 +3,8 @@
 use std::fmt;
 
 use crate::{
-    DomainMatcher, DomainName, EnvironmentAccess, GcpRole, HttpAccess, Injection, JwtAccess,
-    McpAccess, Scope, SecretRef, TcpAccess, WarpgateRole, display_scope,
+    DomainMatcher, DomainName, EgressName, EnvironmentAccess, GcpRole, HttpAccess, Injection,
+    JwtAccess, McpAccess, Scope, SecretRef, TcpAccess, WarpgateRole, display_scope,
 };
 
 /// One rule allowing something. mondenkind denies everything that no permission allows.
@@ -57,6 +57,12 @@ pub enum Permission {
     /// there, to log in ([`crate::Policy::set_bastion`]). Only sets carry this: an
     /// environment does not ask for a role by itself.
     Warpgate(WarpgateRole),
+    /// Go out to the internet through an egress, a Tailscale exit node that ProxyBox's
+    /// configuration declares: when the environment's definition makes it the environment's
+    /// way out, or a connection asks for it. It reaches no host by itself; which hosts a
+    /// connection may reach is said by the other kinds, whichever way it goes out. Only sets
+    /// carry this: an environment does not ask for it by itself.
+    Egress(EgressName),
 }
 
 impl Permission {
@@ -87,6 +93,8 @@ impl Permission {
             Self::Environment(_) => false,
             // Where the bastion is, is no set's to say: the policy answers for a role.
             Self::Warpgate(_) => false,
+            // Which way a connection goes out is not what it may reach.
+            Self::Egress(_) => false,
         }
     }
 
@@ -101,7 +109,8 @@ impl Permission {
             | Self::GcpHost(_)
             | Self::Jwt(_)
             | Self::Environment(_)
-            | Self::Warpgate(_) => &[],
+            | Self::Warpgate(_)
+            | Self::Egress(_) => &[],
         }
     }
 
@@ -117,7 +126,8 @@ impl Permission {
             | Self::GcpHost(_)
             | Self::Jwt(_)
             | Self::Environment(_)
-            | Self::Warpgate(_) => false,
+            | Self::Warpgate(_)
+            | Self::Egress(_) => false,
         }
     }
 
@@ -132,7 +142,8 @@ impl Permission {
             | Self::GcpHost(_)
             | Self::Jwt(_)
             | Self::Environment(_)
-            | Self::Warpgate(_) => false,
+            | Self::Warpgate(_)
+            | Self::Egress(_) => false,
         }
     }
 
@@ -147,7 +158,8 @@ impl Permission {
             | Self::GcpHost(_)
             | Self::Jwt(_)
             | Self::Environment(_)
-            | Self::Warpgate(_) => None,
+            | Self::Warpgate(_)
+            | Self::Egress(_) => None,
         }
     }
 
@@ -161,7 +173,8 @@ impl Permission {
             | Self::GcpHost(_)
             | Self::Jwt(_)
             | Self::Environment(_)
-            | Self::Warpgate(_) => None,
+            | Self::Warpgate(_)
+            | Self::Egress(_) => None,
             Self::Secret { secret, scope, .. } => Some((secret, scope)),
         }
     }
@@ -176,7 +189,8 @@ impl Permission {
             | Self::Gcp(_)
             | Self::GcpHost(_)
             | Self::Environment(_)
-            | Self::Warpgate(_) => &[],
+            | Self::Warpgate(_)
+            | Self::Egress(_) => &[],
             Self::Secret { inject, .. } => inject,
             Self::Jwt(access) => &access.inject,
         }
@@ -193,7 +207,8 @@ impl Permission {
             | Self::GcpHost(_)
             | Self::Jwt(_)
             | Self::Environment(_)
-            | Self::Warpgate(_) => None,
+            | Self::Warpgate(_)
+            | Self::Egress(_) => None,
         }
     }
 
@@ -208,7 +223,8 @@ impl Permission {
             | Self::GcpHost(_)
             | Self::Jwt(_)
             | Self::Environment(_)
-            | Self::Warpgate(_) => None,
+            | Self::Warpgate(_)
+            | Self::Egress(_) => None,
         }
     }
 
@@ -223,7 +239,8 @@ impl Permission {
             | Self::GcpHost(_)
             | Self::Jwt(_)
             | Self::Environment(_)
-            | Self::Warpgate(_) => None,
+            | Self::Warpgate(_)
+            | Self::Egress(_) => None,
         }
     }
 
@@ -238,7 +255,8 @@ impl Permission {
             | Self::Gcp(_)
             | Self::Jwt(_)
             | Self::Environment(_)
-            | Self::Warpgate(_) => None,
+            | Self::Warpgate(_)
+            | Self::Egress(_) => None,
         }
     }
 
@@ -253,7 +271,8 @@ impl Permission {
             | Self::Gcp(_)
             | Self::GcpHost(_)
             | Self::Environment(_)
-            | Self::Warpgate(_) => None,
+            | Self::Warpgate(_)
+            | Self::Egress(_) => None,
         }
     }
 
@@ -268,7 +287,8 @@ impl Permission {
             | Self::Gcp(_)
             | Self::GcpHost(_)
             | Self::Jwt(_)
-            | Self::Warpgate(_) => None,
+            | Self::Warpgate(_)
+            | Self::Egress(_) => None,
         }
     }
 
@@ -283,7 +303,24 @@ impl Permission {
             | Self::Gcp(_)
             | Self::GcpHost(_)
             | Self::Jwt(_)
-            | Self::Environment(_) => None,
+            | Self::Environment(_)
+            | Self::Egress(_) => None,
+        }
+    }
+
+    /// The egress this permission lets the environment go out through, if it is one.
+    pub fn egress(&self) -> Option<&EgressName> {
+        match self {
+            Self::Egress(name) => Some(name),
+            Self::Http(_)
+            | Self::Secret { .. }
+            | Self::Mcp(_)
+            | Self::Tcp(_)
+            | Self::Gcp(_)
+            | Self::GcpHost(_)
+            | Self::Jwt(_)
+            | Self::Environment(_)
+            | Self::Warpgate(_) => None,
         }
     }
 }
@@ -300,6 +337,7 @@ impl fmt::Display for Permission {
             Self::Environment(access) => write!(f, "{access}"),
             // In quotes: the name is Warpgate's administrators', and may have spaces in it.
             Self::Warpgate(role) => write!(f, "warpgate role {:?}", role.as_str()),
+            Self::Egress(name) => write!(f, "egress {name}"),
             Self::Secret {
                 secret,
                 scope,
@@ -381,5 +419,21 @@ mod tests {
         );
         assert_eq!(injected.injections().len(), 2);
         assert!(!injected.covers_domain(&name("api.github.com")));
+    }
+
+    #[test]
+    fn an_egress_reaches_nothing_by_itself() {
+        let egress = Permission::Egress(EgressName::new("jp").unwrap());
+        assert_eq!(egress.egress().unwrap().as_str(), "jp");
+        assert!(!egress.covers_domain(&name("example.com")));
+        assert!(!egress.allows_tcp(&name("example.com"), 22));
+        assert!(!egress.covers_tcp_host(&name("example.com")));
+        assert!(egress.injections().is_empty());
+        assert_eq!(egress.to_string(), "egress jp");
+        assert!(
+            Permission::domain(DomainMatcher::Exact(name("example.com")))
+                .egress()
+                .is_none()
+        );
     }
 }

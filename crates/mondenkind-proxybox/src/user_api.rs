@@ -1299,6 +1299,7 @@ mod tests {
                     control_url: None,
                     udp_port: None,
                     static_endpoints: vec![],
+                    exit_node: None,
                 },
                 None,
             )

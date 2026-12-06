@@ -34,7 +34,7 @@ pub use http::{
     has_dot_segment,
 };
 pub use id::{
-    BUILTIN_PREFIX, EnvironmentId, GcpRole, GroupId, IdError, MAX_ID_LEN, McpServerId,
+    BUILTIN_PREFIX, EgressName, EnvironmentId, GcpRole, GroupId, IdError, MAX_ID_LEN, McpServerId,
     PermissionSetId, RequestId, SecretName, TEMPORARY_SECRET_PREFIX, UserId,
 };
 pub use jwt::{

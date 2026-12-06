@@ -7,8 +7,8 @@
 //! `mondenkind/environment` in a claimed namespace, owned by the principal its annotation
 //! names among those claiming the namespace (or the one principal claiming it), with the
 //! additional groups it names likewise and the sets it chooses among the owner's selectable
-//! ones, at the addresses the VMI reports, with a tailnet node when the VMI asks for one and
-//! the ports it says it opens to other environments, and
+//! ones, at the addresses the VMI reports, with a tailnet node when the VMI asks for one,
+//! the ports it says it opens to other environments and the egress it goes out through, and
 //! applies the result over the admin API. Then it follows the
 //! cluster: a change is applied within a moment, and the whole picture is taken afresh every
 //! `resync` and whenever the file changes.
@@ -61,6 +61,10 @@ pub const PERMISSION_SETS_ANNOTATION: &str = "mondenkind/permission-sets";
 /// `port:port` (of its name, in the workload), comma separated, such as `9900, 80:8080`. Who
 /// reaches them is for the others' permission sets to say (`environments`).
 pub const SERVE_ANNOTATION: &str = "mondenkind/serve";
+/// The annotation naming the egress the environment goes out through (`egress` in the
+/// definitions): a set of the owner's must give it, or the environment's connections to the
+/// internet fail.
+pub const EGRESS_ANNOTATION: &str = "mondenkind/egress";
 
 /// How long changes are left to settle before the definitions are applied.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -92,6 +96,8 @@ pub struct Workload {
     /// The sets the workload chooses, as it names them; checked against its owner's
     /// selectable ones when compiled.
     pub permission_sets: Vec<String>,
+    /// The egress the workload goes out through, when it names one.
+    pub egress: Option<mondenkind_core::EgressName>,
 }
 
 impl fmt::Display for Workload {
@@ -120,6 +126,8 @@ pub enum WorkloadError {
     Owner(String, String),
     #[error("annotation {ADDITIONAL_GROUPS_ANNOTATION}: {0:?}: {1}")]
     Group(String, String),
+    #[error("annotation {EGRESS_ANNOTATION}: {0:?}: {1}")]
+    Egress(String, String),
 }
 
 impl Workload {
@@ -178,6 +186,13 @@ impl Workload {
                 }
             }
         }
+        let egress = match annotation(EGRESS_ANNOTATION) {
+            Some(text) => Some(
+                mondenkind_core::EgressName::new(text.as_str())
+                    .map_err(|e| WorkloadError::Egress(text.clone(), e.to_string()))?,
+            ),
+            None => None,
+        };
         let addresses = reported_addresses(&object.data)?;
         if addresses.is_empty() {
             return Err(WorkloadError::NoAddress);
@@ -193,6 +208,7 @@ impl Workload {
             owner,
             additional_groups,
             permission_sets,
+            egress,
         })
     }
 
@@ -312,6 +328,9 @@ pub fn environment_table(workload: &Workload, owner: &Principal) -> toml::Table 
                 .collect(),
         ),
     );
+    if let Some(egress) = &workload.egress {
+        table.insert("egress".into(), toml::Value::String(egress.to_string()));
+    }
     if workload.wants_node() {
         let mut tailnet = toml::Table::new();
         let hostname = workload
@@ -945,6 +964,21 @@ mod tests {
                 GroupId::new("data").unwrap()
             ]
         );
+        assert_eq!(owned.egress, None);
+        let going_out = |annotation: &str| {
+            Workload::from_vmi(&vmi(
+                "dev-env",
+                "vm-1",
+                &[LABEL],
+                &[(EGRESS_ANNOTATION, annotation)],
+                &["10.0.0.1"],
+            ))
+        };
+        let jp = going_out(" jp ").unwrap();
+        assert_eq!(jp.egress.as_ref().map(|e| e.as_str()), Some("jp"));
+        let table = environment_table(&jp, &"user:bob".parse().unwrap());
+        assert_eq!(table["egress"].as_str(), Some("jp"));
+        assert!(matches!(going_out("JP"), Err(WorkloadError::Egress(..))));
         let bad_owner = vmi(
             "dev-env",
             "vm-1",
@@ -1015,6 +1049,7 @@ mod tests {
             owner: None,
             additional_groups: Vec::new(),
             permission_sets: Vec::new(),
+            egress: None,
         }
     }
 
