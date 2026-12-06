@@ -92,7 +92,7 @@ func TestConnectionsFlowBothWaysBetweenNodes(t *testing.T) {
 	if testing.Short() {
 		t.Skip("runs a coordination server")
 	}
-	controlURL := startControl(t)
+	controlURL, _ := startControl(t)
 	dir := t.TempDir()
 	inboundPath := filepath.Join(dir, "inbound.sock")
 	proxybox := startFakeProxyBox(t, inboundPath)

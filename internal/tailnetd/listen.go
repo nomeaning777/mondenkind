@@ -7,7 +7,10 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strconv"
 	"time"
+
+	"tailscale.com/tsnet"
 )
 
 // How long connecting to ProxyBox's inbound socket may take.
@@ -132,14 +135,14 @@ func (ns *Nodes) Unlisten(ctx context.Context, hostname string, port uint16) err
 // Dial connects from the node to target (host:port) over the tailnet. A host that is a
 // name is resolved by the tailnet's own resolver first (tsnet's Dial would ask the host's
 // DNS for anything but a MagicDNS name, and a name behind a subnet router is not there),
-// and its addresses are tried in order.
+// and its addresses are tried in order. An egress node dials differently: dialEgress.
 func (ns *Nodes) Dial(ctx context.Context, hostname, target string) (net.Conn, error) {
 	n, ok := ns.get(hostname)
 	if !ok {
 		return nil, UnknownNode(hostname)
 	}
 	n.mu.Lock()
-	srv := n.srv
+	srv, exit := n.srv, n.exit
 	n.mu.Unlock()
 	if srv == nil {
 		return nil, &Error{Status: 409, Code: CodeNotRunning, Message: "node " + hostname + " is not running"}
@@ -147,6 +150,9 @@ func (ns *Nodes) Dial(ctx context.Context, hostname, target string) (net.Conn, e
 	host, port, err := net.SplitHostPort(target)
 	if err != nil {
 		return nil, BadRequest("target %q is not host:port", target)
+	}
+	if exit != nil {
+		return dialEgress(ctx, hostname, srv, exit, host, port)
 	}
 	if _, err := netip.ParseAddr(host); err == nil {
 		conn, err := srv.Dial(ctx, "tcp", target)
@@ -175,4 +181,36 @@ func (ns *Nodes) Dial(ctx context.Context, hostname, target string) (net.Conn, e
 		}
 	}
 	return nil, &Error{Code: CodeDialFailed, Message: fmt.Sprintf("%s (%v): %v", host, resolved.Addresses, last)}
+}
+
+// dialEgress connects from an egress node to a public address, through its exit node and
+// in no other way: the address is a public one, given as an address (ProxyBox resolves
+// names through the node first, and decides), the exit node is up, the tailnet routes the
+// address to it, and the connection goes through netstack, which never falls back to the
+// host's network the way tsnet's Dial does.
+func dialEgress(ctx context.Context, hostname string, srv *tsnet.Server, exit *exitNode, host, port string) (net.Conn, error) {
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return nil, BadRequest("an egress node dials addresses, not names; %q is not one", host)
+	}
+	addr = addr.Unmap()
+	if !isPublic(addr) {
+		return nil, BadRequest("an egress node dials public addresses only; %s is not one", addr)
+	}
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || p == 0 {
+		return nil, BadRequest("port %q is not a port", port)
+	}
+	if !exit.current().Up {
+		return nil, exit.notUp(hostname)
+	}
+	dialer := srv.Sys().Dialer.Get()
+	if dialer.UseNetstackForIP == nil || dialer.NetstackDialTCP == nil || !dialer.UseNetstackForIP(addr) {
+		return nil, &Error{Status: 503, Code: CodeExitNodeNotUp, Message: fmt.Sprintf("node %s: the tailnet does not route %s through the exit node yet", hostname, addr)}
+	}
+	conn, err := dialer.NetstackDialTCP(ctx, netip.AddrPortFrom(addr, uint16(p)))
+	if err != nil {
+		return nil, &Error{Code: CodeDialFailed, Message: fmt.Sprintf("%s through the exit node: %v", netip.AddrPortFrom(addr, uint16(p)), err)}
+	}
+	return conn, nil
 }

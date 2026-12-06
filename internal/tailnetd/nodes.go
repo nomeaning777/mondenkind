@@ -49,6 +49,9 @@ func (ns *Nodes) Join(ctx context.Context, hostname string, req JoinRequest) (No
 			return NodeStatus{}, BadRequest("static endpoint %q: %v", ep, err)
 		}
 	}
+	if err := validExitNodeRequest(req.ExitNode); err != nil {
+		return NodeStatus{}, BadRequest("%v", err)
+	}
 	n, fresh := ns.claim(hostname)
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -57,6 +60,14 @@ func (ns *Nodes) Join(ctx context.Context, hostname string, req JoinRequest) (No
 			// Claimed by a join that failed meanwhile; start over.
 			fresh = true
 		} else {
+			switch {
+			case req.ExitNode == nil && n.exit != nil:
+				return NodeStatus{}, BadRequest("node %s is up as an egress node; it has to leave first", hostname)
+			case req.ExitNode != nil && n.exit == nil:
+				return NodeStatus{}, BadRequest("node %s is up without an exit node; it has to leave first", hostname)
+			case req.ExitNode != nil:
+				n.exit.ask(*req.ExitNode)
+			}
 			n.setStaticEndpoints(req.StaticEndpoints)
 			return n.status(ctx)
 		}
