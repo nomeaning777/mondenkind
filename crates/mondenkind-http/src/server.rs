@@ -174,17 +174,21 @@ async fn handle<H: ConnectHandler>(
 }
 
 /// The egress a request chooses: the one of the listener it came to, or the one the user of
-/// its proxy credentials names (`egress-<name>`); refused when the two name different ones.
+/// its proxy credentials names (`egress-<name>`); refused when the two name different ones,
+/// or when the user begins as one that names an egress and names none.
 /// Credentials that name none, or are not HTTP Basic, choose nothing.
 fn chosen_egress(
     request: &Request<Incoming>,
     listener: Option<&str>,
 ) -> Result<Option<String>, Rejection> {
-    let named = request
+    let named = match request
         .headers()
         .get(header::PROXY_AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(egress_of_credentials);
+    {
+        Some(value) => egress_of_credentials(value)?,
+        None => None,
+    };
     match (listener, named) {
         (Some(listener), Some(named)) if listener != named => Err(bad_request(&format!(
             "this port goes out through egress {listener}, and the proxy credentials name egress {named}"
@@ -194,22 +198,35 @@ fn chosen_egress(
     }
 }
 
-/// The egress the user of `Basic` credentials names, `egress-<name>`.
-fn egress_of_credentials(value: &str) -> Option<String> {
+/// The egress the user of `Basic` credentials names, `egress-<name>`; none for any other
+/// credentials. The user alone is read, up to the first colon: the password is nothing to
+/// ProxyBox, and a client may encode it in whatever it likes. A user that begins with
+/// `egress-` and names no egress after it, nothing or what is not text, is a bad request.
+fn egress_of_credentials(value: &str) -> Result<Option<String>, Rejection> {
     use base64::Engine;
-    let (scheme, encoded) = value.trim().split_once(' ')?;
+    let Some((scheme, encoded)) = value.trim().split_once(' ') else {
+        return Ok(None);
+    };
     if !scheme.eq_ignore_ascii_case("basic") {
-        return None;
+        return Ok(None);
     }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(encoded.trim())
-        .ok()?;
-    let decoded = String::from_utf8(decoded).ok()?;
+    let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded.trim()) else {
+        return Ok(None);
+    };
     let user = decoded
-        .split_once(':')
-        .map_or(decoded.as_str(), |(user, _)| user);
-    let name = user.strip_prefix(EGRESS_USER_PREFIX)?;
-    (!name.is_empty()).then(|| name.to_owned())
+        .split(|byte| *byte == b':')
+        .next()
+        .unwrap_or_default();
+    let Some(name) = user.strip_prefix(EGRESS_USER_PREFIX.as_bytes()) else {
+        return Ok(None);
+    };
+    match std::str::from_utf8(name) {
+        Ok(name) if !name.is_empty() => Ok(Some(name.to_owned())),
+        _ => Err(bad_request(&format!(
+            "the proxy user {:?} names no egress; write {EGRESS_USER_PREFIX}<name>",
+            String::from_utf8_lossy(user)
+        ))),
+    }
 }
 
 async fn tunnel<H: ConnectHandler>(

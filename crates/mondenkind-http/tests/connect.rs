@@ -433,12 +433,14 @@ async fn start_proxy_through(
 async fn the_user_of_the_proxy_credentials_chooses_an_egress() {
     let echo = start_echo().await;
     let (proxy, seen) = start_proxy(Ok(echo)).await;
-    // `egress-jp`, with a password or none; anybody else, or no credentials, choose none.
+    // `egress-jp`, with a password or none, the password in any encoding (`\xe9t\xe9` is
+    // Latin-1); anybody else, or no credentials, choose none.
     for (credentials, chosen) in [
         (Some("Basic ZWdyZXNzLWpwOg=="), Some("jp")),
         (Some("basic ZWdyZXNzLWpwOng="), Some("jp")),
+        (Some("Basic ZWdyZXNzLWpwOul06Q=="), Some("jp")),
         (Some("Basic YWxpY2U6c2VjcmV0"), None),
-        (Some("Basic ZWdyZXNzLTo="), None),
+        (Some("Basic YWxpY2U66Q=="), None),
         (Some("Bearer ZWdyZXNzLWpwOg=="), None),
         (Some("Basic not base64"), None),
         (None, None),
@@ -455,6 +457,24 @@ async fn the_user_of_the_proxy_credentials_chooses_an_egress() {
         let target = seen.lock().unwrap().pop().unwrap();
         assert_eq!(target.egress.as_deref(), chosen, "{credentials:?}");
     }
+
+    // A user that begins as one that names an egress and names none is a mistake, said so:
+    // `egress-` alone, with a password or without, and one that is not text.
+    for credentials in ["ZWdyZXNzLTo=", "ZWdyZXNzLQ==", "ZWdyZXNzLf86eA=="] {
+        let (_stream, head) = send(
+            proxy,
+            &format!(
+                "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {credentials}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(
+            status_line(&head),
+            "HTTP/1.1 400 Bad Request",
+            "{credentials}"
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty());
 
     // A plain request chooses the same way, and the credentials do not go on.
     let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
