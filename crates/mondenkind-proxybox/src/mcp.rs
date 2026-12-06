@@ -975,6 +975,7 @@ pub(crate) mod tests {
             listeners: Default::default(),
             environment_names: Default::default(),
             warpgate: None,
+            egresses: None,
         }
     }
 

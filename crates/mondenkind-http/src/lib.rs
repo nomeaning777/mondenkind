@@ -20,7 +20,7 @@ pub use intercept::{
     DialFuture, OriginClient, OriginConnection, OriginConnector, OriginDialer, origin_client,
     upstream_tls_config,
 };
-pub use server::HttpProxy;
+pub use server::{EGRESS_USER_PREFIX, HttpProxy};
 pub use transparent::{TransparentProxy, original_destination};
 
 /// What the client wants to do with the connection.
@@ -41,6 +41,12 @@ pub struct Target {
     pub host: String,
     pub port: u16,
     pub kind: TargetKind,
+    /// The egress the client chose, by name, for the handler to send the connection out
+    /// through: the one whose listener it came to ([`HttpProxy::serve_through`]), or the one
+    /// its proxy credentials name as their user, `egress-<name>`
+    /// ([`EGRESS_USER_PREFIX`]). None from the transparent proxy, which nobody chooses
+    /// anything at.
+    pub egress: Option<String>,
 }
 
 /// Why the proxy will not connect to a [`Target`]. Sent to the client as the response.

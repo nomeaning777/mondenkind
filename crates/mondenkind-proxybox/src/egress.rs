@@ -11,6 +11,8 @@
 //!
 //! The nodes are joined when ProxyBox starts. One that cannot join is tried again every
 //! half minute; once joined, the tailnet daemon brings it back after the daemon restarts.
+//! How each egress stands is looked at every few seconds, logged when it changes, and kept
+//! for the APIs to show ([`Egresses::current`]).
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -25,6 +27,8 @@ use crate::tailnet::{JoinError, join_or_mint};
 
 /// How long an egress node that could not join waits before it is tried again.
 const REJOIN: Duration = Duration::from_secs(30);
+/// How often how the egresses stand is looked at.
+const LOOK: Duration = Duration::from_secs(5);
 
 /// One egress, as the configuration declares it: its node, and the forward proxy ports whose
 /// connections all go out through it.
@@ -39,6 +43,8 @@ pub struct EgressSpec {
 struct Egress {
     spec: EgressSpec,
     node: Mutex<Option<Arc<dyn Node>>>,
+    /// How it stood when last looked at.
+    status: Mutex<Option<EgressStatus>>,
 }
 
 /// Which way a connection to go out through an egress has.
@@ -92,6 +98,7 @@ impl Egresses {
                         Egress {
                             spec,
                             node: Mutex::new(None),
+                            status: Mutex::new(None),
                         },
                     )
                 })
@@ -123,6 +130,49 @@ impl Egresses {
                 Some(node) => Way::Node(node),
                 None => Way::NotJoined,
             },
+        }
+    }
+
+    /// How `name` stood when last looked at ([`Egresses::look`]); none when no egress of
+    /// that name is declared.
+    pub fn current(&self, name: &EgressName) -> Option<EgressStatus> {
+        let egress = self.egresses.get(name)?;
+        Some(
+            egress
+                .status
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| EgressStatus {
+                    up: false,
+                    reason: Some("not looked at yet".to_owned()),
+                    exit_node: None,
+                    proxy_ports: egress.spec.proxy_ports.clone(),
+                }),
+        )
+    }
+
+    /// Looks at how every egress stands, keeps it for [`Egresses::current`], and logs what
+    /// changed.
+    pub async fn look(&self) {
+        for (name, egress) in &self.egresses {
+            let Some(now) = self.status(name).await else {
+                continue;
+            };
+            let before = egress.status.lock().unwrap().replace(now.clone());
+            let changed = before
+                .as_ref()
+                .is_none_or(|before| before.up != now.up || before.reason != now.reason);
+            if changed {
+                match (now.up, &now.reason) {
+                    (true, _) => {
+                        info!(egress = %name, exit_node = now.exit_node.as_deref(), "the egress is up")
+                    }
+                    (false, reason) => {
+                        warn!(egress = %name, reason = reason.as_deref().unwrap_or(""), "the egress is not up; connections through it fail")
+                    }
+                }
+            }
         }
     }
 
@@ -207,20 +257,23 @@ impl Egresses {
         failed
     }
 
-    /// Joins the nodes that could not join, every half minute, until none is left out.
-    pub fn keep_joining(self: &Arc<Self>) -> JoinHandle<()> {
+    /// Keeps the egresses: joins the nodes that could not join, every half minute, and looks
+    /// at how every egress stands every few seconds.
+    pub fn keep(self: &Arc<Self>) -> JoinHandle<()> {
         let egresses = self.clone();
         tokio::spawn(async move {
+            let mut last_join = tokio::time::Instant::now();
             loop {
+                egresses.look().await;
+                tokio::time::sleep(LOOK).await;
                 let missing = egresses
                     .egresses
                     .values()
                     .any(|egress| egress.node.lock().unwrap().is_none());
-                if !missing {
-                    return;
+                if missing && last_join.elapsed() >= REJOIN {
+                    egresses.join_missing().await;
+                    last_join = tokio::time::Instant::now();
                 }
-                tokio::time::sleep(REJOIN).await;
-                egresses.join_missing().await;
             }
         })
     }
@@ -306,6 +359,14 @@ pub(crate) mod tests {
         let status = egresses.status(&jp).await.unwrap();
         assert!(status.up, "{status:?}");
         assert_eq!(status.exit_node.as_deref(), Some("jp-exit.fake.ts.net"));
+        // What the APIs show is what was last looked at.
+        assert_eq!(
+            egresses.current(&jp).unwrap().reason.as_deref(),
+            Some("not looked at yet")
+        );
+        egresses.look().await;
+        assert_eq!(egresses.current(&jp).unwrap(), status);
+        assert_eq!(egresses.current(&EgressName::new("other").unwrap()), None);
 
         // Nothing more to join.
         assert!(egresses.join_missing().await.is_empty());

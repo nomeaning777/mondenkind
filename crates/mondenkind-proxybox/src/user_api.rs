@@ -39,6 +39,8 @@ pub struct UserApiState {
     pub notifications: Notifications,
     /// The environments' tailnet nodes.
     pub nodes: Option<Arc<Nodes>>,
+    /// The egresses.
+    pub egresses: Option<Arc<crate::egress::Egresses>>,
     /// The issuer of the tokens programs inside check, whose public keys are read here.
     pub jwt: Option<Arc<crate::jwt::Jwt>>,
     /// People signing in to GitHub.
@@ -173,6 +175,7 @@ async fn environments(
     State(UserApiState {
         policy,
         nodes,
+        egresses,
         environment_names,
         ..
     }): State<UserApiState>,
@@ -184,7 +187,13 @@ async fn environments(
             .environments()
             .filter(|environment| approves_for(&policy, &person.user, environment))
             .map(|environment| {
-                environment_view(&policy, nodes.as_deref(), &environment_names, environment)
+                environment_view(
+                    &policy,
+                    nodes.as_deref(),
+                    egresses.as_deref(),
+                    &environment_names,
+                    environment,
+                )
             })
             .collect(),
     ))
@@ -1320,6 +1329,7 @@ mod tests {
                 pagerduty,
             )),
             environment_names: Default::default(),
+            egresses: None,
         });
         (router, policy, google_logins)
     }

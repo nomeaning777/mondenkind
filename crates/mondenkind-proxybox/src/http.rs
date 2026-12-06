@@ -383,6 +383,20 @@ fn environment_of(route: &Route) -> Option<EnvironmentId> {
 /// What the routes through an egress are called: this, and the egress's name.
 const EGRESS_ROUTE: &str = "egress ";
 
+/// The egress the client chose for the connection, if it chose one: by a name that is one.
+fn chosen_egress(target: &Target) -> Result<Option<EgressName>, Rejection> {
+    let Some(name) = target.egress.as_deref() else {
+        return Ok(None);
+    };
+    EgressName::new(name).map(Some).map_err(|_| {
+        info!(peer = %target.peer, host = %target.host, egress = %name, "rejected: not an egress's name");
+        Rejection::new(
+            StatusCode::BAD_REQUEST,
+            format!("{name:?} is not the name of an egress"),
+        )
+    })
+}
+
 /// The route of the connections that go out through `egress`, kept apart from those that go
 /// out directly and those through other egresses.
 fn egress_route(egress: &EgressName) -> Route {
@@ -1247,7 +1261,8 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             road,
         } = self.authorize(&target)?;
         let road = self.onto_the_tailnet(road, &access, target.port).await?;
-        let road = self.out_through_egress(road, &access, target.port, None)?;
+        let chosen = chosen_egress(&target)?;
+        let road = self.out_through_egress(road, &access, target.port, chosen)?;
         let subject = match &road {
             Road::Host | Road::Egress { .. } | Road::Tailnet(_) => {
                 Subject::host(access.name.clone(), Some(target.port))
@@ -3232,6 +3247,7 @@ mod tests {
             } else {
                 TargetKind::Tunnel
             },
+            egress: None,
         }
     }
 
@@ -7811,6 +7827,55 @@ members = ["alice"]
             failed[0].reason,
             "egress jp is not configured on this ProxyBox"
         );
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_chooses_an_egress_goes_out_through_it_if_granted() {
+        let out = going_out(Ok(())).await;
+        // `dev` names vultr-sgp, which it does not hold; it holds jp.
+        let f = fixture_on(
+            policy_going_out(Some("vultr-sgp"), &["jp"]),
+            Ok(answer(vec![a("www.example.com.", PUBLIC)])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let handler = f.handler.with_egresses(out.egresses.clone());
+        let choosing = |egress: &str| Target {
+            egress: Some(egress.to_owned()),
+            ..target(DEV_IP, "www.example.com", 443)
+        };
+        // The choice comes before the environment's own.
+        handler.connect(choosing("jp")).await.unwrap();
+        assert_eq!(
+            out.tailnet.dialed(),
+            [(JP_NODE.to_owned(), PUBLIC.to_string(), 443)]
+        );
+        // An egress the sets do not give is refused, chosen or not.
+        let rejection = handler.connect(choosing("vultr-sgp")).await.err().unwrap();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        // What is no egress's name is a bad request.
+        let rejection = handler.connect(choosing("JP")).await.err().unwrap();
+        assert_eq!(rejection.status, StatusCode::BAD_REQUEST);
+        assert_eq!(out.tailnet.dialed().len(), 1);
+        assert!(f.dialed.lock().unwrap().is_empty());
+
+        // An environment that names none goes out directly unless it chooses.
+        let f = fixture_on(
+            policy_going_out(None, &["jp"]),
+            Ok(answer(vec![a("www.example.com.", PUBLIC)])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let handler = f.handler.with_egresses(out.egresses.clone());
+        handler.connect(choosing("jp")).await.unwrap();
+        assert_eq!(out.tailnet.dialed().len(), 2);
+        handler
+            .connect(target(DEV_IP, "www.example.com", 443))
+            .await
+            .unwrap();
+        assert_eq!(*f.dialed.lock().unwrap(), [SocketAddr::from((PUBLIC, 443))]);
     }
 
     #[tokio::test]

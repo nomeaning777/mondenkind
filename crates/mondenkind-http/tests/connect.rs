@@ -408,3 +408,118 @@ async fn origin_form_and_https_absolute_form_are_bad_requests() {
     }
     assert!(seen.lock().unwrap().is_empty());
 }
+
+/// A proxy whose listener chooses `egress`, as `serve_through` makes one.
+async fn start_proxy_through(
+    upstream: SocketAddr,
+    egress: &str,
+) -> (SocketAddr, Arc<Mutex<Vec<Target>>>) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let proxy = HttpProxy::new(
+        Recording {
+            upstream: Ok(upstream),
+            seen: seen.clone(),
+        },
+        no_upstream_tls(),
+    );
+    let egress = egress.to_owned();
+    tokio::spawn(async move { proxy.serve_through(listener, egress).await.unwrap() });
+    (address, seen)
+}
+
+#[tokio::test]
+async fn the_user_of_the_proxy_credentials_chooses_an_egress() {
+    let echo = start_echo().await;
+    let (proxy, seen) = start_proxy(Ok(echo)).await;
+    // `egress-jp`, with a password or none, the password in any encoding (`\xe9t\xe9` is
+    // Latin-1); anybody else, or no credentials, choose none.
+    for (credentials, chosen) in [
+        (Some("Basic ZWdyZXNzLWpwOg=="), Some("jp")),
+        (Some("basic ZWdyZXNzLWpwOng="), Some("jp")),
+        (Some("Basic ZWdyZXNzLWpwOul06Q=="), Some("jp")),
+        (Some("Basic YWxpY2U6c2VjcmV0"), None),
+        (Some("Basic YWxpY2U66Q=="), None),
+        (Some("Bearer ZWdyZXNzLWpwOg=="), None),
+        (Some("Basic not base64"), None),
+        (None, None),
+    ] {
+        let header = credentials
+            .map(|value| format!("Proxy-Authorization: {value}\r\n"))
+            .unwrap_or_default();
+        let (_stream, head) = send(
+            proxy,
+            &format!("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n{header}\r\n"),
+        )
+        .await;
+        assert_eq!(status_line(&head), "HTTP/1.1 200 OK", "{credentials:?}");
+        let target = seen.lock().unwrap().pop().unwrap();
+        assert_eq!(target.egress.as_deref(), chosen, "{credentials:?}");
+    }
+
+    // A user that begins as one that names an egress and names none is a mistake, said so:
+    // `egress-` alone, with a password or without, and one that is not text.
+    for credentials in ["ZWdyZXNzLTo=", "ZWdyZXNzLQ==", "ZWdyZXNzLf86eA=="] {
+        let (_stream, head) = send(
+            proxy,
+            &format!(
+                "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {credentials}\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(
+            status_line(&head),
+            "HTTP/1.1 400 Bad Request",
+            "{credentials}"
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty());
+
+    // A plain request chooses the same way, and the credentials do not go on.
+    let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let (proxy, seen) = start_proxy(Ok(origin.local_addr().unwrap())).await;
+    let mut client = TcpStream::connect(proxy).await.unwrap();
+    client
+        .write_all(
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\
+              Proxy-Authorization: Basic ZWdyZXNzLWpwOg==\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let (mut upstream, _) = timeout(IO_TIMEOUT, origin.accept()).await.unwrap().unwrap();
+    let request = timeout(IO_TIMEOUT, read_head(&mut upstream)).await.unwrap();
+    assert!(request.starts_with("GET / HTTP/1.1\r\n"), "{request}");
+    assert!(
+        !request.to_ascii_lowercase().contains("proxy-authorization"),
+        "{request}"
+    );
+    assert_eq!(seen.lock().unwrap()[0].egress.as_deref(), Some("jp"));
+}
+
+#[tokio::test]
+async fn a_listener_of_an_egress_chooses_it_for_every_connection() {
+    let echo = start_echo().await;
+    let (proxy, seen) = start_proxy_through(echo, "vultr").await;
+    for credentials in ["", "Proxy-Authorization: Basic ZWdyZXNzLXZ1bHRyOg==\r\n"] {
+        let (_stream, head) = send(
+            proxy,
+            &format!("CONNECT example.com:443 HTTP/1.1\r\n{credentials}\r\n"),
+        )
+        .await;
+        assert_eq!(status_line(&head), "HTTP/1.1 200 OK");
+        assert_eq!(
+            seen.lock().unwrap().pop().unwrap().egress.as_deref(),
+            Some("vultr")
+        );
+    }
+    // Credentials that name another egress contradict the port: refused before anything
+    // is asked of the handler.
+    let (_stream, head) = send(
+        proxy,
+        "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic ZWdyZXNzLWpwOg==\r\n\r\n",
+    )
+    .await;
+    assert_eq!(status_line(&head), "HTTP/1.1 400 Bad Request");
+    assert!(seen.lock().unwrap().is_empty());
+}

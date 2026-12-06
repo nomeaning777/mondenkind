@@ -810,6 +810,18 @@ async fn run(
     // The tailnet first: names under its split DNS suffixes live there, and are reached from
     // ProxyBox's node for ProxyBox's own calls, from an environment's own node for the
     // environment's.
+    // The egresses' own forward proxies, by egress, for later.
+    let egress_proxies: Vec<(String, SocketAddr)> = servers
+        .tailscale
+        .iter()
+        .flat_map(|tailscale| &tailscale.config.egress)
+        .flat_map(|(name, egress)| {
+            egress
+                .proxy_listen
+                .iter()
+                .map(move |address| (name.clone(), *address))
+        })
+        .collect();
     let tailscale = match servers.tailscale {
         Some(tailscale) => Some(start_tailscale(tailscale, policy.clone(), advertise_hosts).await?),
         None => None,
@@ -933,6 +945,20 @@ async fn run(
         let http = http.clone();
         proxy_tasks.spawn(async move { http.serve(listener).await });
     }
+    // The forward proxies of the egresses: every connection to one goes out through its
+    // egress. Without [tailscale] there are none; the configuration's check keeps them
+    // apart from [http] listen.
+    for (name, address) in &egress_proxies {
+        let listener = bind(
+            address,
+            "HTTP proxy connections that go out through an egress",
+        )
+        .await?;
+        info!(%address, egress = %name, "connections to this forward proxy go out through the egress");
+        let http = http.clone();
+        let name = name.clone();
+        proxy_tasks.spawn(async move { http.serve_through(listener, name).await });
+    }
     for address in &servers.http.transparent_tls_listen {
         let listener = bind(address, "redirected TLS connections").await?;
         let transparent = transparent.clone();
@@ -1018,7 +1044,8 @@ async fn run(
     // out there fail.
     if let Some(egresses) = &egresses {
         egresses.join_missing().await;
-        egresses.keep_joining();
+        egresses.look().await;
+        egresses.keep();
     }
     warn_of_undeclared_egresses(&policy, egresses.as_deref());
 
@@ -1076,6 +1103,7 @@ async fn run(
         },
         environment_names: environment_names.clone(),
         warpgate: warpgate.as_ref().map(|(_, logins)| logins.clone()),
+        egresses: egresses.clone(),
     };
     // The key that seals owners' secrets, when they may store them.
     if let Some(key_file) = &servers.secrets_key {
@@ -1218,6 +1246,7 @@ async fn run(
                     pagerduty.clone(),
                 )),
                 environment_names: environment_names.clone(),
+                egresses: egresses.clone(),
             })
             .into_make_service_with_connect_info::<TailnetPeer>();
             let serve = async move { axum::serve(listener, service).await };

@@ -51,6 +51,8 @@ pub struct ApiState {
     pub mcp: std::sync::Arc<crate::mcp::Relay>,
     /// The environments' tailnet nodes, when ProxyBox is on a tailnet.
     pub nodes: Option<std::sync::Arc<Nodes>>,
+    /// The egresses, when ProxyBox is on a tailnet.
+    pub egresses: Option<std::sync::Arc<crate::egress::Egresses>>,
     /// Where the CLI binaries handed to environments are (`[api] dist_dir`).
     pub dist_dir: std::path::PathBuf,
     /// What became of the environments' attempts, for them to read.
@@ -823,6 +825,7 @@ async fn environment(
     State(ApiState {
         policy,
         nodes,
+        egresses,
         environment_names,
         ..
     }): State<ApiState>,
@@ -833,6 +836,7 @@ async fn environment(
     Ok(Json(environment_view(
         &policy,
         nodes.as_deref(),
+        egresses.as_deref(),
         &environment_names,
         environment,
     )))
@@ -840,10 +844,11 @@ async fn environment(
 
 /// An environment as it and its approvers see it: the grants it holds now, the sets it may
 /// ask for, its tailnet node if its definition gives it one, what it opens to other
-/// environments, and the ones it reaches itself.
+/// environments, the ones it reaches itself, and the egresses it goes out through.
 pub(crate) fn environment_view(
     policy: &PersistentPolicy,
     nodes: Option<&Nodes>,
+    egresses: Option<&crate::egress::Egresses>,
     names: &crate::environment_names::EnvironmentNames,
     environment: &IsolatedEnvironment,
 ) -> api::Environment {
@@ -904,7 +909,31 @@ pub(crate) fn environment_view(
         .into_iter()
         .filter_map(|id| policy.permission_set(&id).map(permission_set_view))
         .collect();
+    let egress = policy.definitions().egress.get(&environment.id).cloned();
+    let granted_egresses = policy.egresses(environment, Timestamp::now());
+    let egresses = granted_egresses
+        .iter()
+        .chain(&egress)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|name| {
+            let status = egresses.and_then(|egresses| egresses.current(name));
+            api::Egress {
+                name: name.to_string(),
+                granted: granted_egresses.contains(name),
+                up: status.as_ref().is_some_and(|status| status.up),
+                reason: match &status {
+                    Some(status) => status.reason.clone(),
+                    None => Some("not configured on this ProxyBox".to_owned()),
+                },
+                exit_node: status.as_ref().and_then(|status| status.exit_node.clone()),
+                proxy_port: status.and_then(|status| status.proxy_ports.first().copied()),
+            }
+        })
+        .collect();
     api::Environment {
+        egress: egress.map(|name| name.to_string()),
+        egresses,
         id: environment.id.to_string(),
         owner: environment.owner.to_string(),
         approvers: policy
@@ -2677,7 +2706,50 @@ mod tests {
             listeners: Listeners::default(),
             environment_names: Default::default(),
             warpgate: None,
+            egresses: None,
         }
+    }
+
+    #[tokio::test]
+    async fn environments_show_the_egresses_they_go_out_through() {
+        use mondenkind_tailnet::fake::FakeTailnet;
+
+        // `dev` names vultr-sgp, which it may only ask for, and holds jp.
+        let policy = crate::access::tests::policy_going_out(Some("vultr-sgp"), &["jp"]);
+        // Without a tailnet, no egress is configured.
+        let router = environment_router(state(&policy));
+        let (_, json) = call(router, DEV_IP, "GET", "/v1/environment", None).await;
+        assert_eq!(json["egress"], "vultr-sgp");
+        assert_eq!(
+            json["egresses"],
+            json!([
+                {"name": "jp", "granted": true, "up": false, "reason": "not configured on this ProxyBox"},
+                {"name": "vultr-sgp", "granted": false, "up": false, "reason": "not configured on this ProxyBox"},
+            ])
+        );
+
+        // With jp declared, up, and a port of its own.
+        let tailnet = std::sync::Arc::new(FakeTailnet::new());
+        tailnet.set_exit_node("jp-exit", Ok(()));
+        let mut spec = crate::egress::tests::spec("jp", "jp-exit");
+        spec.proxy_ports = vec![3129];
+        let egresses = std::sync::Arc::new(crate::egress::Egresses::new(
+            tailnet.clone(),
+            tailnet.clone(),
+            "tag:mondenkind-egress".into(),
+            vec![spec],
+        ));
+        egresses.join_missing().await;
+        egresses.look().await;
+        let router = environment_router(ApiState {
+            egresses: Some(egresses),
+            ..state(&policy)
+        });
+        let (_, json) = call(router, DEV_IP, "GET", "/v1/environment", None).await;
+        assert_eq!(
+            json["egresses"][0],
+            json!({"name": "jp", "granted": true, "up": true, "exit_node": "jp-exit.fake.ts.net", "proxy_port": 3129})
+        );
     }
 
     #[tokio::test]

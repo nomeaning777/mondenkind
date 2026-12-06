@@ -84,6 +84,16 @@ enum Command {
     /// and the ADC file that makes gcloud and Google's libraries use them.
     #[command(subcommand)]
     Gcp(GcpCommand),
+    /// Egresses: ways out to the internet through Tailscale exit nodes, which ProxyBox's
+    /// configuration declares and the permission sets give. Lists the ones this environment
+    /// may go out through, and how each stands, without a subcommand. An environment whose
+    /// definition names one goes out through it already; a connection through the proxy
+    /// chooses one with the proxy user name `egress-<name>` and any password
+    /// (`HTTPS_PROXY=http://egress-jp:mondenkind@proxybox:3128`), or at the egress's own port.
+    Egress {
+        #[command(subcommand)]
+        command: Option<EgressCommand>,
+    },
     /// Tokens ProxyBox signs that say who this environment is, for programs with
     /// authentication of their own (an MCP server inside, say). Lists the audiences held
     /// without a subcommand; where a permission set says so, ProxyBox puts the token into
@@ -243,6 +253,22 @@ enum SecretCommand {
     Release {
         /// Its name, as `secret list` shows it or bare.
         name: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EgressCommand {
+    /// Run a command whose connections through the proxy go out through an egress:
+    /// `mondenkind egress exec jp -- curl https://example.com`. Its HTTP_PROXY and
+    /// HTTPS_PROXY (and their lower-case forms) choose the egress, and NO_PROXY leaves
+    /// ProxyBox out, as `mondenkind env --proxy` does; nothing else of the environment
+    /// changes. A program that ignores those variables goes out as the environment does.
+    Exec {
+        /// The egress, by name; `mondenkind egress` lists them.
+        name: String,
+        /// The command and its arguments, after `--`.
+        #[arg(last = true, required = true, value_name = "COMMAND")]
+        command: Vec<String>,
     },
 }
 
@@ -467,6 +493,12 @@ enum Error {
         #[source]
         source: std::io::Error,
     },
+    #[error(
+        "egress {name} is not one this environment may go out through; `mondenkind egress` lists them, and `mondenkind status` the sets to ask for"
+    )]
+    NoEgress { name: String },
+    #[error("ProxyBox has no forward proxy to choose egress {0} at")]
+    NoForwardProxy(String),
     #[error("HOME is not set; pass --out")]
     NoHome,
     #[error("--env {0:?} is not NAME or NAME=SECRET, NAME a variable's name")]
@@ -741,6 +773,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             }
         }
         Command::Gcp(command) => return gcp(&client, command, cli.json).await,
+        Command::Egress { command } => return egress(&client, command, cli.json).await,
         Command::Jwt { command: None } => {
             let jwt = client.jwt().await?;
             if cli.json {
@@ -1805,6 +1838,136 @@ fn time(at: jiff::Timestamp) -> String {
     at.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
+async fn egress(
+    client: &Client,
+    command: Option<EgressCommand>,
+    json: bool,
+) -> Result<ExitCode, Error> {
+    let environment = client.environment().await?;
+    let Some(EgressCommand::Exec { name, command }) = command else {
+        if json {
+            println!("{}", serde_json::to_string_pretty(&environment.egresses)?);
+        } else if environment.egresses.is_empty() {
+            println!("no egresses");
+        } else {
+            print!("{}", render_egresses(&environment));
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+    let egress = environment
+        .egresses
+        .iter()
+        .find(|egress| egress.name == name && egress.granted)
+        .ok_or_else(|| Error::NoEgress { name: name.clone() })?;
+    if !egress.up {
+        eprintln!(
+            "mondenkind: egress {name} is not up ({}); its connections fail until it is",
+            egress.reason.as_deref().unwrap_or("no reason given")
+        );
+    }
+    let setup = client.setup().await?;
+    let variables = egress_variables(&setup, egress)?;
+    use std::os::unix::process::CommandExt;
+    let (program, args) = command.split_first().expect("clap asks for a command");
+    // Only returns when the command could not be started: then as env(1) does.
+    let source = std::process::Command::new(program)
+        .args(args)
+        .envs(variables)
+        .exec();
+    let code = match source.kind() {
+        std::io::ErrorKind::NotFound => 127,
+        _ => 126,
+    };
+    eprintln!(
+        "mondenkind: {}",
+        Error::Exec {
+            command: program.clone(),
+            source,
+        }
+    );
+    Ok(ExitCode::from(code))
+}
+
+/// The password of the proxy URL `egress exec` gives. ProxyBox reads the user alone; a
+/// password is there because Python's requests and Node's undici send no credentials for a
+/// URL without one, and the choice would be lost.
+const EGRESS_PROXY_PASSWORD: &str = "mondenkind";
+
+/// The proxy variables that choose `egress`: the user `egress-<name>` with a password, at
+/// the egress's own port where it has one and at the forward proxy otherwise, so that the
+/// choice is made by the credentials whichever listener the connection reaches; NO_PROXY
+/// leaving ProxyBox out.
+fn egress_variables(
+    setup: &api::Setup,
+    egress: &api::Egress,
+) -> Result<Vec<(&'static str, String)>, Error> {
+    let host = &setup.host;
+    let Some(port) = egress.proxy_port.or(setup.forward_proxy_port) else {
+        return Err(Error::NoForwardProxy(egress.name.clone()));
+    };
+    let proxy = format!(
+        "http://egress-{}:{EGRESS_PROXY_PASSWORD}@{host}:{port}",
+        egress.name
+    );
+    let no_proxy = format!("{host},localhost,127.0.0.1");
+    Ok(setup::PROXY_VARIABLES
+        .into_iter()
+        .map(|name| {
+            let value = if name.eq_ignore_ascii_case("no_proxy") {
+                no_proxy.clone()
+            } else {
+                proxy.clone()
+            };
+            (name, value)
+        })
+        .collect())
+}
+
+/// How an egress stands, in a few words.
+fn render_egress_state(egress: &api::Egress) -> String {
+    let mut words = Vec::new();
+    if !egress.granted {
+        words.push("not granted".to_owned());
+    }
+    words.push(match (egress.up, &egress.exit_node, &egress.reason) {
+        (true, Some(exit_node), _) => format!("up, through {exit_node}"),
+        (true, None, _) => "up".to_owned(),
+        (false, _, Some(reason)) => format!("not up: {reason}"),
+        (false, _, None) => "not up".to_owned(),
+    });
+    if let Some(port) = egress.proxy_port {
+        words.push(format!("port {port}"));
+    }
+    words.join("; ")
+}
+
+/// The egresses an environment may go out through, one a line, the one it goes out
+/// through marked.
+fn render_egresses(environment: &api::Environment) -> String {
+    let width = environment
+        .egresses
+        .iter()
+        .map(|egress| egress.name.len())
+        .max()
+        .unwrap_or(0);
+    environment
+        .egresses
+        .iter()
+        .map(|egress| {
+            let mark = if environment.egress.as_deref() == Some(egress.name.as_str()) {
+                "*"
+            } else {
+                " "
+            };
+            format!(
+                "{mark} {:width$}  {}\n",
+                egress.name,
+                render_egress_state(egress)
+            )
+        })
+        .collect()
+}
+
 fn render_status(environment: &api::Environment) -> String {
     let mut out = format!(
         "environment: {} (owner {})\n",
@@ -1834,6 +1997,22 @@ fn render_status(environment: &api::Environment) -> String {
         for forward in &node.forwards {
             out.push_str(&format!("  :{} -> {}\n", forward.port, forward.to));
         }
+    }
+    // The way out to the internet, when it is through an egress, and the others to choose.
+    if let Some(name) = &environment.egress {
+        let state = environment
+            .egresses
+            .iter()
+            .find(|egress| &egress.name == name)
+            .map(render_egress_state)
+            .unwrap_or_else(|| "not up".to_owned());
+        out.push_str(&format!(
+            "egress: {name} ({state}); connections to the internet go out there or fail\n"
+        ));
+    }
+    if !environment.egresses.is_empty() {
+        out.push_str("egresses (* this environment's own):\n");
+        out.push_str(&render_egresses(environment));
     }
     // What other environments connect to, where their sets reach this one.
     if let Some(serve) = &environment.serve {
@@ -2073,6 +2252,125 @@ mod tests {
     }
 
     #[test]
+    fn egresses_are_shown_and_chosen_by_port_or_by_user() {
+        let cli = Cli::try_parse_from([
+            "mondenkind",
+            "egress",
+            "exec",
+            "jp",
+            "--",
+            "curl",
+            "-s",
+            "https://example.com",
+        ])
+        .unwrap();
+        let Command::Egress {
+            command: Some(EgressCommand::Exec { name, command }),
+        } = cli.command
+        else {
+            panic!("not egress exec: {:?}", cli.command);
+        };
+        assert_eq!(name, "jp");
+        assert_eq!(command, ["curl", "-s", "https://example.com"]);
+        assert!(Cli::try_parse_from(["mondenkind", "egress", "exec", "jp"]).is_err());
+        assert!(Cli::try_parse_from(["mondenkind", "egress"]).is_ok());
+
+        let egress = |name: &str, granted: bool, up: bool, port: Option<u16>| api::Egress {
+            name: name.into(),
+            granted,
+            up,
+            reason: (!up).then(|| "jp-exit is offline".to_owned()),
+            exit_node: up.then(|| format!("{name}-exit.tail1234.ts.net")),
+            proxy_port: port,
+        };
+        let setup = api::Setup {
+            version: "0".into(),
+            cli_sha256: Default::default(),
+            host: "proxybox".into(),
+            api_port: 8080,
+            ntp_port: None,
+            forward_proxy_port: Some(3128),
+            transparent_tls_port: None,
+            transparent_http_port: None,
+            tcp_addresses: "198.18.0.0/16".into(),
+            tcp_transparent_port: None,
+        };
+        // The user name on the forward proxy, or the egress's own port.
+        let variables = egress_variables(&setup, &egress("jp", true, true, None)).unwrap();
+        assert_eq!(
+            variables,
+            [
+                (
+                    "HTTP_PROXY",
+                    "http://egress-jp:mondenkind@proxybox:3128".to_owned()
+                ),
+                (
+                    "HTTPS_PROXY",
+                    "http://egress-jp:mondenkind@proxybox:3128".to_owned()
+                ),
+                (
+                    "http_proxy",
+                    "http://egress-jp:mondenkind@proxybox:3128".to_owned()
+                ),
+                (
+                    "https_proxy",
+                    "http://egress-jp:mondenkind@proxybox:3128".to_owned()
+                ),
+                ("NO_PROXY", "proxybox,localhost,127.0.0.1".to_owned()),
+                ("no_proxy", "proxybox,localhost,127.0.0.1".to_owned()),
+            ]
+        );
+        // At the egress's own port the credentials choose it too, should the connection
+        // reach another listener.
+        let variables = egress_variables(&setup, &egress("jp", true, true, Some(3129))).unwrap();
+        assert_eq!(
+            variables[1],
+            (
+                "HTTPS_PROXY",
+                "http://egress-jp:mondenkind@proxybox:3129".to_owned()
+            )
+        );
+        let without = api::Setup {
+            forward_proxy_port: None,
+            ..setup
+        };
+        assert!(matches!(
+            egress_variables(&without, &egress("jp", true, true, None)),
+            Err(Error::NoForwardProxy(_))
+        ));
+
+        let environment = api::Environment {
+            id: "sandbox".into(),
+            owner: "user:alice".into(),
+            approvers: vec![],
+            groups: vec![],
+            tailnet: None,
+            serve: None,
+            reaches: vec![],
+            granted_sets: vec![],
+            requestable_sets: vec![],
+            egress: Some("jp".into()),
+            egresses: vec![
+                egress("jp", true, false, None),
+                egress("vultr-sgp", false, true, Some(3130)),
+            ],
+        };
+        assert_eq!(
+            render_egresses(&environment),
+            "* jp         not up: jp-exit is offline\n\
+             \x20 vultr-sgp  not granted; up, through vultr-sgp-exit.tail1234.ts.net; port 3130\n"
+        );
+        let text = render_status(&environment);
+        assert!(
+            text.contains(
+                "egress: jp (not up: jp-exit is offline); connections to the internet go out there or fail\n\
+                 egresses (* this environment's own):\n* jp "
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn status_is_rendered_as_a_table() {
         let environment = api::Environment {
             id: "sandbox".into(),
@@ -2099,6 +2397,8 @@ mod tests {
                     max_request_duration: None,
                 },
             ],
+            egress: None,
+            egresses: Vec::new(),
         };
         assert_eq!(
             render_status(&environment),
