@@ -31,6 +31,8 @@ use crate::tailnet::{JoinError, join_or_mint};
 const REJOIN: Duration = Duration::from_secs(30);
 /// How often how the egresses stand is looked at.
 const LOOK: Duration = Duration::from_secs(5);
+/// How long an egress's node has to say how it stands; one that does not is down for now.
+const LOOK_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// One egress, as the configuration declares it: its node, and the forward proxy ports whose
 /// connections all go out through it.
@@ -156,11 +158,31 @@ impl Egresses {
 
     /// Looks at how every egress stands, keeps it for [`Egresses::current`], and logs what
     /// changed.
+    ///
+    /// Every egress is asked at once, and each has a few seconds to answer: a node the
+    /// daemon is joining back answers only once it is back, and the others are not to wait
+    /// for it.
     pub async fn look(&self) {
-        for (name, egress) in &self.egresses {
-            let Some(now) = self.status(name).await else {
+        let asked = self.egresses.keys().map(|name| async move {
+            let now = match tokio::time::timeout(LOOK_TIMEOUT, self.status(name)).await {
+                Ok(now) => now,
+                Err(_elapsed) => {
+                    let egress = &self.egresses[name];
+                    Some(EgressStatus {
+                        up: false,
+                        reason: Some("its node did not say how it stands in time".to_owned()),
+                        exit_node: None,
+                        proxy_ports: egress.spec.proxy_ports.clone(),
+                    })
+                }
+            };
+            (name, now)
+        });
+        for (name, now) in futures_util::future::join_all(asked).await {
+            let Some(now) = now else {
                 continue;
             };
+            let egress = &self.egresses[name];
             let before = egress.status.lock().unwrap().replace(now.clone());
             let changed = before
                 .as_ref()
@@ -277,21 +299,34 @@ impl Egresses {
     /// Keeps the egresses: joins the nodes that could not join, every half minute, and looks
     /// at how every egress stands every few seconds.
     pub fn keep(self: &Arc<Self>) -> JoinHandle<()> {
+        self.keep_every(LOOK, REJOIN)
+    }
+
+    /// [`Egresses::keep`], looking every `look` and joining every `rejoin`. The two go on
+    /// side by side: a join can take a minute and more, and how the other egresses stand is
+    /// not to wait for it.
+    pub fn keep_every(self: &Arc<Self>, look: Duration, rejoin: Duration) -> JoinHandle<()> {
         let egresses = self.clone();
         tokio::spawn(async move {
-            let mut last_join = tokio::time::Instant::now();
-            loop {
-                egresses.look().await;
-                tokio::time::sleep(LOOK).await;
-                let missing = egresses
-                    .egresses
-                    .values()
-                    .any(|egress| egress.node.lock().unwrap().is_none());
-                if missing && last_join.elapsed() >= REJOIN {
-                    egresses.join_missing().await;
-                    last_join = tokio::time::Instant::now();
+            let looking = async {
+                loop {
+                    egresses.look().await;
+                    tokio::time::sleep(look).await;
                 }
-            }
+            };
+            let joining = async {
+                loop {
+                    tokio::time::sleep(rejoin).await;
+                    let missing = egresses
+                        .egresses
+                        .values()
+                        .any(|egress| egress.node.lock().unwrap().is_none());
+                    if missing {
+                        egresses.join_missing().await;
+                    }
+                }
+            };
+            tokio::join!(looking, joining);
         })
     }
 
@@ -422,6 +457,41 @@ pub(crate) mod tests {
         assert_eq!(tailnet.joined().len(), 2);
         egresses.look().await;
         assert!(egresses.current(&jp).unwrap().up);
+    }
+
+    /// Waits until `holds`, for up to five seconds.
+    async fn until(what: &str, holds: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !holds() {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn how_egresses_stand_is_kept_up_to_date_while_another_joins() {
+        let tailnet = Arc::new(FakeTailnet::new());
+        tailnet.set_exit_node("jp-exit", Ok(()));
+        // vultr-sgp's node never finishes joining.
+        tailnet.hang_joins_of("mondenkind-egress-vultr-sgp");
+        let egresses = Arc::new(Egresses::new(
+            tailnet.clone(),
+            tailnet.clone(),
+            "tag:mondenkind-egress".to_owned(),
+            vec![spec("jp", "jp-exit"), spec("vultr-sgp", "vultr-exit")],
+        ));
+        let keeping = egresses.keep_every(Duration::from_millis(20), Duration::from_millis(20));
+        let jp = EgressName::new("jp").unwrap();
+        until("jp up", || egresses.current(&jp).is_some_and(|s| s.up)).await;
+        assert!(
+            tailnet
+                .join_attempts()
+                .contains(&"mondenkind-egress-vultr-sgp".to_owned())
+        );
+        // While vultr-sgp's join hangs, a change of jp's is seen all the same.
+        tailnet.set_exit_node("jp-exit", Err("jp-exit is offline"));
+        until("jp down", || egresses.current(&jp).is_some_and(|s| !s.up)).await;
+        keeping.abort();
     }
 
     #[tokio::test]

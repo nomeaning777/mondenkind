@@ -52,6 +52,10 @@ struct Inner {
     /// Nodes the backend no longer runs, as a daemon that restarted and failed to join them
     /// again: asked about, they are unknown.
     lost: HashSet<String>,
+    /// Nodes whose joins never end.
+    hung: HashSet<String>,
+    /// The nodes asked to join, in order, whether they did or not.
+    join_attempts: Vec<String>,
     next_host: u8,
 }
 
@@ -146,6 +150,17 @@ impl FakeTailnet {
         self.inner.lock().unwrap().internet.insert(address, at);
     }
 
+    /// Has every join of the node `hostname` hang, as one the coordination server never
+    /// answers for.
+    pub fn hang_joins_of(&self, hostname: &str) {
+        self.inner.lock().unwrap().hung.insert(hostname.to_owned());
+    }
+
+    /// The nodes asked to join so far, in order, whether they did or not.
+    pub fn join_attempts(&self) -> Vec<String> {
+        self.inner.lock().unwrap().join_attempts.clone()
+    }
+
     /// Has the backend lose the node `hostname`, as a daemon that restarted and could not
     /// join it again: until it joins again, it is unknown.
     pub fn lose(&self, hostname: &str) {
@@ -201,6 +216,14 @@ impl Tailnet for FakeTailnet {
         config: NodeConfig,
         auth_key: Option<String>,
     ) -> Result<Arc<dyn Node>, TailnetError> {
+        let hangs = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.join_attempts.push(config.hostname.clone());
+            inner.hung.contains(&config.hostname)
+        };
+        if hangs {
+            std::future::pending::<()>().await;
+        }
         let mut inner = self.inner.lock().unwrap();
         if !inner.accepted_keys.is_empty()
             && !auth_key
