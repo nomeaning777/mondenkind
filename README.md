@@ -21,6 +21,8 @@ mondenkind provides:
 - Inbound access to isolated environments (SSH or other methods)
 - Connections from one environment to another, such as agents calling agents, where the
   one opens a port and the other's permission sets reach it ([docs/environments.md](docs/environments.md))
+- Egresses: an environment's connections to the internet, all or the ones that choose it, go
+  out through a Tailscale exit node, or fail ([docs/egress.md](docs/egress.md))
 
 # Architecture
 

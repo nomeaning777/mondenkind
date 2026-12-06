@@ -37,8 +37,8 @@ a host on raw TCP ports (`tcp`), call tools of a relayed MCP server (`mcp`), hol
 (`gcp`), use Google's hosts with pinned credentials (`gcp_hosts`), be named in tokens for
 an audience (`jwt`), reach the ports other environments open (`environments`: every
 environment of an owner, or one of them; carried by sets alone, never asked for by itself),
-hold a role at a Warpgate bastion (`warpgate`, carried by sets alone too), or use a
-principal's secret (`secrets`).
+hold a role at a Warpgate bastion (`warpgate`, carried by sets alone too), go out through an
+egress (`egress`, carried by sets alone too), or use a principal's secret (`secrets`).
 
 **Permission set** (`PermissionSet`) — A named template of permissions, secrets, environment
 variables (`env`), git configuration (`gitconfig`) and a request limit
@@ -166,6 +166,14 @@ reach them at all.
 where the user API is served and where ProxyBox's own calls go from. An environment's node,
 for each environment whose definition asks for one, is its name on the tailnet, the way
 approvers reach it (`forward`), and its one way to private names.
+
+**Egress** (`[tailscale.egress.<name>]`) — A way out to the internet through one of the
+tailnet's exit nodes, named by its MagicDNS name, with a node of ProxyBox's own that uses it
+(the **egress node**). An environment goes out through one when its definition names it
+(`egress`, `mondenkind/egress`) or a connection chooses it (the proxy user name
+`egress-<name>`, the egress's own port, `mondenkind egress exec`), while a set of its gives
+it; while it is not up, those connections fail rather than go out directly
+(`docs/egress.md`).
 
 **Relay** — Two things: ProxyBox relaying an **MCP server** to environments
 (`/v1/mcp/<name>`, tools checked, credentials injected); and `mondenkind relay`, the

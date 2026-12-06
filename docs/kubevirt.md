@@ -139,6 +139,9 @@ virt-launcher pod, owned and shaped as its annotations say, within what the file
   also the VM's one way to what lives on the tailnet (a GitHub Enterprise Server behind a
   subnet router, say): a VM without one reaches nothing there
   ([tailscale.md](tailscale.md#names-on-the-tailnet)).
+- `mondenkind/egress: "jp"` has every connection of the VM's to the internet go out through
+  the egress `jp`, a Tailscale exit node ([egress.md](egress.md)), while a set of its
+  owner's gives it; otherwise they fail, and none goes out directly.
 - `mondenkind/serve: "9900"` opens the VM's port 9900 to other environments, under the
   name `<environment>.env.mondenkind.internal` (`"9900, 80:8080"` opens two, the second
   leading to 8080 in the VM). Which environments reach it is for their permission sets to say

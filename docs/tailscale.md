@@ -207,6 +207,14 @@ The ACL still has to allow the traffic: a rule such as
 `{"action": "accept", "src": ["autogroup:member"], "dst": ["tag:mondenkind-env:22"]}` lets
 members reach port 22 of every environment node; ProxyBox then narrows it to the approvers.
 
+## Egresses
+
+ProxyBox can also send environments' connections to the internet through the tailnet's exit
+nodes, each from a node of its own (`[tailscale.egress.<name>]`, tagged `egress_tag`):
+for a whole environment, whose definition names the egress, or for the connections that
+choose it. Such connections go out through the exit node or fail; they never go out directly
+instead. [egress.md](egress.md) is the guide.
+
 ## Who you are
 
 Only a person's own device counts. Tagged devices (servers, CI runners, agent hosts) are
