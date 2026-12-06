@@ -17,7 +17,7 @@ ProxyBox keeps a trail of what was decided, applied, handed out and used, in its
 | `secret.injected`     | ProxyBox put a secret into an environment's request          | the secret, the host (`detail.host`); counted                                                                                                         |
 | `ssh.signed`          | ProxyBox signed a login with an SSH key it holds             | the key (a secret, or `warpgate:<user>`), where to (`detail.to`: `login@host:port`); counted                                                          |
 | `token.issued`        | ProxyBox issued a token                                      | `jwt:<audience>` or `gcp:<role>`, where it went (`detail.to`: `api` or the host); counted                                                             |
-| `access.allowed`      | an environment's attempt went through                        | the host (with the port for raw TCP), MCP server or egress (`egress:<name>`, `docs/egress.md`), what it was (`detail.what`); counted                  |
+| `access.allowed`      | an environment's attempt went through                        | the host (with the port for raw TCP), MCP server, or egress a connection was allowed through (`egress:<name>`); what it was (`detail.what`); counted  |
 | `access.refused`      | ProxyBox said no                                             | as above, and why (`detail.reason`); counted                                                                                                          |
 | `access.failed`       | allowed, but it did not work                                 | as above, and why; counted                                                                                                                            |
 

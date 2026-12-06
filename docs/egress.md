@@ -65,8 +65,12 @@ What does not change:
 
 The exit node sees every connection come from the egress node, not from the environment.
 Which environment made it is in ProxyBox's log, in the environment's own (`mondenkind
-env-log`, an entry for `egress:jp`) and on the audit trail (`access.allowed` for
-`egress:jp`, by environment and hour; `docs/audit.md`).
+env-log`, an entry for `egress:jp`) and on the audit trail (`docs/audit.md`). The trail's
+`access.allowed` for `egress:jp` is the number of connections, by environment and hour, that
+were allowed to go out through the egress, counted when each was allowed, as for a host: a
+tunnel once it is connected, a connection that is looked into before its first request. It
+is not the number that got anything through: one whose requests then failed is counted too,
+and its failures as `access.failed`.
 
 ## Configuring ProxyBox
 
