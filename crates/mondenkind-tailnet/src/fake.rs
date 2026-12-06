@@ -6,7 +6,7 @@
 //! know ([`FakeTailnet::add_public_name`]) and the public addresses that lead to a loopback
 //! listener ([`FakeTailnet::add_internet`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
@@ -49,6 +49,9 @@ struct Inner {
     internet: HashMap<SocketAddr, SocketAddr>,
     /// The names the nodes were asked to resolve: (node, name).
     looked_up: Vec<(String, String)>,
+    /// Nodes the backend no longer runs, as a daemon that restarted and failed to join them
+    /// again: asked about, they are unknown.
+    lost: HashSet<String>,
     next_host: u8,
 }
 
@@ -143,6 +146,12 @@ impl FakeTailnet {
         self.inner.lock().unwrap().internet.insert(address, at);
     }
 
+    /// Has the backend lose the node `hostname`, as a daemon that restarted and could not
+    /// join it again: until it joins again, it is unknown.
+    pub fn lose(&self, hostname: &str) {
+        self.inner.lock().unwrap().lost.insert(hostname.to_owned());
+    }
+
     /// The names the nodes were asked to resolve, in order: (the node's hostname, the name).
     pub fn looked_up(&self) -> Vec<(String, String)> {
         self.inner.lock().unwrap().looked_up.clone()
@@ -204,6 +213,7 @@ impl Tailnet for FakeTailnet {
         }
         inner.next_host += 1;
         let host = inner.next_host;
+        inner.lost.remove(&config.hostname);
         inner.joined.push(config.clone());
         Ok(Arc::new(FakeNode {
             hostname: config.hostname,
@@ -407,6 +417,12 @@ impl Node for FakeNode {
     }
 
     async fn exit_node(&self) -> Result<Option<ExitNodeState>, TailnetError> {
+        if self.tailnet.lock().unwrap().lost.contains(&self.hostname) {
+            return Err(TailnetError::UnknownPeer(format!(
+                "no node named {}",
+                self.hostname
+            )));
+        }
         let (Some(exit), Some(state)) = (self.exit_node.as_ref(), self.exit_state()) else {
             return Ok(None);
         };

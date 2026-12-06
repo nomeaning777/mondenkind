@@ -10,7 +10,9 @@
 //! fail. Nothing goes out directly in its stead.
 //!
 //! The nodes are joined when ProxyBox starts. One that cannot join is tried again every
-//! half minute; once joined, the tailnet daemon brings it back after the daemon restarts.
+//! half minute; once joined, the tailnet daemon brings it back after the daemon restarts,
+//! and one the daemon could not bring back is joined again from here, as one that never
+//! joined.
 //! How each egress stands is looked at every few seconds, logged when it changes, and kept
 //! for the APIs to show ([`Egresses::current`]).
 
@@ -19,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mondenkind_core::EgressName;
-use mondenkind_tailnet::{AuthKeys, Node, NodeConfig, Tailnet};
+use mondenkind_tailnet::{AuthKeys, Node, NodeConfig, Tailnet, TailnetError};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -202,6 +204,21 @@ impl Egresses {
                 exit_node: None,
                 proxy_ports,
             },
+            // The daemon does not run the node any more: it restarted and could not join it
+            // again. Joined again from here, as one that never joined.
+            Err(TailnetError::UnknownPeer(_)) => {
+                let mut held = egress.node.lock().unwrap();
+                if held.as_ref().is_some_and(|held| Arc::ptr_eq(held, &node)) {
+                    warn!(egress = %name, hostname = %egress.spec.node.hostname, "the tailnet daemon does not run the egress node any more; it is joined again");
+                    *held = None;
+                }
+                EgressStatus {
+                    up: false,
+                    reason: Some("its node is not on the tailnet".to_owned()),
+                    exit_node: None,
+                    proxy_ports,
+                }
+            }
             Err(error) => EgressStatus {
                 up: false,
                 reason: Some(format!("its node did not say: {error}")),
@@ -373,6 +390,38 @@ pub(crate) mod tests {
         assert_eq!(tailnet.joined().len(), 1);
         egresses.shutdown().await;
         assert!(matches!(egresses.way(&jp), Way::NotJoined));
+    }
+
+    #[tokio::test]
+    async fn an_egress_node_the_daemon_lost_is_joined_again() {
+        let tailnet = Arc::new(FakeTailnet::new());
+        tailnet.set_exit_node("jp-exit", Ok(()));
+        let egresses = Egresses::new(
+            tailnet.clone(),
+            tailnet.clone(),
+            "tag:mondenkind-egress".to_owned(),
+            vec![spec("jp", "jp-exit")],
+        );
+        let jp = EgressName::new("jp").unwrap();
+        egresses.join_missing().await;
+        egresses.look().await;
+        assert!(egresses.current(&jp).unwrap().up);
+
+        // The daemon restarted and could not join it again: once that is seen, the egress is
+        // down and its node is one to join.
+        tailnet.lose("mondenkind-egress-jp");
+        egresses.look().await;
+        let status = egresses.current(&jp).unwrap();
+        assert!(!status.up);
+        assert_eq!(
+            status.reason.as_deref(),
+            Some("its node is not on the tailnet")
+        );
+        assert!(matches!(egresses.way(&jp), Way::NotJoined));
+        assert!(egresses.join_missing().await.is_empty());
+        assert_eq!(tailnet.joined().len(), 2);
+        egresses.look().await;
+        assert!(egresses.current(&jp).unwrap().up);
     }
 
     #[tokio::test]
