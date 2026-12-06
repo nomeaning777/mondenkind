@@ -6,7 +6,7 @@
 //! know ([`FakeTailnet::add_public_name`]) and the public addresses that lead to a loopback
 //! listener ([`FakeTailnet::add_internet`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
@@ -49,6 +49,13 @@ struct Inner {
     internet: HashMap<SocketAddr, SocketAddr>,
     /// The names the nodes were asked to resolve: (node, name).
     looked_up: Vec<(String, String)>,
+    /// Nodes the backend no longer runs, as a daemon that restarted and failed to join them
+    /// again: asked about, they are unknown.
+    lost: HashSet<String>,
+    /// Nodes whose joins never end.
+    hung: HashSet<String>,
+    /// The nodes asked to join, in order, whether they did or not.
+    join_attempts: Vec<String>,
     next_host: u8,
 }
 
@@ -143,6 +150,23 @@ impl FakeTailnet {
         self.inner.lock().unwrap().internet.insert(address, at);
     }
 
+    /// Has every join of the node `hostname` hang, as one the coordination server never
+    /// answers for.
+    pub fn hang_joins_of(&self, hostname: &str) {
+        self.inner.lock().unwrap().hung.insert(hostname.to_owned());
+    }
+
+    /// The nodes asked to join so far, in order, whether they did or not.
+    pub fn join_attempts(&self) -> Vec<String> {
+        self.inner.lock().unwrap().join_attempts.clone()
+    }
+
+    /// Has the backend lose the node `hostname`, as a daemon that restarted and could not
+    /// join it again: until it joins again, it is unknown.
+    pub fn lose(&self, hostname: &str) {
+        self.inner.lock().unwrap().lost.insert(hostname.to_owned());
+    }
+
     /// The names the nodes were asked to resolve, in order: (the node's hostname, the name).
     pub fn looked_up(&self) -> Vec<(String, String)> {
         self.inner.lock().unwrap().looked_up.clone()
@@ -192,6 +216,14 @@ impl Tailnet for FakeTailnet {
         config: NodeConfig,
         auth_key: Option<String>,
     ) -> Result<Arc<dyn Node>, TailnetError> {
+        let hangs = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.join_attempts.push(config.hostname.clone());
+            inner.hung.contains(&config.hostname)
+        };
+        if hangs {
+            std::future::pending::<()>().await;
+        }
         let mut inner = self.inner.lock().unwrap();
         if !inner.accepted_keys.is_empty()
             && !auth_key
@@ -204,6 +236,7 @@ impl Tailnet for FakeTailnet {
         }
         inner.next_host += 1;
         let host = inner.next_host;
+        inner.lost.remove(&config.hostname);
         inner.joined.push(config.clone());
         Ok(Arc::new(FakeNode {
             hostname: config.hostname,
@@ -407,6 +440,12 @@ impl Node for FakeNode {
     }
 
     async fn exit_node(&self) -> Result<Option<ExitNodeState>, TailnetError> {
+        if self.tailnet.lock().unwrap().lost.contains(&self.hostname) {
+            return Err(TailnetError::UnknownPeer(format!(
+                "no node named {}",
+                self.hostname
+            )));
+        }
         let (Some(exit), Some(state)) = (self.exit_node.as_ref(), self.exit_state()) else {
             return Ok(None);
         };
