@@ -58,8 +58,10 @@ What does not change:
 - **ProxyBox's own calls** go out as before, over the host's network: the tokens of GitHub
   Apps, Google's and PagerDuty's tokens, the calls to Warpgate's API, and the MCP servers
   ProxyBox relays.
-- **ProxyBox's DNS** answers the environment as before. Where a connection goes is decided
-  again when it is made, at the egress.
+- **The environment's own lookups** go to ProxyBox's DNS and on to its usual upstream, not
+  through the egress: an egress chooses where connections come from, and does not hide the
+  names an environment looks up. The address a connection goes to is resolved again when it
+  is made, at the egress.
 
 The exit node sees every connection come from the egress node, not from the environment.
 Which environment made it is in ProxyBox's log, in the environment's own (`mondenkind
