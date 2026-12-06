@@ -83,7 +83,7 @@ RUN apk add --no-cache iptables iproute2
 # The Tailscale side of ProxyBox: a Go daemon on tsnet that ProxyBox runs as its child
 # (docs/tailscale.md). Static, so that it needs nothing of the runtime image. Go is the version
 # mise.toml names, as Rust is above; change both together.
-FROM golang:1.27.4-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee AS gobuilder
+FROM golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS gobuilder
 WORKDIR /app
 
 COPY go.mod go.sum ./
