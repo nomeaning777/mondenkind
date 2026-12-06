@@ -87,6 +87,34 @@ impl Reachability {
             .map(|host| SocketAddr::new(*host, port))
             .collect()
     }
+
+    /// The port `index` places into the range, if the range goes that far.
+    pub fn port(&self, index: usize) -> Option<u16> {
+        let port = usize::from(*self.ports.start()).checked_add(index)?;
+        u16::try_from(port)
+            .ok()
+            .filter(|port| port <= self.ports.end())
+    }
+
+    /// The same hosts, with the ports after the first `taken`: none left (an empty range)
+    /// when those use the range up, even at the top of the port numbers.
+    pub fn after(&self, taken: usize) -> Self {
+        let ports = match self.port(taken) {
+            Some(first) => first..=*self.ports.end(),
+            None => Self::no_ports(),
+        };
+        Self {
+            ports,
+            hosts: self.hosts.clone(),
+        }
+    }
+
+    /// An empty range of ports.
+    fn no_ports() -> std::ops::RangeInclusive<u16> {
+        #[allow(clippy::reversed_empty_ranges)]
+        let none = 1..=0;
+        none
+    }
 }
 
 /// The environments' nodes: one per environment whose definition asks for one, kept in line
@@ -477,10 +505,23 @@ async fn forward(mut stream: Stream, to: SocketAddr) -> std::io::Result<(u64, u6
 pub enum NodeError {
     #[error("hostname {0:?} is one of ProxyBox's own nodes'")]
     Reserved(String),
-    #[error("no free UDP port in {}-{}; widen [tailscale] udp_ports", .0.start(), .0.end())]
+    #[error("{}", no_port(.0))]
     NoPort(std::ops::RangeInclusive<u16>),
     #[error("{0}")]
     Join(#[source] JoinError),
+}
+
+/// Why a node got no port of `ports`.
+fn no_port(ports: &std::ops::RangeInclusive<u16>) -> String {
+    if ports.is_empty() {
+        "no UDP port of [tailscale] udp_ports is left for the environments' nodes after ProxyBox's own and the egress nodes; widen udp_ports".to_owned()
+    } else {
+        format!(
+            "no free UDP port in {}-{}; widen [tailscale] udp_ports",
+            ports.start(),
+            ports.end()
+        )
+    }
 }
 
 /// The tailnet address a connection to a node comes from, as `ConnectInfo<TailnetPeer>`.
@@ -709,6 +750,29 @@ mod tests {
         assert_eq!(last.hostname, "c");
         assert_eq!(last.udp_port, gone.udp_port);
         nodes.shutdown().await;
+    }
+
+    #[test]
+    fn ports_are_taken_from_the_range_up_to_its_top() {
+        let reach = |first, last| Reachability {
+            ports: first..=last,
+            hosts: vec!["203.0.113.5".parse().unwrap()],
+        };
+        let top = reach(65534, 65535);
+        assert_eq!(top.port(0), Some(65534));
+        assert_eq!(top.port(1), Some(65535));
+        assert_eq!(top.port(2), None);
+        assert_eq!(top.after(1).ports, 65535..=65535);
+        assert_eq!(top.after(1).hosts, top.hosts);
+        // Used up at the top of the port numbers: nothing left, and no overflow.
+        assert!(top.after(2).ports.is_empty());
+        assert!(reach(65535, 65535).after(1).ports.is_empty());
+        assert!(top.after(usize::MAX).ports.is_empty());
+        assert_eq!(reach(41700, 41709).after(3).ports, 41703..=41709);
+        assert_eq!(
+            NodeError::NoPort(top.after(2).ports).to_string(),
+            "no UDP port of [tailscale] udp_ports is left for the environments' nodes after ProxyBox's own and the egress nodes; widen udp_ports"
+        );
     }
 
     #[tokio::test]

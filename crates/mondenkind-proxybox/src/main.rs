@@ -1352,17 +1352,10 @@ async fn start_tailscale(
     });
     // Then the egress nodes, one port each in name order, and the environments' nodes the
     // rest.
-    let egress_count = config.egress.len() as u16;
-    let (own_port, environments_reachability) = match &reachability {
-        Some(reach) => (
-            Some(reach.ports.start().to_owned()),
-            Some(Reachability {
-                ports: reach.ports.start() + 1 + egress_count..=*reach.ports.end(),
-                hosts: reach.hosts.clone(),
-            }),
-        ),
-        None => (None, None),
-    };
+    let own_port = reachability.as_ref().and_then(|reach| reach.port(0));
+    let environments_reachability = reachability
+        .as_ref()
+        .map(|reach| reach.after(1 + config.egress.len()));
     let egress_specs: Vec<EgressSpec> = config
         .egress
         .iter()
@@ -1370,7 +1363,7 @@ async fn start_tailscale(
         .map(|(index, (name, egress))| {
             let udp_port = reachability
                 .as_ref()
-                .map(|reach| reach.ports.start() + 1 + index as u16);
+                .and_then(|reach| reach.port(1 + index));
             EgressSpec {
                 name: mondenkind_core::EgressName::new(name.as_str())
                     .expect("the configuration's check takes egress names that are names"),
