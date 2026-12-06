@@ -62,8 +62,9 @@ What does not change:
   again when it is made, at the egress.
 
 The exit node sees every connection come from the egress node, not from the environment.
-Which environment made it is in ProxyBox's log and in the environment's own
-(`mondenkind env-log`).
+Which environment made it is in ProxyBox's log, in the environment's own (`mondenkind
+env-log`, an entry for `egress:jp`) and on the audit trail (`access.allowed` for
+`egress:jp`, by environment and hour; `docs/audit.md`).
 
 ## Configuring ProxyBox
 
