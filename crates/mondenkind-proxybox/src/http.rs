@@ -1383,9 +1383,11 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
 /// was chosen, and the environment held it, when the connection was made; the connection
 /// may last longer than either. Each request is let through only while the environment
 /// still holds the egress (an approval that gave it may have ended) and the egress is up
-/// (its exit node may have gone, or no longer fit), and is then checked as any other.
-/// Which egress is the connection's does not change: a change of the environment's own
-/// egress takes effect from the next connection, as for a tunnel.
+/// (its exit node may have gone, or no longer fit), and is then checked as any other. Both
+/// are about the environment the connection was made for: a request from an address that
+/// has since passed to another environment is refused, since the request would be checked
+/// as that one's. Which egress is the connection's does not change: a change of the
+/// environment's own egress takes effect from the next connection, as for a tunnel.
 struct ThroughEgress {
     inner: Arc<dyn RequestHandler>,
     egress: EgressName,
@@ -1396,13 +1398,38 @@ struct ThroughEgress {
 }
 
 impl ThroughEgress {
-    /// Whether a request to `host` may still go out through the egress.
-    fn still_out(&self, host: &str) -> Result<(), Rejection> {
+    /// Whether a request from `peer` to `host` may still go out through the egress.
+    fn still_out(&self, peer: SocketAddr, host: &str) -> Result<(), Rejection> {
         let (egress, environment) = (&self.egress, &self.environment);
         let example = |event: Event| event.example(host.to_owned());
-        let granted = read(&self.policy)
-            .check_egress(environment, egress, Timestamp::now())
-            .is_allowed();
+        let (now_of, granted) = {
+            let policy = read(&self.policy);
+            (
+                policy.identify(peer.ip()).map(|e| e.id.clone()),
+                policy
+                    .check_egress(environment, egress, Timestamp::now())
+                    .is_allowed(),
+            )
+        };
+        if now_of.as_ref() != Some(environment) {
+            info!(%environment, now = ?now_of, %peer, %host, %egress, "rejected: the address is another environment's since the connection was made");
+            if let Some(now_of) = &now_of {
+                self.env_log.record(
+                    now_of,
+                    example(
+                        Event::refused(
+                            What::Http,
+                            Subject::Egress(egress.clone()),
+                            "the connection was made for another environment",
+                        )
+                        .advice("connect again"),
+                    ),
+                );
+            }
+            return Err(forbidden(
+                "this connection was made for another environment; connect again",
+            ));
+        }
         if !granted {
             info!(%environment, %host, %egress, "rejected: the egress is no longer granted to the environment");
             self.env_log.record(
@@ -1451,7 +1478,7 @@ impl RequestHandler for ThroughEgress {
         host: &str,
         request: &mut http::request::Parts,
     ) -> Result<Inspection, Rejection> {
-        self.still_out(host)?;
+        self.still_out(peer, host)?;
         self.inner.inspect(peer, host, request).await
     }
 
@@ -8213,6 +8240,87 @@ members = ["alice"]
         out.egresses.look().await;
         ask(interception).await.unwrap();
         assert!(f.dialed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_from_an_address_that_passed_to_another_environment_is_refused() {
+        use mondenkind_store::audit::Via;
+
+        let out = going_out(Ok(())).await;
+        out.egresses.look().await;
+        let policy = policy_going_out(Some("jp"), &["jp"]);
+        let f = fixture_on(
+            policy.clone(),
+            Ok(answer(vec![a("api.example.org.", PUBLIC_2)])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let tls = Arc::new(mondenkind_tls::Authority::ephemeral().unwrap())
+            .server_config()
+            .unwrap();
+        let handler = f
+            .handler
+            .with_egresses(out.egresses.clone())
+            .with_tls(tls, minter());
+        let Connection::Intercept { interception } = handler
+            .connect(target(DEV_IP, "api.example.org", 443))
+            .await
+            .unwrap()
+        else {
+            panic!("not looked into");
+        };
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let ask = |interception: Interception| async move {
+            let mut request = parts("GET", "/v1/items");
+            interception
+                .requests
+                .inspect(peer, "api.example.org", &mut request)
+                .await
+        };
+        ask(interception.clone()).await.unwrap();
+
+        // `dev` moves to another address and `dev2` takes its own; both hold the egress and
+        // the host. The connection was made for `dev`: its next request is refused.
+        let definitions = crate::definitions::DefinitionsFile::parse(
+            r#"
+            [permission_sets.api]
+            http = [{ domain = "api.example.org", methods = ["GET"], paths = ["/v1/**"] }]
+            [permission_sets.egress-jp]
+            egress = ["jp"]
+            [users.alice]
+            permission_sets = ["api", "egress-jp"]
+            [environments.dev]
+            owner = "user:alice"
+            addresses = ["10.0.0.9/32"]
+            egress = "jp"
+            [environments.dev2]
+            owner = "user:alice"
+            addresses = ["10.0.0.5/32"]
+            egress = "jp"
+            "#,
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        crate::state::write(&policy)
+            .replace_definitions(definitions, Via::AdminApi, None)
+            .unwrap();
+        let rejection = ask(interception).await.unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            rejection.reason,
+            "this connection was made for another environment; connect again"
+        );
+        // A new connection from the address is `dev2`'s, and goes through.
+        let Connection::Intercept { interception } = handler
+            .connect(target(DEV_IP, "api.example.org", 443))
+            .await
+            .unwrap()
+        else {
+            panic!("not looked into");
+        };
+        ask(interception).await.unwrap();
     }
 
     #[tokio::test]
