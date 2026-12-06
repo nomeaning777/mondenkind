@@ -87,6 +87,34 @@ impl Reachability {
             .map(|host| SocketAddr::new(*host, port))
             .collect()
     }
+
+    /// The port `index` places into the range, if the range goes that far.
+    pub fn port(&self, index: usize) -> Option<u16> {
+        let port = usize::from(*self.ports.start()).checked_add(index)?;
+        u16::try_from(port)
+            .ok()
+            .filter(|port| port <= self.ports.end())
+    }
+
+    /// The same hosts, with the ports after the first `taken`: none left (an empty range)
+    /// when those use the range up, even at the top of the port numbers.
+    pub fn after(&self, taken: usize) -> Self {
+        let ports = match self.port(taken) {
+            Some(first) => first..=*self.ports.end(),
+            None => Self::no_ports(),
+        };
+        Self {
+            ports,
+            hosts: self.hosts.clone(),
+        }
+    }
+
+    /// An empty range of ports.
+    fn no_ports() -> std::ops::RangeInclusive<u16> {
+        #[allow(clippy::reversed_empty_ranges)]
+        let none = 1..=0;
+        none
+    }
 }
 
 /// The environments' nodes: one per environment whose definition asks for one, kept in line
@@ -98,8 +126,9 @@ pub struct Nodes {
     tailnet: Arc<dyn Tailnet>,
     keys: Arc<dyn AuthKeys>,
     tag: String,
-    /// ProxyBox's own hostname, which no environment may take.
-    reserved: String,
+    /// The hostnames of ProxyBox's own nodes (its node, the egress nodes), which no
+    /// environment may take.
+    reserved: BTreeSet<String>,
     /// Says who may be let through a forward; who is behind a connection, the node asks.
     policy: SharedPolicy,
     /// Fixed UDP ports and the addresses that lead to them, when nodes are to be reached
@@ -146,12 +175,18 @@ impl Nodes {
             tailnet,
             keys,
             tag,
-            reserved,
+            reserved: BTreeSet::from([reserved]),
             policy,
             nodes: Mutex::new(BTreeMap::new()),
             syncing: tokio::sync::Mutex::new(()),
             reachability: None,
         }
+    }
+
+    /// Keeps `hostnames` from the environments too: those of ProxyBox's other nodes.
+    pub fn reserving(mut self, hostnames: impl IntoIterator<Item = String>) -> Self {
+        self.reserved.extend(hostnames);
+        self
     }
 
     /// Gives the environments' nodes fixed UDP ports and static endpoints.
@@ -235,8 +270,8 @@ impl Nodes {
             .filter_map(|managed| managed.config.udp_port)
             .collect();
         for (environment, spec) in missing {
-            if spec.hostname == self.reserved {
-                warn!(%environment, hostname = %spec.hostname, "environment node not started: the hostname is ProxyBox's own");
+            if self.reserved.contains(&spec.hostname) {
+                warn!(%environment, hostname = %spec.hostname, "environment node not started: the hostname is one of ProxyBox's own nodes'");
                 failed.push((environment, NodeError::Reserved(spec.hostname)));
                 continue;
             }
@@ -468,12 +503,25 @@ async fn forward(mut stream: Stream, to: SocketAddr) -> std::io::Result<(u64, u6
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
-    #[error("hostname {0:?} is ProxyBox's own node")]
+    #[error("hostname {0:?} is one of ProxyBox's own nodes'")]
     Reserved(String),
-    #[error("no free UDP port in {}-{}; widen [tailscale] udp_ports", .0.start(), .0.end())]
+    #[error("{}", no_port(.0))]
     NoPort(std::ops::RangeInclusive<u16>),
     #[error("{0}")]
     Join(#[source] JoinError),
+}
+
+/// Why a node got no port of `ports`.
+fn no_port(ports: &std::ops::RangeInclusive<u16>) -> String {
+    if ports.is_empty() {
+        "no UDP port of [tailscale] udp_ports is left for the environments' nodes after ProxyBox's own and the egress nodes; widen udp_ports".to_owned()
+    } else {
+        format!(
+            "no free UDP port in {}-{}; widen [tailscale] udp_ports",
+            ports.start(),
+            ports.end()
+        )
+    }
 }
 
 /// The tailnet address a connection to a node comes from, as `ConnectInfo<TailnetPeer>`.
@@ -704,6 +752,29 @@ mod tests {
         nodes.shutdown().await;
     }
 
+    #[test]
+    fn ports_are_taken_from_the_range_up_to_its_top() {
+        let reach = |first, last| Reachability {
+            ports: first..=last,
+            hosts: vec!["203.0.113.5".parse().unwrap()],
+        };
+        let top = reach(65534, 65535);
+        assert_eq!(top.port(0), Some(65534));
+        assert_eq!(top.port(1), Some(65535));
+        assert_eq!(top.port(2), None);
+        assert_eq!(top.after(1).ports, 65535..=65535);
+        assert_eq!(top.after(1).hosts, top.hosts);
+        // Used up at the top of the port numbers: nothing left, and no overflow.
+        assert!(top.after(2).ports.is_empty());
+        assert!(reach(65535, 65535).after(1).ports.is_empty());
+        assert!(top.after(usize::MAX).ports.is_empty());
+        assert_eq!(reach(41700, 41709).after(3).ports, 41703..=41709);
+        assert_eq!(
+            NodeError::NoPort(top.after(2).ports).to_string(),
+            "no UDP port of [tailscale] udp_ports is left for the environments' nodes after ProxyBox's own and the egress nodes; widen udp_ports"
+        );
+    }
+
     #[tokio::test]
     async fn environment_nodes_follow_the_definitions() {
         let tailnet = Arc::new(FakeTailnet::new());
@@ -723,16 +794,20 @@ mod tests {
                 .collect::<BTreeSet<_>>()
         };
 
-        // Two join with minted keys; the one after ProxyBox's own name does not.
+        // Two join with minted keys; the ones after ProxyBox's own name and an egress node's
+        // do not.
+        let nodes = nodes.reserving(["mondenkind-egress-jp".to_owned()]);
         let failed = nodes
             .sync(BTreeMap::from([
                 (env("dev"), spec("dev", vec![])),
                 (env("shared"), spec("shared", vec![])),
                 (env("clash"), spec("mondenkind", vec![])),
+                (env("clash-2"), spec("mondenkind-egress-jp", vec![])),
             ]))
             .await;
-        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed.len(), 2, "{failed:?}");
         assert!(matches!(failed[0], (ref id, NodeError::Reserved(_)) if *id == env("clash")));
+        assert!(matches!(failed[1], (ref id, NodeError::Reserved(_)) if *id == env("clash-2")));
         let joined = tailnet.joined();
         assert_eq!(
             hostnames(joined.clone()),

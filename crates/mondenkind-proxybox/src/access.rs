@@ -182,7 +182,65 @@ pub(crate) mod tests {
         shared_in_memory_with(dev_policy(), definitions)
     }
 
+    /// The same, with `dev` going out through egress `named`, as its definition's `egress`
+    /// says, when one is named; the sets `egress-jp` and `egress-vultr-sgp` give the
+    /// egresses `jp` and `vultr-sgp`, of which alice holds those `held` names, and may ask
+    /// for the other.
+    pub(crate) fn policy_going_out(named: Option<&str>, held: &[&str]) -> SharedPolicy {
+        policy_going_out_with_node(named, held, false)
+    }
+
+    /// The same, with a tailnet node for `dev`, hostname `dev`, when `node` says so.
+    pub(crate) fn policy_going_out_with_node(
+        named: Option<&str>,
+        held: &[&str],
+        node: bool,
+    ) -> SharedPolicy {
+        let egress = |name: &str| mondenkind_core::EgressName::new(name).unwrap();
+        let set = |name: &str| PermissionSetId::new(format!("egress-{name}")).unwrap();
+        let sets = ["jp", "vultr-sgp"]
+            .map(|name| PermissionSet::new(set(name), vec![Permission::Egress(egress(name))]));
+        let (granted, requestable): (Vec<_>, Vec<_>) = ["jp", "vultr-sgp"]
+            .into_iter()
+            .partition(|name| held.contains(name));
+        let policy = dev_policy_with(
+            sets.to_vec(),
+            granted.into_iter().map(set).collect(),
+            requestable.into_iter().map(set).collect(),
+        );
+        let definitions = mondenkind_store::Definitions {
+            egress: named
+                .map(|name| (EnvironmentId::new("dev").unwrap(), egress(name)))
+                .into_iter()
+                .collect(),
+            nodes: node
+                .then(|| {
+                    (
+                        EnvironmentId::new("dev").unwrap(),
+                        mondenkind_store::NodeSpec {
+                            hostname: "dev".to_owned(),
+                            forwards: Vec::new(),
+                        },
+                    )
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        shared_in_memory_with(policy, definitions)
+    }
+
     fn dev_policy() -> Policy {
+        dev_policy_with(Vec::new(), Vec::new(), Vec::new())
+    }
+
+    /// `dev`'s policy, with more sets, of which alice holds `granted` and may ask for
+    /// `requestable`.
+    fn dev_policy_with(
+        sets: Vec<PermissionSet>,
+        granted: Vec<PermissionSetId>,
+        requestable: Vec<PermissionSetId>,
+    ) -> Policy {
         let alice = Principal::User(UserId::new("alice").unwrap());
         let web = PermissionSet::new(
             PermissionSetId::new("web").unwrap(),
@@ -216,16 +274,19 @@ pub(crate) mod tests {
         dev.addresses
             .insert(format!("{DEV_IP}/32").parse().unwrap());
         Policy::new(
-            vec![web, api, db],
+            [web, api, db].into_iter().chain(sets).collect(),
             BTreeMap::from([(
                 alice,
                 Attachment {
-                    granted: vec![
+                    granted: [
                         PermissionSetId::new("web").unwrap(),
                         PermissionSetId::new("api").unwrap(),
                         PermissionSetId::new("db").unwrap(),
-                    ],
-                    requestable: Vec::new(),
+                    ]
+                    .into_iter()
+                    .chain(granted)
+                    .collect(),
+                    requestable,
                     selectable: Vec::new(),
                 },
             )]),

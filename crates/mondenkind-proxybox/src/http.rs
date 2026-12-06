@@ -10,8 +10,9 @@ use std::time::Duration;
 use http::header::{HeaderName, HeaderValue};
 use jiff::Timestamp;
 use mondenkind_core::{
-    Asked, DomainName, EnvironmentDecision, EnvironmentDenied, EnvironmentId, InjectWhen, Injected,
-    Injection, JwtAudience, JwtDenied, JwtIdentity, JwtInjected, Principal, SecretRef,
+    Asked, DomainName, EgressName, EnvironmentDecision, EnvironmentDenied, EnvironmentId,
+    InjectWhen, Injected, Injection, JwtAudience, JwtDenied, JwtIdentity, JwtInjected, Principal,
+    SecretRef,
 };
 use mondenkind_dns::Resolver;
 use mondenkind_http::{
@@ -21,7 +22,7 @@ use mondenkind_http::{
 };
 use mondenkind_store::github::Installation;
 use mondenkind_store::{SecretKind, SecretSpec};
-use mondenkind_tailnet::Node;
+use mondenkind_tailnet::{Node, TailnetError};
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
@@ -30,6 +31,7 @@ use crate::access::{
     authorize_tcp,
 };
 use crate::addresses::{self, SharedAddressBook};
+use crate::egress::{Egresses, Way};
 use crate::github::Minter;
 use crate::google::Google;
 use mondenkind_dns::ResponseCode;
@@ -125,6 +127,9 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     /// The environments' own tailnet nodes, the one way an environment reaches a name that
     /// lives on the tailnet; none without a tailnet, or in tests that need none.
     nodes: Option<Arc<Nodes>>,
+    /// The egresses, ways out to the internet through the tailnet's exit nodes; none without
+    /// a tailnet, where an environment that is to go out through one goes nowhere.
+    egresses: Option<Arc<Egresses>>,
 }
 
 /// How origins are reached by name: the safeguarded resolver and the host's network for
@@ -214,6 +219,12 @@ pub enum DialError {
     OnTheTailnet,
     /// The environment's tailnet node, which the connection was to go from, is not up.
     NodeNotUp,
+    /// The egress the connection was to go out through is not up, for the reason given:
+    /// its node is not on the tailnet, or its exit node is not there, offline or not
+    /// approved. The connection went no other way.
+    EgressNotUp { egress: EgressName, reason: String },
+    /// No egress of that name is declared in ProxyBox's configuration.
+    EgressNotConfigured(EgressName),
     /// The environment the connection was for did not accept it.
     Environment,
     /// The name is another environment's, which is not reached as a host.
@@ -232,6 +243,12 @@ impl DialError {
                 "the name lives on the tailnet, which an environment reaches only from a node of its own",
             ),
             DialError::NodeNotUp => bad_gateway("this environment's tailnet node is not up"),
+            DialError::EgressNotUp { egress, .. } => bad_gateway(format!(
+                "egress {egress} is not up; the connection does not go out another way"
+            )),
+            DialError::EgressNotConfigured(egress) => bad_gateway(format!(
+                "egress {egress} is not configured on this ProxyBox; the connection does not go out another way"
+            )),
             DialError::Environment => bad_gateway("the environment did not accept the connection"),
             DialError::EnvironmentName => {
                 forbidden("the name is another environment's, which is not reached as a host")
@@ -268,6 +285,23 @@ impl DialError {
             }
             DialError::OnTheTailnet => tailnet::off_the_tailnet(what, subject),
             DialError::NodeNotUp => tailnet::node_not_up(what, subject),
+            // About the egress, with the host it was for as the example.
+            DialError::EgressNotUp { egress, reason } => Event::failed(
+                what,
+                Subject::Egress(egress.clone()),
+                format!("egress {egress} is not up: {reason}"),
+            )
+            .example(subject.to_string())
+            .advice(
+                "not a matter of permission: nothing goes out another way while it is down; try again later, or tell the user",
+            ),
+            DialError::EgressNotConfigured(egress) => Event::failed(
+                what,
+                Subject::Egress(egress.clone()),
+                format!("egress {egress} is not configured on this ProxyBox"),
+            )
+            .example(subject.to_string())
+            .advice("not a matter of permission: tell the user"),
             DialError::Environment => Event::failed(
                 what,
                 subject,
@@ -306,6 +340,12 @@ struct Authorized {
 enum Road {
     /// To the host of the name, resolved and reached over the host's network.
     Host,
+    /// To the host of the name, resolved and reached through an egress: from its node, by
+    /// way of the tailnet's exit node, and in no other way.
+    Egress {
+        egress: EgressName,
+        node: Arc<dyn Node>,
+    },
     /// To a name that lives on the tailnet, from the environment's own node.
     Tailnet(Arc<dyn Node>),
     /// Into another environment, to the address its definition says for the port.
@@ -340,6 +380,21 @@ fn environment_of(route: &Route) -> Option<EnvironmentId> {
     EnvironmentId::new(environment).ok()
 }
 
+/// What the routes through an egress are called: this, and the egress's name.
+const EGRESS_ROUTE: &str = "egress ";
+
+/// The route of the connections that go out through `egress`, kept apart from those that go
+/// out directly and those through other egresses.
+fn egress_route(egress: &EgressName) -> Route {
+    Route::named(format!("{EGRESS_ROUTE}{egress}"))
+}
+
+/// The egress `route` goes out through; none for any other route.
+fn egress_of(route: &Route) -> Option<EgressName> {
+    let egress = route.name()?.strip_prefix(EGRESS_ROUTE)?;
+    EgressName::new(egress).ok()
+}
+
 impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     pub fn with_dial(policy: SharedPolicy, resolver: R, dial: D) -> Self {
         Self::with_origins(policy, Arc::new(Origins::with_dial(resolver, dial)))
@@ -359,6 +414,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             pagerduty: None,
             environment_names: EnvironmentNames::default(),
             nodes: None,
+            egresses: None,
         }
     }
 
@@ -373,6 +429,13 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     /// it, no environment reaches anything there.
     pub fn with_environment_nodes(mut self, nodes: Arc<Nodes>) -> Self {
         self.nodes = Some(nodes);
+        self
+    }
+
+    /// Has the environments go out through `egresses` where their definitions or their
+    /// connections say so. Without it, such an environment goes nowhere.
+    pub fn with_egresses(mut self, egresses: Arc<Egresses>) -> Self {
+        self.egresses = Some(egresses);
         self
     }
 
@@ -680,6 +743,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     ) -> Result<UpstreamStream, DialError> {
         match road {
             Road::Host => self.origins.dial_public(name, port).await,
+            Road::Egress { egress, node } => self.origins.dial_out(egress, node, name, port).await,
             Road::Tailnet(node) => dial_from_node(node, name, port).await,
             Road::Environment { to, .. } => self.origins.dial_environment(name, *to).await,
         }
@@ -722,6 +786,68 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 Err(DialError::NodeNotUp.rejection())
             }
         }
+    }
+
+    /// Where the policy sent a connection to a host off the tailnet, when it is to go out
+    /// through an egress: the one the connection chose (`chosen`), or else the one the
+    /// environment's definition names. Through it, while a set of the environment's gives
+    /// it and its node is on the tailnet; refused when no set gives it, failed when it is not
+    /// there. Never directly instead. A name on the tailnet, another environment, and a host
+    /// for which no egress is named stay as they were.
+    fn out_through_egress(
+        &self,
+        road: Road,
+        access: &Access,
+        port: u16,
+        chosen: Option<EgressName>,
+    ) -> Result<Road, Rejection> {
+        if !matches!(road, Road::Host) {
+            return Ok(road);
+        }
+        let environment = &access.environment;
+        let (egress, allowed) = {
+            let policy = read(&self.policy);
+            let Some(egress) =
+                chosen.or_else(|| policy.definitions().egress.get(environment).cloned())
+            else {
+                return Ok(road);
+            };
+            let allowed = policy
+                .check_egress(environment, &egress, Timestamp::now())
+                .is_allowed();
+            (egress, allowed)
+        };
+        let (name, subject) = (&access.name, Subject::host(access.name.clone(), Some(port)));
+        if !allowed {
+            info!(%environment, %name, port, %egress, "rejected: the egress is not given to the environment");
+            self.env_log.record(
+                environment,
+                Event::refused(
+                    What::Connect,
+                    Subject::Egress(egress.clone()),
+                    "not granted",
+                )
+                .example(subject.to_string()),
+            );
+            return Err(refused(format!(
+                "egress {egress} is not granted to this environment, and the connection does not go out another way"
+            )));
+        }
+        let error = match self.egresses.as_ref().map(|egresses| egresses.way(&egress)) {
+            Some(Way::Node(node)) => {
+                debug!(%environment, %name, port, %egress, "out through the egress");
+                return Ok(Road::Egress { egress, node });
+            }
+            Some(Way::NotJoined) => DialError::EgressNotUp {
+                egress,
+                reason: "its node is not on the tailnet".to_owned(),
+            },
+            Some(Way::NotConfigured) | None => DialError::EgressNotConfigured(egress),
+        };
+        warn!(%environment, %name, port, "rejected: {}", error.rejection().reason);
+        self.env_log
+            .record(environment, error.event(What::Connect, subject));
+        Err(error.rejection())
     }
 
     /// Whether `environment` can reach the tailnet now: by its definition, and by its node.
@@ -869,6 +995,100 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
         }
     }
 
+    /// A connection on an environment's behalf to `name`, a host off the tailnet, through
+    /// `egress`, whose node is `node`: the name resolved by the node, which asks the exit
+    /// node's resolver, every address public or none dialed, and the first that answers
+    /// reached from the node, through the exit node. Nothing is resolved or dialed over the
+    /// host's network; while the exit node is not up, it fails.
+    pub async fn dial_out(
+        &self,
+        egress: &EgressName,
+        node: &Arc<dyn Node>,
+        name: &DomainName,
+        port: u16,
+    ) -> Result<UpstreamStream, DialError> {
+        self.refuse_environment_names(name, port)?;
+        if self.lives_on_the_tailnet(name).await {
+            warn!(%name, port, %egress, "rejected: the name lives on the tailnet, which is not reached through an egress");
+            return Err(DialError::OnTheTailnet);
+        }
+        let not_up = |reason: String| DialError::EgressNotUp {
+            egress: egress.clone(),
+            reason,
+        };
+        let addresses = match tokio::time::timeout(
+            DEFAULT_DIAL_TIMEOUT,
+            node.resolve(name.as_str()),
+        )
+        .await
+        {
+            Ok(Ok(addresses)) => addresses,
+            Ok(Err(TailnetError::ExitNodeNotUp(reason))) => {
+                warn!(%name, %egress, %reason, "rejected: the egress is not up");
+                return Err(not_up(reason));
+            }
+            Ok(Err(error)) => {
+                warn!(%name, %egress, %error, "rejected: name resolution through the egress failed");
+                return Err(DialError::Resolution(ResolveError::Upstream(Box::new(
+                    error,
+                ))));
+            }
+            Err(_elapsed) => {
+                warn!(%name, %egress, "rejected: name resolution through the egress timed out");
+                return Err(DialError::Resolution(ResolveError::Upstream(
+                    "no answer in time".into(),
+                )));
+            }
+        };
+        if addresses.is_empty() {
+            warn!(%name, %egress, "rejected: the name has no address through the egress");
+            return Err(DialError::Resolution(ResolveError::NoAddress {
+                name: name.clone(),
+            }));
+        }
+        // An address on a private network, however it came, is not the internet: through the
+        // exit node it would be the exit node's own network.
+        if let Some(address) = addresses.iter().find(|a| !crate::is_public_address(**a)) {
+            warn!(%name, %egress, %address, "rejected: the name resolves to a non-public address through the egress");
+            return Err(DialError::Resolution(ResolveError::NonPublic {
+                name: hickory_proto::rr::Name::from_ascii(name.as_str())
+                    .unwrap_or_else(|_| hickory_proto::rr::Name::root()),
+                address: *address,
+            }));
+        }
+        let attempt = |target: SocketAddr| async move {
+            let address = mondenkind_tailnet::Target::Address(target.ip());
+            let connecting = node.connect(&address, port);
+            match tokio::time::timeout(DEFAULT_DIAL_TIMEOUT, connecting).await {
+                Ok(result) => result,
+                Err(_elapsed) => Err(TailnetError::Backend(format!(
+                    "no answer from {target} within {DEFAULT_DIAL_TIMEOUT:?}"
+                ))),
+            }
+        };
+        match first_to_answer(addresses, port, attempt).await {
+            Ok((target, stream)) => {
+                debug!(%name, address = %target.ip(), port, %egress, node = node.hostname(), "connected through the egress");
+                Ok(upstream_stream(stream))
+            }
+            Err(errors) => {
+                if let Some(reason) = errors.iter().find_map(|(_, error)| match error {
+                    TailnetError::ExitNodeNotUp(reason) => Some(reason.clone()),
+                    _ => None,
+                }) {
+                    warn!(%name, port, %egress, %reason, "rejected: the egress is not up");
+                    return Err(not_up(reason));
+                }
+                let errors: Vec<String> = errors
+                    .iter()
+                    .map(|(target, error)| format!("{}: {error}", target.ip()))
+                    .collect();
+                warn!(%name, port, %egress, errors = errors.join("; "), "rejected: could not connect through the egress");
+                Err(DialError::Unreachable)
+            }
+        }
+    }
+
     /// ProxyBox's own connection to `name` (the GitHub token minter's): a name that lives on
     /// the tailnet from ProxyBox's node, which resolves it there; any other through the
     /// safeguarded resolver, to the first address that answers. Never for an environment,
@@ -927,45 +1147,70 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
                 warn!(%name, %error, "rejected: name resolution failed");
                 DialError::Resolution(error)
             })?;
-        // Attempts overlap (RFC 8305's idea): the next address is tried when the previous
-        // attempt fails, or after a short wait while it is still pending, so that an address
-        // that does not answer costs a moment, not its whole timeout. The first connection
-        // wins; the others are dropped.
-        let mut pending: FuturesUnordered<_> = FuturesUnordered::new();
-        let mut remaining = addresses.into_iter();
-        let mut errors: Vec<String> = Vec::new();
-        let mut start_next = |pending: &mut FuturesUnordered<_>| match remaining.next() {
-            Some(address) => {
-                let target = SocketAddr::new(address, port);
-                pending.push(async move { (target, self.dial.dial(target).await) });
-                true
+        match first_to_answer(addresses, port, |target| self.dial.dial(target)).await {
+            Ok((target, stream)) => {
+                debug!(%name, address = %target.ip(), port, "connected");
+                Ok(upstream_stream(stream))
             }
-            None => false,
-        };
-        start_next(&mut pending);
-        while !pending.is_empty() {
-            let stagger = tokio::time::sleep(ATTEMPT_STAGGER);
-            tokio::select! {
-                finished = pending.next() => match finished {
-                    Some((target, Ok(stream))) => {
-                        debug!(%name, address = %target.ip(), port, "connected");
-                        return Ok(upstream_stream(stream));
-                    }
-                    Some((target, Err(error))) => {
-                        debug!(%name, address = %target.ip(), %error, "connection attempt failed");
-                        errors.push(format!("{}: {error}", target.ip()));
-                        start_next(&mut pending);
-                    }
-                    None => break,
-                },
-                _ = stagger => {
-                    start_next(&mut pending);
-                }
+            Err(errors) => {
+                let errors: Vec<String> = errors
+                    .iter()
+                    .map(|(target, error)| format!("{}: {error}", target.ip()))
+                    .collect();
+                warn!(%name, port, errors = errors.join("; "), "rejected: could not connect");
+                Err(DialError::Unreachable)
             }
         }
-        warn!(%name, port, errors = errors.join("; "), "rejected: could not connect");
-        Err(DialError::Unreachable)
     }
+}
+
+/// Connects to the first of `addresses` that answers on `port`, with `connect`; every
+/// attempt's error when none does.
+///
+/// Attempts overlap (RFC 8305's idea): the next address is tried when the previous attempt
+/// fails, or after a short wait while it is still pending, so that an address that does not
+/// answer costs a moment, not its whole timeout. The first connection wins; the others are
+/// dropped.
+async fn first_to_answer<S, E, F>(
+    addresses: Vec<IpAddr>,
+    port: u16,
+    connect: impl Fn(SocketAddr) -> F,
+) -> Result<(SocketAddr, S), Vec<(SocketAddr, E)>>
+where
+    E: std::fmt::Display,
+    F: Future<Output = Result<S, E>>,
+{
+    let mut pending: FuturesUnordered<_> = FuturesUnordered::new();
+    let mut remaining = addresses.into_iter();
+    let mut errors = Vec::new();
+    let mut start_next = |pending: &mut FuturesUnordered<_>| match remaining.next() {
+        Some(address) => {
+            let target = SocketAddr::new(address, port);
+            let attempt = connect(target);
+            pending.push(async move { (target, attempt.await) });
+            true
+        }
+        None => false,
+    };
+    start_next(&mut pending);
+    while !pending.is_empty() {
+        let stagger = tokio::time::sleep(ATTEMPT_STAGGER);
+        tokio::select! {
+            finished = pending.next() => match finished {
+                Some((target, Ok(stream))) => return Ok((target, stream)),
+                Some((target, Err(error))) => {
+                    debug!(address = %target.ip(), port, %error, "connection attempt failed");
+                    errors.push((target, error));
+                    start_next(&mut pending);
+                }
+                None => break,
+            },
+            _ = stagger => {
+                start_next(&mut pending);
+            }
+        }
+    }
+    Err(errors)
 }
 
 /// A name that lives on the tailnet, connected to from `node`, which resolves it there; the
@@ -1002,8 +1247,11 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             road,
         } = self.authorize(&target)?;
         let road = self.onto_the_tailnet(road, &access, target.port).await?;
+        let road = self.out_through_egress(road, &access, target.port, None)?;
         let subject = match &road {
-            Road::Host | Road::Tailnet(_) => Subject::host(access.name.clone(), Some(target.port)),
+            Road::Host | Road::Egress { .. } | Road::Tailnet(_) => {
+                Subject::host(access.name.clone(), Some(target.port))
+            }
             Road::Environment { other, .. } => {
                 Subject::environment(other.clone(), access.name.clone(), Some(target.port))
             }
@@ -1012,8 +1260,10 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             // The proxy connects to intercepted hosts itself, as requests come, from its pool:
             // that of the environment's node for a name on the tailnet.
             Some(mut interception) => {
-                if let Road::Tailnet(_) = road {
-                    interception.route = tailnet_route(&access.environment);
+                match &road {
+                    Road::Tailnet(_) => interception.route = tailnet_route(&access.environment),
+                    Road::Egress { egress, .. } => interception.route = egress_route(egress),
+                    Road::Host | Road::Environment { .. } => {}
                 }
                 self.env_log
                     .record(&access.environment, Event::allowed(What::Connect, subject));
@@ -1045,9 +1295,9 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             warn!(%host, %error, "rejected: malformed name");
             bad_gateway("malformed name")
         })?;
-        let dialed = match environment_of(route) {
+        let dialed = match (environment_of(route), egress_of(route)) {
             // A name on the tailnet, looked into: from the environment's node, while it is up.
-            Some(environment) => match self
+            (Some(environment), _) => match self
                 .nodes
                 .as_ref()
                 .and_then(|nodes| nodes.node(&environment))
@@ -1058,7 +1308,27 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
                     Err(DialError::NodeNotUp)
                 }
             },
-            None => self.origins.dial_public(&name, port).await,
+            // A host looked into whose connections go out through an egress: through it, while
+            // it is there.
+            (None, Some(egress)) => {
+                match self.egresses.as_ref().map(|egresses| egresses.way(&egress)) {
+                    Some(Way::Node(node)) => {
+                        self.origins.dial_out(&egress, &node, &name, port).await
+                    }
+                    Some(Way::NotJoined) => {
+                        warn!(%name, port, %egress, "rejected: the egress's node is not on the tailnet");
+                        Err(DialError::EgressNotUp {
+                            egress,
+                            reason: "its node is not on the tailnet".to_owned(),
+                        })
+                    }
+                    Some(Way::NotConfigured) | None => {
+                        warn!(%name, port, %egress, "rejected: the egress is not configured");
+                        Err(DialError::EgressNotConfigured(egress))
+                    }
+                }
+            }
+            (None, None) => self.origins.dial_public(&name, port).await,
         };
         dialed.map_err(|error| error.rejection())
     }
@@ -2797,7 +3067,9 @@ mod tests {
     use base64::Engine;
 
     use super::*;
-    use crate::access::tests::{DEV_IP, STRANGER_IP, policy, policy_with_dev_node};
+    use crate::access::tests::{
+        DEV_IP, STRANGER_IP, policy, policy_going_out, policy_with_dev_node,
+    };
     use crate::resolve::tests::{Failed, FakeResolver, a, answer};
 
     #[tokio::test]
@@ -7274,6 +7546,352 @@ members = ["alice"]
         assert_eq!(t.tailnet.dialed().len(), 1);
         assert!(f.dialed.lock().unwrap().is_empty());
         assert!(handler.origins.resolver.seen.lock().unwrap().is_empty());
+    }
+
+    /// The internet past the exit node `jp-exit`, up or not as `exit` says, and the egress
+    /// `jp` that goes out through it, its node joined. Through it, `www.example.com` is at
+    /// PUBLIC, `api.example.org` and `db.example.net` at PUBLIC_2, `private.example.com` at a
+    /// private address; ports 80, 443 and 5432 of both lead to `internet`.
+    struct GoingOut {
+        tailnet: Arc<mondenkind_tailnet::fake::FakeTailnet>,
+        egresses: Arc<Egresses>,
+        internet: TcpListener,
+    }
+
+    async fn going_out(exit: Result<(), &str>) -> GoingOut {
+        let tailnet = Arc::new(mondenkind_tailnet::fake::FakeTailnet::new());
+        tailnet.set_exit_node("jp-exit", exit);
+        tailnet.add_public_name("www.example.com", &[PUBLIC.into()]);
+        tailnet.add_public_name("api.example.org", &[PUBLIC_2.into()]);
+        tailnet.add_public_name("db.example.net", &[PUBLIC_2.into()]);
+        tailnet.add_public_name(
+            "private.example.com",
+            &[PUBLIC.into(), Ipv4Addr::new(192, 168, 1, 1).into()],
+        );
+        let internet = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        for address in [PUBLIC, PUBLIC_2] {
+            for port in [80, 443, 5432] {
+                tailnet.add_internet(
+                    SocketAddr::from((address, port)),
+                    internet.local_addr().unwrap(),
+                );
+            }
+        }
+        let egresses = Arc::new(Egresses::new(
+            tailnet.clone(),
+            tailnet.clone(),
+            "tag:mondenkind-egress".to_owned(),
+            vec![crate::egress::tests::spec("jp", "jp-exit")],
+        ));
+        assert!(egresses.join_missing().await.is_empty());
+        GoingOut {
+            tailnet,
+            egresses,
+            internet,
+        }
+    }
+
+    const JP_NODE: &str = "mondenkind-egress-jp";
+
+    #[tokio::test]
+    async fn an_environment_that_goes_out_through_an_egress_goes_out_no_other_way() {
+        let out = going_out(Ok(())).await;
+        let f = fixture_on(
+            policy_going_out(Some("jp"), &["jp"]),
+            Ok(answer(vec![a("www.example.com.", PUBLIC)])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let handler = f.handler.with_egresses(out.egresses.clone());
+
+        // A tunnel, a plain request, and raw TCP alike.
+        for (host, port) in [
+            ("www.example.com", 443),
+            ("www.example.com", 80),
+            ("db.example.net", 5432),
+        ] {
+            let connection = handler.connect(target(DEV_IP, host, port)).await.unwrap();
+            let mut stream = connection.tunnel().unwrap();
+            let (mut accepted, _) = out.internet.accept().await.unwrap();
+            stream.write_all(b"hi").await.unwrap();
+            let mut buf = [0; 2];
+            accepted.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"hi", "{host}:{port}");
+        }
+        // Resolved by the egress node, and reached from it: never over the host's network,
+        // nor resolved by the host's resolver.
+        let node = |what: &str| (JP_NODE.to_owned(), what.to_owned());
+        assert_eq!(
+            out.tailnet.looked_up(),
+            [
+                node("www.example.com"),
+                node("www.example.com"),
+                node("db.example.net")
+            ]
+        );
+        assert_eq!(
+            out.tailnet.dialed(),
+            [
+                (JP_NODE.to_owned(), PUBLIC.to_string(), 443),
+                (JP_NODE.to_owned(), PUBLIC.to_string(), 80),
+                (JP_NODE.to_owned(), PUBLIC_2.to_string(), 5432),
+            ]
+        );
+        assert!(f.dialed.lock().unwrap().is_empty());
+        assert!(handler.origins.resolver.seen.lock().unwrap().is_empty());
+        let allowed = dev_entries(&f.log, crate::env_log::Outcome::Allowed);
+        assert_eq!(allowed.len(), 3, "{allowed:?}");
+
+        // A name that resolves to a private address there is refused, and not dialed.
+        let rejection = handler
+            .connect(target(DEV_IP, "private.example.com", 443))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(out.tailnet.dialed().len(), 3);
+        let refused = dev_entries(&f.log, crate::env_log::Outcome::Refused);
+        assert_eq!(refused[0].reason, "resolves to a private address");
+    }
+
+    #[tokio::test]
+    async fn an_environment_without_an_egress_goes_out_directly_as_ever() {
+        let out = going_out(Ok(())).await;
+        let f = fixture_on(
+            policy_going_out(None, &["jp"]),
+            Ok(answer(vec![a("www.example.com.", PUBLIC)])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let handler = f.handler.with_egresses(out.egresses.clone());
+        handler
+            .connect(target(DEV_IP, "www.example.com", 443))
+            .await
+            .unwrap();
+        assert_eq!(*f.dialed.lock().unwrap(), [SocketAddr::from((PUBLIC, 443))]);
+        assert!(out.tailnet.dialed().is_empty());
+        assert!(out.tailnet.looked_up().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_egress_not_granted_is_not_gone_out_through_and_nothing_goes_directly() {
+        let out = going_out(Ok(())).await;
+        // `dev` is to go out through vultr-sgp, which alice may ask for but does not hold.
+        let policy = policy_going_out(Some("vultr-sgp"), &["jp"]);
+        let f = fixture_on(
+            policy.clone(),
+            Ok(answer(vec![a("www.example.com.", PUBLIC)])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let handler = f.handler.with_egresses(out.egresses.clone());
+        let rejection = handler
+            .connect(target(DEV_IP, "www.example.com", 443))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        assert!(
+            rejection
+                .reason
+                .starts_with("egress vultr-sgp is not granted to this environment"),
+            "{}",
+            rejection.reason
+        );
+        assert!(f.dialed.lock().unwrap().is_empty());
+        assert!(out.tailnet.dialed().is_empty());
+        assert!(out.tailnet.looked_up().is_empty());
+        // The log says which egress, for which host, and which set to ask for.
+        let refused = dev_entries(&f.log, crate::env_log::Outcome::Refused);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        let vultr = EgressName::new("vultr-sgp").unwrap();
+        assert_eq!(refused[0].subject, Subject::Egress(vultr));
+        assert_eq!(refused[0].target, "egress:vultr-sgp");
+        assert_eq!(refused[0].reason, "not granted");
+        assert_eq!(refused[0].example.as_deref(), Some("www.example.com:443"));
+        let state = read(&policy);
+        let dev = state
+            .environment(&EnvironmentId::new("dev").unwrap())
+            .unwrap();
+        assert_eq!(
+            crate::env_log::judge(&state, dev, &refused[0], Timestamp::now()),
+            crate::env_log::Now::Requestable(vec![
+                mondenkind_core::PermissionSetId::new("egress-vultr-sgp").unwrap()
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn an_egress_that_is_not_up_fails_the_connection_rather_than_go_directly() {
+        let f = |out: &GoingOut| {
+            let out_egresses = out.egresses.clone();
+            async move {
+                let f = fixture_on(
+                    policy_going_out(Some("jp"), &["jp"]),
+                    Ok(answer(vec![a("www.example.com.", PUBLIC)])),
+                    vec![],
+                    vec![],
+                )
+                .await;
+                let handler = f.handler.with_egresses(out_egresses);
+                (handler, f.dialed, f.log)
+            }
+        };
+
+        // The exit node offline.
+        let out = going_out(Err("jp-exit is offline")).await;
+        let (handler, dialed, log) = f(&out).await;
+        let rejection = handler
+            .connect(target(DEV_IP, "www.example.com", 443))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            rejection.reason,
+            "egress jp is not up; the connection does not go out another way"
+        );
+        assert!(dialed.lock().unwrap().is_empty());
+        assert!(out.tailnet.dialed().is_empty());
+        let failed = dev_entries(&log, crate::env_log::Outcome::Failed);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].target, "egress:jp");
+        assert_eq!(failed[0].reason, "egress jp is not up: jp-exit is offline");
+        assert_eq!(failed[0].example.as_deref(), Some("www.example.com:443"));
+        assert!(
+            failed[0]
+                .advice
+                .as_deref()
+                .is_some_and(|advice| advice.starts_with("not a matter of permission")),
+            "{failed:?}"
+        );
+
+        // Its node not on the tailnet.
+        let out = going_out(Ok(())).await;
+        out.egresses.shutdown().await;
+        let (handler, dialed, log) = f(&out).await;
+        let rejection = handler
+            .connect(target(DEV_IP, "www.example.com", 443))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        let failed = dev_entries(&log, crate::env_log::Outcome::Failed);
+        assert_eq!(
+            failed[0].reason,
+            "egress jp is not up: its node is not on the tailnet"
+        );
+        assert!(dialed.lock().unwrap().is_empty());
+
+        // An egress the configuration does not declare, and no egresses at all.
+        let f = fixture_on(
+            policy_going_out(Some("jp"), &["jp"]),
+            Ok(answer(vec![a("www.example.com.", PUBLIC)])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let rejection = f
+            .handler
+            .connect(target(DEV_IP, "www.example.com", 443))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            rejection.reason,
+            "egress jp is not configured on this ProxyBox; the connection does not go out another way"
+        );
+        assert!(f.dialed.lock().unwrap().is_empty());
+        let failed = dev_entries(&f.log, crate::env_log::Outcome::Failed);
+        assert_eq!(
+            failed[0].reason,
+            "egress jp is not configured on this ProxyBox"
+        );
+    }
+
+    #[tokio::test]
+    async fn hosts_looked_into_go_out_through_the_egress_from_a_pool_of_its_own() {
+        let out = going_out(Ok(())).await;
+        let f = fixture_on(
+            policy_going_out(Some("jp"), &["jp"]),
+            Ok(answer(vec![a("api.example.org.", PUBLIC_2)])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let tls = Arc::new(mondenkind_tls::Authority::ephemeral().unwrap())
+            .server_config()
+            .unwrap();
+        let handler = f
+            .handler
+            .with_egresses(out.egresses.clone())
+            .with_tls(tls, minter());
+        let connection = handler
+            .connect(target(DEV_IP, "api.example.org", 443))
+            .await
+            .unwrap();
+        let Connection::Intercept { interception } = connection else {
+            panic!("{connection:?}");
+        };
+        let jp = EgressName::new("jp").unwrap();
+        assert_eq!(interception.route, egress_route(&jp));
+        assert_eq!(egress_of(&interception.route), Some(jp));
+        assert_eq!(environment_of(&interception.route), None);
+        // The proxy's own connections for its requests go out through the egress.
+        let mut stream = handler
+            .dial(&interception.route, "api.example.org", 443)
+            .await
+            .unwrap();
+        let (mut accepted, _) = out.internet.accept().await.unwrap();
+        stream.write_all(b"hi").await.unwrap();
+        let mut buf = [0; 2];
+        accepted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(
+            out.tailnet.dialed(),
+            [(JP_NODE.to_owned(), PUBLIC_2.to_string(), 443)]
+        );
+        assert!(f.dialed.lock().unwrap().is_empty());
+        // The route of an egress that is not declared goes nowhere.
+        let rejection = handler
+            .dial(
+                &egress_route(&EgressName::new("other").unwrap()),
+                "api.example.org",
+                443,
+            )
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert!(f.dialed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn names_on_the_tailnet_go_from_the_environments_node_whatever_its_egress() {
+        // `dev` has a node, and goes out through jp: names on the tailnet are not the
+        // internet, and go from its node as ever.
+        let policy = crate::access::tests::policy_going_out_with_node(Some("jp"), &["jp"], true);
+        let t = on_the_tailnet(&policy, true).await;
+        let out = going_out(Ok(())).await;
+        let f = fixture_on(policy, Ok(answer(vec![])), vec![], vec![]).await;
+        let handler = f
+            .handler
+            .with_private(t.names.clone())
+            .with_environment_nodes(t.nodes.clone())
+            .with_egresses(out.egresses.clone());
+        handler
+            .connect(target(DEV_IP, "db.example.net", 5432))
+            .await
+            .unwrap();
+        assert_eq!(
+            t.tailnet.dialed(),
+            [("dev".to_owned(), "db.example.net".to_owned(), 5432)]
+        );
+        assert!(out.tailnet.dialed().is_empty());
+        assert!(out.tailnet.looked_up().is_empty());
     }
 
     #[tokio::test]
