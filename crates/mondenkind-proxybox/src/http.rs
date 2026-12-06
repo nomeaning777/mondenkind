@@ -130,6 +130,8 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     /// The egresses, ways out to the internet through the tailnet's exit nodes; none without
     /// a tailnet, where an environment that is to go out through one goes nowhere.
     egresses: Option<Arc<Egresses>>,
+    /// What checks the requests of connections looked into, as made with `with_tls`.
+    requests: Option<Arc<PolicyRequestHandler>>,
 }
 
 /// How origins are reached by name: the safeguarded resolver and the host's network for
@@ -429,6 +431,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             environment_names: EnvironmentNames::default(),
             nodes: None,
             egresses: None,
+            requests: None,
         }
     }
 
@@ -551,17 +554,20 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     /// and checking each request against the policy; `github` mints the tokens of GitHub
     /// Apps that are injected.
     pub fn with_tls(mut self, tls: Arc<rustls::ServerConfig>, github: Arc<Minter>) -> Self {
+        let requests = Arc::new(PolicyRequestHandler {
+            policy: self.policy.clone(),
+            connection_of: None,
+            github,
+            env_log: self.env_log.clone(),
+            pinning: self.pinning.clone(),
+            jwt: self.jwt.clone(),
+            google: self.google.clone(),
+            pagerduty: self.pagerduty.clone(),
+        });
+        self.requests = Some(requests.clone());
         self.interception = Some(Interception {
             tls,
-            requests: Arc::new(PolicyRequestHandler {
-                policy: self.policy.clone(),
-                github,
-                env_log: self.env_log.clone(),
-                pinning: self.pinning.clone(),
-                jwt: self.jwt.clone(),
-                google: self.google.clone(),
-                pagerduty: self.pagerduty.clone(),
-            }),
+            requests,
             // The host's network; a connection to a name on the tailnet gets its
             // environment's node's route when it is allowed.
             route: Route::default(),
@@ -1296,8 +1302,16 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
                         // Every request of the connection goes out through the egress, and
                         // only while the environment holds it and it is up.
                         if let Some(egresses) = &self.egresses {
+                            // Its requests are decided as the environment's it was made for,
+                            // whose egress it goes out through, and no other's.
+                            let inner: Arc<dyn RequestHandler> = match &self.requests {
+                                Some(requests) => {
+                                    Arc::new(requests.for_connection_of(access.environment.clone()))
+                                }
+                                None => interception.requests,
+                            };
                             interception.requests = Arc::new(ThroughEgress {
-                                inner: interception.requests,
+                                inner,
                                 egress: egress.clone(),
                                 environment: access.environment.clone(),
                                 policy: self.policy.clone(),
@@ -1536,8 +1550,13 @@ impl RequestHandler for ThroughEgress {
 ///
 /// The connection was allowed because some grant covers the host; each request must be
 /// covered by one too, in method and path. This is the access log of intercepted hosts.
+#[derive(Clone)]
 pub struct PolicyRequestHandler {
     policy: SharedPolicy,
+    /// The environment the connection was made for, when the handler is one connection's:
+    /// a request whose address belongs to another environment by now is refused, rather
+    /// than decided as that one's on a connection made as this one's.
+    connection_of: Option<EnvironmentId>,
     github: Arc<Minter>,
     /// Where what became of the requests is noted, for the environments to read.
     env_log: Arc<EnvLog>,
@@ -1699,12 +1718,22 @@ impl PolicyRequestHandler {
     pub fn new(policy: SharedPolicy, github: Arc<Minter>) -> Self {
         Self {
             policy,
+            connection_of: None,
             github,
             env_log: Arc::new(EnvLog::new()),
             pinning: Arc::new(Pinning::new(None)),
             jwt: None,
             google: None,
             pagerduty: None,
+        }
+    }
+
+    /// The handler of one connection, made for `environment`: its requests are decided as
+    /// that environment's, or refused once their address belongs to another.
+    pub fn for_connection_of(&self, environment: EnvironmentId) -> Self {
+        Self {
+            connection_of: Some(environment),
+            ..self.clone()
         }
     }
 
@@ -3003,7 +3032,14 @@ impl RequestHandler for PolicyRequestHandler {
                 ),
             ));
         }
-        match authorize_request(&self.policy, peer.ip(), host, &method, &path) {
+        match authorize_request(
+            &self.policy,
+            peer.ip(),
+            self.connection_of.as_ref(),
+            host,
+            &method,
+            &path,
+        ) {
             Ok(access) => {
                 let now = Timestamp::now();
                 let pinned =
@@ -3095,6 +3131,12 @@ impl RequestHandler for PolicyRequestHandler {
             Err(denied @ AccessDenied::UnknownEnvironment) => {
                 warn!(%peer, %host, method, path, "rejected: {denied}");
                 Err(forbidden(denied.to_string()))
+            }
+            Err(denied @ AccessDenied::AnotherEnvironment) => {
+                info!(%peer, %host, method, path, connection_of = ?self.connection_of, "rejected: {denied}");
+                Err(forbidden(
+                    "this connection was made for another environment; connect again",
+                ))
             }
             Err(denied) => {
                 info!(%peer, %host, method, path, "rejected: {denied}");
@@ -3707,6 +3749,7 @@ mod tests {
             jwt: None,
             google: None,
             pagerduty: None,
+            connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -4765,6 +4808,7 @@ addresses = ["{DEV_IP}/32"]
             jwt: None,
             google: None,
             pagerduty: None,
+            connection_of: None,
         };
         let graphql = |credential: &str| {
             let mut request = parts("POST", "/graphql");
@@ -5130,6 +5174,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -5367,6 +5412,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -5560,6 +5606,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            connection_of: None,
         };
         (handler, fake)
     }
@@ -5675,6 +5722,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: Some(Arc::new(crate::google::tests::test_google(base))),
             pagerduty: None,
+            connection_of: None,
         };
         (handler, fake)
     }
@@ -5947,6 +5995,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            connection_of: None,
         };
         let mut bare = exchange(None);
         assert_eq!(
@@ -6913,6 +6962,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -6990,6 +7040,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -7039,6 +7090,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         handler
@@ -8312,6 +8364,27 @@ members = ["alice"]
             rejection.reason,
             "this connection was made for another environment; connect again"
         );
+        // The connection's own request handler, as the one that decides the host and chooses
+        // the credentials, refuses it by itself too, in the same look at the policy.
+        let bound = PolicyRequestHandler::new(policy.clone(), minter())
+            .for_connection_of(EnvironmentId::new("dev").unwrap());
+        let mut request = parts("GET", "/v1/items");
+        let rejection = bound
+            .inspect(peer, "api.example.org", &mut request)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            rejection.reason,
+            "this connection was made for another environment; connect again"
+        );
+        let mut request = parts("GET", "/v1/items");
+        PolicyRequestHandler::new(policy.clone(), minter())
+            .for_connection_of(EnvironmentId::new("dev2").unwrap())
+            .inspect(peer, "api.example.org", &mut request)
+            .await
+            .unwrap();
+
         // A new connection from the address is `dev2`'s, and goes through.
         let Connection::Intercept { interception } = handler
             .connect(target(DEV_IP, "api.example.org", 443))

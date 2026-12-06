@@ -19,6 +19,10 @@ pub enum AccessDenied {
     MalformedName(#[source] DomainError),
     #[error("no matching grant")]
     NoMatchingGrant,
+    /// The address belongs to another environment than the one the connection was made
+    /// for: it passed to it since.
+    #[error("the address is another environment's than the connection's")]
+    AnotherEnvironment,
 }
 
 /// A granted access: the environment that asked and the grant that allowed it.
@@ -119,10 +123,13 @@ pub fn authorize_tcp(
 }
 
 /// Decides whether the environment at `peer` may send a `method` request for `path` to `name`,
-/// a host it was allowed to connect to.
+/// a host it was allowed to connect to. When the connection was made for an environment,
+/// `connection_of`, the one at `peer` must still be that one, as the policy stands when the
+/// request is decided.
 pub fn authorize_request(
     policy: &SharedPolicy,
     peer: IpAddr,
+    connection_of: Option<&EnvironmentId>,
     name: &str,
     method: &str,
     path: &str,
@@ -134,6 +141,9 @@ pub fn authorize_request(
     let environment = policy
         .identify(peer)
         .ok_or(AccessDenied::UnknownEnvironment)?;
+    if connection_of.is_some_and(|connection_of| *connection_of != environment.id) {
+        return Err(AccessDenied::AnotherEnvironment);
+    }
     match policy.check_request(&environment.id, &name, method, path, Timestamp::now()) {
         Decision::Allow(grant) => Ok(Access {
             environment: environment.id.clone(),
@@ -574,6 +584,7 @@ pub(crate) mod tests {
         let allowed = authorize_request(
             &policy,
             DEV_IP.into(),
+            None,
             "api.example.org",
             "GET",
             "/v1/items",
@@ -585,25 +596,68 @@ pub(crate) mod tests {
         ));
         for (method, path) in [("POST", "/v1/items"), ("GET", "/v2/items"), ("GET", "/")] {
             assert_eq!(
-                authorize_request(&policy, DEV_IP.into(), "api.example.org", method, path).err(),
+                authorize_request(
+                    &policy,
+                    DEV_IP.into(),
+                    None,
+                    "api.example.org",
+                    method,
+                    path
+                )
+                .err(),
                 Some(AccessDenied::NoMatchingGrant),
                 "{method} {path}"
             );
         }
         // An unrestricted grant allows every request.
         assert!(
-            authorize_request(&policy, DEV_IP.into(), "www.example.com", "DELETE", "/x").is_ok()
+            authorize_request(
+                &policy,
+                DEV_IP.into(),
+                None,
+                "www.example.com",
+                "DELETE",
+                "/x"
+            )
+            .is_ok()
         );
         assert_eq!(
             authorize_request(
                 &policy,
                 STRANGER_IP.into(),
+                None,
                 "api.example.org",
                 "GET",
                 "/v1/x"
             )
             .err(),
             Some(AccessDenied::UnknownEnvironment)
+        );
+        // On a connection made for an environment, the address must still be that one's.
+        let dev = EnvironmentId::new("dev").unwrap();
+        let other = EnvironmentId::new("other").unwrap();
+        assert!(
+            authorize_request(
+                &policy,
+                DEV_IP.into(),
+                Some(&dev),
+                "api.example.org",
+                "GET",
+                "/v1/items"
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            authorize_request(
+                &policy,
+                DEV_IP.into(),
+                Some(&other),
+                "api.example.org",
+                "GET",
+                "/v1/items"
+            )
+            .err(),
+            Some(AccessDenied::AnotherEnvironment)
         );
     }
 
