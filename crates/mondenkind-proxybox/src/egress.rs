@@ -163,38 +163,36 @@ impl Egresses {
     /// daemon is joining back answers only once it is back, and the others are not to wait
     /// for it.
     pub async fn look(&self) {
-        let asked = self.egresses.keys().map(|name| async move {
-            let now = match tokio::time::timeout(LOOK_TIMEOUT, self.status(name)).await {
-                Ok(now) => now,
-                Err(_elapsed) => {
-                    let egress = &self.egresses[name];
-                    Some(EgressStatus {
-                        up: false,
-                        reason: Some("its node did not say how it stands in time".to_owned()),
-                        exit_node: None,
-                        proxy_ports: egress.spec.proxy_ports.clone(),
-                    })
+        futures_util::future::join_all(self.egresses.keys().map(|name| self.look_at(name))).await;
+    }
+
+    /// Looks at how `name` stands, keeps it for [`Egresses::current`], and logs a change. A
+    /// node that does not answer within a few seconds is down for now.
+    async fn look_at(&self, name: &EgressName) {
+        let Some(egress) = self.egresses.get(name) else {
+            return;
+        };
+        let now = match tokio::time::timeout(LOOK_TIMEOUT, self.status(name)).await {
+            Ok(Some(now)) => now,
+            Ok(None) => return,
+            Err(_elapsed) => EgressStatus {
+                up: false,
+                reason: Some("its node did not say how it stands in time".to_owned()),
+                exit_node: None,
+                proxy_ports: egress.spec.proxy_ports.clone(),
+            },
+        };
+        let before = egress.status.lock().unwrap().replace(now.clone());
+        let changed = before
+            .as_ref()
+            .is_none_or(|before| before.up != now.up || before.reason != now.reason);
+        if changed {
+            match (now.up, &now.reason) {
+                (true, _) => {
+                    info!(egress = %name, exit_node = now.exit_node.as_deref(), "the egress is up")
                 }
-            };
-            (name, now)
-        });
-        for (name, now) in futures_util::future::join_all(asked).await {
-            let Some(now) = now else {
-                continue;
-            };
-            let egress = &self.egresses[name];
-            let before = egress.status.lock().unwrap().replace(now.clone());
-            let changed = before
-                .as_ref()
-                .is_none_or(|before| before.up != now.up || before.reason != now.reason);
-            if changed {
-                match (now.up, &now.reason) {
-                    (true, _) => {
-                        info!(egress = %name, exit_node = now.exit_node.as_deref(), "the egress is up")
-                    }
-                    (false, reason) => {
-                        warn!(egress = %name, reason = reason.as_deref().unwrap_or(""), "the egress is not up; connections through it fail")
-                    }
+                (false, reason) => {
+                    warn!(egress = %name, reason = reason.as_deref().unwrap_or(""), "the egress is not up; connections through it fail")
                 }
             }
         }
@@ -286,6 +284,9 @@ impl Egresses {
                         "egress node on the tailnet"
                     );
                     *egress.node.lock().unwrap() = Some(node);
+                    // How it stands, as soon as it is there: the others may take long to join,
+                    // and what is looked into goes by what was last looked at.
+                    self.look_at(&name).await;
                 }
                 Err(error) => {
                     warn!(egress = %name, hostname = %egress.spec.node.hostname, %error, "egress node failed to join; connections through it fail until it does");
@@ -411,10 +412,10 @@ pub(crate) mod tests {
         let status = egresses.status(&jp).await.unwrap();
         assert!(status.up, "{status:?}");
         assert_eq!(status.exit_node.as_deref(), Some("jp-exit.fake.ts.net"));
-        // What the APIs show is what was last looked at.
+        // What the APIs show is what was last looked at: when the node joined, then.
         assert_eq!(
             egresses.current(&jp).unwrap().reason.as_deref(),
-            Some("not looked at yet")
+            Some("no device named jp-exit on the tailnet")
         );
         egresses.look().await;
         assert_eq!(egresses.current(&jp).unwrap(), status);
@@ -466,6 +467,35 @@ pub(crate) mod tests {
             assert!(std::time::Instant::now() < deadline, "{what}");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn how_an_egress_stands_is_known_once_its_node_joined_whatever_the_others() {
+        let tailnet = Arc::new(FakeTailnet::new());
+        tailnet.set_exit_node("jp-exit", Ok(()));
+        tailnet.hang_joins_of("mondenkind-egress-vultr-sgp");
+        let egresses = Arc::new(Egresses::new(
+            tailnet.clone(),
+            tailnet.clone(),
+            "tag:mondenkind-egress".to_owned(),
+            vec![spec("jp", "jp-exit"), spec("vultr-sgp", "vultr-exit")],
+        ));
+        // The first joins, as at start; vultr-sgp's never ends, and nothing else looks.
+        let joining = tokio::spawn({
+            let egresses = egresses.clone();
+            async move { egresses.join_missing().await }
+        });
+        let jp = EgressName::new("jp").unwrap();
+        until("jp up", || egresses.current(&jp).is_some_and(|s| s.up)).await;
+        assert_eq!(
+            egresses
+                .current(&EgressName::new("vultr-sgp").unwrap())
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("not looked at yet")
+        );
+        joining.abort();
     }
 
     #[tokio::test]
