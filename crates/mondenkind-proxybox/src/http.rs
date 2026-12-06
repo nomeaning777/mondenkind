@@ -864,6 +864,20 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         Err(error.rejection())
     }
 
+    /// Notes a connection that went out through an egress, in ProxyBox's log and in the
+    /// environment's, which counts it on the audit trail too (`egress:<name>`): the exit
+    /// node sees the egress node alone, and this is where it says which environment it was.
+    fn note_egress(&self, road: &Road, access: &Access, port: u16) {
+        let Road::Egress { egress, .. } = road else {
+            return;
+        };
+        info!(environment = %access.environment, name = %access.name, port, %egress, "out through the egress");
+        self.env_log.record(
+            &access.environment,
+            Event::allowed(What::Connect, Subject::Egress(egress.clone())),
+        );
+    }
+
     /// Whether `environment` can reach the tailnet now: by its definition, and by its node.
     fn standing(&self, environment: &EnvironmentId) -> Standing {
         if !read(&self.policy)
@@ -1282,6 +1296,7 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
                 }
                 self.env_log
                     .record(&access.environment, Event::allowed(What::Connect, subject));
+                self.note_egress(&road, &access, target.port);
                 Ok(Connection::Intercept { interception })
             }
             None => match self.dial_on(&road, &access.name, target.port).await {
@@ -1289,6 +1304,7 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
                     debug!(environment = %access.environment, name = %access.name, "tunnel connected");
                     self.env_log
                         .record(&access.environment, Event::allowed(What::Connect, subject));
+                    self.note_egress(&road, &access, target.port);
                     Ok(Connection::Tunnel(stream))
                 }
                 Err(error) => {
@@ -7656,8 +7672,14 @@ members = ["alice"]
         );
         assert!(f.dialed.lock().unwrap().is_empty());
         assert!(handler.origins.resolver.seen.lock().unwrap().is_empty());
+        // Each host, and the egress, which says the environment went out through it.
         let allowed = dev_entries(&f.log, crate::env_log::Outcome::Allowed);
-        assert_eq!(allowed.len(), 3, "{allowed:?}");
+        assert_eq!(allowed.len(), 4, "{allowed:?}");
+        let through = allowed
+            .iter()
+            .find(|entry| entry.target == "egress:jp")
+            .unwrap();
+        assert_eq!(through.count, 3);
 
         // A name that resolves to a private address there is refused, and not dialed.
         let rejection = handler
