@@ -116,6 +116,12 @@ own node and before the environments' nodes, so the range must have room for the
 (`docs/tailscale.md`, "Direct connections"): an egress carries all of an environment's
 traffic, and a relayed one is slow.
 
+Run the tailnet daemon of ProxyBox's own release, as the image ships them, and keep
+`[tailscale] daemon`, where it is set, pointing at that one. A daemon from before egresses
+takes an egress node for an ordinary one, which would connect over the host's network;
+ProxyBox then sends nothing through the node, but swapping in such a daemon while ProxyBox
+runs is not guarded against at every moment of its restart.
+
 `mondenkind-proxybox check` checks the section. At start, ProxyBox logs the egresses whose
 nodes are up and those that are not, and warns of egresses the definitions name that the
 configuration does not declare.
