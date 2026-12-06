@@ -194,26 +194,28 @@ A connection through the forward proxy may choose an egress, whether or not the
 environment's definition names one; its choice comes first. A set of the environment's must
 give that egress too. There are two ways to choose:
 
-- **The proxy user name**, `egress-<name>`, with any password or none:
+- **The proxy user name**, `egress-<name>`, with a password, any one:
 
   ```sh
-  HTTPS_PROXY=http://egress-jp@proxybox:3128 curl https://example.com/
+  HTTPS_PROXY=http://egress-jp:mondenkind@proxybox:3128 curl https://example.com/
   ```
 
   Clients that send credentials to the proxy before they are asked choose this way: curl,
-  Go's `net/http`, Python's requests, Node's undici. The name is only a choice: the
-  environment is still known by its address, and the credentials go no further than the
-  proxy.
-- **The egress's own port** (`proxy_listen`): every connection to it chooses the egress.
-  Clients that send credentials only once a proxy asks for them, browsers among them, choose
-  this way.
+  Go's `net/http`, Python's requests, Node's undici. Leave the password in: requests and
+  undici send no credentials for a URL without one, and the connection would then go out
+  as if nothing were chosen. The name is only a choice: the environment is still known by
+  its address, and the credentials go no further than the proxy.
+- **The egress's own port** (`proxy_listen`): every connection to it chooses the egress, and
+  one whose credentials name another egress is refused. Clients that send credentials only
+  once a proxy asks for them, browsers among them, choose this way.
 
 ```sh
 mondenkind egress exec jp -- curl https://example.com/
 ```
 
 runs a command with `HTTP_PROXY` and `HTTPS_PROXY` (and their lower-case forms) choosing the
-egress, its own port where it has one, and `NO_PROXY` leaving ProxyBox out. Nothing else
+egress by the user name, at its own port where it has one, and `NO_PROXY` leaving ProxyBox
+out. Nothing else
 changes: a program that ignores those variables goes out as the environment does.
 `mondenkind egress` lists the egresses the environment may go out through and how each
 stands; `mondenkind status` shows them too, with the environment's own marked.

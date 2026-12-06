@@ -42,9 +42,10 @@ const HOP_BY_HOP: [HeaderName; 9] = [
 pub const DEFAULT_HALF_CLOSE_GRACE: Duration = Duration::from_secs(30);
 
 /// What the user of a request's proxy credentials begins with when it names an egress:
-/// `HTTPS_PROXY=http://egress-jp@proxybox:3128` chooses the egress `jp`. Clients that send
-/// credentials before they are asked (curl, Go, Python's requests, Node's undici) choose
-/// this way; the password, and any other user, mean nothing here.
+/// `HTTPS_PROXY=http://egress-jp:mondenkind@proxybox:3128` chooses the egress `jp`. Clients
+/// that send credentials before they are asked (curl, Go, Python's requests, Node's undici)
+/// choose this way; requests and undici send none for a URL without a password, so the URL
+/// carries one, which, like any other user, means nothing here.
 pub const EGRESS_USER_PREFIX: &str = "egress-";
 
 /// An HTTP forward proxy serving `CONNECT` tunnels and plain HTTP requests.

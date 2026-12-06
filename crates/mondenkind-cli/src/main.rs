@@ -88,8 +88,8 @@ enum Command {
     /// configuration declares and the permission sets give. Lists the ones this environment
     /// may go out through, and how each stands, without a subcommand. An environment whose
     /// definition names one goes out through it already; a connection through the proxy
-    /// chooses one with the proxy user name `egress-<name>`
-    /// (`HTTPS_PROXY=http://egress-jp@proxybox:3128`), or at the egress's own port.
+    /// chooses one with the proxy user name `egress-<name>` and any password
+    /// (`HTTPS_PROXY=http://egress-jp:mondenkind@proxybox:3128`), or at the egress's own port.
     Egress {
         #[command(subcommand)]
         command: Option<EgressCommand>,
@@ -1888,18 +1888,27 @@ async fn egress(
     Ok(ExitCode::from(code))
 }
 
-/// The proxy variables that choose `egress`: its own port, where it has one, or the
-/// forward proxy with the user `egress-<name>`; NO_PROXY leaving ProxyBox out.
+/// The password of the proxy URL `egress exec` gives. ProxyBox reads the user alone; a
+/// password is there because Python's requests and Node's undici send no credentials for a
+/// URL without one, and the choice would be lost.
+const EGRESS_PROXY_PASSWORD: &str = "mondenkind";
+
+/// The proxy variables that choose `egress`: the user `egress-<name>` with a password, at
+/// the egress's own port where it has one and at the forward proxy otherwise, so that the
+/// choice is made by the credentials whichever listener the connection reaches; NO_PROXY
+/// leaving ProxyBox out.
 fn egress_variables(
     setup: &api::Setup,
     egress: &api::Egress,
 ) -> Result<Vec<(&'static str, String)>, Error> {
     let host = &setup.host;
-    let proxy = match (egress.proxy_port, setup.forward_proxy_port) {
-        (Some(port), _) => format!("http://{host}:{port}"),
-        (None, Some(port)) => format!("http://egress-{}@{host}:{port}", egress.name),
-        (None, None) => return Err(Error::NoForwardProxy(egress.name.clone())),
+    let Some(port) = egress.proxy_port.or(setup.forward_proxy_port) else {
+        return Err(Error::NoForwardProxy(egress.name.clone()));
     };
+    let proxy = format!(
+        "http://egress-{}:{EGRESS_PROXY_PASSWORD}@{host}:{port}",
+        egress.name
+    );
     let no_proxy = format!("{host},localhost,127.0.0.1");
     Ok(setup::PROXY_VARIABLES
         .into_iter()
@@ -2291,18 +2300,35 @@ mod tests {
         assert_eq!(
             variables,
             [
-                ("HTTP_PROXY", "http://egress-jp@proxybox:3128".to_owned()),
-                ("HTTPS_PROXY", "http://egress-jp@proxybox:3128".to_owned()),
-                ("http_proxy", "http://egress-jp@proxybox:3128".to_owned()),
-                ("https_proxy", "http://egress-jp@proxybox:3128".to_owned()),
+                (
+                    "HTTP_PROXY",
+                    "http://egress-jp:mondenkind@proxybox:3128".to_owned()
+                ),
+                (
+                    "HTTPS_PROXY",
+                    "http://egress-jp:mondenkind@proxybox:3128".to_owned()
+                ),
+                (
+                    "http_proxy",
+                    "http://egress-jp:mondenkind@proxybox:3128".to_owned()
+                ),
+                (
+                    "https_proxy",
+                    "http://egress-jp:mondenkind@proxybox:3128".to_owned()
+                ),
                 ("NO_PROXY", "proxybox,localhost,127.0.0.1".to_owned()),
                 ("no_proxy", "proxybox,localhost,127.0.0.1".to_owned()),
             ]
         );
+        // At the egress's own port the credentials choose it too, should the connection
+        // reach another listener.
         let variables = egress_variables(&setup, &egress("jp", true, true, Some(3129))).unwrap();
         assert_eq!(
             variables[1],
-            ("HTTPS_PROXY", "http://proxybox:3129".to_owned())
+            (
+                "HTTPS_PROXY",
+                "http://egress-jp:mondenkind@proxybox:3129".to_owned()
+            )
         );
         let without = api::Setup {
             forward_proxy_port: None,

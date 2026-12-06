@@ -487,8 +487,8 @@ pub struct Environment {
 }
 
 /// An egress, a way out to the internet through a Tailscale exit node, as an environment
-/// sees it. A connection chooses it with a proxy user name, `egress-<name>`
-/// (`HTTPS_PROXY=http://egress-jp@proxybox:3128`), or at `proxy_port`, where there is one;
+/// sees it. A connection chooses it with a proxy user name, `egress-<name>`, and any password
+/// (`HTTPS_PROXY=http://egress-jp:mondenkind@proxybox:3128`), or at `proxy_port`, where there is one;
 /// `mondenkind egress exec` does it for a command.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Egress {
