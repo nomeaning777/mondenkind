@@ -49,6 +49,12 @@
 //! socket_dir = "/run/mondenkind/tailnet"  # where the tailnet daemon's sockets are (default)
 //! udp_ports = "41700-41709"          # optional: one fixed UDP port per node, for direct connections
 //! advertise_hosts = ["203.0.113.5"]  # optional: addresses that lead to those ports from outside
+//! egress_tag = "tag:mondenkind-egress" # optional: the egress nodes' tag, `tag` otherwise
+//!
+//! [tailscale.egress.jp]              # optional: a way out to the internet through an exit node
+//! exit_node = "jp-exit"              # the exit node's MagicDNS name
+//! exit_node_tag = "tag:exit"         # optional: only a device with this tag is taken for it
+//! proxy_listen = ["0.0.0.0:3129"]    # optional: a forward proxy whose connections all go out here
 //!
 //! [kubernetes]                       # optional: environments from a cluster's workloads
 //! definitions = "/etc/mondenkind/definitions.toml"  # the file they are added to (`kubernetes` subcommand)
@@ -97,6 +103,7 @@
 //! `"2w"`); a day is always 24 hours. Months and years are not accepted.
 
 use ipnet::Ipv4Net;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -447,6 +454,38 @@ pub struct TailscaleConfig {
     /// address a port mapping forwards. `run --advertise-host` adds to these.
     #[serde(default)]
     pub advertise_hosts: Vec<std::net::IpAddr>,
+    /// The tag the egress nodes are registered with instead of `tag`, so that the ACL can let
+    /// them, and nothing else of ProxyBox's, out to the internet (`autogroup:internet`).
+    #[serde(default)]
+    pub egress_tag: Option<String>,
+    /// Egresses, by name: ways out to the internet through the tailnet's exit nodes, which
+    /// the definitions give environments (`egress`). Each has a node of its own,
+    /// `<hostname>-egress-<name>`, that uses the exit node.
+    #[serde(default)]
+    pub egress: BTreeMap<String, EgressConfig>,
+}
+
+/// A way out to the internet through one of the tailnet's exit nodes.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EgressConfig {
+    /// The exit node, by its MagicDNS name as `tailscale set --exit-node` takes it: the
+    /// device name (`jp-exit`) or the whole name. A device of that name that offers to be an
+    /// exit node, and is approved as one, is taken; when the name passes to another such
+    /// device, that one is.
+    pub exit_node: String,
+    /// A tag the exit node must carry; without it, any device of that name is taken.
+    #[serde(default)]
+    pub exit_node_tag: Option<String>,
+    /// Addresses of a forward proxy whose every connection goes out through this egress,
+    /// for clients that cannot name it otherwise (`docs/egress.md`).
+    #[serde(default)]
+    pub proxy_listen: Vec<SocketAddr>,
+}
+
+/// The node of egress `name`, for ProxyBox's node `hostname`: `mondenkind-egress-jp`.
+pub fn egress_hostname(hostname: &str, name: &str) -> String {
+    format!("{hostname}-egress-{name}")
 }
 
 fn default_daemon() -> PathBuf {
@@ -859,6 +898,62 @@ impl Config {
         {
             return Err(ConfigError::Tailscale(format!(
                 "mtu {mtu} is out of range; 576 to 1280 (Tailscale's default and largest)"
+            )));
+        }
+        if let Some(tag) = &tailscale.egress_tag
+            && !tag.starts_with("tag:")
+        {
+            return Err(ConfigError::Tailscale(format!(
+                "egress_tag {tag:?} does not begin with tag:"
+            )));
+        }
+        let mut proxy_listen: BTreeMap<SocketAddr, &str> = BTreeMap::new();
+        for (name, egress) in &tailscale.egress {
+            let says = |what: String| ConfigError::Tailscale(format!("egress {name}: {what}"));
+            mondenkind_core::EgressName::new(name.as_str()).map_err(|e| says(e.to_string()))?;
+            let hostname = egress_hostname(&tailscale.hostname, name);
+            if hostname.len() > 63 {
+                return Err(says(format!(
+                    "its node, {hostname}, is longer than a DNS label's 63 bytes; take a shorter name"
+                )));
+            }
+            let exit_node = egress.exit_node.trim_end_matches('.');
+            if exit_node.is_empty()
+                || exit_node.len() > 253
+                || exit_node.contains(|c: char| c.is_whitespace() || "/\\:".contains(c))
+            {
+                return Err(says(format!(
+                    "exit_node {:?} is not a MagicDNS name",
+                    egress.exit_node
+                )));
+            }
+            if let Some(tag) = &egress.exit_node_tag
+                && !tag.starts_with("tag:")
+            {
+                return Err(says(format!(
+                    "exit_node_tag {tag:?} does not begin with tag:"
+                )));
+            }
+            for address in &egress.proxy_listen {
+                if let Some(other) = proxy_listen.insert(*address, name) {
+                    return Err(says(format!(
+                        "proxy_listen {address} is egress {other}'s already"
+                    )));
+                }
+                if self.http.listen.contains(address) {
+                    return Err(says(format!(
+                        "proxy_listen {address} is [http] listen's already"
+                    )));
+                }
+            }
+        }
+        if let Some(ports) = &tailscale.udp_ports
+            && !tailscale.egress.is_empty()
+            && ports.len() < 1 + tailscale.egress.len()
+        {
+            return Err(ConfigError::Tailscale(format!(
+                "udp_ports {ports} has no room for the {} egress nodes after ProxyBox's own",
+                tailscale.egress.len()
             )));
         }
         Ok(())
@@ -1448,6 +1543,82 @@ state_dir = "/var/lib/mondenkind/matrix"
             Err(ConfigError::Tailscale(_))
         ));
         assert!(Config::parse("[tailscale]\nudp_ports = \"x\"\n").is_err());
+    }
+
+    #[test]
+    fn egresses_are_named_and_their_exit_nodes_too() {
+        let tailscale = "[tailscale]\ntailnet = \"t.ts.net\"\noauth_client_id = \"k\"\n\
+             oauth_client_secret_file = \"/s\"\ntag = \"tag:m\"\nkey_dir = \"/k\"\n";
+        let config = Config::parse(&format!(
+            "{tailscale}egress_tag = \"tag:mondenkind-egress\"\n\
+             [tailscale.egress.jp]\nexit_node = \"jp-exit\"\nexit_node_tag = \"tag:exit\"\n\
+             proxy_listen = [\"0.0.0.0:3129\"]\n\
+             [tailscale.egress.vultr-sgp]\nexit_node = \"vultr-sgp.t.ts.net\"\n"
+        ))
+        .unwrap();
+        config.check_tailscale().unwrap();
+        let section = config.tailscale.as_ref().unwrap();
+        assert_eq!(section.egress_tag.as_deref(), Some("tag:mondenkind-egress"));
+        let jp = &section.egress["jp"];
+        assert_eq!(jp.exit_node, "jp-exit");
+        assert_eq!(jp.exit_node_tag.as_deref(), Some("tag:exit"));
+        assert_eq!(jp.proxy_listen, ["0.0.0.0:3129".parse().unwrap()]);
+        assert!(section.egress["vultr-sgp"].proxy_listen.is_empty());
+        assert_eq!(egress_hostname("mondenkind", "jp"), "mondenkind-egress-jp");
+
+        for (bad, says) in [
+            ("[tailscale.egress.JP]\nexit_node = \"jp\"\n", "egress JP:"),
+            (
+                "[tailscale.egress.jp]\nexit_node = \"\"\n",
+                "is not a MagicDNS name",
+            ),
+            (
+                "[tailscale.egress.jp]\nexit_node = \"jp exit\"\n",
+                "is not a MagicDNS name",
+            ),
+            (
+                "[tailscale.egress.jp]\nexit_node = \"jp\"\nexit_node_tag = \"exit\"\n",
+                "does not begin with tag:",
+            ),
+            (
+                "[tailscale.egress.jp]\nexit_node = \"jp\"\nproxy_listen = [\"0.0.0.0:3128\"]\n",
+                "is [http] listen's already",
+            ),
+            (
+                "[tailscale.egress.a]\nexit_node = \"a\"\nproxy_listen = [\"0.0.0.0:3129\"]\n\
+                 [tailscale.egress.b]\nexit_node = \"b\"\nproxy_listen = [\"0.0.0.0:3129\"]\n",
+                "is egress a's already",
+            ),
+            (
+                &format!("[tailscale.egress.{}]\nexit_node = \"x\"\n", "a".repeat(50)),
+                "longer than a DNS label's 63 bytes",
+            ),
+        ] {
+            let config = Config::parse(&format!("{tailscale}{bad}")).unwrap();
+            let error = config.check_tailscale().unwrap_err().to_string();
+            assert!(error.contains(says), "{bad}: {error}");
+        }
+        let config = Config::parse(&format!("{tailscale}egress_tag = \"egress\"\n")).unwrap();
+        assert!(config.check_tailscale().is_err());
+        // Every egress node takes a fixed port too, after ProxyBox's own.
+        let config = Config::parse(&format!(
+            "{tailscale}udp_ports = \"41700-41701\"\n\
+             [tailscale.egress.a]\nexit_node = \"a\"\n[tailscale.egress.b]\nexit_node = \"b\"\n"
+        ))
+        .unwrap();
+        assert!(
+            config
+                .check_tailscale()
+                .unwrap_err()
+                .to_string()
+                .contains("no room for the 2 egress nodes")
+        );
+        assert!(
+            Config::parse(&format!(
+                "{tailscale}[tailscale.egress.jp]\nexit = \"jp\"\n"
+            ))
+            .is_err()
+        );
     }
 
     #[test]

@@ -98,8 +98,9 @@ pub struct Nodes {
     tailnet: Arc<dyn Tailnet>,
     keys: Arc<dyn AuthKeys>,
     tag: String,
-    /// ProxyBox's own hostname, which no environment may take.
-    reserved: String,
+    /// The hostnames of ProxyBox's own nodes (its node, the egress nodes), which no
+    /// environment may take.
+    reserved: BTreeSet<String>,
     /// Says who may be let through a forward; who is behind a connection, the node asks.
     policy: SharedPolicy,
     /// Fixed UDP ports and the addresses that lead to them, when nodes are to be reached
@@ -146,12 +147,18 @@ impl Nodes {
             tailnet,
             keys,
             tag,
-            reserved,
+            reserved: BTreeSet::from([reserved]),
             policy,
             nodes: Mutex::new(BTreeMap::new()),
             syncing: tokio::sync::Mutex::new(()),
             reachability: None,
         }
+    }
+
+    /// Keeps `hostnames` from the environments too: those of ProxyBox's other nodes.
+    pub fn reserving(mut self, hostnames: impl IntoIterator<Item = String>) -> Self {
+        self.reserved.extend(hostnames);
+        self
     }
 
     /// Gives the environments' nodes fixed UDP ports and static endpoints.
@@ -235,8 +242,8 @@ impl Nodes {
             .filter_map(|managed| managed.config.udp_port)
             .collect();
         for (environment, spec) in missing {
-            if spec.hostname == self.reserved {
-                warn!(%environment, hostname = %spec.hostname, "environment node not started: the hostname is ProxyBox's own");
+            if self.reserved.contains(&spec.hostname) {
+                warn!(%environment, hostname = %spec.hostname, "environment node not started: the hostname is one of ProxyBox's own nodes'");
                 failed.push((environment, NodeError::Reserved(spec.hostname)));
                 continue;
             }
@@ -468,7 +475,7 @@ async fn forward(mut stream: Stream, to: SocketAddr) -> std::io::Result<(u64, u6
 
 #[derive(Debug, thiserror::Error)]
 pub enum NodeError {
-    #[error("hostname {0:?} is ProxyBox's own node")]
+    #[error("hostname {0:?} is one of ProxyBox's own nodes'")]
     Reserved(String),
     #[error("no free UDP port in {}-{}; widen [tailscale] udp_ports", .0.start(), .0.end())]
     NoPort(std::ops::RangeInclusive<u16>),
@@ -723,16 +730,20 @@ mod tests {
                 .collect::<BTreeSet<_>>()
         };
 
-        // Two join with minted keys; the one after ProxyBox's own name does not.
+        // Two join with minted keys; the ones after ProxyBox's own name and an egress node's
+        // do not.
+        let nodes = nodes.reserving(["mondenkind-egress-jp".to_owned()]);
         let failed = nodes
             .sync(BTreeMap::from([
                 (env("dev"), spec("dev", vec![])),
                 (env("shared"), spec("shared", vec![])),
                 (env("clash"), spec("mondenkind", vec![])),
+                (env("clash-2"), spec("mondenkind-egress-jp", vec![])),
             ]))
             .await;
-        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed.len(), 2, "{failed:?}");
         assert!(matches!(failed[0], (ref id, NodeError::Reserved(_)) if *id == env("clash")));
+        assert!(matches!(failed[1], (ref id, NodeError::Reserved(_)) if *id == env("clash-2")));
         let joined = tailnet.joined();
         assert_eq!(
             hostnames(joined.clone()),

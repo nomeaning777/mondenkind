@@ -14,6 +14,7 @@ pub mod definitions;
 pub mod dist;
 pub mod dns;
 pub mod duration;
+pub mod egress;
 pub mod env_log;
 pub mod environment_names;
 pub mod gcp;
