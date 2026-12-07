@@ -3436,7 +3436,7 @@ mod tests {
         let nodes = Arc::new(Nodes::new(
             tailnet.clone(),
             tailnet.clone(),
-            "tag:mondenkind-env".to_owned(),
+            crate::tailnet::EnvironmentTags::new("tag:mondenkind-env", "tag:mondenkind", []),
             "proxybox".to_owned(),
             policy.clone(),
         ));

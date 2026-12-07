@@ -574,6 +574,10 @@ pub struct TailnetNode {
     /// Ports on the node that lead into the environment, for the people who approve for it.
     #[serde(default)]
     pub forwards: Vec<Forward>,
+    /// The Tailscale tags the node carries, such as `tag:mondenkind-env`: what the tailnet's
+    /// ACL lets it reach, and who reaches it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 /// A port on an environment's node and the address inside the environment it leads to.

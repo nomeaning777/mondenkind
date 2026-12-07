@@ -86,6 +86,11 @@ pub struct NodeSpec {
     pub hostname: String,
     /// Ports on the node that lead into the environment, for the people who approve for it.
     pub forwards: Vec<Forward>,
+    /// Tailscale tags the node carries besides the one every environment's node carries
+    /// (`[tailscale] environment_tag`), such as `tag:team-a`: what the tailnet's ACL lets
+    /// this environment reach beyond the others. A set, so that writing them in another
+    /// order changes nothing.
+    pub tags: BTreeSet<String>,
 }
 
 /// A port on an environment's node that leads to an address inside the environment.
@@ -565,8 +570,12 @@ pub(crate) fn replace(
     }
     for (environment, node) in &definitions.nodes {
         transaction.execute(
-            "INSERT INTO environment_nodes (environment_id, hostname) VALUES (?1, ?2)",
-            params![environment.as_str(), node.hostname],
+            "INSERT INTO environment_nodes (environment_id, hostname, tags) VALUES (?1, ?2, ?3)",
+            params![
+                environment.as_str(),
+                node.hostname,
+                serde_json::to_string(&node.tags).expect("plain data")
+            ],
         )?;
         for forward in &node.forwards {
             transaction.execute(
@@ -956,18 +965,25 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
 
     {
         let mut statement = transaction.prepare(
-            "SELECT environment_id, hostname FROM environment_nodes ORDER BY environment_id",
+            "SELECT environment_id, hostname, tags FROM environment_nodes ORDER BY environment_id",
         )?;
         let rows = statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
         })?;
         for row in rows {
-            let (env_id, hostname) = row?;
+            let (env_id, hostname, tags) = row?;
+            let tags = serde_json::from_str(&tags)
+                .map_err(|e| corrupt("environment_nodes", format!("tags {tags:?}: {e}")))?;
             definitions.nodes.insert(
                 id::<EnvironmentId>("environment_nodes", &env_id)?,
                 NodeSpec {
                     hostname,
                     forwards: Vec::new(),
+                    tags,
                 },
             );
         }
@@ -1290,6 +1306,7 @@ mod tests {
                             to: "10.0.0.5:3000".parse().unwrap(),
                         },
                     ],
+                    tags: BTreeSet::from(["tag:db-reader".into(), "tag:team-a".into()]),
                 },
             )]),
             egress: BTreeMap::from([(

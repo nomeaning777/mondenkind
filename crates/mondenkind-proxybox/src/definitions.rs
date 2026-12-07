@@ -118,8 +118,9 @@
 //! permission_sets = ["context7"]     # for this environment alone, among the owner's
 //!                                    # selectable_permission_sets; bound to the owner
 //! # a node of its own on the tailnet (needs [tailscale]); its port 22 leads to the
-//! # sandbox, for the environment's approvers
-//! tailnet = { hostname = "dev", forward = [{ port = 22, to = "10.0.0.5:22" }] }
+//! # sandbox, for the environment's approvers. `tags` adds Tailscale tags to the one every
+//! # environment's node carries, among [tailscale] environment_extra_tags
+//! tailnet = { hostname = "dev", forward = [{ port = 22, to = "10.0.0.5:22" }], tags = ["tag:team-a"] }
 //! # ports it opens to other environments, each leading to an address inside it; reached
 //! # under the environment's name, by environments whose sets say so (`environments`)
 //! serve = [{ port = 9900, to = "10.0.0.5:9900" }]
@@ -253,6 +254,12 @@ pub enum DefinitionsError {
     Hostname {
         environment: String,
         hostname: String,
+    },
+    #[error("environment {environment}: tailnet tag {tag:?}: {reason}")]
+    Tag {
+        environment: String,
+        tag: String,
+        reason: &'static str,
     },
     #[error("environments {first} and {second} share the tailnet hostname {hostname:?}")]
     DuplicateHostname {
@@ -1087,6 +1094,11 @@ pub struct EnvironmentTailnet {
     /// Ports on the node that lead into the environment, for its approvers.
     #[serde(default)]
     pub forward: Vec<ForwardConfig>,
+    /// Tailscale tags the node carries besides the one every environment's node carries,
+    /// such as `tag:team-a`, read in lower case as Tailscale reads them; ProxyBox takes only
+    /// those `[tailscale] environment_extra_tags` lists.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// A port on the node and the address inside the environment it leads to.
@@ -1283,7 +1295,15 @@ impl DefinitionsFile {
                     });
                 }
                 let forwards = forwards(&name, &environment, tailnet.forward)?;
-                nodes.insert(environment.id.clone(), NodeSpec { hostname, forwards });
+                let tags = node_tags(&name, tailnet.tags)?;
+                nodes.insert(
+                    environment.id.clone(),
+                    NodeSpec {
+                        hostname,
+                        forwards,
+                        tags,
+                    },
+                );
             }
             environments.push(environment);
         }
@@ -2232,6 +2252,22 @@ fn node_hostname(environment: &str, hostname: String) -> Result<String, Definiti
             hostname,
         })
     }
+}
+
+/// A node's own tags, each one Tailscale takes, in lower case as Tailscale reads it, once
+/// each. Whether ProxyBox gives them is for `[tailscale]` to say, when the definitions are
+/// applied.
+fn node_tags(environment: &str, tags: Vec<String>) -> Result<BTreeSet<String>, DefinitionsError> {
+    tags.into_iter()
+        .map(|tag| match mondenkind_tailnet::normalize_tag(&tag) {
+            Ok(normalized) => Ok(normalized),
+            Err(reason) => Err(DefinitionsError::Tag {
+                environment: environment.to_owned(),
+                tag,
+                reason,
+            }),
+        })
+        .collect()
 }
 
 /// A node's forwards: one per port, each to an address inside the environment. Anything
@@ -5028,9 +5064,39 @@ owner = "user:bob"
                 NodeSpec {
                     hostname: "dev-1".into(),
                     forwards: vec![],
+                    tags: BTreeSet::new(),
                 }
             )])
         );
+
+        // Tags of its own, in lower case as Tailscale reads them, once each and in no
+        // particular order.
+        let tagged = definitions(
+            "[users.alice]\n[environments.dev]\nowner = \"user:alice\"\n\
+             tailnet = { hostname = \"dev\", tags = [\"tag:team-a\", \"tag:DB-Reader\", \"tag:Team-A\"] }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            tagged.nodes[&EnvironmentId::new("dev").unwrap()].tags,
+            BTreeSet::from(["tag:db-reader".to_owned(), "tag:team-a".to_owned()])
+        );
+        for (bad, reason) in [
+            ("team-a", "begins with tag:"),
+            ("tag:", "empty"),
+            ("tag:1st", "begin with a letter"),
+            ("tag:team_a", "letters, digits and dashes"),
+        ] {
+            let error = definitions(&format!(
+                "[users.alice]\n[environments.dev]\nowner = \"user:alice\"\n\
+                 tailnet = {{ hostname = \"dev\", tags = [\"{bad}\"] }}\n"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(&error, DefinitionsError::Tag { environment, tag, .. } if environment == "dev" && tag == bad),
+                "{bad:?}: {error}"
+            );
+            assert!(error.to_string().contains(reason), "{bad:?}: {error}");
+        }
 
         let long = "x".repeat(64);
         for bad in [

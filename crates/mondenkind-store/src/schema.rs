@@ -350,6 +350,8 @@ const MIGRATIONS: &[&str] = &[
          environment_id TEXT PRIMARY KEY REFERENCES environments(id) ON DELETE CASCADE,
          egress TEXT NOT NULL
      );",
+    // 31: the tags an environment's node carries besides the common one, as a JSON array
+    "ALTER TABLE environment_nodes ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';",
 ];
 
 /// The schema version this build writes.
@@ -1053,6 +1055,34 @@ mod tests {
         );
         assert_eq!(version(&Connection::open(&path).unwrap()), 28);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nodes_from_before_tags_carry_none_of_their_own() {
+        let connection = Connection::open_in_memory().unwrap();
+        for (index, migration) in MIGRATIONS[..30].iter().enumerate() {
+            let version = index + 1;
+            connection
+                .execute_batch(&format!(
+                    "BEGIN; {migration} PRAGMA user_version = {version}; COMMIT;"
+                ))
+                .unwrap();
+        }
+        connection
+            .execute_batch(
+                "INSERT INTO environments (id, owner_kind, owner_id) VALUES ('dev', 'user', 'alice');
+                 INSERT INTO environment_nodes (environment_id, hostname) VALUES ('dev', 'dev');",
+            )
+            .unwrap();
+        migrate(&connection).unwrap();
+        let tags: String = connection
+            .query_row(
+                "SELECT tags FROM environment_nodes WHERE environment_id = 'dev'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tags, "[]");
     }
 
     #[test]
