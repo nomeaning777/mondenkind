@@ -76,8 +76,9 @@ claude -p "say hello"
 ```
 
 On a VM `mondenkind setup` has every bash and zsh load the variables (`mondenkind watch`
-keeps them), so they are there already; a systemd service of the user's takes them with
-`EnvironmentFile=-/run/mondenkind/%U/env`, and anything else with `mondenkind env --dotenv`. Without the variable Claude Code stops at "Not logged in" before calling the API,
+keeps them), so they are there already; so does every systemd service of the user's, when it
+starts (`EnvironmentFile=-/run/mondenkind/%U/env`, in a drop-in setup writes for all of them),
+and anything else takes them with `mondenkind env --dotenv`. Without the variable Claude Code stops at "Not logged in" before calling the API,
 and `/login` cannot complete, since the sign-in hosts are not allowed: no token ever comes
 to exist inside the environment, which is the point. With any other value in the variable,
 ProxyBox refuses the requests as bringing a credential of their own.

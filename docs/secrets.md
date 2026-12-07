@@ -1087,8 +1087,8 @@ mondenkind gitconfig > ~/.config/mondenkind/gitconfig   # the sets' entries, in 
 `mondenkind setup` has `~/.gitconfig` include that file, and runs `mondenkind watch` as
 the user, which keeps both current: the variables in `/run/mondenkind/<uid>/env.sh`, which
 every bash and zsh loads at start and again at a prompt after they changed, and in
-`/run/mondenkind/<uid>/env` for systemd services that name it
-(`EnvironmentFile=-/run/mondenkind/%U/env`; read when the service starts), and the git
+`/run/mondenkind/<uid>/env` for systemd services (`EnvironmentFile=-/run/mondenkind/%U/env`,
+which setup gives every service of the user's; read when the service starts), and the git
 configuration, which git reads at every run. Both files are the user's alone (mode 0600,
 on tmpfs). It asks with the `ETag` of the last answer and
 reads a secret again only when that changed (a secret kept in a file counts, through a
