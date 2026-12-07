@@ -1386,6 +1386,7 @@ async fn start_tailscale(
                         name: egress.exit_node.clone(),
                         tag: egress.exit_node_tag.clone(),
                     }),
+                    exact_tags: false,
                 },
                 proxy_ports: egress.proxy_listen.iter().map(|a| a.port()).collect(),
             }
@@ -1420,6 +1421,7 @@ async fn start_tailscale(
             _ => Vec::new(),
         },
         exit_node: None,
+        exact_tags: false,
     };
     if let Some(port) = own_port {
         info!(hostname = %config.hostname, udp_port = port, endpoints = ?node_config.static_endpoints, "the node binds a fixed UDP port");

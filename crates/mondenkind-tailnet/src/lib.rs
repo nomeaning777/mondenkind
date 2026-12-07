@@ -74,6 +74,12 @@ pub struct NodeConfig {
     pub static_endpoints: Vec<std::net::SocketAddr>,
     /// The exit node of an egress node; none for any other node.
     pub exit_node: Option<ExitNode>,
+    /// Whether the node is to carry `tags` and no others, as an environment's node, whose
+    /// tags follow its definition: one that comes back as itself carrying others is logged
+    /// out and has to join with a key for them ([`TailnetError::NotAuthorized`]), and one
+    /// that is up carrying others is not joined. Any other node comes back with its keys as
+    /// the device it is, whatever its tags.
+    pub exact_tags: bool,
 }
 
 /// The exit node an egress node reaches the internet through: a device of the tailnet that

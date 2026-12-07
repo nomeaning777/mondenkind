@@ -97,6 +97,101 @@ func TestANodeJoinsComesBackAndLeaves(t *testing.T) {
 	}
 }
 
+func TestANodeThatComesBackWithOtherTagsIsLoggedOut(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs a coordination server")
+	}
+	controlURL, _ := startControl(t)
+	stateDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	// Registered without tags, then stopped as when the daemon exits: its keys stay. Not
+	// ephemeral, so that the test's coordination server keeps it while it is away.
+	first := NewNodes(stateDir, filepath.Join(stateDir, "inbound.sock"), slog.Default())
+	status, err := first.Join(ctx, "alpha", JoinRequest{ControlURL: controlURL})
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	first.Close()
+
+	// Asked for no tags, it comes back as itself.
+	second := NewNodes(stateDir, filepath.Join(stateDir, "inbound.sock"), slog.Default())
+	again, err := second.Join(ctx, "alpha", JoinRequest{ControlURL: controlURL})
+	if err != nil {
+		t.Fatalf("join again: %v", err)
+	}
+	if again.IPv4 != status.IPv4 {
+		t.Fatalf("the node did not come back as itself: %+v vs %+v", again, status)
+	}
+	second.Close()
+
+	// Asked for a tag it does not carry, it is logged out and its keys go: a key is needed.
+	third := NewNodes(stateDir, filepath.Join(stateDir, "inbound.sock"), slog.Default())
+	t.Cleanup(third.Close)
+	_, err = third.Join(ctx, "alpha", JoinRequest{ControlURL: controlURL, Tags: []string{"tag:exit"}})
+	if e, ok := err.(*Error); !ok || e.Code != CodeNotAuthorized {
+		t.Fatalf("expected not_authorized, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "alpha")); !os.IsNotExist(err) {
+		t.Fatalf("state directory after a comeback with other tags: %v", err)
+	}
+	if _, err := third.Status(ctx, "alpha"); err == nil {
+		t.Fatal("the node should not be running")
+	}
+}
+
+func TestANodeThatIsUpWithOtherTagsIsNotTakenForOneThatIsToCarryThem(t *testing.T) {
+	if testing.Short() {
+		t.Skip("runs a coordination server")
+	}
+	controlURL, _ := startControl(t)
+	stateDir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	nodes := NewNodes(stateDir, filepath.Join(stateDir, "inbound.sock"), slog.Default())
+	t.Cleanup(nodes.Close)
+	status, err := nodes.Join(ctx, "alpha", JoinRequest{ControlURL: controlURL})
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+
+	// Up without tags, it is not the node that is to carry one: it has to leave first.
+	_, err = nodes.Join(ctx, "alpha", JoinRequest{ControlURL: controlURL, Tags: []string{"tag:exit"}})
+	if e, ok := err.(*Error); !ok || e.Code != CodeBadRequest {
+		t.Fatalf("expected bad_request, got %v", err)
+	}
+	// Nothing else happens to it: it is up as before, keys and all.
+	if _, err := os.Stat(filepath.Join(stateDir, "alpha")); err != nil {
+		t.Fatalf("state directory: %v", err)
+	}
+	again, err := nodes.Join(ctx, "alpha", JoinRequest{ControlURL: controlURL})
+	if err != nil {
+		t.Fatalf("join without tags: %v", err)
+	}
+	if again.IPv4 != status.IPv4 {
+		t.Fatalf("the node is not the one that was up: %+v vs %+v", again, status)
+	}
+}
+
+func TestTagsAreTheSameInAnyOrderAndCase(t *testing.T) {
+	for _, c := range []struct {
+		a, b []string
+		same bool
+	}{
+		{nil, nil, true},
+		{[]string{"tag:a", "tag:b"}, []string{"tag:b", "tag:a", "tag:a"}, true},
+		{[]string{"tag:team-a"}, []string{"tag:Team-A"}, true},
+		{[]string{"tag:a"}, []string{"tag:a", "tag:b"}, false},
+		{nil, []string{"tag:a"}, false},
+	} {
+		if got := sameTags(c.a, c.b); got != c.same {
+			t.Errorf("sameTags(%v, %v) = %v", c.a, c.b, got)
+		}
+	}
+}
+
 func TestBadStaticEndpointsAreRefusedBeforeStarting(t *testing.T) {
 	nodes := NewNodes(t.TempDir(), "", slog.Default())
 	_, err := nodes.Join(context.Background(), "alpha", JoinRequest{StaticEndpoints: []string{"203.0.113.5"}})
