@@ -137,6 +137,11 @@ struct JoinRequest {
     static_endpoints: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_node: Option<ExitNodeRequest>,
+    /// The tags the node is to carry: one that comes back as itself carrying others is
+    /// logged out by the daemon, and the join answers not authorized, so that a key for
+    /// these is minted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -765,6 +770,7 @@ impl Tailnet for Daemon {
                 name: exit.name.clone(),
                 tag: exit.tag.clone(),
             }),
+            tags: config.tags.clone(),
         };
         let status = self.put_node(&config.hostname, &request).await?;
         let egress = request
@@ -1150,6 +1156,22 @@ mod tests {
                 tag: None,
             }),
         }
+    }
+
+    #[test]
+    fn a_join_names_the_tags_the_node_is_to_carry() {
+        let wire = |tags: &[&str]| {
+            serde_json::to_value(JoinRequest {
+                tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+                ..JoinRequest::default()
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            wire(&["tag:mondenkind-env", "tag:team-a"])["tags"],
+            serde_json::json!(["tag:mondenkind-env", "tag:team-a"])
+        );
+        assert!(wire(&[]).get("tags").is_none());
     }
 
     #[tokio::test]

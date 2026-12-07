@@ -33,8 +33,8 @@ struct Inner {
     dns_suffixes: Vec<String>,
     /// Auth keys the tailnet accepts; empty accepts any key, or none at all.
     accepted_keys: Vec<String>,
-    /// The descriptions of the keys minted so far.
-    minted: Vec<String>,
+    /// The keys minted so far: their descriptions and the tags they were asked for.
+    minted: Vec<(String, Vec<String>)>,
     joined: Vec<NodeConfig>,
     left: Vec<NodeConfig>,
     /// The connections the nodes were asked to open: (node, name or address, port).
@@ -56,6 +56,10 @@ struct Inner {
     hung: HashSet<String>,
     /// The nodes asked to join, in order, whether they did or not.
     join_attempts: Vec<String>,
+    /// The tags each node registered with, by hostname, until it leaves. A node that comes
+    /// back without a key asking for others is refused, as the daemon refuses it, until it
+    /// joins with a key.
+    registered: HashMap<String, Vec<String>>,
     next_host: u8,
 }
 
@@ -182,12 +186,23 @@ impl FakeTailnet {
         self.inner.lock().unwrap().joined.clone()
     }
 
-    /// The configurations of the nodes that left, in order.
     /// The descriptions of the auth keys minted so far, in order.
     pub fn minted(&self) -> Vec<String> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .minted
+            .iter()
+            .map(|(description, _)| description.clone())
+            .collect()
+    }
+
+    /// The auth keys minted so far, in order: each one's description, and the tags it was
+    /// asked for.
+    pub fn minted_keys(&self) -> Vec<(String, Vec<String>)> {
         self.inner.lock().unwrap().minted.clone()
     }
 
+    /// The configurations of the nodes that left, in order.
     pub fn left(&self) -> Vec<NodeConfig> {
         self.inner.lock().unwrap().left.clone()
     }
@@ -234,6 +249,26 @@ impl Tailnet for FakeTailnet {
                 "https://login.fake.ts.net/a/0".to_owned(),
             ));
         }
+        let same = |a: &[String], b: &[String]| {
+            let set = |tags: &[String]| {
+                tags.iter()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            set(a) == set(b)
+        };
+        match inner.registered.get(&config.hostname) {
+            Some(carried) if auth_key.is_none() && !same(carried, &config.tags) => {
+                inner.registered.remove(&config.hostname);
+                return Err(TailnetError::NotAuthorized(String::new()));
+            }
+            Some(_) if auth_key.is_none() => {}
+            _ => {
+                inner
+                    .registered
+                    .insert(config.hostname.clone(), config.tags.clone());
+            }
+        }
         inner.next_host += 1;
         let host = inner.next_host;
         inner.lost.remove(&config.hostname);
@@ -248,9 +283,11 @@ impl Tailnet for FakeTailnet {
         }))
     }
 
-    /// Records the leave.
+    /// Records the leave; the node is registered no more.
     async fn leave(&self, config: &NodeConfig) -> Result<(), TailnetError> {
-        self.inner.lock().unwrap().left.push(config.clone());
+        let mut inner = self.inner.lock().unwrap();
+        inner.registered.remove(&config.hostname);
+        inner.left.push(config.clone());
         Ok(())
     }
 }
@@ -260,12 +297,12 @@ impl Tailnet for FakeTailnet {
 impl AuthKeys for FakeTailnet {
     async fn create_auth_key(
         &self,
-        _tags: &[String],
+        tags: &[String],
         _ephemeral: bool,
         description: &str,
     ) -> Result<String, ApiError> {
         let mut inner = self.inner.lock().unwrap();
-        inner.minted.push(description.to_owned());
+        inner.minted.push((description.to_owned(), tags.to_vec()));
         Ok(inner
             .accepted_keys
             .first()
@@ -585,6 +622,34 @@ mod tests {
         // Leaving again is nothing to do.
         tailnet.leave(&config).await.unwrap();
         assert_eq!(tailnet.left().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_comes_back_asking_for_other_tags_needs_a_key() {
+        let tailnet = FakeTailnet::new();
+        let tagged = |tags: &[&str]| NodeConfig {
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            ..config("env-dev")
+        };
+        tailnet
+            .join(tagged(&["tag:a", "tag:b"]), None)
+            .await
+            .unwrap();
+        // The same tags in another order: it comes back as itself.
+        tailnet
+            .join(tagged(&["tag:b", "tag:a"]), None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            tailnet.join(tagged(&["tag:a"]), None).await,
+            Err(TailnetError::NotAuthorized(_))
+        ));
+        tailnet
+            .join(tagged(&["tag:a"]), Some("tskey-fake".into()))
+            .await
+            .unwrap();
+        tailnet.join(tagged(&["tag:a"]), None).await.unwrap();
+        assert_eq!(tailnet.joined().len(), 4);
     }
 
     #[tokio::test]
