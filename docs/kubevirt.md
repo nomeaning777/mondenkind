@@ -207,9 +207,22 @@ and idempotently:
   At boot the user's systemd starts once the watcher has written the file, so that services
   started with it (a user with linger) have the variables; when ProxyBox has not answered in
   15 seconds it starts all the same, and those services have none. A variable in the file
-  wins over the unit's own `Environment=` of the same name. A service that is not to have
-  them resets the list in a drop-in of its own (`systemctl --user edit <unit>`):
-  `EnvironmentFile=` alone under `[Service]`. `--skip user-services` leaves the drop-in out.
+  wins over the unit's own `Environment=` of the same name. `SSH_AUTH_SOCK` is one of them
+  even where no set declares it: every service gets the watcher's SSH agent in place of the
+  one the user's systemd had (gpg-agent's, say). A service that is not to have the variables
+  gets a link to `/dev/null` of the same name in its own drop-in directory, which leaves the
+  unit's own `EnvironmentFile=` as it is:
+
+  ```sh
+  mkdir -p ~/.config/systemd/user/<unit>.service.d
+  ln -s /dev/null ~/.config/systemd/user/<unit>.service.d/mondenkind.conf
+  systemctl --user daemon-reload && systemctl --user restart <unit>
+  ```
+
+  The drop-in brings the sets' variables only. Those of `/etc/environment` (`MONDENKIND_API`,
+  the trust variables) reach the user's services where the distribution's user manager reads
+  that file, as Ubuntu's does through `/usr/lib/environment.d/99-environment.conf`.
+  `--skip user-services` leaves the drop-in out.
 - **Ports 80 and 443.** A small nftables table (`/etc/mondenkind/redirect.nft`, the
   `mondenkind-redirect` service) leads them to ProxyBox's transparent proxy, from the VM and
   from containers inside it, so that tools need no proxy settings. This is a convenience, not
