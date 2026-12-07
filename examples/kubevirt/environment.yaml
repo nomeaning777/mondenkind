@@ -108,6 +108,7 @@ spec:
         # mondenkind/additional-groups: "infra" # groups claiming the namespace, whose resources it may use
         # mondenkind/permission-sets: "tot" # sets for this VM alone, among the owner's selectable_permission_sets
         # mondenkind/hostname: dev # the node's name on the tailnet; the environment's name otherwise
+        # mondenkind/tailnet-tags: "team-a" # node tags besides environment_tag, among proxybox.toml's environment_extra_tags
         # mondenkind/serve: "9900" # the VM's port 9900, for other environments whose sets reach this one (docs/environments.md)
     spec:
       domain:

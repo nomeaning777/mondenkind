@@ -43,6 +43,10 @@ oauth_client_id = "k0123456CNTRL"
 oauth_client_secret_file = "/etc/mondenkind/secrets/tailscale-oauth-secret"
 tag = "tag:mondenkind"
 environment_tag = "tag:mondenkind-env"
+# Tags a VM's node may carry besides environment_tag, which a VM names in its
+# mondenkind/tailnet-tags annotation; any other is left out. Each needs tag:mondenkind among
+# its owners in the ACL's tagOwners (docs/tailscale.md, "Tags of an environment's own").
+# environment_extra_tags = ["tag:team-a"]
 hostname = "mondenkind"
 key_dir = "/var/lib/mondenkind/tailnet"
 # One fixed UDP port per node (ProxyBox's own first), matching the pod's host ports, so that

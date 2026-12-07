@@ -31,7 +31,7 @@ use mondenkind_proxybox::notify::{Notifications, Notifier};
 use mondenkind_proxybox::private_names::PrivateNames;
 use mondenkind_proxybox::state::{self, LoadError, PersistentPolicy};
 use mondenkind_proxybox::tailnet::{
-    JoinError, NodeListener, Nodes, Reachability, TailnetPeer, join_or_mint,
+    EnvironmentTags, JoinError, NodeListener, Nodes, Reachability, TailnetPeer, join_or_mint,
 };
 use mondenkind_proxybox::user_api;
 use mondenkind_slack::{SlackChannel, SocketMode, Token, WebApi};
@@ -202,6 +202,13 @@ enum Error {
         #[source]
         source: Box<DefinitionsError>,
     },
+    /// An environment's node names a tag `[tailscale]` does not give it.
+    #[error("{path}: {source}")]
+    NodeTag {
+        path: PathBuf,
+        #[source]
+        source: mondenkind_proxybox::tailnet::NodeTagError,
+    },
     #[error(transparent)]
     Load(#[from] LoadError),
     #[error("api.admin_listen is empty; there is no admin API to apply to (use --offline)")]
@@ -308,6 +315,15 @@ struct Slack {
     bot: Token,
     app: Token,
     debug_reconnects: bool,
+}
+
+impl Servers {
+    /// The tags of the environments' nodes, when ProxyBox is on a tailnet.
+    fn environment_tags(&self) -> Option<EnvironmentTags> {
+        self.tailscale
+            .as_ref()
+            .map(|tailscale| EnvironmentTags::from_config(&tailscale.config))
+    }
 }
 
 /// The Tailscale section, with the OAuth client's secret already read. Not `Debug`: the
@@ -544,9 +560,17 @@ fn read_definitions(file: &Path) -> Result<(String, Definitions), Error> {
     Ok((text, definitions))
 }
 
-/// Writes a definitions file straight into the store.
-fn apply_offline(store: &Store, file: &Path) -> Result<(), Error> {
+/// Writes a definitions file straight into the store, once its environments' nodes name only
+/// tags `tags` gives them (with `[tailscale]`; without it there are no nodes).
+fn apply_offline(store: &Store, file: &Path, tags: Option<&EnvironmentTags>) -> Result<(), Error> {
     let (_, definitions) = read_definitions(file)?;
+    if let Some(tags) = tags {
+        tags.check(&definitions.nodes)
+            .map_err(|source| Error::NodeTag {
+                path: file.to_owned(),
+                source,
+            })?;
+    }
     let before = store.definitions().unwrap_or_default();
     store.replace_definitions(&definitions)?;
     mondenkind_proxybox::definitions::log_set_changes(
@@ -598,15 +622,21 @@ async fn audit(config: &Path, since: &str, environment: Option<&str>) -> Result<
 }
 
 /// The `kubernetes` subcommand: the sidecar that follows the cluster.
-async fn kubernetes_command(config: &Path, once: bool, print: bool) -> Result<(), Error> {
-    let text = std::fs::read_to_string(config).map_err(|source| Error::Read {
-        path: config.to_owned(),
+async fn kubernetes_command(path: &Path, once: bool, print: bool) -> Result<(), Error> {
+    let text = std::fs::read_to_string(path).map_err(|source| Error::Read {
+        path: path.to_owned(),
         source,
     })?;
     let config = Config::parse(&text).map_err(|source| Error::Config {
-        path: config.to_owned(),
+        path: path.to_owned(),
         source: Box::new(source),
     })?;
+    // The tags ProxyBox gives the environments' nodes, which the workloads choose among.
+    config.check_tailscale().map_err(|source| Error::Config {
+        path: path.to_owned(),
+        source: Box::new(source),
+    })?;
+    let tags = config.tailscale.as_ref().map(EnvironmentTags::from_config);
     let token_file = config.admin_token_file();
     let kubernetes = config.kubernetes.ok_or(Error::NoKubernetes)?;
     let address = *config.api.admin_listen.first().ok_or(Error::NoAdminApi)?;
@@ -619,6 +649,7 @@ async fn kubernetes_command(config: &Path, once: bool, print: bool) -> Result<()
     kubernetes::run(
         &kubernetes,
         &admin,
+        tags.as_ref(),
         kubernetes::Options {
             once: once || print,
             print,
@@ -632,7 +663,7 @@ async fn apply(config: &Path, file: &Path, offline: bool) -> Result<(), Error> {
     let servers = load(config)?;
     if offline {
         let store = Store::open(&servers.state)?;
-        return apply_offline(&store, file);
+        return apply_offline(&store, file, servers.environment_tags().as_ref());
     }
     let address = *servers.api.admin_listen.first().ok_or(Error::NoAdminApi)?;
     let admin = admin::AdminApi::with_token_file(address, &servers.admin_token_file)?;
@@ -789,7 +820,7 @@ async fn run(
     let store = Arc::new(Store::open(&servers.state)?);
     info!(path = %servers.state.display(), "store opened");
     if let Some(file) = apply {
-        apply_offline(&store, file)?;
+        apply_offline(&store, file, servers.environment_tags().as_ref())?;
     }
     let posts = store.channel_posts()?;
     let tcp_addresses: SharedAddressBook = Arc::new(Mutex::new(AddressBook::load(
@@ -1462,7 +1493,7 @@ async fn start_tailscale(
         Nodes::new(
             daemon,
             api,
-            config.environment_tag.unwrap_or_else(|| config.tag.clone()),
+            EnvironmentTags::from_config(&config),
             config.hostname.clone(),
             policy,
         )

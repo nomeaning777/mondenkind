@@ -1996,6 +1996,9 @@ fn render_status(environment: &api::Environment) -> String {
             addresses.join(", ")
         };
         out.push_str(&format!("tailnet: {} ({state})\n", node.hostname));
+        if !node.tags.is_empty() {
+            out.push_str(&format!("  tags: {}\n", node.tags.join(", ")));
+        }
         for forward in &node.forwards {
             out.push_str(&format!("  :{} -> {}\n", forward.port, forward.to));
         }
@@ -2423,6 +2426,29 @@ mod tests {
         // The groups it uses besides its owner, where there are any.
         assert!(
             text.contains("approvers: alice\ngroups: agent-a, notes\ngranted:"),
+            "{text}"
+        );
+
+        // Its tailnet node, with the tags it carries and its forwards.
+        let on_the_tailnet = api::Environment {
+            tailnet: Some(api::TailnetNode {
+                hostname: "sandbox".into(),
+                addresses: vec!["100.64.0.7".parse().unwrap()],
+                forwards: vec![api::Forward {
+                    port: 22,
+                    to: "10.0.0.5:22".into(),
+                }],
+                tags: vec!["tag:mondenkind-env".into(), "tag:team-a".into()],
+            }),
+            ..empty.clone()
+        };
+        let text = render_status(&on_the_tailnet);
+        assert!(
+            text.contains(
+                "tailnet: sandbox (100.64.0.7)\n\
+                 \x20 tags: tag:mondenkind-env, tag:team-a\n\
+                 \x20 :22 -> 10.0.0.5:22\n"
+            ),
             "{text}"
         );
 

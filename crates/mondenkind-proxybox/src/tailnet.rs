@@ -117,15 +117,106 @@ impl Reachability {
     }
 }
 
+/// The tags of the environments' nodes: the one every such node carries, and the ones a
+/// definition may add to it. ProxyBox's own tag is never added: to the tailnet's ACL, an
+/// environment's node carrying it would be ProxyBox's node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentTags {
+    /// `[tailscale] environment_tag`, or `tag` without one.
+    common: String,
+    /// `[tailscale] tag`: ProxyBox's own node's.
+    proxybox: String,
+    /// `[tailscale] environment_extra_tags`.
+    allowed: BTreeSet<String>,
+}
+
+impl EnvironmentTags {
+    pub fn new(
+        common: impl Into<String>,
+        proxybox: impl Into<String>,
+        allowed: impl IntoIterator<Item = String>,
+    ) -> Self {
+        Self {
+            common: common.into(),
+            proxybox: proxybox.into(),
+            allowed: allowed.into_iter().collect(),
+        }
+    }
+
+    /// As `[tailscale]` says.
+    pub fn from_config(config: &crate::config::TailscaleConfig) -> Self {
+        Self::new(
+            config
+                .environment_tag
+                .clone()
+                .unwrap_or_else(|| config.tag.clone()),
+            config.tag.clone(),
+            config.environment_extra_tags.iter().cloned(),
+        )
+    }
+
+    /// The tags a node of `spec` registers with: the common one, then the spec's own, once
+    /// each.
+    pub fn of(&self, spec: &NodeSpec) -> Vec<String> {
+        std::iter::once(&self.common)
+            .chain(spec.tags.iter().filter(|tag| **tag != self.common))
+            .cloned()
+            .collect()
+    }
+
+    /// Why `tag` is not to be added to an environment's node, if it is not. The common tag
+    /// may be named: every environment's node carries it anyway.
+    pub fn refusal(&self, tag: &str) -> Option<TagRefused> {
+        if tag == self.proxybox {
+            Some(TagRefused::ProxyBox(tag.to_owned()))
+        } else if tag == self.common || self.allowed.contains(tag) {
+            None
+        } else {
+            Some(TagRefused::NotAllowed(tag.to_owned()))
+        }
+    }
+
+    /// The first tag of `nodes` that is not to be added, with its environment.
+    pub fn check(&self, nodes: &BTreeMap<EnvironmentId, NodeSpec>) -> Result<(), NodeTagError> {
+        for (environment, spec) in nodes {
+            if let Some(refused) = spec.tags.iter().find_map(|tag| self.refusal(tag)) {
+                return Err(NodeTagError {
+                    environment: environment.clone(),
+                    refused,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Why a tag is not added to an environment's node.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum TagRefused {
+    #[error("tag {0} is ProxyBox's own ([tailscale] tag), not an environment's")]
+    ProxyBox(String),
+    #[error("tag {0} is not among [tailscale] environment_extra_tags")]
+    NotAllowed(String),
+}
+
+/// An environment's node names a tag it is not given.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("environment {environment}: {refused}")]
+pub struct NodeTagError {
+    pub environment: EnvironmentId,
+    pub refused: TagRefused,
+}
+
 /// The environments' nodes: one per environment whose definition asks for one, kept in line
-/// with the definitions whenever they change. Every node is ephemeral and tagged alike.
+/// with the definitions whenever they change. Every node is ephemeral and carries the common
+/// tag, and the tags of its own its definition names ([`EnvironmentTags`]).
 /// Each forward of a node is a listener that leads the environment's approvers, and nobody
 /// else, to an address inside the environment; and the node is where the environment's
 /// connections to names on the tailnet go from ([`node`](Self::node)).
 pub struct Nodes {
     tailnet: Arc<dyn Tailnet>,
     keys: Arc<dyn AuthKeys>,
-    tag: String,
+    tags: EnvironmentTags,
     /// The hostnames of ProxyBox's own nodes (its node, the egress nodes), which no
     /// environment may take.
     reserved: BTreeSet<String>,
@@ -156,25 +247,26 @@ impl Managed {
     }
 }
 
-/// What an environment's node is called and where it is.
+/// What an environment's node is called, where it is, and the tags it carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeStatus {
     pub hostname: String,
     pub addresses: Vec<IpAddr>,
+    pub tags: Vec<String>,
 }
 
 impl Nodes {
     pub fn new(
         tailnet: Arc<dyn Tailnet>,
         keys: Arc<dyn AuthKeys>,
-        tag: String,
+        tags: EnvironmentTags,
         reserved: String,
         policy: SharedPolicy,
     ) -> Self {
         Self {
             tailnet,
             keys,
-            tag,
+            tags,
             reserved: BTreeSet::from([reserved]),
             policy,
             nodes: Mutex::new(BTreeMap::new()),
@@ -200,10 +292,16 @@ impl Nodes {
         definitions.nodes.clone()
     }
 
+    /// Which tags the nodes carry, and which they may be given.
+    pub fn tags(&self) -> &EnvironmentTags {
+        &self.tags
+    }
+
     /// Brings the nodes in line with `wanted`. An environment that lost its node, or whose
-    /// hostname changed, leaves the tailnet for good; one whose forwards changed keeps its
-    /// node and gets them anew; new ones join, concurrently. One environment's failure is
-    /// logged and returned, the others go ahead.
+    /// hostname or tags changed, leaves the tailnet for good (a node's tags are its key's,
+    /// so new ones take a new device); one whose forwards changed keeps its node and gets
+    /// them anew; new ones join, concurrently, and one with a tag it is not given does not.
+    /// One environment's failure is logged and returned, the others go ahead.
     pub async fn sync(
         &self,
         wanted: BTreeMap<EnvironmentId, NodeSpec>,
@@ -224,7 +322,10 @@ impl Nodes {
                     (id, managed)
                 })
                 .partition(|(id, managed)| {
-                    wanted.get(id).map(|spec| &spec.hostname) != Some(&managed.spec.hostname)
+                    wanted.get(id).is_none_or(|spec| {
+                        spec.hostname != managed.spec.hostname
+                            || self.tags.of(spec) != managed.config.tags
+                    })
                 })
         };
         for (environment, mut managed) in changed {
@@ -275,6 +376,11 @@ impl Nodes {
                 failed.push((environment, NodeError::Reserved(spec.hostname)));
                 continue;
             }
+            if let Some(refused) = spec.tags.iter().find_map(|tag| self.tags.refusal(tag)) {
+                warn!(%environment, hostname = %spec.hostname, "environment node not started: {refused}");
+                failed.push((environment, NodeError::Tag(refused)));
+                continue;
+            }
             let (udp_port, static_endpoints) = match &self.reachability {
                 None => (None, Vec::new()),
                 Some(reach) => {
@@ -293,7 +399,7 @@ impl Nodes {
             };
             let config = NodeConfig {
                 hostname: spec.hostname.clone(),
-                tags: vec![self.tag.clone()],
+                tags: self.tags.of(&spec),
                 ephemeral: true,
                 control_url: None,
                 udp_port,
@@ -302,13 +408,9 @@ impl Nodes {
             };
             let tailnet = self.tailnet.clone();
             let keys = self.keys.clone();
-            let tag = self.tag.clone();
             joins.spawn(async move {
                 let description = format!("mondenkind environment {environment}");
-                let mint = async || {
-                    keys.create_auth_key(std::slice::from_ref(&tag), true, &description)
-                        .await
-                };
+                let mint = async || keys.create_auth_key(&config.tags, true, &description).await;
                 let result = join_or_mint(tailnet.as_ref(), config.clone(), mint).await;
                 (environment, spec, config, result)
             });
@@ -325,7 +427,7 @@ impl Nodes {
                         }
                     };
                     info!(
-                        %environment, hostname = %config.hostname, ?addresses,
+                        %environment, hostname = %config.hostname, ?addresses, tags = ?config.tags,
                         udp_port = config.udp_port, static_endpoints = ?config.static_endpoints,
                         forwards = spec.forwards.len(), "environment node on the tailnet"
                     );
@@ -361,6 +463,7 @@ impl Nodes {
             .map(|managed| NodeStatus {
                 hostname: managed.config.hostname.clone(),
                 addresses: managed.addresses.clone(),
+                tags: managed.config.tags.clone(),
             })
     }
 
@@ -505,6 +608,8 @@ async fn forward(mut stream: Stream, to: SocketAddr) -> std::io::Result<(u64, u6
 pub enum NodeError {
     #[error("hostname {0:?} is one of ProxyBox's own nodes'")]
     Reserved(String),
+    #[error("{0}")]
+    Tag(TagRefused),
     #[error("{}", no_port(.0))]
     NoPort(std::ops::RangeInclusive<u16>),
     #[error("{0}")]
@@ -683,10 +788,25 @@ mod tests {
     }
 
     fn spec(hostname: &str, forwards: Vec<Forward>) -> NodeSpec {
+        tagged(hostname, forwards, &[])
+    }
+
+    fn tagged(hostname: &str, forwards: Vec<Forward>, tags: &[&str]) -> NodeSpec {
         NodeSpec {
             hostname: hostname.to_owned(),
             forwards,
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
         }
+    }
+
+    /// Environments' nodes tagged `tag:mondenkind-env`, ProxyBox's `tag:mondenkind`, and
+    /// `allowed` the tags a definition may add.
+    fn env_tags(allowed: &[&str]) -> EnvironmentTags {
+        EnvironmentTags::new(
+            "tag:mondenkind-env",
+            "tag:mondenkind",
+            allowed.iter().map(|tag| (*tag).to_owned()),
+        )
     }
 
     #[tokio::test]
@@ -696,7 +816,7 @@ mod tests {
         let nodes = Nodes::new(
             tailnet.clone(),
             tailnet.clone(),
-            "tag:mondenkind-env".to_owned(),
+            env_tags(&[]),
             "mondenkind".to_owned(),
             policy(),
         )
@@ -782,7 +902,7 @@ mod tests {
         let nodes = Nodes::new(
             tailnet.clone(),
             tailnet.clone(),
-            "tag:mondenkind-env".to_owned(),
+            env_tags(&[]),
             "mondenkind".to_owned(),
             policy(),
         );
@@ -854,6 +974,220 @@ mod tests {
         assert_eq!(tailnet.left().len(), 2, "shutting down is not leaving");
     }
 
+    #[test]
+    fn tags_an_environment_may_add_are_the_allowed_ones() {
+        let tags = env_tags(&["tag:team-a"]);
+        assert_eq!(tags.refusal("tag:team-a"), None);
+        assert_eq!(
+            tags.refusal("tag:mondenkind-env"),
+            None,
+            "every node has it anyway"
+        );
+        assert_eq!(
+            tags.refusal("tag:team-b"),
+            Some(TagRefused::NotAllowed("tag:team-b".into()))
+        );
+        assert_eq!(
+            tags.refusal("tag:mondenkind").unwrap().to_string(),
+            "tag tag:mondenkind is ProxyBox's own ([tailscale] tag), not an environment's"
+        );
+        // Without an environment_tag the common tag is ProxyBox's, and still not to be added.
+        let shared = EnvironmentTags::new("tag:mondenkind", "tag:mondenkind", []);
+        assert_eq!(
+            shared.refusal("tag:mondenkind"),
+            Some(TagRefused::ProxyBox("tag:mondenkind".into()))
+        );
+        assert_eq!(
+            tags.of(&tagged(
+                "dev",
+                vec![],
+                &["tag:team-a", "tag:mondenkind-env"]
+            )),
+            ["tag:mondenkind-env", "tag:team-a"]
+        );
+        let env = |name: &str| EnvironmentId::new(name).unwrap();
+        let nodes = BTreeMap::from([
+            (env("a"), tagged("a", vec![], &["tag:team-a"])),
+            (env("b"), tagged("b", vec![], &["tag:team-b"])),
+        ]);
+        assert_eq!(
+            tags.check(&nodes).unwrap_err().to_string(),
+            "environment b: tag tag:team-b is not among [tailscale] environment_extra_tags"
+        );
+        assert!(
+            tags.check(&BTreeMap::from([(env("a"), nodes[&env("a")].clone())]))
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn environment_nodes_carry_the_tags_their_definitions_add() {
+        let tailnet = Arc::new(FakeTailnet::new());
+        tailnet.require_keys(&["tskey-env"]);
+        let nodes = Nodes::new(
+            tailnet.clone(),
+            tailnet.clone(),
+            env_tags(&["tag:team-a", "tag:db-reader"]),
+            "mondenkind".to_owned(),
+            policy(),
+        );
+        let env = |name: &str| EnvironmentId::new(name).unwrap();
+        let mut failed = nodes
+            .sync(BTreeMap::from([
+                (
+                    env("dev"),
+                    tagged("dev", vec![], &["tag:team-a", "tag:db-reader"]),
+                ),
+                (env("plain"), spec("plain", vec![])),
+                (env("stranger"), tagged("stranger", vec![], &["tag:team-b"])),
+                (env("sneaky"), tagged("sneaky", vec![], &["tag:mondenkind"])),
+            ]))
+            .await;
+        failed.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert!(
+            matches!(&failed[0], (id, NodeError::Tag(TagRefused::ProxyBox(tag))) if *id == env("sneaky") && tag == "tag:mondenkind")
+        );
+        assert!(
+            matches!(&failed[1], (id, NodeError::Tag(TagRefused::NotAllowed(tag))) if *id == env("stranger") && tag == "tag:team-b")
+        );
+
+        // The key is minted for every tag, and the node registers with them.
+        let mut minted = tailnet.minted_keys();
+        minted.sort();
+        assert_eq!(
+            minted,
+            [
+                (
+                    "mondenkind environment dev".to_owned(),
+                    vec![
+                        "tag:mondenkind-env".to_owned(),
+                        "tag:db-reader".to_owned(),
+                        "tag:team-a".to_owned()
+                    ]
+                ),
+                (
+                    "mondenkind environment plain".to_owned(),
+                    vec!["tag:mondenkind-env".to_owned()]
+                ),
+            ]
+        );
+        let joined = |hostname: &str| {
+            tailnet
+                .joined()
+                .into_iter()
+                .rfind(|config| config.hostname == hostname)
+                .unwrap()
+        };
+        assert_eq!(
+            joined("dev").tags,
+            ["tag:mondenkind-env", "tag:db-reader", "tag:team-a"]
+        );
+        assert_eq!(joined("plain").tags, ["tag:mondenkind-env"]);
+        assert_eq!(
+            nodes.status(&env("dev")).unwrap().tags,
+            ["tag:mondenkind-env", "tag:db-reader", "tag:team-a"]
+        );
+
+        // Forwards alone change: the node stays. The same tags in another order are the same,
+        // and so is naming the tag every node carries.
+        let forward = vec![Forward {
+            port: 22,
+            to: "127.0.0.1:22".parse().unwrap(),
+        }];
+        let failed = nodes
+            .sync(BTreeMap::from([
+                (
+                    env("dev"),
+                    tagged(
+                        "dev",
+                        forward.clone(),
+                        &["tag:team-a", "tag:mondenkind-env", "tag:db-reader"],
+                    ),
+                ),
+                (env("plain"), spec("plain", vec![])),
+            ]))
+            .await;
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(tailnet.left().is_empty());
+        assert_eq!(tailnet.minted_keys().len(), 2);
+
+        // The tags change: the node leaves and joins again, with a key for the new ones.
+        let failed = nodes
+            .sync(BTreeMap::from([
+                (env("dev"), tagged("dev", forward.clone(), &["tag:team-a"])),
+                (env("plain"), spec("plain", vec![])),
+            ]))
+            .await;
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(
+            tailnet
+                .left()
+                .iter()
+                .map(|config| config.hostname.as_str())
+                .collect::<Vec<_>>(),
+            ["dev"]
+        );
+        assert_eq!(
+            tailnet.minted_keys().last().unwrap().1,
+            ["tag:mondenkind-env", "tag:team-a"]
+        );
+        assert_eq!(joined("dev").tags, ["tag:mondenkind-env", "tag:team-a"]);
+        assert_eq!(nodes.status(&env("dev")).unwrap().tags, joined("dev").tags);
+
+        // A tag it is not given now takes the node off the tailnet, and none comes back.
+        let failed = nodes
+            .sync(BTreeMap::from([(
+                env("dev"),
+                tagged("dev", forward, &["tag:team-b"]),
+            )]))
+            .await;
+        assert!(matches!(&failed[..], [(id, NodeError::Tag(_))] if *id == env("dev")));
+        assert!(nodes.status(&env("dev")).is_none());
+        assert_eq!(tailnet.left().len(), 3, "dev again, and plain");
+        nodes.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_node_back_after_a_restart_with_other_tags_gets_a_key_for_them() {
+        let tailnet = Arc::new(FakeTailnet::new());
+        let env = |name: &str| EnvironmentId::new(name).unwrap();
+        let up = |tags: &[&str]| {
+            let nodes = Nodes::new(
+                tailnet.clone(),
+                tailnet.clone(),
+                env_tags(&["tag:team-a"]),
+                "mondenkind".to_owned(),
+                policy(),
+            );
+            let wanted = BTreeMap::from([(env("dev"), tagged("dev", vec![], tags))]);
+            async move {
+                assert!(nodes.sync(wanted).await.is_empty());
+                nodes.shutdown().await;
+            }
+        };
+        // Registered with tag:team-a, without a key (the fake asks for none the first time).
+        up(&["tag:team-a"]).await;
+        assert!(tailnet.minted_keys().is_empty());
+        // Back with the same tags, as itself.
+        up(&["tag:team-a"]).await;
+        assert!(tailnet.minted_keys().is_empty());
+        // Back without it: the device it was will not do, and a key for the common tag alone
+        // is minted.
+        up(&[]).await;
+        assert_eq!(
+            tailnet.minted_keys(),
+            [(
+                "mondenkind environment dev".to_owned(),
+                vec!["tag:mondenkind-env".to_owned()]
+            )]
+        );
+        assert_eq!(
+            tailnet.joined().last().unwrap().tags,
+            ["tag:mondenkind-env"]
+        );
+    }
+
     #[tokio::test]
     async fn forwards_lead_approvers_into_their_environment() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -877,7 +1211,7 @@ mod tests {
         let nodes = Nodes::new(
             tailnet.clone(),
             tailnet.clone(),
-            "tag:mondenkind-env".to_owned(),
+            env_tags(&[]),
             "mondenkind".to_owned(),
             policy(),
         );

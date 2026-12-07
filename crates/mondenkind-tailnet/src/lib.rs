@@ -47,6 +47,24 @@ pub fn ensure_crypto_provider() {
     }
 }
 
+/// Why `tag` is not a tag Tailscale takes, if it is not one: `tag:`, then a letter, then
+/// letters, digits and dashes, all ASCII. The rules of Tailscale's own `tailcfg.CheckTag`.
+pub fn check_tag(tag: &str) -> Result<(), &'static str> {
+    let Some(name) = tag.strip_prefix("tag:") else {
+        return Err("a tag begins with tag:");
+    };
+    match name.as_bytes().first() {
+        None => Err("the name after tag: is empty"),
+        Some(first) if !first.is_ascii_alphabetic() => {
+            Err("the name after tag: must begin with a letter")
+        }
+        Some(_) if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') => {
+            Err("the name after tag: may hold only letters, digits and dashes")
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// A tailnet connection, either way.
 pub type Stream = Pin<Box<dyn AsyncStream>>;
 
@@ -192,4 +210,29 @@ pub trait Listener: Send + Sync {
     fn port(&self) -> u16;
     /// The next connection and the tailnet address it comes from.
     async fn accept(&self) -> Result<(Stream, SocketAddr), TailnetError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_are_checked_as_tailscale_checks_them() {
+        for good in ["tag:team-a", "tag:DB-reader", "tag:a", "tag:a1-"] {
+            assert_eq!(check_tag(good), Ok(()), "{good}");
+        }
+        for bad in [
+            "team-a",
+            "Tag:team-a",
+            "tag:",
+            "tag:1team",
+            "tag:-team",
+            "tag:team_a",
+            "tag:team a",
+            "tag:tëam",
+            "tag:team:a",
+        ] {
+            assert!(check_tag(bad).is_err(), "{bad}");
+        }
+    }
 }

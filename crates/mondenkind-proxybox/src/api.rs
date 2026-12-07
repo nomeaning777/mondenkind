@@ -890,6 +890,12 @@ pub(crate) fn environment_view(
                 .filter(|status| status.hostname == spec.hostname)
                 .map(|status| status.addresses)
                 .unwrap_or_default(),
+            // Every tag the node registers with, when ProxyBox is on a tailnet; the
+            // definition's own otherwise.
+            tags: match nodes {
+                Some(nodes) => nodes.tags().of(spec),
+                None => spec.tags.iter().cloned().collect(),
+            },
             forwards: spec
                 .forwards
                 .iter()
@@ -2084,6 +2090,14 @@ async fn put_definitions(
         .map_err(|e| ApiError::invalid(e.to_string()))?
         .into_definitions()
         .map_err(|e| ApiError::invalid(e.to_string()))?;
+    // A tag `[tailscale]` does not give an environment's node is the definitions' mistake,
+    // said now rather than found when the node does not come up.
+    if let Some(nodes) = &nodes {
+        nodes
+            .tags()
+            .check(&definitions.nodes)
+            .map_err(|e| ApiError::invalid(e.to_string()))?;
+    }
     let mut policy = write(&policy);
     policy.replace_definitions(definitions, via, actor.as_ref())?;
     let definitions = policy.definitions();
@@ -2767,24 +2781,29 @@ mod tests {
                     port: 22,
                     to: "10.0.0.5:22".parse().unwrap(),
                 }],
+                tags: ["tag:team-a".to_owned()].into(),
             },
         );
         let policy = crate::state::shared_in_memory_with(core, definitions);
 
-        // Without a tailnet the node is known by name only.
+        // Without a tailnet the node is known by name only, and by the tags of its own.
         let router = environment_router(state(&policy));
         let (_, json) = call(router, DEV_IP, "GET", "/v1/environment", None).await;
         assert_eq!(
             json["tailnet"],
-            json!({"hostname": "dev", "addresses": [], "forwards": [{"port": 22, "to": "10.0.0.5:22"}]})
+            json!({"hostname": "dev", "addresses": [], "forwards": [{"port": 22, "to": "10.0.0.5:22"}], "tags": ["tag:team-a"]})
         );
 
-        // Once the nodes are synced its addresses are there.
+        // Once the nodes are synced its addresses are there, and every tag it carries.
         let tailnet = std::sync::Arc::new(FakeTailnet::new());
         let nodes = std::sync::Arc::new(Nodes::new(
             tailnet.clone(),
             tailnet.clone(),
-            "tag:mondenkind-env".into(),
+            crate::tailnet::EnvironmentTags::new(
+                "tag:mondenkind-env",
+                "tag:mondenkind",
+                ["tag:team-a".to_owned()],
+            ),
             "mondenkind".into(),
             policy.clone(),
         ));
@@ -2799,6 +2818,44 @@ mod tests {
         let (_, json) = call(router, DEV_IP, "GET", "/v1/environment", None).await;
         assert_eq!(json["tailnet"]["hostname"], "dev");
         assert_eq!(json["tailnet"]["addresses"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            json["tailnet"]["tags"],
+            json!(["tag:mondenkind-env", "tag:team-a"])
+        );
+
+        // Definitions that give a node a tag [tailscale] does not, or ProxyBox's own, are
+        // refused, and nothing changes.
+        for (tags, says) in [
+            ("tag:team-b", "not among [tailscale] environment_extra_tags"),
+            ("tag:mondenkind", "ProxyBox's own"),
+        ] {
+            let request = Request::builder()
+                .method("PUT")
+                .uri("/v1/definitions")
+                .header(header::CONTENT_TYPE, "application/toml")
+                .body(Body::from(format!(
+                    "[users.alice]\n[environments.dev]\nowner = \"user:alice\"\n\
+                     addresses = [\"10.0.0.5/32\"]\ntailnet = {{ hostname = \"dev\", tags = [\"{tags}\"] }}\n",
+                )))
+                .unwrap();
+            let response = admin_router(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{tags}"
+            );
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                body.contains("environment dev: tag ") && body.contains(says),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            read(&policy).definitions().nodes[&EnvironmentId::new("dev").unwrap()].tags,
+            std::collections::BTreeSet::from(["tag:team-a".to_owned()])
+        );
+        assert!(tailnet.left().is_empty());
 
         // Replacing the definitions renames the node, in the background.
         let request = Request::builder()
