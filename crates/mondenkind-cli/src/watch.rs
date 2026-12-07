@@ -7,6 +7,10 @@
 //! [`crate::ssh`]), and keeps `ssh_config` and `ssh_known_hosts` in `~/.config/mondenkind`,
 //! which lead OpenSSH to it for the servers the sets name.
 //!
+//! Under systemd (`Type=notify`) it says it is ready once it first wrote the files, or after
+//! [`READY_WITHIN`] when ProxyBox is slow to answer: `mondenkind setup` has the user's own
+//! systemd start after that, so that their services find the variables at boot.
+//!
 //! It asks every `--interval` with the `ETag` of the last answer, and reads the secrets the
 //! variables stand for again only when the answer changed (each read is recorded by
 //! ProxyBox), or when a token read before is about to expire. A file is rewritten only when
@@ -100,13 +104,75 @@ pub async fn run(client: &Client, args: &WatchArgs) -> Result<(), WatchError> {
             warn!("no SSH agent: {error}");
         }
     });
+    // Ready (`Type=notify`) once the files are written, or once ProxyBox has had READY_WITHIN to
+    // answer: the user's own systemd starts after it, and their services with the variables.
+    let mut result = {
+        let mut first = std::pin::pin!(watcher.tick(client));
+        let early = tokio::time::timeout(READY_WITHIN, &mut first).await;
+        let told = notify_ready();
+        match early {
+            Ok(result) => result,
+            Err(_) => {
+                if told {
+                    warn!(
+                        "ProxyBox has not answered in {READY_WITHIN:?}; systemd goes on, and services starting now have none of the variables"
+                    );
+                }
+                first.await
+            }
+        }
+    };
     loop {
-        if let Err(error) = watcher.tick(client).await {
+        if let Err(error) = result {
             // ProxyBox away or a file unwritable: what was written stays, and so do the shells.
             warn!("{error}");
         }
         tokio::time::sleep(interval).await;
+        result = watcher.tick(client).await;
     }
+}
+
+/// How long the first write may take before the watcher says it is ready all the same: the
+/// user's login waits for it at boot.
+pub const READY_WITHIN: Duration = Duration::from_secs(15);
+
+/// Tells systemd the service is ready, where it asks (`NOTIFY_SOCKET`, for `Type=notify`):
+/// whether it was told.
+fn notify_ready() -> bool {
+    let Some(socket) = std::env::var_os("NOTIFY_SOCKET") else {
+        return false;
+    };
+    match notify(&socket, "READY=1") {
+        Ok(()) => true,
+        Err(error) => {
+            warn!(socket = %socket.to_string_lossy(), "systemd could not be told the watcher is ready: {error}");
+            false
+        }
+    }
+}
+
+/// Sends `state` to systemd's notification socket: a path, or an abstract name after `@`.
+fn notify(socket: &std::ffi::OsStr, state: &str) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+    let address = match socket.as_bytes().strip_prefix(b"@") {
+        #[cfg(target_os = "linux")]
+        Some(name) => {
+            use std::os::linux::net::SocketAddrExt;
+            SocketAddr::from_abstract_name(name)?
+        }
+        #[cfg(not(target_os = "linux"))]
+        Some(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "abstract sockets are Linux's",
+            ));
+        }
+        None => SocketAddr::from_pathname(socket)?,
+    };
+    UnixDatagram::unbound()?.send_to_addr(state.as_bytes(), &address)?;
+    Ok(())
 }
 
 /// Writes the files once, as after an approval, where the directory is there and this user's:
@@ -427,6 +493,34 @@ mod tests {
         assert!(is_name("GH_TOKEN") && is_name("_x1"));
         for bad in ["", "1X", "A-B", "A;B", "A B", "$(x)"] {
             assert!(!is_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn systemd_is_told_at_a_path_or_an_abstract_name() {
+        use std::os::unix::net::UnixDatagram;
+
+        let dir = std::env::temp_dir().join(format!("mondenkind-watch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notify");
+        let listener = UnixDatagram::bind(&path).unwrap();
+        notify(path.as_os_str(), "READY=1").unwrap();
+        let mut buffer = [0; 64];
+        let read = listener.recv(&mut buffer).unwrap();
+        assert_eq!(&buffer[..read], b"READY=1");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::net::SocketAddr;
+
+            let name = format!("mondenkind-watch-{}", uuid::Uuid::new_v4());
+            let listener =
+                UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(&name).unwrap()).unwrap();
+            notify(std::ffi::OsStr::new(&format!("@{name}")), "READY=1").unwrap();
+            let read = listener.recv(&mut buffer).unwrap();
+            assert_eq!(&buffer[..read], b"READY=1");
         }
     }
 

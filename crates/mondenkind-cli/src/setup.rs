@@ -27,7 +27,10 @@
 //!   `mondenkind watch` says which servers an SSH key ProxyBox holds logs in to.
 //! - `watch`: `mondenkind watch` as a systemd unit running as `--user`, keeping the sets'
 //!   variables in `/run/mondenkind/<uid>`, the git and SSH configuration current, and
-//!   answering SSH clients as their agent.
+//!   answering SSH clients as their agent. The user's own systemd starts after its first
+//!   write, so that their services find the variables at boot.
+//! - `user-services`: every service of `--user`'s own systemd reads those variables when it
+//!   starts, through a drop-in for all of them (`~/.config/systemd/user/service.d`).
 //! - `skills`: the skills into the agents' directories of `--user`.
 //! - `boot`: a systemd unit running `mondenkind setup --refresh` at every boot.
 
@@ -52,6 +55,7 @@ pub enum Step {
     Git,
     Ssh,
     Watch,
+    UserServices,
     Skills,
     Boot,
 }
@@ -68,6 +72,7 @@ impl Step {
             Step::Git => "git",
             Step::Ssh => "ssh",
             Step::Watch => "watch",
+            Step::UserServices => "user-services",
             Step::Skills => "skills",
             Step::Boot => "boot",
         }
@@ -251,6 +256,12 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
             }
             None => report.note(Step::Watch, "skipped: no user to keep the variables for"),
         }
+    }
+    if wanted(Step::UserServices) {
+        report.note(
+            Step::UserServices,
+            user_services(args.user.as_deref(), root)?,
+        );
     }
     if wanted(Step::Relay) {
         write(
@@ -849,15 +860,20 @@ pub(crate) fn managed_block(path: &Path, block: &str) -> Result<(), SetupError> 
     write(path, &text, 0o644)
 }
 
-/// `mondenkind watch` for `user`, with the directory of `env.sh` made for them.
+/// `mondenkind watch` for `user`, with the directory of `env.sh` made for them. Their own
+/// systemd (`user@<uid>.service`) starts once the watcher says it is ready: after its first
+/// write, or [`crate::watch::READY_WITHIN`] at most, so that their services, started with it
+/// at boot, find the variables.
 fn watch_unit(api: &str, user: &str, uid: u32) -> String {
     format!(
         "[Unit]\n\
-Description=Keep what mondenkind's permission sets declare in files for {user}'s shells\n\
+Description=Keep what mondenkind's permission sets declare in files for {user}'s shells and services\n\
 After=network-online.target\n\
 Wants=network-online.target\n\
+Before=user@{uid}.service\n\
 \n\
 [Service]\n\
+Type=notify\n\
 User={user}\n\
 Environment=MONDENKIND_API={api}\n\
 RuntimeDirectory=mondenkind/{uid}\n\
@@ -870,6 +886,66 @@ RestartSec=10\n\
 [Install]\n\
 WantedBy=multi-user.target\n"
     )
+}
+
+/// The drop-in for every service of the user's own systemd, under their home: a top-level
+/// drop-in (`service.d`), which systemd applies to every service unit.
+const USER_SERVICES_DROP_IN: &str = ".config/systemd/user/service.d/mondenkind.conf";
+
+/// Every service of the user's reads the variables `mondenkind watch` keeps, when it starts.
+/// The file may be missing (no watcher runs): the services start without them. What is in
+/// it wins over a unit's own `Environment=` of the same name.
+const USER_SERVICES_TEXT: &str = "# Written by `mondenkind setup`: every service of this user's reads the variables this\n\
+# environment's permission sets declare, as `mondenkind watch` keeps them, when it starts.\n\
+# A service that is not to have them: `EnvironmentFile=` alone in a drop-in of its own,\n\
+# such as `systemctl --user edit <unit>` writes.\n\
+[Service]\n\
+EnvironmentFile=-/run/mondenkind/%U/env\n";
+
+/// The `user-services` step: the drop-in for `user`'s services, and their systemd, when it
+/// runs, told to read it again (what runs keeps its environment until it restarts).
+fn user_services(user: Option<&str>, root: &Path) -> Result<String, SetupError> {
+    let (Some((user, uid)), Some((_, home))) = (account_of(user, root)?, home_of(user, root)?)
+    else {
+        return Ok("skipped: no user to write for".to_owned());
+    };
+    let (changed, created) = write_user_services_drop_in(&home)?;
+    chown_tree(&user, &created)?;
+    let reloaded = changed && root_is_system(root) && is_active(&format!("user@{uid}"));
+    if reloaded {
+        run_command(
+            "systemctl",
+            &[
+                "--user",
+                &format!("--machine={user}@.host"),
+                "daemon-reload",
+            ],
+        )?;
+    }
+    Ok(format!(
+        "every systemd service of {user}'s reads the sets' variables when it starts (~/{USER_SERVICES_DROP_IN}){}",
+        if reloaded {
+            "; restart the running ones to give them the variables"
+        } else {
+            ""
+        }
+    ))
+}
+
+/// Writes the drop-in under `home`: whether it changed, and the outermost path written that
+/// was not there before (the file, or a directory made for it), for the user to own.
+fn write_user_services_drop_in(home: &Path) -> Result<(bool, PathBuf), SetupError> {
+    let path = home.join(USER_SERVICES_DROP_IN);
+    let created = path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(home) && *dir != home)
+        .filter(|dir| !dir.exists())
+        .last()
+        .unwrap_or(&path)
+        .to_owned();
+    let changed = replace_or_remove(&path, Some(USER_SERVICES_TEXT.to_owned()))?;
+    Ok((changed, created))
 }
 
 /// For login shells: the hook; and where nothing keeps the variables (no `mondenkind watch`
@@ -1542,6 +1618,9 @@ SSH_AUTH_SOCK=/tmp/forwarded; __mondenkind_load; echo "another's: $SSH_AUTH_SOCK
             "RuntimeDirectory=mondenkind/1001\n",
             "RuntimeDirectoryMode=0700\n",
             "ExecStart=/usr/local/bin/mondenkind watch\n",
+            // The user's own systemd waits for the first write.
+            "Before=user@1001.service\n",
+            "Type=notify\n",
         ] {
             assert!(unit.contains(line), "{line}: {unit}");
         }
@@ -1834,5 +1913,62 @@ SSH_AUTH_SOCK=/tmp/forwarded; __mondenkind_load; echo "another's: $SSH_AUTH_SOCK
             home_of(Some("nobody"), &root),
             Err(SetupError::NoUser(_))
         ));
+    }
+
+    #[test]
+    fn every_service_of_the_users_reads_the_watchers_file() {
+        let home = std::env::temp_dir().join(format!("mondenkind-setup-{}", uuid::Uuid::new_v4()));
+        let path = home.join(".config/systemd/user/service.d/mondenkind.conf");
+
+        // Nothing under the home yet: `.config` is made, and is what the user is to own.
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(
+            write_user_services_drop_in(&home).unwrap(),
+            (true, home.join(".config"))
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        // The watcher's file for systemd, by the uid the user's systemd runs as; optional.
+        assert!(
+            text.ends_with("[Service]\nEnvironmentFile=-/run/mondenkind/%U/env\n"),
+            "{text}"
+        );
+
+        // Written again: nothing changes, and only the file is the user's to own.
+        assert_eq!(
+            write_user_services_drop_in(&home).unwrap(),
+            (false, path.clone())
+        );
+
+        // The user's units there already: the directory made for the drop-in alone.
+        std::fs::remove_dir_all(home.join(".config/systemd/user/service.d")).unwrap();
+        assert_eq!(
+            write_user_services_drop_in(&home).unwrap(),
+            (true, home.join(".config/systemd/user/service.d"))
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn skipping_the_user_services_step_survives_the_boot_unit() {
+        let args = SetupArgs {
+            user: Some("ubuntu".into()),
+            skip: vec![Step::UserServices],
+            refresh: false,
+            root: PathBuf::from("/"),
+        };
+        let unit = boot_unit("http://10.43.0.53:8080", &args);
+        assert!(
+            unit.contains("--user ubuntu --skip user-services\n"),
+            "{unit}"
+        );
+        // What the boot unit says is what the command line takes.
+        use clap::ValueEnum;
+        assert_eq!(
+            Step::from_str("user-services", false).unwrap(),
+            Step::UserServices
+        );
+        for step in Step::value_variants() {
+            assert_eq!(Step::from_str(step.name(), false).unwrap(), *step);
+        }
     }
 }

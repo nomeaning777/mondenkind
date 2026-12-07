@@ -134,14 +134,16 @@ enum Command {
     /// Keep what the permission sets declare in files, so that shells read them without
     /// asking ProxyBox: the variables in /run/mondenkind/<uid>/env.sh, which every new shell
     /// and every prompt loads when it changed, the same in .../env for systemd services
-    /// (`EnvironmentFile=-/run/mondenkind/%U/env`), and the git configuration. Runs until stopped,
-    /// as the user it writes for (`mondenkind setup --user` makes it a service). Logs at the
-    /// level RUST_LOG says (info by default).
+    /// (`EnvironmentFile=-/run/mondenkind/%U/env`, which `mondenkind setup` gives every service
+    /// of the user's), and the git configuration. Runs until stopped, as the user it writes for
+    /// (`mondenkind setup --user` makes it a service, ready once the files are written). Logs at
+    /// the level RUST_LOG says (info by default).
     Watch(watch::WatchArgs),
     /// Set this machine up as an environment of ProxyBox's, as root: the CLI kept at
     /// ProxyBox's version, its CA in the system store, the variables every process needs,
-    /// the redirects and the relay as services, the git configuration and the skills for the
-    /// user, and a service that does it all again at boot. Idempotent.
+    /// the redirects and the relay as services, the sets' variables for the user's shells and
+    /// systemd services, the git configuration and the skills for the user, and a service
+    /// that does it all again at boot. Idempotent.
     Setup(setup::SetupArgs),
     /// For people, from their own devices on the tailnet: the secrets you keep, yours and
     /// your groups', which environments holding a set that names them get. Talks to
@@ -798,7 +800,7 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 for step in &report.steps {
-                    println!("{:<9} {}", step.step, step.done);
+                    println!("{:<13} {}", step.step, step.done);
                 }
             }
             return Ok(ExitCode::SUCCESS);
