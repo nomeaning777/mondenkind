@@ -19,6 +19,10 @@ pub enum AccessDenied {
     MalformedName(#[source] DomainError),
     #[error("no matching grant")]
     NoMatchingGrant,
+    /// The address belongs to another environment than the one the connection was made
+    /// for: it passed to it since.
+    #[error("the address is another environment's than the connection's")]
+    AnotherEnvironment,
 }
 
 /// A granted access: the environment that asked and the grant that allowed it.
@@ -119,10 +123,13 @@ pub fn authorize_tcp(
 }
 
 /// Decides whether the environment at `peer` may send a `method` request for `path` to `name`,
-/// a host it was allowed to connect to.
+/// a host it was allowed to connect to. When the connection was made for an environment,
+/// `connection_of`, the one at `peer` must still be that one, as the policy stands when the
+/// request is decided.
 pub fn authorize_request(
     policy: &SharedPolicy,
     peer: IpAddr,
+    connection_of: Option<&EnvironmentId>,
     name: &str,
     method: &str,
     path: &str,
@@ -134,6 +141,9 @@ pub fn authorize_request(
     let environment = policy
         .identify(peer)
         .ok_or(AccessDenied::UnknownEnvironment)?;
+    if connection_of.is_some_and(|connection_of| *connection_of != environment.id) {
+        return Err(AccessDenied::AnotherEnvironment);
+    }
     match policy.check_request(&environment.id, &name, method, path, Timestamp::now()) {
         Decision::Allow(grant) => Ok(Access {
             environment: environment.id.clone(),
@@ -182,7 +192,65 @@ pub(crate) mod tests {
         shared_in_memory_with(dev_policy(), definitions)
     }
 
+    /// The same, with `dev` going out through egress `named`, as its definition's `egress`
+    /// says, when one is named; the sets `egress-jp` and `egress-vultr-sgp` give the
+    /// egresses `jp` and `vultr-sgp`, of which alice holds those `held` names, and may ask
+    /// for the other.
+    pub(crate) fn policy_going_out(named: Option<&str>, held: &[&str]) -> SharedPolicy {
+        policy_going_out_with_node(named, held, false)
+    }
+
+    /// The same, with a tailnet node for `dev`, hostname `dev`, when `node` says so.
+    pub(crate) fn policy_going_out_with_node(
+        named: Option<&str>,
+        held: &[&str],
+        node: bool,
+    ) -> SharedPolicy {
+        let egress = |name: &str| mondenkind_core::EgressName::new(name).unwrap();
+        let set = |name: &str| PermissionSetId::new(format!("egress-{name}")).unwrap();
+        let sets = ["jp", "vultr-sgp"]
+            .map(|name| PermissionSet::new(set(name), vec![Permission::Egress(egress(name))]));
+        let (granted, requestable): (Vec<_>, Vec<_>) = ["jp", "vultr-sgp"]
+            .into_iter()
+            .partition(|name| held.contains(name));
+        let policy = dev_policy_with(
+            sets.to_vec(),
+            granted.into_iter().map(set).collect(),
+            requestable.into_iter().map(set).collect(),
+        );
+        let definitions = mondenkind_store::Definitions {
+            egress: named
+                .map(|name| (EnvironmentId::new("dev").unwrap(), egress(name)))
+                .into_iter()
+                .collect(),
+            nodes: node
+                .then(|| {
+                    (
+                        EnvironmentId::new("dev").unwrap(),
+                        mondenkind_store::NodeSpec {
+                            hostname: "dev".to_owned(),
+                            forwards: Vec::new(),
+                        },
+                    )
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        shared_in_memory_with(policy, definitions)
+    }
+
     fn dev_policy() -> Policy {
+        dev_policy_with(Vec::new(), Vec::new(), Vec::new())
+    }
+
+    /// `dev`'s policy, with more sets, of which alice holds `granted` and may ask for
+    /// `requestable`.
+    fn dev_policy_with(
+        sets: Vec<PermissionSet>,
+        granted: Vec<PermissionSetId>,
+        requestable: Vec<PermissionSetId>,
+    ) -> Policy {
         let alice = Principal::User(UserId::new("alice").unwrap());
         let web = PermissionSet::new(
             PermissionSetId::new("web").unwrap(),
@@ -216,16 +284,19 @@ pub(crate) mod tests {
         dev.addresses
             .insert(format!("{DEV_IP}/32").parse().unwrap());
         Policy::new(
-            vec![web, api, db],
+            [web, api, db].into_iter().chain(sets).collect(),
             BTreeMap::from([(
                 alice,
                 Attachment {
-                    granted: vec![
+                    granted: [
                         PermissionSetId::new("web").unwrap(),
                         PermissionSetId::new("api").unwrap(),
                         PermissionSetId::new("db").unwrap(),
-                    ],
-                    requestable: Vec::new(),
+                    ]
+                    .into_iter()
+                    .chain(granted)
+                    .collect(),
+                    requestable,
                     selectable: Vec::new(),
                 },
             )]),
@@ -513,6 +584,7 @@ pub(crate) mod tests {
         let allowed = authorize_request(
             &policy,
             DEV_IP.into(),
+            None,
             "api.example.org",
             "GET",
             "/v1/items",
@@ -524,25 +596,68 @@ pub(crate) mod tests {
         ));
         for (method, path) in [("POST", "/v1/items"), ("GET", "/v2/items"), ("GET", "/")] {
             assert_eq!(
-                authorize_request(&policy, DEV_IP.into(), "api.example.org", method, path).err(),
+                authorize_request(
+                    &policy,
+                    DEV_IP.into(),
+                    None,
+                    "api.example.org",
+                    method,
+                    path
+                )
+                .err(),
                 Some(AccessDenied::NoMatchingGrant),
                 "{method} {path}"
             );
         }
         // An unrestricted grant allows every request.
         assert!(
-            authorize_request(&policy, DEV_IP.into(), "www.example.com", "DELETE", "/x").is_ok()
+            authorize_request(
+                &policy,
+                DEV_IP.into(),
+                None,
+                "www.example.com",
+                "DELETE",
+                "/x"
+            )
+            .is_ok()
         );
         assert_eq!(
             authorize_request(
                 &policy,
                 STRANGER_IP.into(),
+                None,
                 "api.example.org",
                 "GET",
                 "/v1/x"
             )
             .err(),
             Some(AccessDenied::UnknownEnvironment)
+        );
+        // On a connection made for an environment, the address must still be that one's.
+        let dev = EnvironmentId::new("dev").unwrap();
+        let other = EnvironmentId::new("other").unwrap();
+        assert!(
+            authorize_request(
+                &policy,
+                DEV_IP.into(),
+                Some(&dev),
+                "api.example.org",
+                "GET",
+                "/v1/items"
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            authorize_request(
+                &policy,
+                DEV_IP.into(),
+                Some(&other),
+                "api.example.org",
+                "GET",
+                "/v1/items"
+            )
+            .err(),
+            Some(AccessDenied::AnotherEnvironment)
         );
     }
 

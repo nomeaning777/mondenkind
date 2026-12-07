@@ -144,6 +144,7 @@ async fn proxybox_with(prepare: impl FnOnce(&Store)) -> World {
                 control_url: None,
                 udp_port: None,
                 static_endpoints: vec![],
+                exit_node: None,
             },
             None,
         )
@@ -170,6 +171,7 @@ async fn proxybox_with(prepare: impl FnOnce(&Store)) -> World {
         listeners: Listeners::default(),
         environment_names: Default::default(),
         warpgate: None,
+        egresses: None,
     };
     let people = user_router(UserApiState {
         policy: policy.clone(),
@@ -192,6 +194,7 @@ async fn proxybox_with(prepare: impl FnOnce(&Store)) -> World {
             )),
         )),
         environment_names: Default::default(),
+        egresses: None,
     });
     World {
         environments: environment_router(state.clone()),

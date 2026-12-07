@@ -77,6 +77,10 @@ pub enum Permission {
     /// A role at the Warpgate bastion, by its name there. Permission sets carry this; a
     /// request that asks for it by itself is refused.
     Warpgate { role: String },
+    /// An egress to go out to the internet through, a Tailscale exit node, by the name
+    /// ProxyBox's configuration gives it. Permission sets carry this; a request that asks for
+    /// it by itself is refused.
+    Egress { name: String },
 }
 
 /// One thing a request asks for.
@@ -472,6 +476,36 @@ pub struct Environment {
     /// The other environments this one reaches now, through its permission sets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reaches: Vec<Reached>,
+    /// The egress every connection of the environment's to the internet goes out through
+    /// unless it chooses another, when its definition names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress: Option<String>,
+    /// The egresses the environment may go out through now, by its sets, and the one its
+    /// definition names, with how each stands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egresses: Vec<Egress>,
+}
+
+/// An egress, a way out to the internet through a Tailscale exit node, as an environment
+/// sees it. A connection chooses it with a proxy user name, `egress-<name>`, and any password
+/// (`HTTPS_PROXY=http://egress-jp:mondenkind@proxybox:3128`), or at `proxy_port`, where there is one;
+/// `mondenkind egress exec` does it for a command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Egress {
+    pub name: String,
+    /// Whether the environment's sets give it now. One they do not give is refused.
+    pub granted: bool,
+    /// Whether connections go out through it now.
+    pub up: bool,
+    /// Why they do not, when it is not up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The exit node, by its MagicDNS name, once one is chosen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_node: Option<String>,
+    /// A forward proxy port whose every connection goes out through it, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_port: Option<u16>,
 }
 
 /// What an environment opens to other environments: they connect to `name`, on these ports,

@@ -948,6 +948,7 @@ pub(crate) mod tests {
                     },
                 )]),
             )]),
+            egress: BTreeMap::new(),
         };
         let policy = definitions.policy().unwrap();
         crate::state::shared_in_memory_with(policy, definitions)
@@ -974,6 +975,7 @@ pub(crate) mod tests {
             listeners: Default::default(),
             environment_names: Default::default(),
             warpgate: None,
+            egresses: None,
         }
     }
 

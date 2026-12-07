@@ -17,6 +17,12 @@
 //! A node's life: [`Tailnet::join`] brings it up, [`Node::shutdown`] stops it while the
 //! device stays registered (so that it comes back as itself), and [`Tailnet::leave`] takes
 //! the device off the tailnet for good.
+//!
+//! A node joined with an [`ExitNode`] is an egress node: what it connects to is on the
+//! internet, and it reaches it through that exit node and in no other way. It resolves
+//! names through the exit node ([`Node::resolve`]) and connects to the addresses, public
+//! ones alone, while the exit node is up ([`Node::exit_node`]); while it is not, it fails
+//! with [`TailnetError::ExitNodeNotUp`] rather than go another way.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
@@ -66,6 +72,30 @@ pub struct NodeConfig {
     /// are not reachable from outside, such as one in a pod. Peers try them for a direct
     /// connection instead of going through a relay.
     pub static_endpoints: Vec<std::net::SocketAddr>,
+    /// The exit node of an egress node; none for any other node.
+    pub exit_node: Option<ExitNode>,
+}
+
+/// The exit node an egress node reaches the internet through: a device of the tailnet that
+/// offers to be one and is approved as one, named by its MagicDNS name as `tailscale set
+/// --exit-node` names it (`jp-exit`, or `jp-exit.tail1234.ts.net`), and carrying `tag` when
+/// one is given. The node follows the name: when the name passes to another device that
+/// fits, that device becomes the exit node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitNode {
+    pub name: String,
+    pub tag: Option<String>,
+}
+
+/// How an egress node's exit node stands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitNodeState {
+    /// Whether connections go out through it now.
+    pub up: bool,
+    /// Why they do not, when it is not up.
+    pub reason: Option<String>,
+    /// The device chosen as the exit node, by its MagicDNS name, once there is one.
+    pub device: Option<String>,
 }
 
 /// Another device on the tailnet, as the node sees it.
@@ -101,6 +131,10 @@ pub enum TailnetError {
     Backend(String),
     #[error("the listener is closed")]
     Closed,
+    /// An egress node's exit node cannot carry the connection or the lookup now; the
+    /// message says why. Nothing went another way instead.
+    #[error("the exit node is not up: {0}")]
+    ExitNodeNotUp(String),
 }
 
 /// Joins nodes to a tailnet.
@@ -132,13 +166,21 @@ pub trait Node: Send + Sync {
     /// Accepts connections to `port` on the node, from anyone the tailnet lets through.
     async fn listen(&self, port: u16) -> Result<Box<dyn Listener>, TailnetError>;
     /// Opens a connection from the node to `target`'s `port`. A name is resolved by the
-    /// tailnet: a MagicDNS name, or one under a suffix of [`Node::dns_suffixes`].
+    /// tailnet: a MagicDNS name, or one under a suffix of [`Node::dns_suffixes`]. An egress
+    /// node connects to public addresses alone, given as addresses, through its exit node.
     async fn connect(&self, target: &Target, port: u16) -> Result<Stream, TailnetError>;
     /// The device at a tailnet address, if the node can see it.
     async fn peer(&self, address: IpAddr) -> Result<Option<Peer>, TailnetError>;
     /// The name suffixes the tailnet's split DNS resolves with servers of its own, so that
     /// names under them live on the tailnet and are not in the public DNS.
     async fn dns_suffixes(&self) -> Result<Vec<String>, TailnetError>;
+    /// The addresses of `name`, as the node's resolver has them: for an egress node, the
+    /// exit node's, which [`TailnetError::ExitNodeNotUp`] says is not to be asked now. A name
+    /// that does not exist has none. What the addresses are, public or not, is the caller's
+    /// to judge.
+    async fn resolve(&self, name: &str) -> Result<Vec<IpAddr>, TailnetError>;
+    /// How an egress node's exit node stands; none for any other node.
+    async fn exit_node(&self) -> Result<Option<ExitNodeState>, TailnetError>;
     /// Stops the node, as far as the backend has it to stop. The device stays registered, so
     /// that joining again brings it back as itself; [`Tailnet::leave`] is how it goes away.
     async fn shutdown(&self);

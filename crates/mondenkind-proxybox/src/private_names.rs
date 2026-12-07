@@ -96,6 +96,7 @@ mod tests {
                     control_url: None,
                     udp_port: None,
                     static_endpoints: Vec::new(),
+                    exit_node: None,
                 },
                 None,
             )

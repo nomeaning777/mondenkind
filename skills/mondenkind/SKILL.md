@@ -234,6 +234,14 @@ counts failed logins and shuts the whole gateway out after a few. A role you lac
 a permission set (`mondenkind status`, then `mondenkind request --set`), never by itself;
 after an approval its targets and their names can take half a minute to appear.
 
+Egresses: `mondenkind egress` lists the ways out through Tailscale exit nodes (a country, a
+cloud region) your environment may use, and whether each is up. When the user asks for a
+command to go out from one of them, run it with `mondenkind egress exec <name> -- <command>`;
+it sets the proxy variables for that command alone. `mondenkind status` marks the egress the
+whole environment goes out through, if it has one. A `502` that says an egress is not up is
+no matter of permission, and nothing goes out another way meanwhile: wait or tell the user.
+An egress you lack comes with a permission set: `env-log` names it.
+
 HTTP(S) needs no proxy variables: ports 80 and 443 are led to ProxyBox. A tool that must
 reach HTTPS on another port, or an environment without that redirect, goes through the
 forward proxy: `HTTPS_PROXY=http://<proxybox>:3128` for that one command, or

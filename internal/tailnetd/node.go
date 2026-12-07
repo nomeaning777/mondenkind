@@ -27,6 +27,10 @@ type node struct {
 	srv       *tsnet.Server
 	lc        *local.Client
 	listeners map[uint16]*listener
+	// exit is the exit node of an egress node, nil for any other; set before srv.
+	exit *exitNode
+	// stopExit ends the following of the exit node.
+	stopExit context.CancelFunc
 }
 
 func newNode(hostname, dir string, log *slog.Logger) *node {
@@ -62,8 +66,10 @@ func (n *node) start(ctx context.Context, req JoinRequest) error {
 	}
 	n.srv, n.lc = srv, lc
 	// Subnet routes are accepted, so that hosts behind a subnet router can be dialed;
-	// ProxyBox's policy decides which of them an environment may reach.
-	if _, err := lc.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{RouteAll: true}, RouteAllSet: true}); err != nil {
+	// ProxyBox's policy decides which of them an environment may reach. An egress node
+	// accepts none: what it dials goes to the internet through its exit node, and a subnet
+	// route over a public range would take it elsewhere.
+	if _, err := lc.EditPrefs(ctx, &ipn.MaskedPrefs{Prefs: ipn.Prefs{RouteAll: req.ExitNode == nil}, RouteAllSet: true}); err != nil {
 		n.close()
 		return Internal(fmt.Errorf("accepting routes: %w", err))
 	}
@@ -71,6 +77,13 @@ func (n *node) start(ctx context.Context, req JoinRequest) error {
 	if err := n.waitRunning(ctx, req.AuthKey != ""); err != nil {
 		n.close()
 		return err
+	}
+	if req.ExitNode != nil {
+		n.exit = newExitNode(*req.ExitNode)
+		follow, stop := context.WithCancel(context.Background())
+		n.stopExit = stop
+		n.checkExitNode(ctx, lc, n.exit)
+		go n.followExitNode(follow, lc, n.exit)
 	}
 	return nil
 }
@@ -178,6 +191,10 @@ func (n *node) status(ctx context.Context) (NodeStatus, error) {
 		out.Listening = append(out.Listening, port)
 	}
 	slices.Sort(out.Listening)
+	if n.exit != nil {
+		exit := n.exit.current()
+		out.ExitNode = &exit
+	}
 	if st.BackendState == "Running" {
 		if suffixes, err := dnsSuffixes(ctx, n.lc); err == nil {
 			out.DNSSuffixes = suffixes
@@ -197,6 +214,10 @@ func (n *node) logout(ctx context.Context) error {
 
 // close stops the node; its keys stay. Called with the lock held.
 func (n *node) close() {
+	if n.stopExit != nil {
+		n.stopExit()
+		n.stopExit = nil
+	}
 	n.closeListeners()
 	if n.srv != nil {
 		if err := n.srv.Close(); err != nil {

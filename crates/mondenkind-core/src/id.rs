@@ -182,6 +182,13 @@ id_type! {
     McpServerId
 }
 
+id_type! {
+    /// Names an egress: a way out to the internet, through a Tailscale exit node, that
+    /// ProxyBox's configuration declares (`[tailscale.egress.<name>]`). Sets give its use
+    /// ([`crate::Permission::Egress`]); the configuration says where it leads.
+    EgressName
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

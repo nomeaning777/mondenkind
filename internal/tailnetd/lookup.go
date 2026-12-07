@@ -62,17 +62,23 @@ const lookupTimeout = 10 * time.Second
 
 // local returns the node's local client, or why there is none.
 func (ns *Nodes) local(hostname string) (*local.Client, error) {
+	lc, _, err := ns.localAndExit(hostname)
+	return lc, err
+}
+
+// localAndExit returns the node's local client and, for an egress node, its exit node.
+func (ns *Nodes) localAndExit(hostname string) (*local.Client, *exitNode, error) {
 	n, ok := ns.get(hostname)
 	if !ok {
-		return nil, UnknownNode(hostname)
+		return nil, nil, UnknownNode(hostname)
 	}
 	n.mu.Lock()
-	lc := n.lc
+	lc, exit := n.lc, n.exit
 	n.mu.Unlock()
 	if lc == nil {
-		return nil, &Error{Status: 409, Code: CodeNotRunning, Message: "node " + hostname + " is not running"}
+		return nil, nil, &Error{Status: 409, Code: CodeNotRunning, Message: "node " + hostname + " is not running"}
 	}
-	return lc, nil
+	return lc, exit, nil
 }
 
 // WhoIs tells who is at a tailnet address (ip or ip:port), as the node sees it.
@@ -166,15 +172,22 @@ func underAny(name string, suffixes []string) bool {
 }
 
 // Resolve asks the tailnet's resolver for the name's addresses: a split DNS route's
-// servers for a name under one of the suffixes, the default resolvers otherwise.
+// servers for a name under one of the suffixes, the default resolvers otherwise. On an
+// egress node the default resolver is the exit node's (Tailscale sends every lookup of a
+// node that uses an exit node there, unless the tailnet's settings name resolvers for use
+// with exit nodes), and nothing is asked while the exit node is not up: a lookup must not
+// leave by the host's network either.
 func (ns *Nodes) Resolve(ctx context.Context, hostname, name string) (ResolveResponse, error) {
 	name = strings.TrimSuffix(strings.TrimSpace(name), ".")
 	if name == "" || len(name) > 253 || strings.ContainsAny(name, " /\\") {
 		return ResolveResponse{}, BadRequest("name %q is not a DNS name", name)
 	}
-	lc, err := ns.local(hostname)
+	lc, exit, err := ns.localAndExit(hostname)
 	if err != nil {
 		return ResolveResponse{}, err
+	}
+	if exit != nil && !exit.current().Up {
+		return ResolveResponse{}, exit.notUp(hostname)
 	}
 	suffixes, err := dnsSuffixes(ctx, lc)
 	if err != nil {

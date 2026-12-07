@@ -51,6 +51,8 @@ const ITEM_JWT: &str = "jwt";
 const ITEM_ENVIRONMENT: &str = "environment";
 /// Kept for the same sake: a role at Warpgate is not asked for by itself either.
 const ITEM_WARPGATE: &str = "warpgate";
+/// And again: an egress is not asked for by itself.
+const ITEM_EGRESS: &str = "egress";
 const ITEM_TEMPORARY_SECRET: &str = "temporary-secret";
 
 /// The row of a state: name, decider, time, expiry, denial reason.
@@ -177,6 +179,7 @@ fn item_row(item: &RequestedItem) -> (&'static str, String) {
             (ITEM_ENVIRONMENT, environment_value(access))
         }
         RequestedItem::Permission(Permission::Warpgate(role)) => (ITEM_WARPGATE, role.to_string()),
+        RequestedItem::Permission(Permission::Egress(name)) => (ITEM_EGRESS, name.to_string()),
         RequestedItem::TemporarySecret {
             secret,
             readable,
@@ -218,6 +221,10 @@ fn item_from_row(kind: &str, value: &str) -> Result<RequestedItem, StoreError> {
             .parse::<mondenkind_core::WarpgateRole>()
             .map(|role| RequestedItem::Permission(Permission::Warpgate(role)))
             .map_err(|e| corrupt("request_items", format!("warpgate role {value:?}: {e}"))),
+        ITEM_EGRESS => value
+            .parse::<mondenkind_core::EgressName>()
+            .map(|name| RequestedItem::Permission(Permission::Egress(name)))
+            .map_err(|e| corrupt("request_items", format!("egress {value:?}: {e}"))),
         ITEM_TEMPORARY_SECRET => temporary_secret_from_value("request_items", value),
         other => Err(corrupt(
             "request_items",

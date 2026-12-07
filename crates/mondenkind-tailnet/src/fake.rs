@@ -1,14 +1,20 @@
 //! A tailnet that lives on the loopback interface, for tests of everything above the
 //! network: nodes listen on local ports, peers and services are what the test registers.
+//!
+//! Its exit nodes are names with a state the test sets ([`FakeTailnet::set_exit_node`]),
+//! and the internet past them is what the test registers too: the names their resolvers
+//! know ([`FakeTailnet::add_public_name`]) and the public addresses that lead to a loopback
+//! listener ([`FakeTailnet::add_internet`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::{
-    ApiError, AuthKeys, Listener, Node, NodeConfig, Peer, Stream, Tailnet, TailnetError, Target,
+    ApiError, AuthKeys, ExitNode, ExitNodeState, Listener, Node, NodeConfig, Peer, Stream, Tailnet,
+    TailnetError, Target,
 };
 
 /// Joins nodes to a tailnet of its own making.
@@ -35,6 +41,21 @@ struct Inner {
     dialed: Vec<(String, String, u16)>,
     /// Where each node's (hostname, port) listener is on the loopback interface.
     listeners: HashMap<(String, u16), SocketAddr>,
+    /// The exit nodes, by name: up, or not and why.
+    exit_nodes: HashMap<String, Result<(), String>>,
+    /// Names as the exit nodes' resolvers have them.
+    public_names: HashMap<String, Vec<IpAddr>>,
+    /// Where connecting to a public address through an exit node lands.
+    internet: HashMap<SocketAddr, SocketAddr>,
+    /// The names the nodes were asked to resolve: (node, name).
+    looked_up: Vec<(String, String)>,
+    /// Nodes the backend no longer runs, as a daemon that restarted and failed to join them
+    /// again: asked about, they are unknown.
+    lost: HashSet<String>,
+    /// Nodes whose joins never end.
+    hung: HashSet<String>,
+    /// The nodes asked to join, in order, whether they did or not.
+    join_attempts: Vec<String>,
     next_host: u8,
 }
 
@@ -105,6 +126,52 @@ impl FakeTailnet {
         self.inner.lock().unwrap().dns_suffixes = suffixes.iter().map(|s| s.to_string()).collect();
     }
 
+    /// Makes `name` an exit node that is up, or not and why. An exit node nobody set is not
+    /// on the tailnet.
+    pub fn set_exit_node(&self, name: &str, up: Result<(), &str>) {
+        self.inner
+            .lock()
+            .unwrap()
+            .exit_nodes
+            .insert(name.to_owned(), up.map_err(str::to_owned));
+    }
+
+    /// What the exit nodes' resolvers answer for `name`.
+    pub fn add_public_name(&self, name: &str, addresses: &[IpAddr]) {
+        self.inner
+            .lock()
+            .unwrap()
+            .public_names
+            .insert(name.to_owned(), addresses.to_vec());
+    }
+
+    /// Makes the public `address` reachable through an exit node, at a loopback address.
+    pub fn add_internet(&self, address: SocketAddr, at: SocketAddr) {
+        self.inner.lock().unwrap().internet.insert(address, at);
+    }
+
+    /// Has every join of the node `hostname` hang, as one the coordination server never
+    /// answers for.
+    pub fn hang_joins_of(&self, hostname: &str) {
+        self.inner.lock().unwrap().hung.insert(hostname.to_owned());
+    }
+
+    /// The nodes asked to join so far, in order, whether they did or not.
+    pub fn join_attempts(&self) -> Vec<String> {
+        self.inner.lock().unwrap().join_attempts.clone()
+    }
+
+    /// Has the backend lose the node `hostname`, as a daemon that restarted and could not
+    /// join it again: until it joins again, it is unknown.
+    pub fn lose(&self, hostname: &str) {
+        self.inner.lock().unwrap().lost.insert(hostname.to_owned());
+    }
+
+    /// The names the nodes were asked to resolve, in order: (the node's hostname, the name).
+    pub fn looked_up(&self) -> Vec<(String, String)> {
+        self.inner.lock().unwrap().looked_up.clone()
+    }
+
     /// Requires one of `keys` to join; without this, any key or none is accepted.
     pub fn require_keys(&self, keys: &[&str]) {
         self.inner.lock().unwrap().accepted_keys = keys.iter().map(|k| k.to_string()).collect();
@@ -149,6 +216,14 @@ impl Tailnet for FakeTailnet {
         config: NodeConfig,
         auth_key: Option<String>,
     ) -> Result<Arc<dyn Node>, TailnetError> {
+        let hangs = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.join_attempts.push(config.hostname.clone());
+            inner.hung.contains(&config.hostname)
+        };
+        if hangs {
+            std::future::pending::<()>().await;
+        }
         let mut inner = self.inner.lock().unwrap();
         if !inner.accepted_keys.is_empty()
             && !auth_key
@@ -161,11 +236,13 @@ impl Tailnet for FakeTailnet {
         }
         inner.next_host += 1;
         let host = inner.next_host;
+        inner.lost.remove(&config.hostname);
         inner.joined.push(config.clone());
         Ok(Arc::new(FakeNode {
             hostname: config.hostname,
             ipv4: Ipv4Addr::new(100, 64, 0, host),
             ipv6: Ipv6Addr::new(0xfd7a, 0, 0, 0, 0, 0, 1, host.into()),
+            exit_node: config.exit_node,
             tailnet: self.inner.clone(),
             ports: Mutex::new(HashMap::new()),
         }))
@@ -202,6 +279,8 @@ pub struct FakeNode {
     hostname: String,
     ipv4: Ipv4Addr,
     ipv6: Ipv6Addr,
+    /// An egress node's exit node.
+    exit_node: Option<ExitNode>,
     tailnet: Arc<Mutex<Inner>>,
     /// Tailnet port to the loopback address a listener took.
     ports: Mutex<HashMap<u16, SocketAddr>>,
@@ -211,6 +290,44 @@ impl FakeNode {
     /// Where a test connects to reach the node's `port`.
     pub fn local_address(&self, port: u16) -> Option<SocketAddr> {
         self.ports.lock().unwrap().get(&port).copied()
+    }
+
+    /// For an egress node, whether its exit node is up, and why not.
+    fn exit_state(&self) -> Option<Result<(), String>> {
+        let exit = self.exit_node.as_ref()?;
+        Some(
+            self.tailnet
+                .lock()
+                .unwrap()
+                .exit_nodes
+                .get(&exit.name)
+                .cloned()
+                .unwrap_or_else(|| Err(format!("no device named {} on the tailnet", exit.name))),
+        )
+    }
+
+    /// An egress node's connection: to a public address, through the exit node.
+    async fn connect_out(&self, target: &Target, port: u16) -> Result<Stream, TailnetError> {
+        let Target::Address(address) = target else {
+            return Err(TailnetError::Backend(
+                "an egress node dials addresses, not names".to_owned(),
+            ));
+        };
+        if let Some(Err(reason)) = self.exit_state() {
+            return Err(TailnetError::ExitNodeNotUp(reason));
+        }
+        let at = self
+            .tailnet
+            .lock()
+            .unwrap()
+            .internet
+            .get(&SocketAddr::new(*address, port))
+            .copied()
+            .ok_or_else(|| TailnetError::Backend(format!("{address}:{port} refused")))?;
+        let stream = TcpStream::connect(at)
+            .await
+            .map_err(|e| TailnetError::Backend(e.to_string()))?;
+        Ok(Box::pin(stream))
     }
 }
 
@@ -250,6 +367,9 @@ impl Node for FakeNode {
             .unwrap()
             .dialed
             .push((self.hostname.clone(), asked, port));
+        if self.exit_node.is_some() {
+            return self.connect_out(target, port).await;
+        }
         let name = match target {
             Target::Name(name) => name.clone(),
             Target::Address(address) => {
@@ -291,6 +411,58 @@ impl Node for FakeNode {
         Ok(self.tailnet.lock().unwrap().dns_suffixes.clone())
     }
 
+    /// An egress node asks the exit node's resolver, while it is up; any other node knows the
+    /// devices of the tailnet by name.
+    async fn resolve(&self, name: &str) -> Result<Vec<IpAddr>, TailnetError> {
+        let mut tailnet = self.tailnet.lock().unwrap();
+        tailnet
+            .looked_up
+            .push((self.hostname.clone(), name.to_owned()));
+        match self.exit_node.as_ref() {
+            Some(exit) => {
+                if let Err(reason) = tailnet
+                    .exit_nodes
+                    .get(&exit.name)
+                    .cloned()
+                    .unwrap_or_else(|| Err(format!("no device named {} on the tailnet", exit.name)))
+                {
+                    return Err(TailnetError::ExitNodeNotUp(reason));
+                }
+                Ok(tailnet.public_names.get(name).cloned().unwrap_or_default())
+            }
+            None => Ok(tailnet
+                .peers
+                .iter()
+                .filter(|p| p.hostname == name || p.fqdn.as_deref() == Some(name))
+                .flat_map(|p| [IpAddr::from(p.ipv4), IpAddr::from(p.ipv6)])
+                .collect()),
+        }
+    }
+
+    async fn exit_node(&self) -> Result<Option<ExitNodeState>, TailnetError> {
+        if self.tailnet.lock().unwrap().lost.contains(&self.hostname) {
+            return Err(TailnetError::UnknownPeer(format!(
+                "no node named {}",
+                self.hostname
+            )));
+        }
+        let (Some(exit), Some(state)) = (self.exit_node.as_ref(), self.exit_state()) else {
+            return Ok(None);
+        };
+        Ok(Some(match state {
+            Ok(()) => ExitNodeState {
+                up: true,
+                reason: None,
+                device: Some(format!("{}.fake.ts.net", exit.name)),
+            },
+            Err(reason) => ExitNodeState {
+                up: false,
+                reason: Some(reason),
+                device: None,
+            },
+        }))
+    }
+
     async fn shutdown(&self) {}
 }
 
@@ -329,6 +501,7 @@ mod tests {
             control_url: None,
             udp_port: None,
             static_endpoints: Vec::new(),
+            exit_node: None,
         }
     }
 
@@ -433,6 +606,67 @@ mod tests {
                 .join(config("env-a"), Some("tskey-ok".into()))
                 .await
                 .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn egress_nodes_go_out_through_their_exit_node_while_it_is_up() {
+        let tailnet = FakeTailnet::new();
+        let ordinary = tailnet.join(config("env-dev"), None).await.unwrap();
+        assert_eq!(ordinary.exit_node().await.unwrap(), None);
+        let mut egress = config("egress-jp");
+        egress.exit_node = Some(ExitNode {
+            name: "jp-exit".to_owned(),
+            tag: None,
+        });
+        let node = tailnet.join(egress, None).await.unwrap();
+
+        // Nobody made jp-exit an exit node: nothing is asked or reached.
+        let state = node.exit_node().await.unwrap().unwrap();
+        assert!(!state.up);
+        assert_eq!(
+            state.reason.as_deref(),
+            Some("no device named jp-exit on the tailnet")
+        );
+        assert!(matches!(
+            node.resolve("example.com").await,
+            Err(TailnetError::ExitNodeNotUp(_))
+        ));
+
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let public: IpAddr = [93, 184, 216, 34].into();
+        tailnet.add_internet(SocketAddr::new(public, 443), server.local_addr().unwrap());
+        tailnet.add_public_name("example.com", &[public]);
+        tailnet.set_exit_node("jp-exit", Ok(()));
+        assert_eq!(
+            node.exit_node().await.unwrap().unwrap().device.as_deref(),
+            Some("jp-exit.fake.ts.net")
+        );
+        assert_eq!(node.resolve("example.com").await.unwrap(), [public]);
+        let mut stream = node.connect(&Target::Address(public), 443).await.unwrap();
+        stream.write_all(b"hi").await.unwrap();
+        let (mut accepted, _) = server.accept().await.unwrap();
+        let mut buf = [0; 2];
+        accepted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+        // A name is not dialed by an egress node: it is resolved first.
+        assert!(
+            node.connect(&Target::Name("example.com".to_owned()), 443)
+                .await
+                .is_err()
+        );
+
+        tailnet.set_exit_node("jp-exit", Err("jp-exit is offline"));
+        assert!(matches!(
+            node.connect(&Target::Address(public), 443).await,
+            Err(TailnetError::ExitNodeNotUp(reason)) if reason == "jp-exit is offline"
+        ));
+        assert_eq!(
+            tailnet.looked_up(),
+            [
+                ("egress-jp".to_owned(), "example.com".to_owned()),
+                ("egress-jp".to_owned(), "example.com".to_owned())
+            ]
         );
     }
 

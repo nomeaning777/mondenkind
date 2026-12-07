@@ -20,6 +20,9 @@
 //
 // Errors are an ErrorResponse with a stable code.
 //
+// A node joined with an exit node is an egress node, which dials public addresses alone,
+// through that exit node alone, and resolves names through it (exitnode.go).
+//
 // Connections go over two more sockets, one connection each, headed by a line of JSON
 // (see frame.go): dial.sock, where ProxyBox asks a node for a connection to a target,
 // and ProxyBox's own inbound socket, where the daemon hands over each connection a node
@@ -46,6 +49,11 @@ type JoinRequest struct {
 	// StaticEndpoints are host:port addresses the node announces to peers besides what
 	// it discovers, for a node whose port is forwarded to it.
 	StaticEndpoints []string `json:"static_endpoints,omitempty"`
+	// ExitNode makes the node an egress node: what it dials goes to the internet through
+	// this exit node, and nowhere else (see exitnode.go). Given when the node is first
+	// brought up; a later join may name another exit node, but not make an egress node of
+	// a node that is not one, or the other way round.
+	ExitNode *ExitNodeRequest `json:"exit_node,omitempty"`
 }
 
 // NodeStatus is what the daemon knows about one node.
@@ -61,6 +69,8 @@ type NodeStatus struct {
 	Listening []uint16 `json:"listening,omitempty"`
 	// DNSSuffixes are the suffixes the tailnet's split DNS covers, for a running node.
 	DNSSuffixes []string `json:"dns_suffixes,omitempty"`
+	// ExitNode is how an egress node's exit node stands; absent for any other node.
+	ExitNode *ExitNodeStatus `json:"exit_node,omitempty"`
 }
 
 // ErrorResponse is the body of every error answer.

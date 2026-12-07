@@ -7,8 +7,9 @@ use std::path::PathBuf;
 use ipnet::IpNet;
 use jiff::SignedDuration;
 use mondenkind_core::{
-    Attachment, DomainMatcher, EnvironmentId, GroupId, IsolatedEnvironment, McpServerId,
-    Permission, PermissionSet, PermissionSetId, Policy, PolicyError, Principal, SecretName, UserId,
+    Attachment, DomainMatcher, EgressName, EnvironmentId, GroupId, IsolatedEnvironment,
+    McpServerId, Permission, PermissionSet, PermissionSetId, Policy, PolicyError, Principal,
+    SecretName, UserId,
 };
 use rusqlite::{Connection, Transaction, params};
 
@@ -69,6 +70,10 @@ pub struct Definitions {
     pub mcp_servers: BTreeMap<McpServerId, McpServerSpec>,
     /// The tailnet node each environment gets, if it gets one.
     pub nodes: BTreeMap<EnvironmentId, NodeSpec>,
+    /// The egress each environment goes out through, for the environments that name one:
+    /// every connection of theirs to the internet goes out there, or nowhere, unless it
+    /// asks for another. What makes it so is that the environment holds the egress.
+    pub egress: BTreeMap<EnvironmentId, EgressName>,
     /// Kubernetes namespaces whose workloads labelled as environments belong to a principal;
     /// the `kubernetes` subcommand makes environments of them.
     pub kubernetes_namespaces: BTreeMap<String, BTreeSet<Principal>>,
@@ -258,6 +263,7 @@ const KIND_GCP_HOST: &str = "gcp-host";
 const KIND_JWT: &str = "jwt";
 const KIND_ENVIRONMENT: &str = "environment";
 const KIND_WARPGATE: &str = "warpgate";
+const KIND_EGRESS: &str = "egress";
 const SOURCE_FILE: &str = "file";
 const MODE_GRANTED: &str = "granted";
 const MODE_REQUESTABLE: &str = "requestable";
@@ -302,6 +308,7 @@ fn permission_row(permission: &Permission) -> (&'static str, String) {
         Permission::Jwt(access) => (KIND_JWT, jwt_value(access)),
         Permission::Environment(access) => (KIND_ENVIRONMENT, environment_value(access)),
         Permission::Warpgate(role) => (KIND_WARPGATE, role.to_string()),
+        Permission::Egress(name) => (KIND_EGRESS, name.to_string()),
     }
 }
 
@@ -329,6 +336,10 @@ fn permission_from_row(kind: &str, value: &str) -> Result<Permission, StoreError
             .parse::<mondenkind_core::WarpgateRole>()
             .map(Permission::Warpgate)
             .map_err(|e| corrupt("permissions", format!("warpgate role {value:?}: {e}"))),
+        KIND_EGRESS => value
+            .parse::<mondenkind_core::EgressName>()
+            .map(Permission::Egress)
+            .map_err(|e| corrupt("permissions", format!("egress {value:?}: {e}"))),
         other => Err(corrupt(
             "permissions",
             format!("unknown permission kind {other:?}"),
@@ -359,6 +370,7 @@ pub(crate) fn replace(
          DELETE FROM mcp_servers;
          DELETE FROM environment_forwards;
          DELETE FROM environment_nodes;
+         DELETE FROM environment_egress;
          DELETE FROM group_members;
          DELETE FROM principal_groups;
          DELETE FROM environment_sets;
@@ -562,6 +574,12 @@ pub(crate) fn replace(
                 params![environment.as_str(), forward.port, forward.to.to_string()],
             )?;
         }
+    }
+    for (environment, egress) in &definitions.egress {
+        transaction.execute(
+            "INSERT INTO environment_egress (environment_id, egress) VALUES (?1, ?2)",
+            params![environment.as_str(), egress.as_str()],
+        )?;
     }
     for (namespace, principals) in &definitions.kubernetes_namespaces {
         for principal in principals {
@@ -980,6 +998,22 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
 
     {
         let mut statement = transaction.prepare(
+            "SELECT environment_id, egress FROM environment_egress ORDER BY environment_id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (env_id, egress) = row?;
+            definitions.egress.insert(
+                id::<EnvironmentId>("environment_egress", &env_id)?,
+                id::<EgressName>("environment_egress", &egress)?,
+            );
+        }
+    }
+
+    {
+        let mut statement = transaction.prepare(
             "SELECT namespace, principal_kind, principal_id FROM kubernetes_principals
              ORDER BY namespace, principal_kind, principal_id",
         )?;
@@ -1178,6 +1212,9 @@ mod tests {
         web.permissions.push(mondenkind_core::Permission::Gcp(
             mondenkind_core::GcpRole::new("deploy").unwrap(),
         ));
+        web.permissions.push(mondenkind_core::Permission::Egress(
+            EgressName::new("vultr-sgp").unwrap(),
+        ));
         web.permissions.push(mondenkind_core::Permission::Warpgate(
             mondenkind_core::WarpgateRole::new("DB Admins").unwrap(),
         ));
@@ -1254,6 +1291,10 @@ mod tests {
                         },
                     ],
                 },
+            )]),
+            egress: BTreeMap::from([(
+                EnvironmentId::new("dev").unwrap(),
+                EgressName::new("jp").unwrap(),
             )]),
             kubernetes_namespaces: BTreeMap::from([
                 (
@@ -1348,6 +1389,7 @@ mod tests {
         assert_eq!(read.additional_groups, written.additional_groups);
         assert_eq!(read.mcp_servers, written.mcp_servers);
         assert_eq!(read.nodes, written.nodes);
+        assert_eq!(read.egress, written.egress);
         assert_eq!(read.kubernetes_namespaces, written.kubernetes_namespaces);
         assert_eq!(
             read.permission_sets[0].permissions[0].to_string(),

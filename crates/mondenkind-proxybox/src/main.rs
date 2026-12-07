@@ -22,6 +22,7 @@ use mondenkind_proxybox::config::{
 };
 use mondenkind_proxybox::definitions::{DefinitionsError, DefinitionsFile};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
+use mondenkind_proxybox::egress::{EgressSpec, Egresses};
 use mondenkind_proxybox::env_log::EnvLog;
 use mondenkind_proxybox::http::{Origins, PolicyConnectHandler};
 use mondenkind_proxybox::identity::Identity;
@@ -35,7 +36,7 @@ use mondenkind_proxybox::tailnet::{
 use mondenkind_proxybox::user_api;
 use mondenkind_slack::{SlackChannel, SocketMode, Token, WebApi};
 use mondenkind_store::{Definitions, Store, StoreError};
-use mondenkind_tailnet::{Daemon, Launch, Node, NodeConfig};
+use mondenkind_tailnet::{Daemon, ExitNode, Launch, Node, NodeConfig};
 use tokio::net::{TcpListener, UdpSocket};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
@@ -809,6 +810,18 @@ async fn run(
     // The tailnet first: names under its split DNS suffixes live there, and are reached from
     // ProxyBox's node for ProxyBox's own calls, from an environment's own node for the
     // environment's.
+    // The egresses' own forward proxies, by egress, for later.
+    let egress_proxies: Vec<(String, SocketAddr)> = servers
+        .tailscale
+        .iter()
+        .flat_map(|tailscale| &tailscale.config.egress)
+        .flat_map(|(name, egress)| {
+            egress
+                .proxy_listen
+                .iter()
+                .map(move |address| (name.clone(), *address))
+        })
+        .collect();
     let tailscale = match servers.tailscale {
         Some(tailscale) => Some(start_tailscale(tailscale, policy.clone(), advertise_hosts).await?),
         None => None,
@@ -891,12 +904,16 @@ async fn run(
         origins.clone(),
     )?);
     let environment_nodes = tailscale.as_ref().map(|up| up.nodes.clone());
+    let egresses = tailscale.as_ref().map(|up| up.egresses.clone());
     let connect_handler = |tls| {
         let mut handler = PolicyConnectHandler::with_origins(policy.clone(), origins.clone())
             .with_environment_names(environment_names.clone())
             .with_env_log(env_log.clone());
         if let Some(nodes) = &environment_nodes {
             handler = handler.with_environment_nodes(nodes.clone());
+        }
+        if let Some(egresses) = &egresses {
+            handler = handler.with_egresses(egresses.clone());
         }
         if let Some(gcp) = &gcp {
             handler = handler.with_gcp(gcp.clone());
@@ -927,6 +944,20 @@ async fn run(
         let listener = bind(address, "HTTP proxy connections").await?;
         let http = http.clone();
         proxy_tasks.spawn(async move { http.serve(listener).await });
+    }
+    // The forward proxies of the egresses: every connection to one goes out through its
+    // egress. Without [tailscale] there are none; the configuration's check keeps them
+    // apart from [http] listen.
+    for (name, address) in &egress_proxies {
+        let listener = bind(
+            address,
+            "HTTP proxy connections that go out through an egress",
+        )
+        .await?;
+        info!(%address, egress = %name, "connections to this forward proxy go out through the egress");
+        let http = http.clone();
+        let name = name.clone();
+        proxy_tasks.spawn(async move { http.serve_through(listener, name).await });
     }
     for address in &servers.http.transparent_tls_listen {
         let listener = bind(address, "redirected TLS connections").await?;
@@ -1008,6 +1039,15 @@ async fn run(
             }
         }
     }
+    // The egresses' nodes; one that cannot join now is tried again. What the definitions
+    // name and the configuration does not declare is said, since connections that are to go
+    // out there fail.
+    if let Some(egresses) = &egresses {
+        egresses.join_missing().await;
+        egresses.look().await;
+        egresses.keep();
+    }
+    warn_of_undeclared_egresses(&policy, egresses.as_deref());
 
     // Warpgate, when configured: what keeps the environments' users there, and what the
     // API asks about logging in as them, which holds the keeper's own keys. A login is
@@ -1063,6 +1103,7 @@ async fn run(
         },
         environment_names: environment_names.clone(),
         warpgate: warpgate.as_ref().map(|(_, logins)| logins.clone()),
+        egresses: egresses.clone(),
     };
     // The key that seals owners' secrets, when they may store them.
     if let Some(key_file) = &servers.secrets_key {
@@ -1184,6 +1225,7 @@ async fn run(
             listener,
             identity,
             nodes,
+            egresses: _,
         }) => {
             let service = user_api::user_router(user_api::UserApiState {
                 policy: policy.clone(),
@@ -1204,6 +1246,7 @@ async fn run(
                     pagerduty.clone(),
                 )),
                 environment_names: environment_names.clone(),
+                egresses: egresses.clone(),
             })
             .into_make_service_with_connect_info::<TailnetPeer>();
             let serve = async move { axum::serve(listener, service).await };
@@ -1232,6 +1275,9 @@ async fn run(
             if let Some(nodes) = &nodes {
                 nodes.shutdown().await;
             }
+            if let Some(egresses) = &egresses {
+                egresses.shutdown().await;
+            }
             if let Some(node) = &node {
                 node.shutdown().await;
             }
@@ -1251,12 +1297,38 @@ async fn shutdown_signal(terminate: &mut tokio::signal::unix::Signal) {
 }
 
 /// ProxyBox on the tailnet: its own node with the user API's listener, who is behind a
-/// tailnet address, and the environments' nodes.
+/// tailnet address, the environments' nodes and the egresses.
 struct TailscaleUp {
     node: Arc<dyn Node>,
     listener: NodeListener,
     identity: Arc<Identity>,
     nodes: Arc<Nodes>,
+    egresses: Arc<Egresses>,
+}
+
+/// Says which egresses the definitions name, in sets or for environments, that the
+/// configuration does not declare: connections that are to go out through one fail.
+fn warn_of_undeclared_egresses(policy: &SharedPolicy, egresses: Option<&Egresses>) {
+    let declared: std::collections::BTreeSet<&mondenkind_core::EgressName> =
+        egresses.into_iter().flat_map(|e| e.names()).collect();
+    let policy = state::read(policy);
+    let definitions = policy.definitions();
+    let named: std::collections::BTreeSet<&mondenkind_core::EgressName> = definitions
+        .permission_sets
+        .iter()
+        .flat_map(|set| set.permissions.iter().filter_map(|p| p.egress()))
+        .chain(definitions.egress.values())
+        .collect();
+    let undeclared: Vec<String> = named
+        .difference(&declared)
+        .map(ToString::to_string)
+        .collect();
+    if !undeclared.is_empty() {
+        warn!(
+            egresses = %undeclared.join(", "),
+            "the definitions name egresses that [tailscale.egress] does not declare; connections that are to go out through them fail"
+        );
+    }
 }
 
 /// Starts the tailnet daemon, joins the tailnet as ProxyBox's own node and opens the user
@@ -1278,16 +1350,47 @@ async fn start_tailscale(
         ports: ports.first..=ports.last,
         hosts,
     });
-    let (own_port, environments_reachability) = match &reachability {
-        Some(reach) => (
-            Some(reach.ports.start().to_owned()),
-            Some(Reachability {
-                ports: reach.ports.start() + 1..=*reach.ports.end(),
-                hosts: reach.hosts.clone(),
-            }),
-        ),
-        None => (None, None),
-    };
+    // Then the egress nodes, one port each in name order, and the environments' nodes the
+    // rest.
+    let own_port = reachability.as_ref().and_then(|reach| reach.port(0));
+    let environments_reachability = reachability
+        .as_ref()
+        .map(|reach| reach.after(1 + config.egress.len()));
+    let egress_specs: Vec<EgressSpec> = config
+        .egress
+        .iter()
+        .enumerate()
+        .map(|(index, (name, egress))| {
+            let udp_port = reachability
+                .as_ref()
+                .and_then(|reach| reach.port(1 + index));
+            EgressSpec {
+                name: mondenkind_core::EgressName::new(name.as_str())
+                    .expect("the configuration's check takes egress names that are names"),
+                node: NodeConfig {
+                    hostname: mondenkind_proxybox::config::egress_hostname(&config.hostname, name),
+                    tags: vec![
+                        config
+                            .egress_tag
+                            .clone()
+                            .unwrap_or_else(|| config.tag.clone()),
+                    ],
+                    ephemeral: true,
+                    control_url: None,
+                    udp_port,
+                    static_endpoints: match (&reachability, udp_port) {
+                        (Some(reach), Some(port)) => reach.endpoints(port),
+                        _ => Vec::new(),
+                    },
+                    exit_node: Some(ExitNode {
+                        name: egress.exit_node.clone(),
+                        tag: egress.exit_node_tag.clone(),
+                    }),
+                },
+                proxy_ports: egress.proxy_listen.iter().map(|a| a.port()).collect(),
+            }
+        })
+        .collect();
     let daemon = Daemon::spawn(Launch {
         binary: config.daemon.clone(),
         socket_dir: config.socket_dir.clone(),
@@ -1316,6 +1419,7 @@ async fn start_tailscale(
             (Some(reach), Some(port)) => reach.endpoints(port),
             _ => Vec::new(),
         },
+        exit_node: None,
     };
     if let Some(port) = own_port {
         info!(hostname = %config.hostname, udp_port = port, endpoints = ?node_config.static_endpoints, "the node binds a fixed UDP port");
@@ -1344,14 +1448,25 @@ async fn start_tailscale(
         "on the tailnet; the user API is on the node"
     );
     let identity = Arc::new(Identity::new(policy.clone(), node.clone()));
+    let daemon: Arc<dyn mondenkind_tailnet::Tailnet> = Arc::new(daemon);
+    let egresses = Arc::new(Egresses::new(
+        daemon.clone(),
+        api.clone(),
+        config
+            .egress_tag
+            .clone()
+            .unwrap_or_else(|| config.tag.clone()),
+        egress_specs,
+    ));
     let nodes = Arc::new(
         Nodes::new(
-            Arc::new(daemon),
+            daemon,
             api,
             config.environment_tag.unwrap_or_else(|| config.tag.clone()),
             config.hostname.clone(),
             policy,
         )
+        .reserving(egresses.hostnames().map(str::to_owned))
         .with_reachability(environments_reachability),
     );
     Ok(TailscaleUp {
@@ -1359,6 +1474,7 @@ async fn start_tailscale(
         listener: NodeListener::new(config.hostname, listener),
         identity,
         nodes,
+        egresses,
     })
 }
 

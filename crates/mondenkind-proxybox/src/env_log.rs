@@ -10,8 +10,8 @@ use std::sync::Mutex;
 
 use jiff::{SignedDuration, Timestamp};
 use mondenkind_core::{
-    DomainName, EnvironmentId, GcpRole, IsolatedEnvironment, JwtAudience, McpServerId, Permission,
-    PermissionSetId, Policy, RequestId, RequestState, RequestedItem, SecretRef,
+    DomainName, EgressName, EnvironmentId, GcpRole, IsolatedEnvironment, JwtAudience, McpServerId,
+    Permission, PermissionSetId, Policy, RequestId, RequestState, RequestedItem, SecretRef,
 };
 use mondenkind_warpgate::Username;
 
@@ -117,6 +117,10 @@ pub enum Subject {
     /// signs with the key it holds for it. Named as that key is where keys are listed:
     /// `warpgate:mk.user.alice.dev`.
     Warpgate(Username),
+    /// An egress, a way out to the internet through a Tailscale exit node, which a
+    /// connection was to go out through: the environment's own, or the one it asked for.
+    /// The host it was for is the event's example.
+    Egress(EgressName),
 }
 
 impl Subject {
@@ -184,6 +188,7 @@ impl std::fmt::Display for Subject {
             Subject::Gcp(role) => write!(f, "{role}"),
             Subject::Jwt(audience) => write!(f, "{audience}"),
             Subject::Warpgate(user) => write!(f, "warpgate:{user}"),
+            Subject::Egress(egress) => write!(f, "egress:{egress}"),
         }
     }
 }
@@ -589,6 +594,10 @@ pub fn judge(
         Subject::Warpgate(_) => Now::Advice(
             "ProxyBox signs this environment's own logins at the bastion, and nothing else; `mondenkind ssh warpgate` says how to log in there, and whether it can be done now".to_owned(),
         ),
+        // Sets alone give an egress.
+        Subject::Egress(egress) => Now::Advice(format!(
+            "no permission set you may ask for gives egress {egress}, and an egress is not asked for by itself; tell the user"
+        )),
     }
 }
 
@@ -685,6 +694,9 @@ fn granted_now(
         // was not the user's own, or not to the bastion, or the key was none to log in
         // with then, which the policy does not know.
         Subject::Warpgate(_) => false,
+        Subject::Egress(egress) => policy
+            .check_egress(&environment.id, egress, now)
+            .is_allowed(),
     }
 }
 
@@ -739,6 +751,8 @@ fn covers(
                 Some(port) => policy.allows_tcp(permission, name, *port),
                 None => policy.covers_domain(permission, name),
             },
+            // A way out reaches no host.
+            Permission::Egress(_) => false,
         },
         Subject::Address { .. } => false,
         Subject::Environment {
@@ -766,6 +780,7 @@ fn covers(
         // No permission, held besides, would have had the login signed: where ProxyBox is
         // asked to sign with that key, the environment has its user at the bastion already.
         Subject::Warpgate(_) => false,
+        Subject::Egress(egress) => permission.egress() == Some(egress),
     }
 }
 
