@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.0](https://github.com/nomeaning777/mondenkind/compare/v0.2.0...v0.3.0) (2026-12-07)
+
+
+### Features
+
+* connections go out through a Tailscale exit node, as an egress, or fail ([#54](https://github.com/nomeaning777/mondenkind/issues/54)) ([12e7981](https://github.com/nomeaning777/mondenkind/commit/12e79815638368410eab756f2388ff510edc26c3))
+* every service of the user's systemd has the sets' variables, from boot on ([#57](https://github.com/nomeaning777/mondenkind/issues/57)) ([938f768](https://github.com/nomeaning777/mondenkind/commit/938f7687d2243bf97556e248ae2708fbd7e48589))
+
+
+### Bug Fixes
+
+* **deps:** update rust crate serde_json to v1.0.157 [security] ([#56](https://github.com/nomeaning777/mondenkind/issues/56)) ([60b56fa](https://github.com/nomeaning777/mondenkind/commit/60b56faa2b660add3289b3cda5f06b738d4b084c))
+
 ## [0.2.0](https://github.com/nomeaning777/mondenkind/compare/v0.1.0...v0.2.0) (2026-12-01)
 
 
