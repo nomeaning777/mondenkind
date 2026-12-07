@@ -204,6 +204,10 @@ and idempotently:
   EnvironmentFile=-/run/mondenkind/%U/env
   ```
 
+  At boot the user's systemd starts once the watcher has written the file, so that services
+  started with it (a user with linger) have the variables; when ProxyBox has not answered in
+  15 seconds it starts all the same, and those services have none.
+
   A variable in the file wins over the unit's own `Environment=` of the same name.
   `SSH_AUTH_SOCK` is one of them even where no set declares it: every service gets the
   watcher's SSH agent in place of the one the user's systemd had (gpg-agent's, say). A

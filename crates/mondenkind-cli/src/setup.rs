@@ -27,7 +27,9 @@
 //!   `mondenkind watch` says which servers an SSH key ProxyBox holds logs in to.
 //! - `watch`: `mondenkind watch` as a systemd unit running as `--user`, keeping the sets'
 //!   variables in `/run/mondenkind/<uid>`, the git and SSH configuration current, and
-//!   answering SSH clients as their agent.
+//!   answering SSH clients as their agent. The user's own systemd starts after its first
+//!   write, so that their services find the variables at boot, where the installed binary is
+//!   the build running setup (another one may not say when it wrote).
 //! - `user-services`: every service of `--user`'s own systemd reads those variables when it
 //!   starts, through a drop-in for all of them (`~/.config/systemd/user/service.d`).
 //! - `skills`: the skills into the agents' directories of `--user`.
@@ -238,9 +240,13 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
     if wanted(Step::Watch) {
         match account_of(args.user.as_deref(), root)? {
             Some((user, uid)) => {
+                // The unit runs the installed binary: only this build is known to say when it
+                // is ready. Another one (`--skip cli`, a build run from elsewhere) is started
+                // without being waited for, rather than timed out again and again.
+                let notify = is_this_build(&root.join("usr/local/bin/mondenkind"));
                 write(
                     &root.join("etc/systemd/system/mondenkind-watch.service"),
-                    &watch_unit(&api, &user, uid),
+                    &watch_unit(&api, &user, uid, notify),
                     0o644,
                 )?;
                 enable(root, "mondenkind-watch.service")?;
@@ -250,7 +256,14 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
                 }
                 report.note(
                     Step::Watch,
-                    format!("mondenkind watch as a service, for {user}"),
+                    format!(
+                        "mondenkind watch as a service, for {user}{}",
+                        if notify {
+                            ""
+                        } else {
+                            " (not waited for at boot: /usr/local/bin/mondenkind is another build than this one)"
+                        }
+                    ),
                 );
             }
             None => report.note(Step::Watch, "skipped: no user to keep the variables for"),
@@ -434,6 +447,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn sha256_of_file(path: &Path) -> Option<String> {
     std::fs::read(path).ok().map(|bytes| sha256_hex(&bytes))
+}
+
+/// Whether the binary at `path` is the one running, by SHA-256.
+fn is_this_build(path: &Path) -> bool {
+    std::env::current_exe().is_ok_and(|running| same_build(&running, path))
+}
+
+/// Whether the binaries at `a` and `b` are there and the same, by SHA-256.
+fn same_build(a: &Path, b: &Path) -> bool {
+    let digest = sha256_of_file(a);
+    digest.is_some() && digest == sha256_of_file(b)
 }
 
 /// The first twelve hex digits, for people.
@@ -859,15 +883,21 @@ pub(crate) fn managed_block(path: &Path, block: &str) -> Result<(), SetupError> 
     write(path, &text, 0o644)
 }
 
-/// `mondenkind watch` for `user`, with the directory of `env.sh` made for them.
-fn watch_unit(api: &str, user: &str, uid: u32) -> String {
+/// `mondenkind watch` for `user`, with the directory of `env.sh` made for them. With
+/// `notify`, their own systemd (`user@<uid>.service`) starts once the watcher says it is
+/// ready: after its first write, or [`crate::watch::READY_WITHIN`] at most, so that their
+/// services, started with it at boot, find the variables. Without, nothing waits for it.
+fn watch_unit(api: &str, user: &str, uid: u32, notify: bool) -> String {
+    let kind = if notify { "notify" } else { "simple" };
     format!(
         "[Unit]\n\
 Description=Keep what mondenkind's permission sets declare in files for {user}'s shells and services\n\
 After=network-online.target\n\
 Wants=network-online.target\n\
+Before=user@{uid}.service\n\
 \n\
 [Service]\n\
+Type={kind}\n\
 User={user}\n\
 Environment=MONDENKIND_API={api}\n\
 RuntimeDirectory=mondenkind/{uid}\n\
@@ -1611,16 +1641,32 @@ SSH_AUTH_SOCK=/tmp/forwarded; __mondenkind_load; echo "another's: $SSH_AUTH_SOCK
 
     #[test]
     fn the_watcher_runs_as_the_user_with_a_directory_of_theirs() {
-        let unit = watch_unit("http://10.43.0.53:8080", "alice", 1001);
+        let unit = watch_unit("http://10.43.0.53:8080", "alice", 1001, true);
         for line in [
             "User=alice\n",
             "Environment=MONDENKIND_API=http://10.43.0.53:8080\n",
             "RuntimeDirectory=mondenkind/1001\n",
             "RuntimeDirectoryMode=0700\n",
             "ExecStart=/usr/local/bin/mondenkind watch\n",
+            // The user's own systemd waits for the first write.
+            "Before=user@1001.service\n",
+            "Type=notify\n",
         ] {
             assert!(unit.contains(line), "{line}: {unit}");
         }
+        // Another build than this one may not say it is ready: not waited for.
+        let unit = watch_unit("http://10.43.0.53:8080", "alice", 1001, false);
+        assert!(unit.contains("Type=simple\n"), "{unit}");
+        assert!(!unit.contains("Type=notify"), "{unit}");
+        let dir = std::env::temp_dir().join(format!("mondenkind-setup-{}", uuid::Uuid::new_v4()));
+        let installed = dir.join("usr/local/bin/mondenkind");
+        write_bytes(&installed, b"a build", 0o755).unwrap();
+        write_bytes(&dir.join("same"), b"a build", 0o755).unwrap();
+        write_bytes(&dir.join("other"), b"another build", 0o755).unwrap();
+        assert!(same_build(&dir.join("same"), &installed));
+        assert!(!same_build(&dir.join("other"), &installed));
+        assert!(!same_build(&dir.join("missing"), &dir.join("missing")));
+        std::fs::remove_dir_all(&dir).unwrap();
         // The hook and the watcher agree on where the files are.
         assert!(SHELL_SCRIPT.contains("/run/mondenkind/${UID:-$(id -u)}"));
         // A login shell asks ProxyBox only when nothing was loaded.

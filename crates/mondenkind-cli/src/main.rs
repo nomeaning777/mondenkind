@@ -136,8 +136,8 @@ enum Command {
     /// and every prompt loads when it changed, the same in .../env for systemd services
     /// (`EnvironmentFile=-/run/mondenkind/%U/env`, which `mondenkind setup` gives every service
     /// of the user's), and the git configuration. Runs until stopped, as the user it writes for
-    /// (`mondenkind setup --user` makes it a service). Logs at the level RUST_LOG says (info by
-    /// default).
+    /// (`mondenkind setup --user` makes it a service, ready once the files are written). Logs at
+    /// the level RUST_LOG says (info by default).
     Watch(watch::WatchArgs),
     /// Set this machine up as an environment of ProxyBox's, as root: the CLI kept at
     /// ProxyBox's version, its CA in the system store, the variables every process needs,
