@@ -193,14 +193,37 @@ and idempotently:
   what ends is unset. The hook is `/etc/mondenkind/shell.sh`, sourced from
   `/etc/profile.d/mondenkind.sh`, `/etc/bash.bashrc` and `/etc/zsh/zshrc`; it reads two small
   files and asks ProxyBox nothing. Where no watcher runs (another user, `--skip watch`), a
-  login shell asks ProxyBox itself, as before. A systemd service of the user's that needs them
-  says so in its unit, and has them as they were when it started (restart it after an
-  approval):
+  login shell asks ProxyBox itself, as before. Every service of the user's own systemd
+  (`systemctl --user`, such as the gateway `hermes gateway install` makes) has them too, as
+  they were when it started: restart it after an approval. They come from
+  `/run/mondenkind/<uid>/env`, which a drop-in for all the user's services,
+  `~/.config/systemd/user/service.d/mondenkind.conf`, names:
 
   ```ini
   [Service]
   EnvironmentFile=-/run/mondenkind/%U/env
   ```
+
+  At boot the user's systemd starts once the watcher has written the file, so that services
+  started with it (a user with linger) have the variables; when ProxyBox has not answered in
+  15 seconds it starts all the same, and those services have none.
+
+  A variable in the file wins over the unit's own `Environment=` of the same name.
+  `SSH_AUTH_SOCK` is one of them even where no set declares it: every service gets the
+  watcher's SSH agent in place of the one the user's systemd had (gpg-agent's, say). A
+  service that is not to have the variables gets a link to `/dev/null` of the same name in
+  its own drop-in directory, which leaves the unit's own `EnvironmentFile=` as it is:
+
+  ```sh
+  mkdir -p ~/.config/systemd/user/<unit>.service.d
+  ln -s /dev/null ~/.config/systemd/user/<unit>.service.d/mondenkind.conf
+  systemctl --user daemon-reload && systemctl --user restart <unit>
+  ```
+
+  The drop-in brings the sets' variables only. Those of `/etc/environment` (`MONDENKIND_API`,
+  the trust variables) reach the user's services where the distribution's user manager reads
+  that file, as Ubuntu's does through `/usr/lib/environment.d/99-environment.conf`.
+  `--skip user-services` leaves the drop-in out.
 - **Ports 80 and 443.** A small nftables table (`/etc/mondenkind/redirect.nft`, the
   `mondenkind-redirect` service) leads them to ProxyBox's transparent proxy, from the VM and
   from containers inside it, so that tools need no proxy settings. This is a convenience, not
@@ -228,8 +251,8 @@ and idempotently:
 - **At every boot** the `mondenkind-setup` service runs `mondenkind setup --refresh`, so the
   CLI, the CA and the skills follow ProxyBox. The CLI is compared with ProxyBox's build by
   SHA-256, not by version, and a replaced CLI runs the rest of the setup itself. `--skip <step>` leaves a step out (`cli`, `ca`,
-  `env`, `redirect`, `relay`, `time`, `git`, `watch`, `skills`, `boot`); `mondenkind setup --json` says
-  what was done.
+  `env`, `redirect`, `relay`, `time`, `git`, `ssh`, `watch`, `user-services`, `skills`, `boot`);
+  `mondenkind setup --json` says what was done.
 - **SSH.** `ssh_authorized_keys` is whoever may log in once the forward lets them through.
 
 The user data is a Secret in the VM's namespace (key `userdata`) that the VM names in
