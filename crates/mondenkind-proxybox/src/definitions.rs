@@ -1095,8 +1095,8 @@ pub struct EnvironmentTailnet {
     #[serde(default)]
     pub forward: Vec<ForwardConfig>,
     /// Tailscale tags the node carries besides the one every environment's node carries,
-    /// such as `tag:team-a`; ProxyBox takes only those `[tailscale] environment_extra_tags`
-    /// lists.
+    /// such as `tag:team-a`, read in lower case as Tailscale reads them; ProxyBox takes only
+    /// those `[tailscale] environment_extra_tags` lists.
     #[serde(default)]
     pub tags: Vec<String>,
 }
@@ -2254,12 +2254,13 @@ fn node_hostname(environment: &str, hostname: String) -> Result<String, Definiti
     }
 }
 
-/// A node's own tags, each one Tailscale takes, once each. Whether ProxyBox gives them is for
-/// `[tailscale]` to say, when the definitions are applied.
+/// A node's own tags, each one Tailscale takes, in lower case as Tailscale reads it, once
+/// each. Whether ProxyBox gives them is for `[tailscale]` to say, when the definitions are
+/// applied.
 fn node_tags(environment: &str, tags: Vec<String>) -> Result<BTreeSet<String>, DefinitionsError> {
     tags.into_iter()
-        .map(|tag| match mondenkind_tailnet::check_tag(&tag) {
-            Ok(()) => Ok(tag),
+        .map(|tag| match mondenkind_tailnet::normalize_tag(&tag) {
+            Ok(normalized) => Ok(normalized),
             Err(reason) => Err(DefinitionsError::Tag {
                 environment: environment.to_owned(),
                 tag,
@@ -5068,10 +5069,11 @@ owner = "user:bob"
             )])
         );
 
-        // Tags of its own, once each and in no particular order.
+        // Tags of its own, in lower case as Tailscale reads them, once each and in no
+        // particular order.
         let tagged = definitions(
             "[users.alice]\n[environments.dev]\nowner = \"user:alice\"\n\
-             tailnet = { hostname = \"dev\", tags = [\"tag:team-a\", \"tag:db-reader\", \"tag:team-a\"] }\n",
+             tailnet = { hostname = \"dev\", tags = [\"tag:team-a\", \"tag:DB-Reader\", \"tag:Team-A\"] }\n",
         )
         .unwrap();
         assert_eq!(

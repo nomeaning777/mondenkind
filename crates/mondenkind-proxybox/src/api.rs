@@ -887,7 +887,12 @@ pub(crate) fn environment_view(
             hostname: spec.hostname.clone(),
             addresses: nodes
                 .and_then(|nodes| nodes.status(&environment.id))
-                .filter(|status| status.hostname == spec.hostname)
+                // The node's, once it is the node the definition names: by that name, with
+                // those tags.
+                .filter(|status| {
+                    status.hostname == spec.hostname
+                        && nodes.is_some_and(|nodes| status.tags == nodes.tags().of(spec))
+                })
                 .map(|status| status.addresses)
                 .unwrap_or_default(),
             // Every tag the node registers with, when ProxyBox is on a tailnet; the
@@ -2821,6 +2826,27 @@ mod tests {
         assert_eq!(
             json["tailnet"]["tags"],
             json!(["tag:mondenkind-env", "tag:team-a"])
+        );
+
+        // Until the node carries the tags its definition names, as it does once it has
+        // joined again with them, its addresses are not shown: they are not that node's yet.
+        let mut retagged = read(&policy).definitions().clone();
+        retagged
+            .nodes
+            .get_mut(&EnvironmentId::new("dev").unwrap())
+            .unwrap()
+            .tags
+            .insert("tag:db-reader".to_owned());
+        let retagged = crate::state::shared_in_memory_with((**read(&policy)).clone(), retagged);
+        let router = environment_router(ApiState {
+            policy: retagged,
+            ..state.clone()
+        });
+        let (_, json) = call(router, DEV_IP, "GET", "/v1/environment", None).await;
+        assert_eq!(json["tailnet"]["addresses"], json!([]));
+        assert_eq!(
+            json["tailnet"]["tags"],
+            json!(["tag:mondenkind-env", "tag:db-reader", "tag:team-a"])
         );
 
         // Definitions that give a node a tag [tailscale] does not, or ProxyBox's own, are

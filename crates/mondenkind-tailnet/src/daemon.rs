@@ -137,11 +137,38 @@ struct JoinRequest {
     static_endpoints: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_node: Option<ExitNodeRequest>,
-    /// The tags the node is to carry: one that comes back as itself carrying others is
-    /// logged out by the daemon, and the join answers not authorized, so that a key for
-    /// these is minted.
+    /// The tags an environment's node is to carry and no others ([`NodeConfig::exact_tags`]):
+    /// one that comes back as itself carrying others is logged out by the daemon, and the
+    /// join answers not authorized, so that a key for these is minted; one that is up
+    /// carrying others is refused. None for any other node, which comes back as it is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
+}
+
+impl JoinRequest {
+    /// How `config` joins, with `auth_key` if there is one.
+    fn of(config: &NodeConfig, auth_key: Option<String>) -> Self {
+        Self {
+            auth_key,
+            ephemeral: config.ephemeral,
+            control_url: config.control_url.as_ref().map(ToString::to_string),
+            udp_port: config.udp_port,
+            static_endpoints: config
+                .static_endpoints
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            exit_node: config.exit_node.as_ref().map(|exit| ExitNodeRequest {
+                name: exit.name.clone(),
+                tag: exit.tag.clone(),
+            }),
+            tags: if config.exact_tags {
+                config.tags.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -756,22 +783,7 @@ impl Tailnet for Daemon {
         config: NodeConfig,
         auth_key: Option<String>,
     ) -> Result<Arc<dyn Node>, TailnetError> {
-        let request = JoinRequest {
-            auth_key,
-            ephemeral: config.ephemeral,
-            control_url: config.control_url.as_ref().map(ToString::to_string),
-            udp_port: config.udp_port,
-            static_endpoints: config
-                .static_endpoints
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
-            exit_node: config.exit_node.as_ref().map(|exit| ExitNodeRequest {
-                name: exit.name.clone(),
-                tag: exit.tag.clone(),
-            }),
-            tags: config.tags.clone(),
-        };
+        let request = JoinRequest::of(&config, auth_key);
         let status = self.put_node(&config.hostname, &request).await?;
         let egress = request
             .exit_node
@@ -1155,23 +1167,32 @@ mod tests {
                 name: "jp-exit".to_owned(),
                 tag: None,
             }),
+            exact_tags: false,
         }
     }
 
     #[test]
-    fn a_join_names_the_tags_the_node_is_to_carry() {
-        let wire = |tags: &[&str]| {
-            serde_json::to_value(JoinRequest {
-                tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
-                ..JoinRequest::default()
-            })
-            .unwrap()
+    fn an_environments_node_names_the_tags_it_is_to_carry_and_no_other_node_does() {
+        let wire =
+            |config: &NodeConfig| serde_json::to_value(JoinRequest::of(config, None)).unwrap();
+        let environment = NodeConfig {
+            hostname: "env-dev".to_owned(),
+            tags: vec!["tag:mondenkind-env".to_owned(), "tag:team-a".to_owned()],
+            exit_node: None,
+            exact_tags: true,
+            ..egress_config()
         };
         assert_eq!(
-            wire(&["tag:mondenkind-env", "tag:team-a"])["tags"],
+            wire(&environment)["tags"],
             serde_json::json!(["tag:mondenkind-env", "tag:team-a"])
         );
-        assert!(wire(&[]).get("tags").is_none());
+        // ProxyBox's own node, or an egress node: it comes back as it is, whatever it carries.
+        assert!(wire(&egress_config()).get("tags").is_none());
+        let own = NodeConfig {
+            exact_tags: false,
+            ..environment
+        };
+        assert!(wire(&own).get("tags").is_none());
     }
 
     #[tokio::test]

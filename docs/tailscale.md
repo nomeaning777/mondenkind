@@ -57,6 +57,18 @@ tailscale = "alice@example.com" # the login shown in the Tailscale admin console
    },
    ```
 
+   Without `environment_tag`, an environment's node with tags of its own carries `tag` and
+   those together, which is not the OAuth client's tags exactly. Every tag of its key must
+   then be owned by `tag`, `tag` itself included, and a tag does not own itself unless
+   `tagOwners` says so:
+
+   ```jsonc
+   "tagOwners": {
+     "tag:mondenkind": ["autogroup:admin", "tag:mondenkind"],
+     "tag:team-a":     ["autogroup:admin", "tag:mondenkind"],
+   },
+   ```
+
 2. **OAuth client.** In the admin console, create an OAuth client with the scope
    `auth_keys` (to mint the keys nodes join with), and give it exactly `tag`, nothing more. A key must
    carry the credential's tags exactly, or tags those own: a credential holding both tags
@@ -196,14 +208,16 @@ are on the tailnet. `forward` may be left out: a node with no ports open still c
 environment's connections to the tailnet.
 
 The environment API, the user API and `mondenkind status` show the node under `tailnet`,
-with the tags it carries, and its addresses once it is up.
+with the tags its definition gives it, and its addresses once it is up under that hostname
+carrying those tags.
 
 ### Tags of an environment's own
 
 Every environment's node carries `environment_tag`, so the ACL's rules for that tag hold
 for all of them. For an environment that is to reach more than the others, or be reached by
-fewer people, `tags` gives its node tags of its own besides, and the ACL says what those
-reach:
+more people, `tags` gives its node tags of its own besides, and the ACL says what those
+add. Tags only add: the rules for `environment_tag` still hold for the node, so a tag of
+its own cannot keep out anyone they let in.
 
 ```toml
 [environments.dev]
@@ -212,15 +226,17 @@ addresses = ["10.0.0.5/32"]
 tailnet = { hostname = "dev", tags = ["tag:team-a", "tag:db-reader"] }
 ```
 
-Only tags listed in `[tailscale] environment_extra_tags` may be given, and never `tag`,
-which would make the node ProxyBox's to the ACL. Definitions that give a node any other are
-refused when applied (`apply`, `PUT /v1/definitions`, `run --apply`), and a node whose tag
-is no longer listed when ProxyBox starts does not come up. The Kubernetes sidecar takes
-tags from a VM's `mondenkind/tailnet-tags` annotation in the same way, and leaves out the
-ones the list does not have ([kubevirt.md](kubevirt.md#environments)).
+Tags are read in lower case, as Tailscale reads them in the ACL: `tag:Team-A` is
+`tag:team-a`. Only tags listed in `[tailscale] environment_extra_tags` may be given, and
+never `tag`, which would make the node ProxyBox's to the ACL. Definitions that give a node
+any other are refused when applied (`apply`, `PUT /v1/definitions`, `run --apply`), and a
+node whose tag is no longer listed when ProxyBox starts does not come up. The Kubernetes
+sidecar takes tags from a VM's `mondenkind/tailnet-tags` annotation in the same way, and
+leaves out the ones the list does not have ([kubevirt.md](kubevirt.md#environments)).
 
 A node's tags are those of the key it joined with, and ProxyBox's OAuth client has `tag`
-alone: each tag of `environment_extra_tags` needs `tag` among its owners in `tagOwners`
+alone: each tag of `environment_extra_tags` needs `tag` among its owners in `tagOwners`,
+and so does `tag` itself when there is no `environment_tag`
 ([Setting up Tailscale](#setting-up-tailscale)). Without it Tailscale refuses to mint the
 key (400, "requested tags are invalid or not permitted"), and that environment's node does
 not come up, which the log says; the other environments are not affected.
@@ -229,7 +245,9 @@ Changing a node's tags takes a new device, as changing its hostname does: the no
 the tailnet and joins again with a key for the new tags, so its addresses change and the
 connections through it break. The same happens when the tags changed while ProxyBox was
 down: a node that comes back carrying other tags than its definition gives it is logged
-out and joins again. Changing only `forward` keeps the node.
+out and joins again. Changing only `forward` keeps the node. This is for the
+environments' nodes alone: ProxyBox's own node and the egress nodes come back with their
+keys as the devices they are, carrying the tags they joined with.
 
 ### Ports into the environment
 

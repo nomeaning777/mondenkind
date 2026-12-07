@@ -249,16 +249,19 @@ impl Tailnet for FakeTailnet {
                 "https://login.fake.ts.net/a/0".to_owned(),
             ));
         }
+        // As the daemon compares them: in any order, in any case.
         let same = |a: &[String], b: &[String]| {
             let set = |tags: &[String]| {
                 tags.iter()
-                    .cloned()
+                    .map(|tag| tag.to_ascii_lowercase())
                     .collect::<std::collections::BTreeSet<_>>()
             };
             set(a) == set(b)
         };
         match inner.registered.get(&config.hostname) {
-            Some(carried) if auth_key.is_none() && !same(carried, &config.tags) => {
+            Some(carried)
+                if auth_key.is_none() && config.exact_tags && !same(carried, &config.tags) =>
+            {
                 inner.registered.remove(&config.hostname);
                 return Err(TailnetError::NotAuthorized(String::new()));
             }
@@ -539,6 +542,7 @@ mod tests {
             udp_port: None,
             static_endpoints: Vec::new(),
             exit_node: None,
+            exact_tags: false,
         }
     }
 
@@ -629,15 +633,16 @@ mod tests {
         let tailnet = FakeTailnet::new();
         let tagged = |tags: &[&str]| NodeConfig {
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            exact_tags: true,
             ..config("env-dev")
         };
         tailnet
             .join(tagged(&["tag:a", "tag:b"]), None)
             .await
             .unwrap();
-        // The same tags in another order: it comes back as itself.
+        // The same tags in another order or case: it comes back as itself.
         tailnet
-            .join(tagged(&["tag:b", "tag:a"]), None)
+            .join(tagged(&["tag:b", "tag:A"]), None)
             .await
             .unwrap();
         assert!(matches!(
@@ -650,6 +655,14 @@ mod tests {
             .unwrap();
         tailnet.join(tagged(&["tag:a"]), None).await.unwrap();
         assert_eq!(tailnet.joined().len(), 4);
+
+        // A node that need not carry exactly its tags comes back as itself whatever they are.
+        let other = |tags: &[&str]| NodeConfig {
+            tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            ..config("mondenkind")
+        };
+        tailnet.join(other(&["tag:a"]), None).await.unwrap();
+        tailnet.join(other(&["tag:b"]), None).await.unwrap();
     }
 
     #[tokio::test]

@@ -47,9 +47,18 @@ pub fn ensure_crypto_provider() {
     }
 }
 
+/// `text` as the tag it is to Tailscale, in lower case, or why it is not one. Tailscale takes
+/// a tag in a policy file in lower case, so `tag:Team-A` and `tag:team-a` are one tag: every
+/// tag ProxyBox reads goes through here before it is compared, refused or kept once.
+pub fn normalize_tag(text: &str) -> Result<String, &'static str> {
+    let tag = text.to_ascii_lowercase();
+    check_tag(&tag)?;
+    Ok(tag)
+}
+
 /// Why `tag` is not a tag Tailscale takes, if it is not one: `tag:`, then a letter, then
 /// letters, digits and dashes, all ASCII. The rules of Tailscale's own `tailcfg.CheckTag`.
-pub fn check_tag(tag: &str) -> Result<(), &'static str> {
+fn check_tag(tag: &str) -> Result<(), &'static str> {
     let Some(name) = tag.strip_prefix("tag:") else {
         return Err("a tag begins with tag:");
     };
@@ -92,6 +101,12 @@ pub struct NodeConfig {
     pub static_endpoints: Vec<std::net::SocketAddr>,
     /// The exit node of an egress node; none for any other node.
     pub exit_node: Option<ExitNode>,
+    /// Whether the node is to carry `tags` and no others, as an environment's node, whose
+    /// tags follow its definition: one that comes back as itself carrying others is logged
+    /// out and has to join with a key for them ([`TailnetError::NotAuthorized`]), and one
+    /// that is up carrying others is not joined. Any other node comes back with its keys as
+    /// the device it is, whatever its tags.
+    pub exact_tags: bool,
 }
 
 /// The exit node an egress node reaches the internet through: a device of the tailnet that
@@ -221,6 +236,13 @@ mod tests {
         for good in ["tag:team-a", "tag:DB-reader", "tag:a", "tag:a1-"] {
             assert_eq!(check_tag(good), Ok(()), "{good}");
         }
+        // In lower case, as Tailscale reads them.
+        assert_eq!(normalize_tag("tag:Team-A").as_deref(), Ok("tag:team-a"));
+        assert_eq!(
+            normalize_tag("TAG:db-reader").as_deref(),
+            Ok("tag:db-reader")
+        );
+        assert!(normalize_tag("tag:team_a").is_err());
         for bad in [
             "team-a",
             "Tag:team-a",

@@ -216,14 +216,10 @@ func (n *node) status(ctx context.Context) (NodeStatus, error) {
 // authorized, so that it is joined again with a key for the tags it is to carry. Called
 // with the lock held and srv set.
 func (n *node) checkTags(ctx context.Context, want []string) error {
-	st, err := n.lc.StatusWithoutPeers(ctx)
+	carried, err := n.tags(ctx)
 	if err != nil {
 		n.close()
-		return Internal(fmt.Errorf("status: %w", err))
-	}
-	var carried []string
-	if st.Self != nil && st.Self.Tags != nil {
-		carried = st.Self.Tags.AsSlice()
+		return err
 	}
 	if sameTags(carried, want) {
 		return nil
@@ -240,12 +236,30 @@ func (n *node) checkTags(ctx context.Context, want []string) error {
 	return NotAuthorized(n.hostname, "")
 }
 
-// sameTags says whether a and b hold the same tags, in whatever order.
+// tags are the tags the running node carries, as the coordination server gave them.
+func (n *node) tags(ctx context.Context) ([]string, error) {
+	st, err := n.lc.StatusWithoutPeers(ctx)
+	if err != nil {
+		return nil, Internal(fmt.Errorf("status: %w", err))
+	}
+	if st.Self == nil || st.Self.Tags == nil {
+		return nil, nil
+	}
+	return st.Self.Tags.AsSlice(), nil
+}
+
+// sameTags says whether a and b hold the same tags, in whatever order and case: Tailscale
+// reads the tags of a policy file in lower case.
 func sameTags(a, b []string) bool {
-	a, b = slices.Clone(a), slices.Clone(b)
-	slices.Sort(a)
-	slices.Sort(b)
-	return slices.Equal(slices.Compact(a), slices.Compact(b))
+	set := func(tags []string) []string {
+		lower := make([]string, len(tags))
+		for i, tag := range tags {
+			lower[i] = strings.ToLower(tag)
+		}
+		slices.Sort(lower)
+		return slices.Compact(lower)
+	}
+	return slices.Equal(set(a), set(b))
 }
 
 // logout expires the node's key at the coordination server.

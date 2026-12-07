@@ -139,7 +139,8 @@ virt-launcher pod, owned and shaped as its annotations say, within what the file
   also the VM's one way to what lives on the tailnet (a GitHub Enterprise Server behind a
   subnet router, say): a VM without one reaches nothing there
   ([tailscale.md](tailscale.md#names-on-the-tailnet)).
-- `mondenkind/tailnet-tags: "team-a, db-reader"` (comma separated, `tag:` may prefix each)
+- `mondenkind/tailnet-tags: "team-a, db-reader"` (comma separated, `tag:` may prefix each,
+  read in lower case as Tailscale reads tags)
   gives the VM's tailnet node Tailscale tags besides `environment_tag`, so that the ACL can
   let this VM reach more than the others ([tailscale.md](tailscale.md#tags-of-an-environments-own)),
   and asks for a node by itself. Whoever may make VMs in the namespace names them, so only

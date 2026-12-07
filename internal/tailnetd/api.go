@@ -54,10 +54,12 @@ type JoinRequest struct {
 	// brought up; a later join may name another exit node, but not make an egress node of
 	// a node that is not one, or the other way round.
 	ExitNode *ExitNodeRequest `json:"exit_node,omitempty"`
-	// Tags are the tags the node is to carry, which an auth key gives it. A node that
-	// comes back as itself, without an auth key, carrying other tags is logged out and its
-	// keys removed, and the join answers not authorized: joined again with a key for these
-	// tags, it carries them. Not looked at when empty.
+	// Tags are the tags the node is to carry and no others, which an auth key gives it,
+	// compared in any order and case. A node that comes back as itself, without an auth
+	// key, carrying other tags is logged out and its keys removed, and the join answers not
+	// authorized: joined again with a key for these tags, it carries them. A node that is
+	// up carrying others is refused (bad request); it has to leave first. Not looked at
+	// when empty: such a node comes back as the device it is, whatever it carries.
 	Tags []string `json:"tags,omitempty"`
 }
 

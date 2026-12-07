@@ -119,7 +119,8 @@ impl Reachability {
 
 /// The tags of the environments' nodes: the one every such node carries, and the ones a
 /// definition may add to it. ProxyBox's own tag is never added: to the tailnet's ACL, an
-/// environment's node carrying it would be ProxyBox's node.
+/// environment's node carrying it would be ProxyBox's node. All are held in lower case, as
+/// Tailscale reads them ([`mondenkind_tailnet::normalize_tag`]), and compared so.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvironmentTags {
     /// `[tailscale] environment_tag`, or `tag` without one.
@@ -137,9 +138,12 @@ impl EnvironmentTags {
         allowed: impl IntoIterator<Item = String>,
     ) -> Self {
         Self {
-            common: common.into(),
-            proxybox: proxybox.into(),
-            allowed: allowed.into_iter().collect(),
+            common: common.into().to_ascii_lowercase(),
+            proxybox: proxybox.into().to_ascii_lowercase(),
+            allowed: allowed
+                .into_iter()
+                .map(|tag| tag.to_ascii_lowercase())
+                .collect(),
         }
     }
 
@@ -156,23 +160,27 @@ impl EnvironmentTags {
     }
 
     /// The tags a node of `spec` registers with: the common one, then the spec's own, once
-    /// each.
+    /// each, in lower case.
     pub fn of(&self, spec: &NodeSpec) -> Vec<String> {
-        std::iter::once(&self.common)
-            .chain(spec.tags.iter().filter(|tag| **tag != self.common))
-            .cloned()
-            .collect()
+        let own: BTreeSet<String> = spec
+            .tags
+            .iter()
+            .map(|tag| tag.to_ascii_lowercase())
+            .filter(|tag| *tag != self.common)
+            .collect();
+        std::iter::once(self.common.clone()).chain(own).collect()
     }
 
-    /// Why `tag` is not to be added to an environment's node, if it is not. The common tag
-    /// may be named: every environment's node carries it anyway.
+    /// Why `tag` is not to be added to an environment's node, if it is not, `tag` in lower
+    /// case. The common tag may be named: every environment's node carries it anyway.
     pub fn refusal(&self, tag: &str) -> Option<TagRefused> {
+        let tag = tag.to_ascii_lowercase();
         if tag == self.proxybox {
-            Some(TagRefused::ProxyBox(tag.to_owned()))
-        } else if tag == self.common || self.allowed.contains(tag) {
+            Some(TagRefused::ProxyBox(tag))
+        } else if tag == self.common || self.allowed.contains(&tag) {
             None
         } else {
-            Some(TagRefused::NotAllowed(tag.to_owned()))
+            Some(TagRefused::NotAllowed(tag))
         }
     }
 
@@ -405,6 +413,7 @@ impl Nodes {
                 udp_port,
                 static_endpoints,
                 exit_node: None,
+                exact_tags: true,
             };
             let tailnet = self.tailnet.clone();
             let keys = self.keys.clone();
@@ -705,6 +714,7 @@ mod tests {
             udp_port: None,
             static_endpoints: Vec::new(),
             exit_node: None,
+            exact_tags: false,
         }
     }
 
@@ -996,6 +1006,26 @@ mod tests {
         assert_eq!(
             shared.refusal("tag:mondenkind"),
             Some(TagRefused::ProxyBox("tag:mondenkind".into()))
+        );
+        // In any case: to Tailscale they are one tag.
+        let cased = EnvironmentTags::new(
+            "tag:Mondenkind-Env",
+            "tag:MondenKind",
+            ["tag:Team-A".to_owned()],
+        );
+        assert_eq!(
+            cased.refusal("tag:MONDENKIND"),
+            Some(TagRefused::ProxyBox("tag:mondenkind".into()))
+        );
+        assert_eq!(cased.refusal("tag:team-a"), None);
+        assert_eq!(cased.refusal("tag:mondenkind-ENV"), None);
+        assert_eq!(
+            cased.of(&tagged(
+                "dev",
+                vec![],
+                &["tag:TEAM-A", "tag:team-a", "tag:mondenkind-env"]
+            )),
+            ["tag:mondenkind-env", "tag:team-a"]
         );
         assert_eq!(
             tags.of(&tagged(

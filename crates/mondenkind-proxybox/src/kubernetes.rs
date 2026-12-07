@@ -200,8 +200,10 @@ impl Workload {
         let mut tailnet_tags: Vec<String> = Vec::new();
         if let Some(text) = annotation(TAILNET_TAGS_ANNOTATION) {
             for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+                // In lower case, as Tailscale reads tags, so that each is named once.
+                let entry = entry.to_ascii_lowercase();
                 let tag = if entry.starts_with("tag:") {
-                    entry.to_owned()
+                    entry
                 } else {
                     format!("tag:{entry}")
                 };
@@ -626,12 +628,14 @@ fn given_tags(named: &[String], tags: Option<&EnvironmentTags>) -> (Vec<String>,
     let mut given = Vec::new();
     let mut left_out = Vec::new();
     for tag in named {
-        let refused = match (mondenkind_tailnet::check_tag(tag), tags) {
+        let refused = match (mondenkind_tailnet::normalize_tag(tag), tags) {
             (Err(reason), _) => format!("{tag:?} is not a tag: {reason}"),
-            (Ok(()), None) => format!("tag {tag} is not given: there is no [tailscale] section"),
-            (Ok(()), Some(tags)) => match tags.refusal(tag) {
+            (Ok(tag), None) => format!("tag {tag} is not given: there is no [tailscale] section"),
+            (Ok(tag), Some(tags)) => match tags.refusal(&tag) {
                 None => {
-                    given.push(tag.clone());
+                    if !given.contains(&tag) {
+                        given.push(tag);
+                    }
                     continue;
                 }
                 Some(refused) => refused.to_string(),
@@ -1071,14 +1075,15 @@ mod tests {
             Err(WorkloadError::Owner(..))
         ));
 
-        // Tags for its node, with or without tag: in front, once each; they ask for a node.
+        // Tags for its node, with or without tag: in front, in lower case as Tailscale reads
+        // them, once each; they ask for a node.
         let tagging = vmi(
             "dev-env",
             "vm-1",
             &[LABEL],
             &[(
                 TAILNET_TAGS_ANNOTATION,
-                " team-a, tag:db-reader,, tag:team-a ",
+                " team-a, tag:DB-Reader,, TAG:Team-A ",
             )],
             &["10.0.0.1"],
         );
@@ -1435,9 +1440,15 @@ mod tests {
         // Tags alone ask for a node, named after the environment.
         let mut tagged = workload_at("dev-env", "vm-1", "dev", &["10.42.2.1"]);
         tagged.forwards = Vec::new();
-        tagged.tailnet_tags = ["tag:team-a", "tag:team-b", "tag:mondenkind", "tag:Bad Tag"]
-            .map(str::to_owned)
-            .to_vec();
+        tagged.tailnet_tags = [
+            "tag:team-a",
+            "tag:team-b",
+            "tag:MondenKind",
+            "tag:Bad Tag",
+            "tag:Team-A",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let compiled = compile(BASE, std::slice::from_ref(&tagged), Some(&tags)).unwrap();
         assert_eq!(
             compiled.added,
@@ -1466,7 +1477,7 @@ mod tests {
 
         // Without [tailscale], no tag is given; the node is still asked for.
         let compiled = compile(BASE, std::slice::from_ref(&tagged), None).unwrap();
-        assert_eq!(compiled.warnings.len(), 4, "{:?}", compiled.warnings);
+        assert_eq!(compiled.warnings.len(), 5, "{:?}", compiled.warnings);
         assert!(
             compiled.warnings[0]
                 .1

@@ -916,10 +916,11 @@ impl Config {
             )));
         }
         for tag in &tailscale.environment_extra_tags {
-            mondenkind_tailnet::check_tag(tag).map_err(|reason| {
+            // In lower case, as Tailscale reads it, and as ProxyBox compares it.
+            let normalized = mondenkind_tailnet::normalize_tag(tag).map_err(|reason| {
                 ConfigError::Tailscale(format!("environment_extra_tags: {tag:?}: {reason}"))
             })?;
-            if *tag == tailscale.tag {
+            if normalized == tailscale.tag.to_ascii_lowercase() {
                 return Err(ConfigError::Tailscale(format!(
                     "environment_extra_tags: {tag} is `tag`, ProxyBox's own: an environment's node carrying it would be ProxyBox's to the ACL"
                 )));
@@ -1591,6 +1592,7 @@ state_dir = "/var/lib/mondenkind/matrix"
             ("[\"team-a\"]", "begins with tag:"),
             ("[\"tag:team_a\"]", "letters, digits and dashes"),
             ("[\"tag:team-a\", \"tag:mondenkind\"]", "ProxyBox's own"),
+            ("[\"tag:MondenKind\"]", "ProxyBox's own"),
         ] {
             let config =
                 Config::parse(&format!("{tailscale}environment_extra_tags = {bad}\n")).unwrap();

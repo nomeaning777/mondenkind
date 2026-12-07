@@ -145,6 +145,7 @@ async fn proxybox_with(prepare: impl FnOnce(&Store)) -> World {
                 udp_port: None,
                 static_endpoints: vec![],
                 exit_node: None,
+                exact_tags: false,
             },
             None,
         )

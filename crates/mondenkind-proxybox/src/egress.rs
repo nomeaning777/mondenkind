@@ -364,6 +364,7 @@ pub(crate) mod tests {
                     name: exit.to_owned(),
                     tag: None,
                 }),
+                exact_tags: false,
             },
             proxy_ports: Vec::new(),
         }
