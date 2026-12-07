@@ -169,7 +169,10 @@ took another audience would take such a token as if it carried a role.
    `google.subject` is the environment's id, so an environment can be bound on its own too
    (`principal://.../subject/dev`), and `attribute.owner` is `user:alice` or `group:infra`.
 
-3. **GKE.** The same tokens authenticate `kubectl` through gcloud (`gke-gcloud-auth-plugin`
+3. **Cloud SQL.** The roles log in to databases as their service accounts, through the
+   connectors: [cloudsql.md](cloudsql.md).
+
+4. **GKE.** The same tokens authenticate `kubectl` through gcloud (`gke-gcloud-auth-plugin`
    uses gcloud's credentials). Bind `roles/container.developer` (or your own) to the role,
    and use the cluster's **DNS-based endpoint** (`gcloud container clusters get-credentials
    --dns-endpoint`, hosts under `*.gke.goog`): ProxyBox refuses connections to addresses, and

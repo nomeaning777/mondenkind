@@ -494,6 +494,11 @@ fn item(item: &RequestedItem) -> Text {
         RequestedItem::Permission(Permission::Warpgate { role }) => {
             text.text("warpgate role ").code(role);
         }
+        RequestedItem::Permission(Permission::Cloudsql { instance }) => {
+            text.text("cloudsql ")
+                .code(instance)
+                .text(" (connections through its connectors)");
+        }
         // Where the value goes is what the approver is to look at: the environment chose it.
         RequestedItem::TemporarySecret {
             name,

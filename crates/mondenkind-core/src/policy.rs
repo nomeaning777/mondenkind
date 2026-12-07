@@ -7,11 +7,11 @@ use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
 
 use crate::{
-    BastionAddress, Claims, DomainMatcher, DomainName, EnvironmentAccess, EnvironmentId, GcpRole,
-    Grant, GroupId, Injection, IsolatedEnvironment, JwtAudience, McpServerId, Permission,
-    PermissionRequest, PermissionSet, PermissionSetId, Principal, Provenance, RequestError,
-    RequestId, RequestState, RequestedItem, Scope, SecretName, SecretRef, TEMPORARY_SECRET_PREFIX,
-    Tools, UserId, WarpgateRole, merge_claims,
+    BastionAddress, Claims, CloudSqlInstance, DomainMatcher, DomainName, EnvironmentAccess,
+    EnvironmentId, GcpRole, Grant, GroupId, Injection, IsolatedEnvironment, JwtAudience,
+    McpServerId, Permission, PermissionRequest, PermissionSet, PermissionSetId, Principal,
+    Provenance, RequestError, RequestId, RequestState, RequestedItem, Scope, SecretName, SecretRef,
+    TEMPORARY_SECRET_PREFIX, Tools, UserId, WarpgateRole, merge_claims,
 };
 
 /// The permission sets a principal uses.
@@ -907,7 +907,8 @@ impl Policy {
                     | Permission::Tcp(_)
                     | Permission::Gcp(_)
                     | Permission::GcpHost(_)
-                    | Permission::Jwt(_),
+                    | Permission::Jwt(_)
+                    | Permission::CloudSql(_),
                 ) => {}
                 RequestedItem::TemporarySecret { .. } => {}
             }
@@ -2076,6 +2077,22 @@ impl Policy {
             .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
     }
 
+    /// The grant that lets `environment` connect to the Cloud SQL instance `instance` now,
+    /// through its connectors.
+    pub fn cloudsql_decision(
+        &self,
+        environment: &EnvironmentId,
+        instance: &CloudSqlInstance,
+        now: Timestamp,
+    ) -> Decision {
+        let Some(environment) = self.environment(environment) else {
+            return Decision::Deny(DenyReason::UnknownEnvironment);
+        };
+        self.effective_grants(environment, now)
+            .find(|grant| grant.permission.cloudsql() == Some(instance))
+            .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
+    }
+
     /// Whether some grant of `environment` pins Google's credentials on `name` now: requests
     /// to it carry only credentials that came out of the environment's own GCP tokens.
     pub fn pins_gcp_credentials(
@@ -2110,6 +2127,7 @@ fn permission_kind(permission: &Permission) -> &'static str {
         Permission::Jwt(_) => "a jwt audience",
         Permission::Environment(_) => "other environments",
         Permission::Warpgate(_) => "a Warpgate role",
+        Permission::CloudSql(_) => "a Cloud SQL instance",
     }
 }
 
@@ -4236,6 +4254,63 @@ mod tests {
         assert!(
             !policy
                 .check_gcp_role(&dev.id, &role("deploy"), now())
+                .is_allowed()
+        );
+    }
+
+    #[test]
+    fn a_cloud_sql_instance_is_held_through_sets_and_asked_for_like_raw_tcp() {
+        let main: CloudSqlInstance = "proj:asia-northeast1:main".parse().unwrap();
+        let other: CloudSqlInstance = "proj:asia-northeast1:other".parse().unwrap();
+        let reader = PermissionSet::new(
+            set_id("db-reader"),
+            vec![
+                Permission::Gcp(GcpRole::new("db-reader").unwrap()),
+                Permission::CloudSql(main.clone()),
+            ],
+        );
+        let mut dev = IsolatedEnvironment::new(env_id("dev"), user("alice"));
+        dev.addresses.insert("10.0.0.5/32".parse().unwrap());
+        let mut policy = Policy::new(
+            vec![reader],
+            BTreeMap::from([(
+                user("alice"),
+                Attachment {
+                    granted: vec![set_id("db-reader")],
+                    requestable: Vec::new(),
+                    selectable: Vec::new(),
+                },
+            )]),
+            vec![dev.clone()],
+        )
+        .unwrap();
+        assert!(policy.cloudsql_decision(&dev.id, &main, now()).is_allowed());
+        assert!(
+            !policy
+                .cloudsql_decision(&dev.id, &other, now())
+                .is_allowed()
+        );
+        assert!(
+            !policy
+                .cloudsql_decision(&env_id("nobody"), &main, now())
+                .is_allowed()
+        );
+        // Another instance is asked for, and approved, as raw TCP to a host would be.
+        policy
+            .submit_request(request(
+                "r1",
+                "dev",
+                vec![RequestedItem::Permission(Permission::CloudSql(
+                    other.clone(),
+                ))],
+            ))
+            .unwrap();
+        policy
+            .approve_request(&request_id("r1"), &alice(), now(), None)
+            .unwrap();
+        assert!(
+            policy
+                .cloudsql_decision(&dev.id, &other, now())
                 .is_allowed()
         );
     }

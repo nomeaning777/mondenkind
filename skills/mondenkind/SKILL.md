@@ -113,6 +113,15 @@ never by address. On Google's hosts only credentials from your roles work: a tok
 anywhere else, another Google login, or an anonymous write is refused with a 403 that
 `env-log` explains; use `mondenkind gcp adc` rather than bringing credentials in.
 
+Cloud SQL is reached through the Cloud SQL Auth Proxy (or a connector) with that ADC file,
+logging in as the role's service account: `GOOGLE_APPLICATION_CREDENTIALS=<file>
+cloud-sql-proxy --auto-iam-authn --port 3306 <project:region:instance>`, then connect to
+`127.0.0.1:3306` with the service account's name up to the `@` as the user and no password.
+Which instances you reach is granted by sets (`cloudsql`); ask with `mondenkind request
+--cloudsql <project:region:instance>` or for the set `env-log` names. What you may do in the
+database is the role's: to write where you read, ask for the set with the writing role, and
+run a second proxy on another port with its ADC file.
+
 Internal services that check who calls (an MCP server of the organisation, say) take
 **tokens ProxyBox signs**: `mondenkind jwt` lists the audiences you hold and where ProxyBox
 puts the token itself; there, send the placeholder (`Authorization: Bearer

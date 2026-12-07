@@ -262,6 +262,22 @@ impl Pinning {
             };
         }
         let carried = self.carried(environment, request, now)?;
+        // Cloud SQL's connectors: the instance's addresses are learnt from the settings, and
+        // the token a certificate logs in to the database with is held to what the
+        // `Authorization` is ([`Pinning::check_login_token`]). Without a credential, Google
+        // answers neither; nothing is learnt from what it says then.
+        match crate::cloudsql::admin_call(host, method, path) {
+            Some(crate::cloudsql::AdminCall::ConnectSettings { .. }) if carried => {
+                return Ok(watch_answer);
+            }
+            Some(crate::cloudsql::AdminCall::EphemeralCert { .. }) if carried => {
+                return Ok(Inspection {
+                    request_body: Some(EXCHANGE_BODY_LIMIT),
+                    response_body: None,
+                });
+            }
+            _ => {}
+        }
         // Credentials made from known ones: a service account's, a registry's.
         let makes_credentials = (host == "iamcredentials.googleapis.com"
             && (path.ends_with(":generateAccessToken") || path.ends_with(":generateIdToken")))
@@ -375,6 +391,33 @@ impl Pinning {
             });
         }
         Ok(())
+    }
+
+    /// The body of a request for a Cloud SQL client certificate: the token it would log in
+    /// to the database with, when it carries one, must be a credential ProxyBox saw made
+    /// from this environment's own tokens, as the `Authorization` must. A certificate for
+    /// another account's login would let the environment into the instance as that account.
+    pub fn check_login_token(
+        &self,
+        environment: &EnvironmentId,
+        body: &[u8],
+        now: Timestamp,
+    ) -> Result<(), PinRefusal> {
+        let token = crate::cloudsql::login_token(body).map_err(|reason| PinRefusal {
+            reason,
+            advice: ADVICE_USE_OWN,
+        })?;
+        let Some(token) = token else {
+            return Ok(());
+        };
+        match self.knowledge(environment, &token, now) {
+            Knowledge::Known => Ok(()),
+            Knowledge::Expired => Err(expired()),
+            Knowledge::Unknown => Err(PinRefusal {
+                reason: "a database login token ProxyBox did not see made for this environment",
+                advice: ADVICE_USE_OWN,
+            }),
+        }
     }
 
     /// Learns the credential in the answer of an exchange, if there is one: STS's

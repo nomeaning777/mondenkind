@@ -37,7 +37,8 @@ a host on raw TCP ports (`tcp`), call tools of a relayed MCP server (`mcp`), hol
 (`gcp`), use Google's hosts with pinned credentials (`gcp_hosts`), be named in tokens for
 an audience (`jwt`), reach the ports other environments open (`environments`: every
 environment of an owner, or one of them; carried by sets alone, never asked for by itself),
-hold a role at a Warpgate bastion (`warpgate`, carried by sets alone too), or use a
+hold a role at a Warpgate bastion (`warpgate`, carried by sets alone too), connect to a
+Cloud SQL instance through its connectors (`cloudsql`, `docs/cloudsql.md`), or use a
 principal's secret (`secrets`).
 
 **Permission set** (`PermissionSet`) — A named template of permissions, secrets, environment

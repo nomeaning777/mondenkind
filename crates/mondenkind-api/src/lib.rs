@@ -77,6 +77,10 @@ pub enum Permission {
     /// A role at the Warpgate bastion, by its name there. Permission sets carry this; a
     /// request that asks for it by itself is refused.
     Warpgate { role: String },
+    /// A Cloud SQL instance, by its connection name (`project:region:instance`), reached
+    /// through its connectors on the addresses the Admin API gives for it
+    /// (`docs/cloudsql.md`).
+    Cloudsql { instance: String },
 }
 
 /// One thing a request asks for.
@@ -281,6 +285,11 @@ pub struct Setup {
     /// gateway, when listening; otherwise `mondenkind relay` takes them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_transparent_port: Option<u16>,
+    /// The port of Cloud SQL's server side proxy, when ProxyBox carries connections to Cloud
+    /// SQL instances: connections to it, at any address, are to be led to ProxyBox as raw TCP
+    /// is (`docs/cloudsql.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloudsql_port: Option<u16>,
 }
 
 /// GCP through workload identity federation, from `GET /v1/gcp`: what the pool is told, and

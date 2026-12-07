@@ -80,6 +80,9 @@ pub struct Listeners {
     pub tcp_transparent: Option<u16>,
     /// The raw TCP range, as text.
     pub tcp_addresses: String,
+    /// The port of Cloud SQL's server side proxy, when connections to Cloud SQL instances
+    /// are carried: where ProxyBox can learn their addresses, which takes `[gcp]`.
+    pub cloudsql: Option<u16>,
 }
 
 /// Routes for environments. Serve with `into_make_service_with_connect_info::<SocketAddr>()`.
@@ -979,6 +982,7 @@ async fn setup(
         transparent_http_port: listeners.transparent_http,
         tcp_addresses: listeners.tcp_addresses.clone(),
         tcp_transparent_port: listeners.tcp_transparent,
+        cloudsql_port: listeners.cloudsql,
     }))
 }
 
@@ -2254,6 +2258,12 @@ fn requested_item(
             .map_err(|e| ApiError::invalid(format!("environment: {e}")))?;
             RequestedItem::Permission(Permission::Environment(access))
         }
+        api::RequestedItem::Permission(api::Permission::Cloudsql { instance }) => {
+            let instance = instance
+                .parse::<mondenkind_core::CloudSqlInstance>()
+                .map_err(|e| ApiError::invalid(format!("cloudsql: {e}")))?;
+            RequestedItem::Permission(Permission::CloudSql(instance))
+        }
         // Read as written too, and refused by the policy likewise.
         api::RequestedItem::Permission(api::Permission::Warpgate { role }) => {
             let role = mondenkind_core::WarpgateRole::new(role.as_str())
@@ -2348,6 +2358,11 @@ fn item_view(item: &RequestedItem) -> api::RequestedItem {
         RequestedItem::Permission(Permission::Warpgate(role)) => {
             api::RequestedItem::Permission(api::Permission::Warpgate {
                 role: role.to_string(),
+            })
+        }
+        RequestedItem::Permission(Permission::CloudSql(instance)) => {
+            api::RequestedItem::Permission(api::Permission::Cloudsql {
+                instance: instance.to_string(),
             })
         }
         RequestedItem::TemporarySecret {
@@ -2769,6 +2784,7 @@ mod tests {
                 transparent_http: Some(3080),
                 tcp_transparent: None,
                 tcp_addresses: "198.18.0.0/16".into(),
+                cloudsql: Some(3307),
             },
             ..state(&policy)
         };
@@ -2795,6 +2811,7 @@ mod tests {
         assert_eq!(json["transparent_tls_port"], 3443);
         assert!(json.get("tcp_transparent_port").is_none());
         assert_eq!(json["tcp_addresses"], "198.18.0.0/16");
+        assert_eq!(json["cloudsql_port"], 3307);
 
         let mut request = Request::builder()
             .method("GET")

@@ -117,6 +117,9 @@ pub enum Subject {
     /// signs with the key it holds for it. Named as that key is where keys are listed:
     /// `warpgate:mk.user.alice.dev`.
     Warpgate(Username),
+    /// A Cloud SQL instance, connected to through its connectors at an address the Admin
+    /// API gave for it.
+    CloudSql(mondenkind_core::CloudSqlInstance),
 }
 
 impl Subject {
@@ -184,6 +187,7 @@ impl std::fmt::Display for Subject {
             Subject::Gcp(role) => write!(f, "{role}"),
             Subject::Jwt(audience) => write!(f, "{audience}"),
             Subject::Warpgate(user) => write!(f, "warpgate:{user}"),
+            Subject::CloudSql(instance) => write!(f, "cloudsql:{instance}"),
         }
     }
 }
@@ -589,6 +593,7 @@ pub fn judge(
         Subject::Warpgate(_) => Now::Advice(
             "ProxyBox signs this environment's own logins at the bastion, and nothing else; `mondenkind ssh warpgate` says how to log in there, and whether it can be done now".to_owned(),
         ),
+        Subject::CloudSql(instance) => Now::Ask(format!("--cloudsql {instance}")),
     }
 }
 
@@ -685,6 +690,9 @@ fn granted_now(
         // was not the user's own, or not to the bastion, or the key was none to log in
         // with then, which the policy does not know.
         Subject::Warpgate(_) => false,
+        Subject::CloudSql(instance) => policy
+            .cloudsql_decision(&environment.id, instance, now)
+            .is_allowed(),
     }
 }
 
@@ -731,8 +739,9 @@ fn covers(
             Permission::GcpHost(domain) => Subject::is_http_port(*port) && domain.matches(name),
             Permission::Secret { ssh, .. } => ssh.iter().any(|target| at(target, name, *port)),
             Permission::Mcp(_) | Permission::Gcp(_) | Permission::Jwt(_) => false,
-            // An environment is not a host: its name is not decided as one.
-            Permission::Environment(_) => false,
+            // An environment is not a host: its name is not decided as one, and an
+            // instance is reached at its address.
+            Permission::Environment(_) | Permission::CloudSql(_) => false,
             // A role names no host by itself: it reaches the bastion, where the policy was
             // told that is. Its name for a lookup, and the port it takes logins on.
             Permission::Warpgate(_) => match port {
@@ -766,6 +775,7 @@ fn covers(
         // No permission, held besides, would have had the login signed: where ProxyBox is
         // asked to sign with that key, the environment has its user at the bastion already.
         Subject::Warpgate(_) => false,
+        Subject::CloudSql(instance) => permission.cloudsql() == Some(instance),
     }
 }
 
