@@ -48,7 +48,7 @@ jobs:
   # deploy to.
   release-please:
     if: github.event_name == 'push'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     environment: release
     permissions: {}
@@ -74,7 +74,7 @@ jobs:
     if: >-
       !cancelled()
       && (github.event_name == 'workflow_dispatch' || needs.release-please.outputs.created == 'true')
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read # the releases, to look at
@@ -199,7 +199,7 @@ jobs:
   image:
     needs: [plan, build]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       packages: write # the tags, pushed
@@ -239,7 +239,7 @@ jobs:
   assets:
     needs: [plan, build]
     if: ${{ !cancelled() && needs.build.result == 'success' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
       contents: write # the release's assets, uploaded
