@@ -44,6 +44,7 @@
 //! oauth_client_secret_file = "/etc/mondenkind/tailscale-oauth-secret"
 //! tag = "tag:mondenkind"             # the nodes' tag; its ACL says who reaches them
 //! environment_tag = "tag:mondenkind-env" # optional: the environments' nodes' tag, `tag` otherwise
+//! environment_extra_tags = ["tag:team-a"] # optional: more tags an environment's node may carry
 //! hostname = "mondenkind"            # ProxyBox's node: the user API at http://mondenkind.tail1234.ts.net/
 //! key_dir = "/var/lib/mondenkind/tailnet"  # the nodes' keys, one directory each
 //! socket_dir = "/run/mondenkind/tailnet"  # where the tailnet daemon's sockets are (default)
@@ -420,6 +421,13 @@ pub struct TailscaleConfig {
     /// environment reaches on the tailnet: their connections there go from their own nodes.
     #[serde(default)]
     pub environment_tag: Option<String>,
+    /// The tags an environment's node may carry besides `environment_tag`, as its definition
+    /// (`tailnet.tags`) or its workload's annotation (`mondenkind/tailnet-tags`) asks: so
+    /// that the ACL can let some environments reach more than the others. None by default;
+    /// never `tag`. Each must be owned by `tag` in the ACL's `tagOwners`, or its keys are
+    /// not minted.
+    #[serde(default)]
+    pub environment_extra_tags: Vec<String>,
     /// ProxyBox's own node, where people reach the user API as `<hostname>.<tailnet>`.
     #[serde(default = "default_node_hostname")]
     pub hostname: String,
@@ -906,6 +914,17 @@ impl Config {
             return Err(ConfigError::Tailscale(format!(
                 "egress_tag {tag:?} does not begin with tag:"
             )));
+        }
+        for tag in &tailscale.environment_extra_tags {
+            // In lower case, as Tailscale reads it, and as ProxyBox compares it.
+            let normalized = mondenkind_tailnet::normalize_tag(tag).map_err(|reason| {
+                ConfigError::Tailscale(format!("environment_extra_tags: {tag:?}: {reason}"))
+            })?;
+            if normalized == tailscale.tag.to_ascii_lowercase() {
+                return Err(ConfigError::Tailscale(format!(
+                    "environment_extra_tags: {tag} is `tag`, ProxyBox's own: an environment's node carrying it would be ProxyBox's to the ACL"
+                )));
+            }
         }
         let mut proxy_listen: BTreeMap<SocketAddr, &str> = BTreeMap::new();
         for (name, egress) in &tailscale.egress {
@@ -1543,6 +1562,43 @@ state_dir = "/var/lib/mondenkind/matrix"
             Err(ConfigError::Tailscale(_))
         ));
         assert!(Config::parse("[tailscale]\nudp_ports = \"x\"\n").is_err());
+    }
+
+    #[test]
+    fn the_tags_environments_may_add_are_tags_and_not_proxyboxs() {
+        let tailscale = "[tailscale]\ntailnet = \"t.ts.net\"\noauth_client_id = \"k\"\n\
+             oauth_client_secret_file = \"/s\"\ntag = \"tag:mondenkind\"\nkey_dir = \"/k\"\n\
+             environment_tag = \"tag:mondenkind-env\"\n";
+        let config = Config::parse(tailscale).unwrap();
+        config.check_tailscale().unwrap();
+        assert!(
+            config
+                .tailscale
+                .as_ref()
+                .unwrap()
+                .environment_extra_tags
+                .is_empty()
+        );
+        let config = Config::parse(&format!(
+            "{tailscale}environment_extra_tags = [\"tag:team-a\", \"tag:mondenkind-env\"]\n"
+        ))
+        .unwrap();
+        config.check_tailscale().unwrap();
+        assert_eq!(
+            config.tailscale.as_ref().unwrap().environment_extra_tags,
+            ["tag:team-a", "tag:mondenkind-env"]
+        );
+        for (bad, says) in [
+            ("[\"team-a\"]", "begins with tag:"),
+            ("[\"tag:team_a\"]", "letters, digits and dashes"),
+            ("[\"tag:team-a\", \"tag:mondenkind\"]", "ProxyBox's own"),
+            ("[\"tag:MondenKind\"]", "ProxyBox's own"),
+        ] {
+            let config =
+                Config::parse(&format!("{tailscale}environment_extra_tags = {bad}\n")).unwrap();
+            let error = config.check_tailscale().unwrap_err().to_string();
+            assert!(error.contains(says), "{bad}: {error}");
+        }
     }
 
     #[test]

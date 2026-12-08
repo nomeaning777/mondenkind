@@ -7,7 +7,8 @@
 //! `mondenkind/environment` in a claimed namespace, owned by the principal its annotation
 //! names among those claiming the namespace (or the one principal claiming it), with the
 //! additional groups it names likewise and the sets it chooses among the owner's selectable
-//! ones, at the addresses the VMI reports, with a tailnet node when the VMI asks for one,
+//! ones, at the addresses the VMI reports, with a tailnet node when the VMI asks for one
+//! (with the tags it names among those `[tailscale] environment_extra_tags` allows),
 //! the ports it says it opens to other environments and the egress it goes out through, and
 //! applies the result over the admin API. Then it follows the
 //! cluster: a change is applied within a moment, and the whole picture is taken afresh every
@@ -40,6 +41,7 @@ use crate::admin::{AdminApi, AdminError, put_definitions};
 use crate::config::KubernetesConfig;
 use crate::definitions::{DefinitionsError, DefinitionsFile};
 use crate::duration::{DurationError, span_to_duration};
+use crate::tailnet::{EnvironmentTags, NodeTagError};
 
 /// The label that makes a workload an environment; its value is the environment's name.
 pub const ENVIRONMENT_LABEL: &str = "mondenkind/environment";
@@ -65,6 +67,12 @@ pub const SERVE_ANNOTATION: &str = "mondenkind/serve";
 /// definitions): a set of the owner's must give it, or the environment's connections to the
 /// internet fail.
 pub const EGRESS_ANNOTATION: &str = "mondenkind/egress";
+/// The annotation listing Tailscale tags for the environment's tailnet node besides the one
+/// every environment's node carries, comma separated, with or without `tag:` in front, such
+/// as `team-a, tag:db-reader`; it asks for a node by itself. Whoever makes workloads names
+/// them, so only tags listed in `[tailscale] environment_extra_tags` are taken; any other is
+/// left out with a warning.
+pub const TAILNET_TAGS_ANNOTATION: &str = "mondenkind/tailnet-tags";
 
 /// How long changes are left to settle before the definitions are applied.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -98,6 +106,9 @@ pub struct Workload {
     pub permission_sets: Vec<String>,
     /// The egress the workload goes out through, when it names one.
     pub egress: Option<mondenkind_core::EgressName>,
+    /// The tags the workload names for its node, each with `tag:` in front, once each;
+    /// checked against `[tailscale] environment_extra_tags` when compiled.
+    pub tailnet_tags: Vec<String>,
 }
 
 impl fmt::Display for Workload {
@@ -186,6 +197,21 @@ impl Workload {
                 }
             }
         }
+        let mut tailnet_tags: Vec<String> = Vec::new();
+        if let Some(text) = annotation(TAILNET_TAGS_ANNOTATION) {
+            for entry in text.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+                // In lower case, as Tailscale reads tags, so that each is named once.
+                let entry = entry.to_ascii_lowercase();
+                let tag = if entry.starts_with("tag:") {
+                    entry
+                } else {
+                    format!("tag:{entry}")
+                };
+                if !tailnet_tags.contains(&tag) {
+                    tailnet_tags.push(tag);
+                }
+            }
+        }
         let egress = match annotation(EGRESS_ANNOTATION) {
             Some(text) => Some(
                 mondenkind_core::EgressName::new(text.as_str())
@@ -209,12 +235,13 @@ impl Workload {
             additional_groups,
             permission_sets,
             egress,
+            tailnet_tags,
         })
     }
 
     /// Whether the workload asks for a tailnet node.
     fn wants_node(&self) -> bool {
-        self.hostname.is_some() || !self.forwards.is_empty()
+        self.hostname.is_some() || !self.forwards.is_empty() || !self.tailnet_tags.is_empty()
     }
 }
 
@@ -268,7 +295,7 @@ fn reported_addresses(data: &serde_json::Value) -> Result<Vec<IpAddr>, WorkloadE
 }
 
 /// The `[environments.<name>]` table for `workload`, owned by `owner`, with the additional
-/// groups and the sets the workload names.
+/// groups, the sets and the tags the workload names.
 pub fn environment_table(workload: &Workload, owner: &Principal) -> toml::Table {
     // Where ports of the workload are reached: its IPv4 address when it has one, which is
     // what the address book's answers lead to.
@@ -344,6 +371,18 @@ pub fn environment_table(workload: &Workload, owner: &Principal) -> toml::Table 
                 toml::Value::Array(leading(&workload.forwards)),
             );
         }
+        if !workload.tailnet_tags.is_empty() {
+            tailnet.insert(
+                "tags".into(),
+                toml::Value::Array(
+                    workload
+                        .tailnet_tags
+                        .iter()
+                        .map(|tag| toml::Value::String(tag.clone()))
+                        .collect(),
+                ),
+            );
+        }
         table.insert("tailnet".into(), toml::Value::Table(tailnet));
     }
     if !workload.serve.is_empty() {
@@ -410,7 +449,7 @@ pub struct Compiled {
     /// The workloads left out, and why.
     pub skipped: Vec<(String, String)>,
     /// What was left out of workloads that were added, and why: sets their owner may not
-    /// choose.
+    /// choose, and tags their node is not given.
     pub warnings: Vec<(String, String)>,
 }
 
@@ -418,6 +457,8 @@ pub struct Compiled {
 pub enum CompileError {
     #[error("the definitions file: {0}")]
     Definitions(#[from] DefinitionsError),
+    #[error("the definitions file: {0}")]
+    NodeTag(#[from] NodeTagError),
     #[error(transparent)]
     Merge(#[from] MergeError),
 }
@@ -425,9 +466,18 @@ pub enum CompileError {
 /// The definitions to apply: `base`, the operator's file, with an environment added for each
 /// workload whose namespace a principal claims and whose addition validates. The others are
 /// reported and left out; one workload never holds up the rest. Workloads are taken in the
-/// order of their environment's name, so that the first of two claiming one name wins.
-pub fn compile(base: &str, workloads: &[Workload]) -> Result<Compiled, CompileError> {
+/// order of their environment's name, so that the first of two claiming one name wins. A
+/// node's tags are those `tags` gives, of the ones its workload names: with no `[tailscale]`
+/// (`None`), none.
+pub fn compile(
+    base: &str,
+    workloads: &[Workload],
+    tags: Option<&EnvironmentTags>,
+) -> Result<Compiled, CompileError> {
     let definitions = DefinitionsFile::parse(base)?.into_definitions()?;
+    if let Some(tags) = tags {
+        tags.check(&definitions.nodes)?;
+    }
     let owners = &definitions.kubernetes_namespaces;
     let mut sorted: Vec<&Workload> = workloads.iter().collect();
     sorted.sort_by(|a, b| {
@@ -500,10 +550,18 @@ pub fn compile(base: &str, workloads: &[Workload]) -> Result<Compiled, CompileEr
             .attachments
             .get(owner)
             .map_or(&[][..], |attachment| &attachment.selectable[..]);
-        let (chosen, left_out) = chosen_sets(&workload.permission_sets, owner, selectable);
+        let (chosen, mut left_out) = chosen_sets(&workload.permission_sets, owner, selectable);
+        let (given, refused) = given_tags(&workload.tailnet_tags, tags);
+        left_out.extend(refused);
         let table = environment_table(
             &Workload {
                 permission_sets: chosen,
+                // A node asked for by tags alone is asked for even when none is given.
+                hostname: workload
+                    .hostname
+                    .clone()
+                    .or_else(|| workload.wants_node().then(|| workload.environment.clone())),
+                tailnet_tags: given,
                 ..workload.clone()
             },
             owner,
@@ -562,6 +620,30 @@ fn chosen_sets(
         }
     }
     (chosen, left_out)
+}
+
+/// Of the tags a workload `named` for its node, the ones `tags` gives, and why each other one
+/// is left out. The node is asked for all the same.
+fn given_tags(named: &[String], tags: Option<&EnvironmentTags>) -> (Vec<String>, Vec<String>) {
+    let mut given = Vec::new();
+    let mut left_out = Vec::new();
+    for tag in named {
+        let refused = match (mondenkind_tailnet::normalize_tag(tag), tags) {
+            (Err(reason), _) => format!("{tag:?} is not a tag: {reason}"),
+            (Ok(tag), None) => format!("tag {tag} is not given: there is no [tailscale] section"),
+            (Ok(tag), Some(tags)) => match tags.refusal(&tag) {
+                None => {
+                    if !given.contains(&tag) {
+                        given.push(tag);
+                    }
+                    continue;
+                }
+                Some(refused) => refused.to_string(),
+            },
+        };
+        left_out.push(format!("{refused} ({TAILNET_TAGS_ANNOTATION}); left out"));
+    }
+    (given, left_out)
 }
 
 // ---- the cluster ----
@@ -647,10 +729,12 @@ pub enum KubernetesError {
     Resync(#[from] DurationError),
 }
 
-/// Keeps ProxyBox's definitions in step with the file and the cluster until it fails.
+/// Keeps ProxyBox's definitions in step with the file and the cluster until it fails. `tags`
+/// says which tags the environments' nodes may be given, as ProxyBox's `[tailscale]` does.
 pub async fn run(
     config: &KubernetesConfig,
     admin: &AdminApi,
+    tags: Option<&EnvironmentTags>,
     options: Options,
 ) -> Result<(), KubernetesError> {
     mondenkind_tailnet::ensure_crypto_provider();
@@ -668,7 +752,7 @@ pub async fn run(
             warn!("no user or group claims a kubernetes namespace; there is nothing to follow");
         }
         let workloads = list_workloads(&client, &namespaces).await?;
-        let compiled = compile(&base, &workloads)?;
+        let compiled = compile(&base, &workloads, tags)?;
         report(&compiled);
         if options.print {
             print!("{}", compiled.text);
@@ -685,8 +769,8 @@ pub async fn run(
             &config.definitions,
             modified,
             resync,
-            &base,
             &namespaces,
+            |workloads| compile(&base, workloads, tags),
         )
         .await?;
     }
@@ -747,8 +831,8 @@ async fn follow(
     file: &Path,
     modified: Option<SystemTime>,
     resync: Duration,
-    base: &str,
     namespaces: &[String],
+    compile: impl Fn(&[Workload]) -> Result<Compiled, CompileError>,
 ) -> Result<(), KubernetesError> {
     let streams = namespaces.iter().map(|namespace| {
         let stream = watch(
@@ -810,7 +894,7 @@ async fn follow(
             }
             _ = &mut settle, if dirty => {
                 dirty = false;
-                let compiled = compile(base, &workloads_of(objects.values()))?;
+                let compiled = compile(&workloads_of(objects.values()))?;
                 report(&compiled);
                 if let Err(error) = apply(admin, &compiled).await {
                     warn!(%error, "definitions not applied; keeping the previous ones");
@@ -991,6 +1075,23 @@ mod tests {
             Err(WorkloadError::Owner(..))
         ));
 
+        // Tags for its node, with or without tag: in front, in lower case as Tailscale reads
+        // them, once each; they ask for a node.
+        let tagging = vmi(
+            "dev-env",
+            "vm-1",
+            &[LABEL],
+            &[(
+                TAILNET_TAGS_ANNOTATION,
+                " team-a, tag:DB-Reader,, TAG:Team-A ",
+            )],
+            &["10.0.0.1"],
+        );
+        let tagging = Workload::from_vmi(&tagging).unwrap();
+        assert_eq!(tagging.tailnet_tags, ["tag:team-a", "tag:db-reader"]);
+        assert!(tagging.wants_node());
+        assert!(named.tailnet_tags.is_empty());
+
         let unlabelled = vmi("dev-env", "vm-1", &[], &[], &["10.0.0.1"]);
         assert!(matches!(
             Workload::from_vmi(&unlabelled),
@@ -1050,6 +1151,7 @@ mod tests {
             additional_groups: Vec::new(),
             permission_sets: Vec::new(),
             egress: None,
+            tailnet_tags: Vec::new(),
         }
     }
 
@@ -1140,7 +1242,7 @@ mod tests {
             &["fd7a::2", "10.42.2.1"],
         );
         researcher.serve = vec![(9900, 9900), (80, 8080)];
-        let compiled = compile(AGENTS, &[hermes.clone(), researcher.clone()]).unwrap();
+        let compiled = compile(AGENTS, &[hermes.clone(), researcher.clone()], None).unwrap();
         assert!(compiled.skipped.is_empty(), "{:?}", compiled.skipped);
         let definitions = DefinitionsFile::parse(&compiled.text)
             .unwrap()
@@ -1175,7 +1277,7 @@ mod tests {
         // A workload with an IPv6 address alone is served there.
         let mut six = agent("research-env", "vm-6", "researcher", &["fd7a::6"]);
         six.serve = vec![(9900, 9900)];
-        let compiled = compile(AGENTS, &[hermes.clone(), six]).unwrap();
+        let compiled = compile(AGENTS, &[hermes.clone(), six], None).unwrap();
         let definitions = DefinitionsFile::parse(&compiled.text)
             .unwrap()
             .into_definitions()
@@ -1190,7 +1292,7 @@ mod tests {
         // is none of them, whatever it opens.
         let mut taker = agent("aaa-env", "vm-x", "researcher", &["10.42.9.9"]);
         taker.serve = vec![(9900, 9900)];
-        let compiled = compile(AGENTS, &[hermes, researcher, taker]).unwrap();
+        let compiled = compile(AGENTS, &[hermes, researcher, taker], None).unwrap();
         assert_eq!(
             compiled.skipped,
             [(
@@ -1221,7 +1323,7 @@ mod tests {
             workload_at("dev-env", "vm-b", "dup", &["10.42.2.11"]),
             workload_at("dev-env", "vm-a", "dup", &["10.42.2.10"]),
         ];
-        let compiled = compile(BASE, &workloads).unwrap();
+        let compiled = compile(BASE, &workloads, None).unwrap();
         assert_eq!(
             compiled.added,
             [
@@ -1260,7 +1362,12 @@ mod tests {
         names.sort();
         assert_eq!(names, ["dev", "dup", "fixed"]);
         // A file that does not validate is the operator's problem, not a workload's.
-        let error = compile("[users.alice]\nkubernetes_namespaces = [\"Dev\"]\n", &[]).unwrap_err();
+        let error = compile(
+            "[users.alice]\nkubernetes_namespaces = [\"Dev\"]\n",
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(matches!(error, CompileError::Definitions(_)), "{error}");
     }
 
@@ -1282,7 +1389,7 @@ mod tests {
         let mut taken = workload_at("dev-env", "vm-2", "a", &["10.42.2.2"]);
         taken.owner = Some("user:alice".parse().unwrap());
         taken.permission_sets = vec!["web".into()];
-        let compiled = compile(CHOOSING, &[a, taken]).unwrap();
+        let compiled = compile(CHOOSING, &[a, taken], None).unwrap();
         assert_eq!(
             compiled.added,
             [("a".to_owned(), "dev-env/vm-1".to_owned())]
@@ -1324,6 +1431,84 @@ mod tests {
     }
 
     #[test]
+    fn a_workload_tags_its_node_with_the_tags_proxybox_gives_and_no_others() {
+        let tags = EnvironmentTags::new(
+            "tag:mondenkind-env",
+            "tag:mondenkind",
+            ["tag:team-a".to_owned(), "tag:db-reader".to_owned()],
+        );
+        // Tags alone ask for a node, named after the environment.
+        let mut tagged = workload_at("dev-env", "vm-1", "dev", &["10.42.2.1"]);
+        tagged.forwards = Vec::new();
+        tagged.tailnet_tags = [
+            "tag:team-a",
+            "tag:team-b",
+            "tag:MondenKind",
+            "tag:Bad Tag",
+            "tag:Team-A",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let compiled = compile(BASE, std::slice::from_ref(&tagged), Some(&tags)).unwrap();
+        assert_eq!(
+            compiled.added,
+            [("dev".to_owned(), "dev-env/vm-1".to_owned())]
+        );
+        let warnings: Vec<&str> = compiled.warnings.iter().map(|(_, r)| r.as_str()).collect();
+        assert_eq!(
+            warnings,
+            [
+                "tag tag:team-b is not among [tailscale] environment_extra_tags (mondenkind/tailnet-tags); left out",
+                "tag tag:mondenkind is ProxyBox's own ([tailscale] tag), not an environment's (mondenkind/tailnet-tags); left out",
+                "\"tag:Bad Tag\" is not a tag: the name after tag: may hold only letters, digits and dashes (mondenkind/tailnet-tags); left out",
+            ]
+        );
+        let definitions = DefinitionsFile::parse(&compiled.text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let node = &definitions.nodes[&EnvironmentId::new("dev").unwrap()];
+        assert_eq!(node.hostname, "dev");
+        assert_eq!(
+            node.tags,
+            std::collections::BTreeSet::from(["tag:team-a".to_owned()])
+        );
+        assert!(tags.check(&definitions.nodes).is_ok());
+
+        // Without [tailscale], no tag is given; the node is still asked for.
+        let compiled = compile(BASE, std::slice::from_ref(&tagged), None).unwrap();
+        assert_eq!(compiled.warnings.len(), 5, "{:?}", compiled.warnings);
+        assert!(
+            compiled.warnings[0]
+                .1
+                .contains("there is no [tailscale] section")
+        );
+        let definitions = DefinitionsFile::parse(&compiled.text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        assert!(
+            definitions.nodes[&EnvironmentId::new("dev").unwrap()]
+                .tags
+                .is_empty()
+        );
+
+        // A file whose own environments name a tag not given is the operator's to mend.
+        let error = compile(
+            &format!("{BASE}[environments.tagged]\nowner = \"user:alice\"\naddresses = [\"10.0.0.8/32\"]\n\
+                      tailnet = {{ hostname = \"tagged\", tags = [\"tag:team-b\"] }}\n"),
+            &[],
+            Some(&tags),
+        )
+        .unwrap_err();
+        assert!(matches!(error, CompileError::NodeTag(_)), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "the definitions file: environment tagged: tag tag:team-b is not among [tailscale] environment_extra_tags"
+        );
+    }
+
+    #[test]
     fn a_shared_namespace_takes_the_owner_and_groups_from_the_annotations() {
         const SHARED: &str = "[users.alice]\nkubernetes_namespaces = [\"dev-env\"]\n\
                               [users.bob]\n\
@@ -1339,7 +1524,7 @@ mod tests {
         let mut wrong_group = workload_at("dev-env", "vm-4", "wrong", &["10.42.2.4"]);
         wrong_group.owner = Some("user:alice".parse().unwrap());
         wrong_group.additional_groups = vec![GroupId::new("data").unwrap()];
-        let compiled = compile(SHARED, &[infras, unnamed, stranger, wrong_group]).unwrap();
+        let compiled = compile(SHARED, &[infras, unnamed, stranger, wrong_group], None).unwrap();
         assert_eq!(
             compiled.added,
             [("dev".to_owned(), "dev-env/vm-1".to_owned())]
@@ -1394,7 +1579,7 @@ mod tests {
         let mut named = workload_at("dev-env", "vm-3", "named", &["10.42.2.3"]);
         named.owner = Some("user:alice".parse().unwrap());
         named.additional_groups = vec![GroupId::new("notes").unwrap()];
-        let compiled = compile(DRAWN, &[mine, agent, named]).unwrap();
+        let compiled = compile(DRAWN, &[mine, agent, named], None).unwrap();
         assert_eq!(
             compiled.added,
             [

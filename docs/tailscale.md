@@ -14,6 +14,7 @@ oauth_client_id = "k0123456CNTRL"
 oauth_client_secret_file = "/etc/mondenkind/tailscale-oauth-secret"
 tag = "tag:mondenkind"
 environment_tag = "tag:mondenkind-env" # optional: the environments' nodes, `tag` otherwise
+environment_extra_tags = ["tag:team-a"] # optional: tags an environment may add
 hostname = "mondenkind" # the node: http://mondenkind.tail1234.ts.net/
 key_dir = "/var/lib/mondenkind/tailnet" # node keys live here; nodes come back as themselves
 ```
@@ -44,12 +45,27 @@ tailscale = "alice@example.com" # the login shown in the Tailscale admin console
 ## Setting up Tailscale
 
 1. **Tags.** Declare the tags in the ACL's `tagOwners`. With a separate `environment_tag`,
-   make `tag` one of its owners, so that a credential for `tag` may mint keys for it too:
+   make `tag` one of its owners, so that a credential for `tag` may mint keys for it too,
+   and the same for every tag of `environment_extra_tags`
+   ([Tags of an environment's own](#tags-of-an-environments-own)):
 
    ```jsonc
    "tagOwners": {
      "tag:mondenkind":     ["autogroup:admin"],
      "tag:mondenkind-env": ["autogroup:admin", "tag:mondenkind"],
+     "tag:team-a":         ["autogroup:admin", "tag:mondenkind"],
+   },
+   ```
+
+   Without `environment_tag`, an environment's node with tags of its own carries `tag` and
+   those together, which is not the OAuth client's tags exactly. Every tag of its key must
+   then be owned by `tag`, `tag` itself included, and a tag does not own itself unless
+   `tagOwners` says so:
+
+   ```jsonc
+   "tagOwners": {
+     "tag:mondenkind": ["autogroup:admin", "tag:mondenkind"],
+     "tag:team-a":     ["autogroup:admin", "tag:mondenkind"],
    },
    ```
 
@@ -184,14 +200,54 @@ The hostname is a DNS label (`a-z`, `0-9`, `-`), unique among environments and n
 ProxyBox's own. The node is ephemeral and tagged `environment_tag` (or `tag`), and its keys
 live in `key_dir` like ProxyBox's own. Nodes follow the definitions: ProxyBox brings them up
 at start, and after `apply` or `PUT /v1/definitions` an environment that gained a node gets
-one, one that lost it or changed its hostname leaves the tailnet for good. An environment
+one, one that lost it or changed its hostname leaves the tailnet for good, and one whose
+tags changed leaves and joins again ([below](#tags-of-an-environments-own)). An environment
 whose node fails to join is logged and goes without; the rest are not affected. With
 `udp_ports`, every node takes a port of the range, so the range bounds how many environments
 are on the tailnet. `forward` may be left out: a node with no ports open still carries the
 environment's connections to the tailnet.
 
 The environment API, the user API and `mondenkind status` show the node under `tailnet`,
-with its addresses once it is up.
+with the tags its definition gives it, and its addresses once it is up under that hostname
+carrying those tags.
+
+### Tags of an environment's own
+
+Every environment's node carries `environment_tag`, so the ACL's rules for that tag hold
+for all of them. For an environment that is to reach more than the others, or be reached by
+more people, `tags` gives its node tags of its own besides, and the ACL says what those
+add. Tags only add: the rules for `environment_tag` still hold for the node, so a tag of
+its own cannot keep out anyone they let in.
+
+```toml
+[environments.dev]
+owner = "user:alice"
+addresses = ["10.0.0.5/32"]
+tailnet = { hostname = "dev", tags = ["tag:team-a", "tag:db-reader"] }
+```
+
+Tags are read in lower case, as Tailscale reads them in the ACL: `tag:Team-A` is
+`tag:team-a`. Only tags listed in `[tailscale] environment_extra_tags` may be given, and
+never `tag`, which would make the node ProxyBox's to the ACL. Definitions that give a node
+any other are refused when applied (`apply`, `PUT /v1/definitions`, `run --apply`), and a
+node whose tag is no longer listed when ProxyBox starts does not come up. The Kubernetes
+sidecar takes tags from a VM's `mondenkind/tailnet-tags` annotation in the same way, and
+leaves out the ones the list does not have ([kubevirt.md](kubevirt.md#environments)).
+
+A node's tags are those of the key it joined with, and ProxyBox's OAuth client has `tag`
+alone: each tag of `environment_extra_tags` needs `tag` among its owners in `tagOwners`,
+and so does `tag` itself when there is no `environment_tag`
+([Setting up Tailscale](#setting-up-tailscale)). Without it Tailscale refuses to mint the
+key (400, the requested tags being invalid or not permitted), and that environment's node does
+not come up, which the log says; the other environments are not affected.
+
+Changing a node's tags takes a new device, as changing its hostname does: the node leaves
+the tailnet and joins again with a key for the new tags, so its addresses change and the
+connections through it break. The same happens when the tags changed while ProxyBox was
+down: a node that comes back carrying other tags than its definition gives it is logged
+out and joins again. Changing only `forward` keeps the node. This is for the
+environments' nodes alone: ProxyBox's own node and the egress nodes come back with their
+keys as the devices they are, carrying the tags they joined with.
 
 ### Ports into the environment
 

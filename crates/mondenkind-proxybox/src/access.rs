@@ -185,6 +185,7 @@ pub(crate) mod tests {
                 mondenkind_store::NodeSpec {
                     hostname: "dev".to_owned(),
                     forwards: Vec::new(),
+                    tags: Default::default(),
                 },
             )]),
             ..Default::default()
@@ -230,6 +231,7 @@ pub(crate) mod tests {
                         mondenkind_store::NodeSpec {
                             hostname: "dev".to_owned(),
                             forwards: Vec::new(),
+                            tags: Default::default(),
                         },
                     )
                 })

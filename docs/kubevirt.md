@@ -139,6 +139,14 @@ virt-launcher pod, owned and shaped as its annotations say, within what the file
   also the VM's one way to what lives on the tailnet (a GitHub Enterprise Server behind a
   subnet router, say): a VM without one reaches nothing there
   ([tailscale.md](tailscale.md#names-on-the-tailnet)).
+- `mondenkind/tailnet-tags: "team-a, db-reader"` (comma separated, `tag:` may prefix each,
+  read in lower case as Tailscale reads tags)
+  gives the VM's tailnet node Tailscale tags besides `environment_tag`, so that the ACL can
+  let this VM reach more than the others ([tailscale.md](tailscale.md#tags-of-an-environments-own)),
+  and asks for a node by itself. Whoever may make VMs in the namespace names them, so only
+  tags listed in `[tailscale] environment_extra_tags` of `proxybox.toml` are given, and never
+  `tag`; any other is left out and said so in the sidecar's log, and the VM gets its node
+  all the same. Changing the tags puts the node on the tailnet anew, with new addresses.
 - `mondenkind/egress: "jp"` has every connection of the VM's to the internet go out through
   the egress `jp`, a Tailscale exit node ([egress.md](egress.md)), while a set of its
   owner's gives it; otherwise they fail, and none goes out directly.

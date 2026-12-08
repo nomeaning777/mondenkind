@@ -31,7 +31,7 @@ use mondenkind_proxybox::notify::{Notifications, Notifier};
 use mondenkind_proxybox::private_names::PrivateNames;
 use mondenkind_proxybox::state::{self, LoadError, PersistentPolicy};
 use mondenkind_proxybox::tailnet::{
-    JoinError, NodeListener, Nodes, Reachability, TailnetPeer, join_or_mint,
+    EnvironmentTags, JoinError, NodeListener, Nodes, Reachability, TailnetPeer, join_or_mint,
 };
 use mondenkind_proxybox::user_api;
 use mondenkind_slack::{SlackChannel, SocketMode, Token, WebApi};
@@ -202,6 +202,13 @@ enum Error {
         #[source]
         source: Box<DefinitionsError>,
     },
+    /// An environment's node names a tag `[tailscale]` does not give it.
+    #[error("{path}: {source}")]
+    NodeTag {
+        path: PathBuf,
+        #[source]
+        source: mondenkind_proxybox::tailnet::NodeTagError,
+    },
     #[error(transparent)]
     Load(#[from] LoadError),
     #[error("api.admin_listen is empty; there is no admin API to apply to (use --offline)")]
@@ -308,6 +315,15 @@ struct Slack {
     bot: Token,
     app: Token,
     debug_reconnects: bool,
+}
+
+impl Servers {
+    /// The tags of the environments' nodes, when ProxyBox is on a tailnet.
+    fn environment_tags(&self) -> Option<EnvironmentTags> {
+        self.tailscale
+            .as_ref()
+            .map(|tailscale| EnvironmentTags::from_config(&tailscale.config))
+    }
 }
 
 /// The Tailscale section, with the OAuth client's secret already read. Not `Debug`: the
@@ -544,9 +560,17 @@ fn read_definitions(file: &Path) -> Result<(String, Definitions), Error> {
     Ok((text, definitions))
 }
 
-/// Writes a definitions file straight into the store.
-fn apply_offline(store: &Store, file: &Path) -> Result<(), Error> {
+/// Writes a definitions file straight into the store, once its environments' nodes name only
+/// tags `tags` gives them (with `[tailscale]`; without it there are no nodes).
+fn apply_offline(store: &Store, file: &Path, tags: Option<&EnvironmentTags>) -> Result<(), Error> {
     let (_, definitions) = read_definitions(file)?;
+    if let Some(tags) = tags {
+        tags.check(&definitions.nodes)
+            .map_err(|source| Error::NodeTag {
+                path: file.to_owned(),
+                source,
+            })?;
+    }
     let before = store.definitions().unwrap_or_default();
     store.replace_definitions(&definitions)?;
     mondenkind_proxybox::definitions::log_set_changes(
@@ -598,15 +622,21 @@ async fn audit(config: &Path, since: &str, environment: Option<&str>) -> Result<
 }
 
 /// The `kubernetes` subcommand: the sidecar that follows the cluster.
-async fn kubernetes_command(config: &Path, once: bool, print: bool) -> Result<(), Error> {
-    let text = std::fs::read_to_string(config).map_err(|source| Error::Read {
-        path: config.to_owned(),
+async fn kubernetes_command(path: &Path, once: bool, print: bool) -> Result<(), Error> {
+    let text = std::fs::read_to_string(path).map_err(|source| Error::Read {
+        path: path.to_owned(),
         source,
     })?;
     let config = Config::parse(&text).map_err(|source| Error::Config {
-        path: config.to_owned(),
+        path: path.to_owned(),
         source: Box::new(source),
     })?;
+    // The tags ProxyBox gives the environments' nodes, which the workloads choose among.
+    config.check_tailscale().map_err(|source| Error::Config {
+        path: path.to_owned(),
+        source: Box::new(source),
+    })?;
+    let tags = config.tailscale.as_ref().map(EnvironmentTags::from_config);
     let token_file = config.admin_token_file();
     let kubernetes = config.kubernetes.ok_or(Error::NoKubernetes)?;
     let address = *config.api.admin_listen.first().ok_or(Error::NoAdminApi)?;
@@ -619,6 +649,7 @@ async fn kubernetes_command(config: &Path, once: bool, print: bool) -> Result<()
     kubernetes::run(
         &kubernetes,
         &admin,
+        tags.as_ref(),
         kubernetes::Options {
             once: once || print,
             print,
@@ -632,7 +663,7 @@ async fn apply(config: &Path, file: &Path, offline: bool) -> Result<(), Error> {
     let servers = load(config)?;
     if offline {
         let store = Store::open(&servers.state)?;
-        return apply_offline(&store, file);
+        return apply_offline(&store, file, servers.environment_tags().as_ref());
     }
     let address = *servers.api.admin_listen.first().ok_or(Error::NoAdminApi)?;
     let admin = admin::AdminApi::with_token_file(address, &servers.admin_token_file)?;
@@ -789,7 +820,7 @@ async fn run(
     let store = Arc::new(Store::open(&servers.state)?);
     info!(path = %servers.state.display(), "store opened");
     if let Some(file) = apply {
-        apply_offline(&store, file)?;
+        apply_offline(&store, file, servers.environment_tags().as_ref())?;
     }
     let posts = store.channel_posts()?;
     let tcp_addresses: SharedAddressBook = Arc::new(Mutex::new(AddressBook::load(
@@ -1331,6 +1362,67 @@ fn warn_of_undeclared_egresses(policy: &SharedPolicy, egresses: Option<&Egresses
     }
 }
 
+/// How ProxyBox's own node joins, on the first of the fixed UDP ports when there are some.
+/// Its tag is `tag`, but it does not have to carry that and no other: a node that comes back
+/// with its keys is the device it is, as one whose `tag` has since changed is, rather than
+/// be logged out.
+fn own_node_config(config: &TailscaleConfig, reachability: Option<&Reachability>) -> NodeConfig {
+    let udp_port = reachability.and_then(|reach| reach.port(0));
+    NodeConfig {
+        hostname: config.hostname.clone(),
+        tags: vec![config.tag.clone()],
+        ephemeral: true,
+        control_url: None,
+        udp_port,
+        static_endpoints: match (reachability, udp_port) {
+            (Some(reach), Some(port)) => reach.endpoints(port),
+            _ => Vec::new(),
+        },
+        exit_node: None,
+        exact_tags: false,
+    }
+}
+
+/// The egresses the configuration declares, their nodes on the fixed UDP ports after
+/// ProxyBox's own, one each in name order. Like ProxyBox's own node, an egress node comes
+/// back with its keys whatever tags it carries.
+fn egress_specs(config: &TailscaleConfig, reachability: Option<&Reachability>) -> Vec<EgressSpec> {
+    config
+        .egress
+        .iter()
+        .enumerate()
+        .map(|(index, (name, egress))| {
+            let udp_port = reachability.and_then(|reach| reach.port(1 + index));
+            EgressSpec {
+                name: mondenkind_core::EgressName::new(name.as_str())
+                    .expect("the configuration's check takes egress names that are names"),
+                node: NodeConfig {
+                    hostname: mondenkind_proxybox::config::egress_hostname(&config.hostname, name),
+                    tags: vec![
+                        config
+                            .egress_tag
+                            .clone()
+                            .unwrap_or_else(|| config.tag.clone()),
+                    ],
+                    ephemeral: true,
+                    control_url: None,
+                    udp_port,
+                    static_endpoints: match (reachability, udp_port) {
+                        (Some(reach), Some(port)) => reach.endpoints(port),
+                        _ => Vec::new(),
+                    },
+                    exit_node: Some(ExitNode {
+                        name: egress.exit_node.clone(),
+                        tag: egress.exit_node_tag.clone(),
+                    }),
+                    exact_tags: false,
+                },
+                proxy_ports: egress.proxy_listen.iter().map(|a| a.port()).collect(),
+            }
+        })
+        .collect()
+}
+
 /// Starts the tailnet daemon, joins the tailnet as ProxyBox's own node and opens the user
 /// API's port on it. The node is ephemeral, like every node ProxyBox makes, so nothing is
 /// left behind when it is gone for good; its keys in `key_dir` bring it back as the same
@@ -1352,45 +1444,10 @@ async fn start_tailscale(
     });
     // Then the egress nodes, one port each in name order, and the environments' nodes the
     // rest.
-    let own_port = reachability.as_ref().and_then(|reach| reach.port(0));
     let environments_reachability = reachability
         .as_ref()
         .map(|reach| reach.after(1 + config.egress.len()));
-    let egress_specs: Vec<EgressSpec> = config
-        .egress
-        .iter()
-        .enumerate()
-        .map(|(index, (name, egress))| {
-            let udp_port = reachability
-                .as_ref()
-                .and_then(|reach| reach.port(1 + index));
-            EgressSpec {
-                name: mondenkind_core::EgressName::new(name.as_str())
-                    .expect("the configuration's check takes egress names that are names"),
-                node: NodeConfig {
-                    hostname: mondenkind_proxybox::config::egress_hostname(&config.hostname, name),
-                    tags: vec![
-                        config
-                            .egress_tag
-                            .clone()
-                            .unwrap_or_else(|| config.tag.clone()),
-                    ],
-                    ephemeral: true,
-                    control_url: None,
-                    udp_port,
-                    static_endpoints: match (&reachability, udp_port) {
-                        (Some(reach), Some(port)) => reach.endpoints(port),
-                        _ => Vec::new(),
-                    },
-                    exit_node: Some(ExitNode {
-                        name: egress.exit_node.clone(),
-                        tag: egress.exit_node_tag.clone(),
-                    }),
-                },
-                proxy_ports: egress.proxy_listen.iter().map(|a| a.port()).collect(),
-            }
-        })
-        .collect();
+    let egress_specs = egress_specs(&config, reachability.as_ref());
     let daemon = Daemon::spawn(Launch {
         binary: config.daemon.clone(),
         socket_dir: config.socket_dir.clone(),
@@ -1409,18 +1466,8 @@ async fn start_tailscale(
         )
         .map_err(Error::TailscaleApi)?,
     );
-    let node_config = NodeConfig {
-        hostname: config.hostname.clone(),
-        tags: vec![config.tag.clone()],
-        ephemeral: true,
-        control_url: None,
-        udp_port: own_port,
-        static_endpoints: match (&reachability, own_port) {
-            (Some(reach), Some(port)) => reach.endpoints(port),
-            _ => Vec::new(),
-        },
-        exit_node: None,
-    };
+    let node_config = own_node_config(&config, reachability.as_ref());
+    let own_port = node_config.udp_port;
     if let Some(port) = own_port {
         info!(hostname = %config.hostname, udp_port = port, endpoints = ?node_config.static_endpoints, "the node binds a fixed UDP port");
     }
@@ -1462,7 +1509,7 @@ async fn start_tailscale(
         Nodes::new(
             daemon,
             api,
-            config.environment_tag.unwrap_or_else(|| config.tag.clone()),
+            EnvironmentTags::from_config(&config),
             config.hostname.clone(),
             policy,
         )
@@ -1645,7 +1692,52 @@ fn name_server(address: SocketAddr) -> NameServerConfig {
 
 #[cfg(test)]
 mod tests {
+    use mondenkind_tailnet::Tailnet;
+    use mondenkind_tailnet::fake::FakeTailnet;
+
     use super::*;
+
+    #[tokio::test]
+    async fn proxyboxs_own_node_and_the_egress_nodes_come_back_with_their_keys_whatever_they_carry()
+    {
+        let config = Config::parse(
+            "[tailscale]\ntailnet = \"t.ts.net\"\noauth_client_id = \"k\"\n\
+             oauth_client_secret_file = \"/s\"\ntag = \"tag:mondenkind\"\nkey_dir = \"/k\"\n\
+             egress_tag = \"tag:mondenkind-egress\"\n\
+             [tailscale.egress.jp]\nexit_node = \"jp-exit\"\n",
+        )
+        .unwrap()
+        .tailscale
+        .unwrap();
+        let mut nodes = vec![own_node_config(&config, None)];
+        nodes.extend(
+            egress_specs(&config, None)
+                .into_iter()
+                .map(|spec| spec.node),
+        );
+        assert_eq!(nodes.len(), 2);
+        let tailnet = FakeTailnet::new();
+        for node in nodes {
+            assert!(!node.exact_tags, "{}", node.hostname);
+            // Registered carrying another tag, as before `tag` or `egress_tag` changed.
+            let before = NodeConfig {
+                tags: vec!["tag:before".to_owned()],
+                ..node.clone()
+            };
+            tailnet
+                .join(before, Some("tskey-before".to_owned()))
+                .await
+                .unwrap();
+            let hostname = node.hostname.clone();
+            join_or_mint(&tailnet, node, async || {
+                panic!("a key is minted for {hostname}, which has one")
+            })
+            .await
+            .unwrap();
+        }
+        assert!(tailnet.minted().is_empty());
+        assert!(tailnet.left().is_empty());
+    }
 
     #[test]
     fn the_sdk_is_held_back_and_never_shown_more_than_rust_log_asks() {

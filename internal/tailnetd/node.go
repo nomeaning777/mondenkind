@@ -78,6 +78,11 @@ func (n *node) start(ctx context.Context, req JoinRequest) error {
 		n.close()
 		return err
 	}
+	if req.AuthKey == "" && len(req.Tags) > 0 {
+		if err := n.checkTags(ctx, req.Tags); err != nil {
+			return err
+		}
+	}
 	if req.ExitNode != nil {
 		n.exit = newExitNode(*req.ExitNode)
 		follow, stop := context.WithCancel(context.Background())
@@ -203,6 +208,58 @@ func (n *node) status(ctx context.Context) (NodeStatus, error) {
 		}
 	}
 	return out, nil
+}
+
+// checkTags makes sure that a node that came back as itself carries the tags it is to
+// carry: the ones its key gave it when it was first registered may have been others. One
+// that does not is logged out, stopped and its keys removed, and is reported as not
+// authorized, so that it is joined again with a key for the tags it is to carry. Called
+// with the lock held and srv set.
+func (n *node) checkTags(ctx context.Context, want []string) error {
+	carried, err := n.tags(ctx)
+	if err != nil {
+		n.close()
+		return err
+	}
+	if sameTags(carried, want) {
+		return nil
+	}
+	n.log.Info("node came back with other tags; logging it out, to be joined with a key for the ones it is to carry",
+		"carried", carried, "wanted", want)
+	if err := n.logout(ctx); err != nil {
+		n.log.Warn("logout failed; the device will expire on its own", "error", err)
+	}
+	n.close()
+	if err := os.RemoveAll(n.dir); err != nil {
+		return Internal(fmt.Errorf("removing %s: %w", n.dir, err))
+	}
+	return NotAuthorized(n.hostname, "")
+}
+
+// tags are the tags the running node carries, as the coordination server gave them.
+func (n *node) tags(ctx context.Context) ([]string, error) {
+	st, err := n.lc.StatusWithoutPeers(ctx)
+	if err != nil {
+		return nil, Internal(fmt.Errorf("status: %w", err))
+	}
+	if st.Self == nil || st.Self.Tags == nil {
+		return nil, nil
+	}
+	return st.Self.Tags.AsSlice(), nil
+}
+
+// sameTags says whether a and b hold the same tags, in whatever order and case: Tailscale
+// reads the tags of a policy file in lower case.
+func sameTags(a, b []string) bool {
+	set := func(tags []string) []string {
+		lower := make([]string, len(tags))
+		for i, tag := range tags {
+			lower[i] = strings.ToLower(tag)
+		}
+		slices.Sort(lower)
+		return slices.Compact(lower)
+	}
+	return slices.Equal(set(a), set(b))
 }
 
 // logout expires the node's key at the coordination server.

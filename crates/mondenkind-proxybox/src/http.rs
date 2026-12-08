@@ -3427,6 +3427,7 @@ mod tests {
                     udp_port: None,
                     static_endpoints: Vec::new(),
                     exit_node: None,
+                    exact_tags: false,
                 },
                 None,
             )
@@ -3435,7 +3436,7 @@ mod tests {
         let nodes = Arc::new(Nodes::new(
             tailnet.clone(),
             tailnet.clone(),
-            "tag:mondenkind-env".to_owned(),
+            crate::tailnet::EnvironmentTags::new("tag:mondenkind-env", "tag:mondenkind", []),
             "proxybox".to_owned(),
             policy.clone(),
         ));

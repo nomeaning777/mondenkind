@@ -60,6 +60,17 @@ func (ns *Nodes) Join(ctx context.Context, hostname string, req JoinRequest) (No
 			// Claimed by a join that failed meanwhile; start over.
 			fresh = true
 		} else {
+			// Up already, as the device it is: it carries the tags it was joined with, so
+			// one that is to carry others is not taken for it.
+			if len(req.Tags) > 0 {
+				carried, err := n.tags(ctx)
+				if err != nil {
+					return NodeStatus{}, err
+				}
+				if !sameTags(carried, req.Tags) {
+					return NodeStatus{}, BadRequest("node %s is up carrying tags %v, not %v; it has to leave first", hostname, carried, req.Tags)
+				}
+			}
 			switch {
 			case req.ExitNode == nil && n.exit != nil:
 				return NodeStatus{}, BadRequest("node %s is up as an egress node; it has to leave first", hostname)

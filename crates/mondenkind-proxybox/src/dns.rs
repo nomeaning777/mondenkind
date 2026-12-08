@@ -550,6 +550,7 @@ mod tests {
                     udp_port: None,
                     static_endpoints: Vec::new(),
                     exit_node: None,
+                    exact_tags: false,
                 },
                 Some("tskey-test".into()),
             )

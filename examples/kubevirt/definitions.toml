@@ -231,11 +231,13 @@ description = "an Anthropic API key"
 
 # Environments come from the VMs (environment.yaml): one in dev-env labelled
 # `mondenkind/environment: <name>` is alice's environment <name>, at its launcher pod's
-# address, with a tailnet node when it carries `mondenkind/forward` or `mondenkind/hostname`.
+# address, with a tailnet node when it carries `mondenkind/forward`, `mondenkind/hostname` or
+# `mondenkind/tailnet-tags`.
 # Without the sidecar, write them here instead, and again whenever a VM's address changes:
 #
 # [environments.dev]
 # owner = "user:alice"
 # addresses = ["10.42.2.200/32"]
 # tailnet = { hostname = "dev", forward = [{ port = 22, to = "10.42.2.200:22" }] }
+# # `tags = ["tag:team-a"]` in tailnet adds tags of its own, among environment_extra_tags
 # serve = [{ port = 9900, to = "10.42.2.200:9900" }] # as `mondenkind/serve: "9900"` on a VM
