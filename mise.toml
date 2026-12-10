@@ -14,7 +14,7 @@ pre-commit = "4.7.0"
 # The components are named because a machine whose rustup profile is minimal, as a CI runner's
 # is, would otherwise get a toolchain without them. The Dockerfile's Rust image, which releases
 # are built with, names the same version; change both together.
-rust = { version = "1.99.1", components = "clippy,rustfmt" }
+rust = { version = "1.100.1", components = "clippy,rustfmt" }
 yq = "4.54.3"
 zizmor = "1.33.1"
 
