@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0](https://github.com/nomeaning777/mondenkind/compare/v0.3.0...v0.4.0) (2026-12-12)
+
+
+### Features
+
+* an environment's tailnet node carries tags of its own, among those [tailscale] allows ([#58](https://github.com/nomeaning777/mondenkind/issues/58)) ([0127452](https://github.com/nomeaning777/mondenkind/commit/0127452262fd2efe4cae8d7a4b1910fe936a323b))
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/pkg/sftp to v1.13.13 [security] ([#60](https://github.com/nomeaning777/mondenkind/issues/60)) ([e01e49f](https://github.com/nomeaning777/mondenkind/commit/e01e49ffafb0f652e1c5612b730fc00948291881))
+* **deps:** update module golang.org/x/net to v0.64.0 [security] ([#61](https://github.com/nomeaning777/mondenkind/issues/61)) ([d3dd1c1](https://github.com/nomeaning777/mondenkind/commit/d3dd1c190998cd2fa9828a9a675680f06a534dcf))
+
 ## [0.3.0](https://github.com/nomeaning777/mondenkind/compare/v0.2.0...v0.3.0) (2026-12-07)
 
 
