@@ -306,6 +306,11 @@ pub enum UserError {
     UnknownRequest(String),
     #[error("request {id} is {state}; only an approved request can be revoked")]
     NotApproved { id: String, state: String },
+    /// Approved between being refused and being looked up.
+    #[error(
+        "request {id} was not yet approved, so nothing was revoked; it is {state} now: run `mondenkind user request revoke {id}` again to revoke it"
+    )]
+    ApprovedSince { id: String, state: String },
     #[error(transparent)]
     Client(#[from] ClientError),
 }
@@ -691,7 +696,8 @@ async fn request(
 }
 
 /// Why request `id` was not revoked, as ProxyBox refused it: unknown to the caller, or not
-/// approved, in which case what it is instead is looked up. Anything else is said as it came.
+/// approved, in which case what it is instead is looked up (approved, should someone have
+/// approved it meanwhile). Anything else is said as it came.
 async fn not_revoked(client: &Client, id: &str, error: ClientError) -> UserError {
     let ClientError::Api { error: refusal, .. } = &error else {
         return error.into();
@@ -699,6 +705,12 @@ async fn not_revoked(client: &Client, id: &str, error: ClientError) -> UserError
     match refusal.code {
         api::ErrorCode::UnknownRequest => UserError::UnknownRequest(printable(id)),
         api::ErrorCode::NotApproved => match client.request(id).await {
+            Ok(request) if matches!(request.state, api::RequestState::Approved { .. }) => {
+                UserError::ApprovedSince {
+                    id: printable(&request.id),
+                    state: printable(&crate::render_state(&request.state)),
+                }
+            }
             Ok(request) => UserError::NotApproved {
                 id: printable(&request.id),
                 state: printable(&crate::render_state(&request.state)),
@@ -1204,6 +1216,25 @@ mod tests {
         assert_eq!(
             *sent.lock().unwrap(),
             ["POST /v1/requests/r3/revoke", "GET /v1/requests/r3"]
+        );
+        // Approved by someone between the two: it was not revoked, and can be now.
+        let approved = request_in(
+            "r3",
+            api::RequestState::Approved {
+                by: "alice".into(),
+                at: "2026-11-10T13:00:00Z".parse().unwrap(),
+                expires_at: None,
+            },
+        );
+        let (client, _) = answering_in_turn(vec![
+            ("409 Conflict", not_approved.clone()),
+            ("200 OK", serde_json::to_string(&approved).unwrap()),
+        ])
+        .await;
+        let error = request(&client, revoke("r3"), false).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "request r3 was not yet approved, so nothing was revoked; it is approved by alice now: run `mondenkind user request revoke r3` again to revoke it"
         );
 
         // Where that cannot be looked up, the refusal is said as ProxyBox said it.
