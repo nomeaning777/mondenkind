@@ -102,6 +102,7 @@ pub fn environment_router(state: ApiState) -> Router {
         .route(crate::jwt::DISCOVERY_PATH, get(issuer_discovery))
         .route("/v1/requests", get(list_own_requests).post(submit_request))
         .route("/v1/requests/{id}", get(get_own_request))
+        .route("/v1/requests/{id}/release", post(release_request))
         .route("/v1/secrets", get(list_secrets))
         .route("/v1/secrets/{name}", get(get_secret))
         .route("/v1/secrets/{name}/release", post(release_secret))
@@ -243,6 +244,7 @@ impl From<PolicyError> for ApiError {
             }
             PolicyError::Request(RequestError::NotPending(_)) => (S::CONFLICT, Code::NotPending),
             PolicyError::Request(RequestError::NotApproved(_)) => (S::CONFLICT, Code::NotApproved),
+            PolicyError::NotInForce { .. } => (S::CONFLICT, Code::NotInForce),
             PolicyError::Request(_) => (S::UNPROCESSABLE_ENTITY, Code::InvalidRequest),
             PolicyError::DuplicateRequest(_)
             | PolicyError::DuplicatePermissionSet(_)
@@ -1924,6 +1926,35 @@ async fn get_own_request(
         return Err(ApiError::unknown_request(&id));
     }
     Ok(Json(request_view(&policy, request)))
+}
+
+/// Gives back one of the environment's requests, approved and in force, once the work it was
+/// for is done: what it grants stops applying at once, and the value of a temporary secret it
+/// declares is forgotten. Another environment's request is unknown, as for
+/// [`get_own_request`]; one not in force is refused, saying what it is. The request as it
+/// now stands.
+async fn release_request(
+    State(ApiState {
+        policy,
+        notifications,
+        ..
+    }): State<ApiState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<String>,
+) -> ApiResult<api::PermissionRequest> {
+    let now = Timestamp::now();
+    let mut policy = write(&policy);
+    // Who asks first, as for `GET /v1/requests/{id}`: an address of no environment's is told
+    // so, whatever the id.
+    let environment = identify(&policy, peer.ip())?.clone();
+    let id = request_id(&id)?;
+    policy.release_request(&id, &environment, now)?;
+    info!(environment = %environment.id, request = %id, %peer, "permission request given back");
+    notifications.changed(&id);
+    Ok(Json(request_view(
+        &policy,
+        policy.request(&id).expect("given back just now"),
+    )))
 }
 
 // ---- admin routes ----
@@ -8140,5 +8171,140 @@ func main() {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(json["code"], "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn an_environment_gives_back_its_own_approval_in_force_and_nothing_else() {
+        let policy = policy();
+        let reaches = |policy: &SharedPolicy| {
+            read(policy)
+                .check_domain(
+                    &EnvironmentId::new("dev").unwrap(),
+                    &DomainName::parse("api.prod.example.net").unwrap(),
+                    Timestamp::now(),
+                )
+                .is_allowed()
+        };
+        let id = submit(
+            &policy,
+            json!({"items": [{"set": "prod"}], "reason": "deploy"}),
+        )
+        .await;
+        let path = format!("/v1/requests/{id}/release");
+
+        // Pending, it is not given back, and the refusal says what it is.
+        let (status, json) = env(&policy, DEV_IP, "POST", &path, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["code"], "not_in_force");
+        assert_eq!(
+            json["message"],
+            format!("request {id} is pending; only an approval in force is given back")
+        );
+
+        let (status, json) = admin(
+            &policy,
+            "POST",
+            &format!("/v1/requests/{id}/approve"),
+            Some(json!({"by": "alice", "expires_in": "1h"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(reaches(&policy));
+
+        // Another environment's request is unknown, as is one that does not exist.
+        for (peer, path) in [
+            (Ipv4Addr::new(10, 0, 0, 7), path.as_str()),
+            (DEV_IP, "/v1/requests/nope/release"),
+            (DEV_IP, "/v1/requests/Not%20An%20Id/release"),
+        ] {
+            let (status, json) = env(&policy, peer, "POST", path, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{peer} {path}: {json}");
+            assert_eq!(json["code"], "unknown_request");
+        }
+        // An address of no environment's is told so first, whatever the id, as by GET.
+        for path in [path.as_str(), "/v1/requests/Not%20An%20Id/release"] {
+            let (status, json) = env(&policy, STRANGER_IP, "POST", path, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {json}");
+            assert_eq!(json["code"], "unknown_environment");
+            let shown = path.trim_end_matches("/release");
+            let (status, json) = env(&policy, STRANGER_IP, "GET", shown, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{shown}: {json}");
+            assert_eq!(json["code"], "unknown_environment");
+        }
+        assert!(reaches(&policy));
+
+        // Its own environment gives it back: the grant ends at once, and the trail says so.
+        let (status, json) = env(&policy, DEV_IP, "POST", &path, None).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["id"], id);
+        assert_eq!(json["state"], "released");
+        assert!(json["at"].is_string());
+        assert!(!reaches(&policy));
+        let (_, json) = env(&policy, DEV_IP, "GET", &format!("/v1/requests/{id}"), None).await;
+        assert_eq!(json["state"], "released");
+        let released: Vec<_> = read(&policy)
+            .store()
+            .audit_since(Timestamp::UNIX_EPOCH, None)
+            .unwrap()
+            .into_iter()
+            .filter(|event| event.kind == "request.released")
+            .collect();
+        assert_eq!(released.len(), 1, "{released:?}");
+        assert_eq!(released[0].via.as_deref(), Some("environment"));
+        assert_eq!(released[0].environment.as_deref(), Some("dev"));
+        assert_eq!(released[0].subject.as_deref(), Some(id.as_str()));
+
+        // Once.
+        let (status, json) = env(&policy, DEV_IP, "POST", &path, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["code"], "not_in_force");
+        assert_eq!(
+            json["message"],
+            format!("request {id} is given back already; only an approval in force is given back")
+        );
+
+        // An approval past its expiry is still `approved` to GET, and has nothing to give back:
+        // refused as not in force, not as not approved.
+        let lapsed = submit(
+            &policy,
+            json!({"items": [{"set": "prod"}], "reason": "deploy"}),
+        )
+        .await;
+        let now = Timestamp::now();
+        let ended = now - SignedDuration::from_mins(30);
+        write(&policy)
+            .approve_request(
+                &RequestId::new(lapsed.as_str()).unwrap(),
+                &UserId::new("alice").unwrap(),
+                now - SignedDuration::from_hours(1),
+                Some(ended),
+                Via::AdminApi,
+            )
+            .unwrap();
+        let (_, json) = env(
+            &policy,
+            DEV_IP,
+            "GET",
+            &format!("/v1/requests/{lapsed}"),
+            None,
+        )
+        .await;
+        assert_eq!(json["state"], "approved");
+        let (status, json) = env(
+            &policy,
+            DEV_IP,
+            "POST",
+            &format!("/v1/requests/{lapsed}/release"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["code"], "not_in_force");
+        assert_eq!(
+            json["message"],
+            format!(
+                "request {lapsed} is approved until {ended}, which has passed; only an approval in force is given back"
+            )
+        );
     }
 }
