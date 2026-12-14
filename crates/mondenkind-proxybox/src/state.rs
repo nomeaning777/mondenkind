@@ -22,7 +22,7 @@ use mondenkind_store::{
     TemporarySecret, Via,
 };
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Shared, updatable policy. Approvals change it while the components keep reading it.
 pub type SharedPolicy = Arc<RwLock<PersistentPolicy>>;
@@ -206,7 +206,7 @@ impl PersistentPolicy {
         let owned = store.owned_secrets()?;
         let definitions = with_owned(&applied, &owned);
         let requests = store.requests()?;
-        let policy = build(&definitions, limits, None, requests);
+        let policy = build(&definitions, limits, None, requests, None);
         info!(
             permission_sets = definitions.permission_sets.len(),
             environments = definitions.environments.len(),
@@ -369,7 +369,8 @@ impl PersistentPolicy {
     fn rebuild(&mut self, definitions: Definitions) {
         let requests = self.policy.requests().cloned().collect();
         let (limits, bastion) = (self.policy.request_limits(), self.policy.bastion().cloned());
-        self.policy = build(&definitions, limits, bastion, requests);
+        let policy = build(&definitions, limits, bastion, requests, Some(&self.policy));
+        self.policy = policy;
         self.definitions = definitions;
         self.refresh_temporary_secrets();
     }
@@ -871,26 +872,48 @@ pub fn record_definitions(
 /// A policy from `definitions` with `requests` put back, and told what the configuration
 /// says: the limits on requests, and where the bastion is. `definitions` must have been
 /// validated with [`Definitions::policy`]; requests that no longer fit are kept as history.
+/// `previous` is the policy this one replaces, or `None` when the store is being loaded.
 fn build(
     definitions: &Definitions,
     limits: RequestLimits,
     bastion: Option<BastionAddress>,
     requests: Vec<PermissionRequest>,
+    previous: Option<&Policy>,
 ) -> Policy {
     let mut policy = definitions
         .policy()
         .expect("definitions were validated before they were stored");
     policy.set_request_limits(limits);
     policy.set_bastion(bastion);
+    let now = Timestamp::now();
     for request in requests {
         if policy.environment(&request.environment).is_none() {
-            warn!(request = %request.id, environment = %request.environment, "request refers to an environment that no longer exists");
+            if newly_orphaned(&request, previous, now) {
+                warn!(request = %request.id, environment = %request.environment, "request refers to an environment that no longer exists");
+            } else {
+                debug!(request = %request.id, environment = %request.environment, "request refers to an environment that no longer exists");
+            }
         }
         if let Err(error) = policy.restore_request(request) {
             warn!(%error, "could not restore a request");
         }
     }
     policy
+}
+
+/// Whether a request whose environment is missing is worth a warning: it still waits or
+/// still grants, and its environment was there in `previous`, the policy being replaced
+/// (when the store is being loaded there is none, and every such request is told once).
+/// The requests are kept either way, since an environment may be gone only for a moment;
+/// the policy is rebuilt often, and what was told when the environment went, or is only
+/// history, is not told again each time.
+fn newly_orphaned(request: &PermissionRequest, previous: Option<&Policy>, now: Timestamp) -> bool {
+    let live = match &request.state {
+        RequestState::Pending => true,
+        RequestState::Approved { expires_at, .. } => expires_at.is_none_or(|at| at > now),
+        _ => false,
+    };
+    live && previous.is_none_or(|previous| previous.environment(&request.environment).is_some())
 }
 
 #[cfg(test)]
@@ -1465,5 +1488,39 @@ mod tests {
             .unwrap();
         assert!(late.has_changed().unwrap());
         assert!(told());
+    }
+
+    #[test]
+    fn a_missing_environment_is_warned_of_when_it_goes_and_only_for_live_requests() {
+        let now = at("2026-11-06T10:05:00Z");
+        let with_dev = policy();
+        let without_dev = Policy::new(Vec::new(), BTreeMap::new(), Vec::new()).unwrap();
+        let pending = request("r1", at("2026-11-06T10:00:00Z"));
+
+        // When the store is loaded, and when the environment has just gone.
+        assert!(newly_orphaned(&pending, None, now));
+        assert!(newly_orphaned(&pending, Some(&with_dev), now));
+        // Not again on each later rebuild.
+        assert!(!newly_orphaned(&pending, Some(&without_dev), now));
+
+        // An approval counts while it lasts; what ended is history.
+        let mut approved = pending.clone();
+        approved
+            .approve(
+                alice(),
+                at("2026-11-06T10:01:00Z"),
+                Some(at("2026-11-06T10:10:00Z")),
+            )
+            .unwrap();
+        assert!(newly_orphaned(&approved, Some(&with_dev), now));
+        assert!(!newly_orphaned(
+            &approved,
+            Some(&with_dev),
+            at("2026-11-06T10:10:00Z")
+        ));
+        let mut expired = pending.clone();
+        expired.expire().unwrap();
+        assert!(!newly_orphaned(&expired, None, now));
+        assert!(!newly_orphaned(&expired, Some(&with_dev), now));
     }
 }
