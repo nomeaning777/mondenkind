@@ -6,7 +6,7 @@ cargo-deny = "0.22.3"
 dprint = "0.66.1"
 # The Dockerfile's Go image, which releases are built with, names the same version; change
 # both together (dockerfile-versions below fails while they differ).
-go = "1.27.4"
+go = "1.27.5"
 # Not in aqua, so `go install`ed: mise.lock has its version only, and Go's checksum database
 # checks what is downloaded.
 "go:golang.org/x/vuln/cmd/govulncheck" = "1.10.0"
