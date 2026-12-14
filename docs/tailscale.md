@@ -308,3 +308,18 @@ A request from anyone else's environment is answered with 404 `unknown_request`,
 did not exist. The limits are the ones Slack and the operator API apply: an approval may
 not outlast the permission set's `max_request_duration`, and only pending requests are
 decided.
+
+`mondenkind user request` lists the same requests and revokes approvals from the person's
+own device, on the same user API (`--api`, or `MONDENKIND_USER_API`):
+
+```sh
+export MONDENKIND_USER_API=http://mondenkind.tail1234.ts.net
+mondenkind user request list --state approved   # id, environment, state, what it asks for
+mondenkind user request revoke <id>             # request <id> from environment dev is revoked by alice
+```
+
+What the request grants stops applying at once, and the value of a temporary secret it
+declares is deleted. Only an approved request can be revoked: one in any other state is
+refused, and the CLI says which state it is in. A request from anyone else's environment is
+refused as unknown, as above. A refusal exits with a non-zero status. Approving and denying
+are not in the CLI; they are done in Slack or Matrix, or with the calls above.

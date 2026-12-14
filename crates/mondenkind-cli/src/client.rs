@@ -52,6 +52,20 @@ fn code(code: api::ErrorCode) -> String {
         .unwrap_or_else(|| format!("{code:?}"))
 }
 
+/// `text` as one segment of a path: every byte but letters, digits and `-._~` is
+/// percent-encoded, so that a `/`, `?` or `#` in what was typed cannot reach another route.
+fn path_segment(text: &str) -> String {
+    let mut segment = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            segment.push(char::from(byte));
+        } else {
+            segment.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    segment
+}
+
 /// Talks to one ProxyBox.
 #[derive(Clone, Debug)]
 pub struct Client {
@@ -443,6 +457,34 @@ impl Client {
         .await
     }
 
+    /// The requests from the environments the caller approves for, on the user API; only
+    /// those in `state` (`approved`, say) where given.
+    pub async fn approvers_requests(
+        &self,
+        state: Option<&str>,
+    ) -> Result<Vec<api::PermissionRequest>, ClientError> {
+        let path = match state {
+            Some(state) => format!(
+                "/requests?{}",
+                form_urlencoded::Serializer::new(String::new())
+                    .append_pair("state", state)
+                    .finish()
+            ),
+            None => "/requests".to_owned(),
+        };
+        self.call(Method::GET, &path, None::<&()>).await
+    }
+
+    /// Withdraws the approval of request `id`, on the user API: the request as it then is.
+    pub async fn revoke(&self, id: &str) -> Result<api::PermissionRequest, ClientError> {
+        self.call(
+            Method::POST,
+            &format!("/requests/{}/revoke", path_segment(id)),
+            None::<&()>,
+        )
+        .await
+    }
+
     /// Gives the value of the temporary secret request `id` declares, on the user API.
     pub async fn fill(
         &self,
@@ -507,15 +549,34 @@ pub(crate) mod tests {
 
     /// A ProxyBox that answers whatever it is asked with `status` and `body`.
     pub(crate) async fn answering(status: &'static str, body: String) -> Client {
+        answering_in_turn(vec![(status, body)]).await.0
+    }
+
+    /// The request lines a ProxyBox was sent, such as `POST /v1/requests/r1/revoke`, in order.
+    pub(crate) type Sent = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A ProxyBox that answers what it is asked with `answers` (status, body), one after the
+    /// other, and the last one again once they run out; and what it was sent.
+    pub(crate) async fn answering_in_turn(answers: Vec<(&'static str, String)>) -> (Client, Sent) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let sent = Sent::default();
+        let log = sent.clone();
         tokio::spawn(async move {
+            let mut turn = 0;
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = vec![0; 4096];
-                let _ = stream.read(&mut request).await.unwrap();
+                let read = stream.read(&mut request).await.unwrap();
+                let head = String::from_utf8_lossy(&request[..read]);
+                let line = head.lines().next().unwrap_or_default();
+                log.lock()
+                    .unwrap()
+                    .push(line.trim_end_matches(" HTTP/1.1").to_owned());
+                let (status, body) = &answers[turn];
+                turn = (turn + 1).min(answers.len() - 1);
                 let answer = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -523,10 +584,13 @@ pub(crate) mod tests {
                 stream.write_all(answer.as_bytes()).await.unwrap();
             }
         });
-        Client::new(format!("http://{address}").parse().unwrap())
+        (
+            Client::new(format!("http://{address}").parse().unwrap()),
+            sent,
+        )
     }
 
-    fn refusal(code: api::ErrorCode, message: &str) -> String {
+    pub(crate) fn refusal(code: api::ErrorCode, message: &str) -> String {
         serde_json::to_string(&api::Error {
             code,
             message: message.to_owned(),
@@ -575,5 +639,87 @@ pub(crate) mod tests {
                 status: StatusCode::INTERNAL_SERVER_ERROR
             })
         ));
+    }
+
+    /// A request of environment `dev`'s, in `state`.
+    pub(crate) fn request_in(id: &str, state: api::RequestState) -> api::PermissionRequest {
+        api::PermissionRequest {
+            id: id.into(),
+            environment: "dev".into(),
+            owner: Some("user:alice".into()),
+            items: vec![api::RequestedItem::Permission(api::Permission::Domain(
+                "api.example.com".into(),
+            ))],
+            reason: "deploy".into(),
+            requested_for: Some("2h".parse().unwrap()),
+            requested_at: "2026-11-10T12:00:00Z".parse().unwrap(),
+            max_duration: None,
+            state,
+        }
+    }
+
+    #[tokio::test]
+    async fn revoking_posts_to_the_request_and_reads_what_it_became() {
+        let revoked = api::RequestState::Revoked {
+            by: "alice".into(),
+            at: "2026-11-10T13:00:00Z".parse().unwrap(),
+        };
+        let body = serde_json::to_string(&request_in("r1", revoked)).unwrap();
+        let (client, sent) = answering_in_turn(vec![("200 OK", body)]).await;
+        let answer = client.revoke("r1").await.unwrap();
+        assert_eq!(answer.id, "r1");
+        assert!(
+            matches!(answer.state, api::RequestState::Revoked { ref by, .. } if by == "alice"),
+            "{answer:?}"
+        );
+        assert_eq!(*sent.lock().unwrap(), ["POST /v1/requests/r1/revoke"]);
+
+        // What was typed stays one segment of the path, whatever it holds.
+        client.revoke("a/b?c#d e").await.unwrap();
+        assert_eq!(
+            sent.lock().unwrap()[1],
+            "POST /v1/requests/a%2Fb%3Fc%23d%20e/revoke"
+        );
+
+        // A request the caller cannot see, and one that is not approved, are refusals that
+        // say so.
+        let unknown = refusal(api::ErrorCode::UnknownRequest, "unknown request r2");
+        let client = answering("404 Not Found", unknown).await;
+        assert!(matches!(
+            client.revoke("r2").await,
+            Err(ClientError::Api {
+                status: StatusCode::NOT_FOUND,
+                error: api::Error {
+                    code: api::ErrorCode::UnknownRequest,
+                    ..
+                },
+            })
+        ));
+        let pending = refusal(api::ErrorCode::NotApproved, "request r3 is not approved");
+        let client = answering("409 Conflict", pending).await;
+        assert!(matches!(
+            client.revoke("r3").await,
+            Err(ClientError::Api {
+                status: StatusCode::CONFLICT,
+                error: api::Error {
+                    code: api::ErrorCode::NotApproved,
+                    ..
+                },
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_approver_lists_requests_in_a_state_or_all_of_them() {
+        let body =
+            serde_json::to_string(&vec![request_in("r1", api::RequestState::Pending)]).unwrap();
+        let (client, sent) = answering_in_turn(vec![("200 OK", body)]).await;
+        let all = client.approvers_requests(None).await.unwrap();
+        assert_eq!(all.len(), 1);
+        client.approvers_requests(Some("approved")).await.unwrap();
+        assert_eq!(
+            *sent.lock().unwrap(),
+            ["GET /v1/requests", "GET /v1/requests?state=approved"]
+        );
     }
 }

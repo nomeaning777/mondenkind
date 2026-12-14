@@ -146,8 +146,9 @@ enum Command {
     /// that does it all again at boot. Idempotent.
     Setup(setup::SetupArgs),
     /// For people, from their own devices on the tailnet: the secrets you keep, yours and
-    /// your groups', which environments holding a set that names them get. Talks to
-    /// ProxyBox's user API (--api, or MONDENKIND_USER_API).
+    /// your groups', which environments holding a set that names them get, and the requests
+    /// from the environments you approve for. Talks to ProxyBox's user API (--api, or
+    /// MONDENKIND_USER_API).
     User(user::UserArgs),
 }
 
@@ -2742,6 +2743,50 @@ mod tests {
         assert!(
             matches!(cli.command, Command::Secret(SecretCommand::Release { ref name }) if name == "temporary-db")
         );
+    }
+
+    #[test]
+    fn people_revoke_approvals_by_id_and_list_requests_in_a_state_the_api_knows() {
+        use user::{RequestCommand, RequestStateName, UserArgs, UserCommand};
+        let cli = Cli::try_parse_from(["mondenkind", "user", "request", "revoke", "r1"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::User(UserArgs {
+                command: UserCommand::Request(RequestCommand::Revoke { ref request }),
+                ..
+            }) if request == "r1"
+        ));
+        let cli = Cli::try_parse_from([
+            "mondenkind",
+            "user",
+            "request",
+            "list",
+            "--state",
+            "approved",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::User(UserArgs {
+                command: UserCommand::Request(RequestCommand::List {
+                    state: Some(RequestStateName::Approved)
+                }),
+                ..
+            })
+        ));
+        for line in [
+            &["mondenkind", "user", "request", "revoke"][..],
+            &[
+                "mondenkind",
+                "user",
+                "request",
+                "list",
+                "--state",
+                "granted",
+            ][..],
+        ] {
+            assert!(Cli::try_parse_from(line).is_err(), "{line:?}");
+        }
     }
 
     #[test]

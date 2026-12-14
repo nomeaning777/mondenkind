@@ -213,7 +213,10 @@ work. What it asks for says where the value would be sent (`sent to` the host, i
 header) or that the environment reads it, so that you can check this before giving the
 value.
 
-Matrix has no way to revoke an approval: it is revoked over the user API or the admin API.
+Matrix has no way to revoke an approval. Revoke it from your own device with
+`mondenkind user request revoke <id>`; `mondenkind user request list --state approved` shows
+the ids (`docs/tailscale.md`, "Deciding requests"). The user API and the admin API revoke it
+as well.
 
 Whatever a request says is shown as text. Most of it is written by the environment that
 asks: the reason and what it asks for. All of it is HTML-escaped, and the message mentions
