@@ -651,7 +651,7 @@ pub(crate) mod tests {
 
         // A refusal is said as ProxyBox said it, with what the request is.
         let said = refusal(
-            api::ErrorCode::NotApproved,
+            api::ErrorCode::NotInForce,
             "request r2 is pending; only an approval in force is given back",
         );
         let client = answering("409 Conflict", said).await;
@@ -665,7 +665,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(
             refused.to_string(),
-            "request r2 is pending; only an approval in force is given back (not_approved)"
+            "request r2 is pending; only an approval in force is given back (not_in_force)"
         );
     }
 }

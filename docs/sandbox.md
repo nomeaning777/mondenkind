@@ -180,7 +180,7 @@ stops applying at once, the value of a temporary secret it declares is deleted, 
 request is `released`. Only the environment's own requests are given back: another
 environment's, and one that does not exist, are `404 unknown_request`. Only an approval in
 force is: a request that is pending, denied, expired, revoked or given back already, or
-approved but past its expiry, is `409 not_approved`, and the message says which.
+approved but past its expiry, is `409 not_in_force`, and the message says which.
 
 ## Secrets
 

@@ -243,9 +243,8 @@ impl From<PolicyError> for ApiError {
                 (S::UNPROCESSABLE_ENTITY, Code::InvalidRequest)
             }
             PolicyError::Request(RequestError::NotPending(_)) => (S::CONFLICT, Code::NotPending),
-            PolicyError::Request(RequestError::NotApproved(_)) | PolicyError::NotInForce { .. } => {
-                (S::CONFLICT, Code::NotApproved)
-            }
+            PolicyError::Request(RequestError::NotApproved(_)) => (S::CONFLICT, Code::NotApproved),
+            PolicyError::NotInForce { .. } => (S::CONFLICT, Code::NotInForce),
             PolicyError::Request(_) => (S::UNPROCESSABLE_ENTITY, Code::InvalidRequest),
             PolicyError::DuplicateRequest(_)
             | PolicyError::DuplicatePermissionSet(_)
@@ -1943,10 +1942,12 @@ async fn release_request(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(id): Path<String>,
 ) -> ApiResult<api::PermissionRequest> {
-    let id = request_id(&id)?;
     let now = Timestamp::now();
     let mut policy = write(&policy);
+    // Who asks first, as for `GET /v1/requests/{id}`: an address of no environment's is told
+    // so, whatever the id.
     let environment = identify(&policy, peer.ip())?.clone();
+    let id = request_id(&id)?;
     policy.release_request(&id, &environment, now)?;
     info!(environment = %environment.id, request = %id, %peer, "permission request given back");
     notifications.changed(&id);
@@ -8194,7 +8195,7 @@ func main() {
         // Pending, it is not given back, and the refusal says what it is.
         let (status, json) = env(&policy, DEV_IP, "POST", &path, None).await;
         assert_eq!(status, StatusCode::CONFLICT, "{json}");
-        assert_eq!(json["code"], "not_approved");
+        assert_eq!(json["code"], "not_in_force");
         assert_eq!(
             json["message"],
             format!("request {id} is pending; only an approval in force is given back")
@@ -8220,8 +8221,16 @@ func main() {
             assert_eq!(status, StatusCode::NOT_FOUND, "{peer} {path}: {json}");
             assert_eq!(json["code"], "unknown_request");
         }
-        let (status, _) = env(&policy, STRANGER_IP, "POST", &path, None).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        // An address of no environment's is told so first, whatever the id, as by GET.
+        for path in [path.as_str(), "/v1/requests/Not%20An%20Id/release"] {
+            let (status, json) = env(&policy, STRANGER_IP, "POST", path, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {json}");
+            assert_eq!(json["code"], "unknown_environment");
+            let shown = path.trim_end_matches("/release");
+            let (status, json) = env(&policy, STRANGER_IP, "GET", shown, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{shown}: {json}");
+            assert_eq!(json["code"], "unknown_environment");
+        }
         assert!(reaches(&policy));
 
         // Its own environment gives it back: the grant ends at once, and the trail says so.
@@ -8248,10 +8257,54 @@ func main() {
         // Once.
         let (status, json) = env(&policy, DEV_IP, "POST", &path, None).await;
         assert_eq!(status, StatusCode::CONFLICT, "{json}");
-        assert_eq!(json["code"], "not_approved");
+        assert_eq!(json["code"], "not_in_force");
         assert_eq!(
             json["message"],
             format!("request {id} is given back already; only an approval in force is given back")
+        );
+
+        // An approval past its expiry is still `approved` to GET, and has nothing to give back:
+        // refused as not in force, not as not approved.
+        let lapsed = submit(
+            &policy,
+            json!({"items": [{"set": "prod"}], "reason": "deploy"}),
+        )
+        .await;
+        let now = Timestamp::now();
+        let ended = now - SignedDuration::from_mins(30);
+        write(&policy)
+            .approve_request(
+                &RequestId::new(lapsed.as_str()).unwrap(),
+                &UserId::new("alice").unwrap(),
+                now - SignedDuration::from_hours(1),
+                Some(ended),
+                Via::AdminApi,
+            )
+            .unwrap();
+        let (_, json) = env(
+            &policy,
+            DEV_IP,
+            "GET",
+            &format!("/v1/requests/{lapsed}"),
+            None,
+        )
+        .await;
+        assert_eq!(json["state"], "approved");
+        let (status, json) = env(
+            &policy,
+            DEV_IP,
+            "POST",
+            &format!("/v1/requests/{lapsed}/release"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{json}");
+        assert_eq!(json["code"], "not_in_force");
+        assert_eq!(
+            json["message"],
+            format!(
+                "request {lapsed} is approved until {ended}, which has passed; only an approval in force is given back"
+            )
         );
     }
 }

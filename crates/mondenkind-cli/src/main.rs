@@ -776,6 +776,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
             ..
         } => {
             let request = client.release_request(&id).await?;
+            // What giving it back takes from the variables and the git configuration, at
+            // once rather than at the watcher's next turn.
+            watch::refresh_now(&client).await;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&request)?);
             } else {
@@ -1229,6 +1232,8 @@ async fn secret(client: &Client, command: SecretCommand, json: bool) -> Result<E
         }
         SecretCommand::Release { name } => {
             let request = client.release_secret(&name).await?;
+            // As for `requests release`.
+            watch::refresh_now(client).await;
             if json {
                 println!("{}", serde_json::to_string_pretty(&request)?);
             } else {

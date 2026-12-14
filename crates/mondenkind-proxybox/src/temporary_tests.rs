@@ -993,7 +993,7 @@ async fn a_request_given_back_by_its_id_takes_its_secret_along() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, json) = world.env(DEV, "POST", &path, None).await;
     assert_eq!(status, StatusCode::CONFLICT, "{json}");
-    assert_eq!(json["code"], "not_approved");
+    assert_eq!(json["code"], "not_in_force");
 }
 
 #[tokio::test]

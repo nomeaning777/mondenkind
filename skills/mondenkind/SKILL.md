@@ -68,7 +68,8 @@ access with the `mondenkind` command:
    | exit | meaning                                | what to do                                                                                            |
    | ---- | -------------------------------------- | ----------------------------------------------------------------------------------------------------- |
    | 0    | approved                               | retry the command that failed; a variable the grant adds needs `eval "$(mondenkind env)"` first       |
-   | 3    | denied, revoked or given back          | read the reason in the output, do not ask again for the same thing; find another way or tell the user |
+   | 3    | denied or revoked by the owner         | read the reason in the output, do not ask again for the same thing; find another way or tell the user |
+   | 3    | given back by this environment         | it was given back from here (step 5), not refused; ask again if it is still needed                    |
    | 4    | expired undecided                      | nobody answered in time; tell the user                                                                |
    | 5    | still pending when `--timeout` ran out | the request is still open; check later with `mondenkind requests`                                     |
    | 1    | error                                  | read the message; `not_requestable` means that set is not available to this environment               |

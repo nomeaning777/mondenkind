@@ -1274,6 +1274,9 @@ pub enum ErrorCode {
     /// The request is not in a state that allows the operation.
     NotPending,
     NotApproved,
+    /// The request is not in force, so there is nothing to give back: not approved, or
+    /// approved but past its expiry, among other things. The message says which.
+    NotInForce,
     /// The deciding user is not the environment's approver.
     NotAnApprover,
     /// The environment has nobody who can decide its requests.
@@ -1505,6 +1508,10 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ErrorCode::NotAnApprover).unwrap(),
             json!("not_an_approver")
+        );
+        assert_eq!(
+            serde_json::to_value(ErrorCode::NotInForce).unwrap(),
+            json!("not_in_force")
         );
     }
 
