@@ -308,7 +308,7 @@ pub enum UserError {
     NotApproved { id: String, state: String },
     /// Approved between being refused and being looked up.
     #[error(
-        "request {id} was not yet approved, so nothing was revoked; it is {state} now: run `mondenkind user request revoke {id}` again to revoke it"
+        "request {id} was not yet approved, so nothing was revoked; it is {state} now: run the same command again to revoke it"
     )]
     ApprovedSince { id: String, state: String },
     #[error(transparent)]
@@ -1234,7 +1234,7 @@ mod tests {
         let error = request(&client, revoke("r3"), false).await.unwrap_err();
         assert_eq!(
             error.to_string(),
-            "request r3 was not yet approved, so nothing was revoked; it is approved by alice now: run `mondenkind user request revoke r3` again to revoke it"
+            "request r3 was not yet approved, so nothing was revoked; it is approved by alice now: run the same command again to revoke it"
         );
 
         // Where that cannot be looked up, the refusal is said as ProxyBox said it.
