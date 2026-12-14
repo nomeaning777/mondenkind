@@ -508,10 +508,29 @@ impl PersistentPolicy {
         else {
             return Ok(None);
         };
-        self.policy.release_request(&id, &environment.id, at)?;
-        self.changed();
-        self.record_ending(&id, at, Via::Environment, Forgotten::Released, None)?;
+        self.release_request(&id, environment, at)?;
         Ok(Some(id))
+    }
+
+    /// Gives back request `id`, approved and in force, for `environment`, which made it; its
+    /// grants stop applying at once, and the value of a temporary secret it declares is
+    /// forgotten in the same write. Recorded as through the environment.
+    pub fn release_request(
+        &mut self,
+        id: &RequestId,
+        environment: &IsolatedEnvironment,
+        at: Timestamp,
+    ) -> Result<(), WriteError> {
+        self.policy.release_request(id, &environment.id, at)?;
+        self.changed();
+        if self
+            .policy
+            .request(id)
+            .is_some_and(|request| request.temporary_secret().is_some())
+        {
+            return self.record_ending(id, at, Via::Environment, Forgotten::Released, None);
+        }
+        self.record(id, at, Via::Environment)
     }
 
     /// The request in force at `now` that brought `owner`'s temporary secret `name`, if any.

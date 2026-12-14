@@ -1,6 +1,6 @@
 ---
 name: mondenkind
-description: Network access from inside a mondenkind environment. Use when a host does not resolve, a request gets 403 or CONNECT fails, a token or MCP server is needed, a tool rejects the certificate issuer, an SSH login needs a key or goes through a bastion, or another environment (another agent's, say) is to be reached or served. Explains how to see what ProxyBox refused and what to ask for (`mondenkind env-log`), ask the owner for more with `mondenkind request`, use secrets and MCP servers through ProxyBox, and trust its CA.
+description: Network access from inside a mondenkind environment. Use when a host does not resolve, a request gets 403 or CONNECT fails, a token or MCP server is needed, a tool rejects the certificate issuer, an SSH login needs a key or goes through a bastion, or another environment (another agent's, say) is to be reached or served. Explains how to see what ProxyBox refused and what to ask for (`mondenkind env-log`), ask the owner for more with `mondenkind request` and give it back when the work is done, use secrets and MCP servers through ProxyBox, and trust its CA.
 ---
 
 # Network access in a mondenkind environment
@@ -74,6 +74,19 @@ access with the `mondenkind` command:
    | 1    | error                                  | read the message; `not_requestable` means that set is not available to this environment               |
 
    `mondenkind requests` lists your requests; `mondenkind requests <id>` shows one.
+
+5. When the task is done, give back what was approved for it instead of leaving it until it
+   expires:
+
+   ```sh
+   mondenkind requests                  # find the id of the request
+   mondenkind requests release <id>     # give it back
+   ```
+
+   What it grants stops at once, so give it back only when nothing still running needs it;
+   if you turn out to need it after all, ask again. Only an approved request that has not
+   expired can be given back: for any other the error says what the request is (pending,
+   denied, expired, revoked, given back already).
 
 Credentials work the same way. Never ask the user to paste a token; check what the
 environment already holds and ask for the rest:
@@ -179,12 +192,13 @@ export PULUMI_ACCESS_TOKEN=mondenkind-injected   # once approved
   value you read may stay after the request ends.
 - The owner approves by giving the value, on their own device; `--wait` returns once they
   have. Then `mondenkind secret list` shows it as `temporary`, with the time it ends.
-- When the work is done, give it back: `mondenkind secret release temporary-pulumi`. It is
-  gone at the end of `--for` anyway.
+- When the work is done, give it back: `mondenkind secret release temporary-pulumi`, or
+  `mondenkind requests release <id>` with the request's id. It is gone at the end of `--for`
+  anyway.
 
-Keep requests specific: one task's worth of access, not everything you might ever need.
-Approvals expire; if a host stops working after a while, check `mondenkind requests` and ask
-again if needed.
+Keep requests specific: one task's worth of access, not everything you might ever need, and
+give each back when its task is done (step 5). Approvals expire; if a host stops working
+after a while, check `mondenkind requests` and ask again if needed.
 
 Some hosts are allowed only in part (certain methods and paths), and some get a credential
 that ProxyBox adds to your requests itself. Those connections carry a certificate from

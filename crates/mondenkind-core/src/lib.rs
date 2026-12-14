@@ -46,8 +46,9 @@ pub use permission::Permission;
 pub use permission_set::{EnvValue, PermissionSet};
 pub use policy::{
     AccessMode, Attachment, DEFAULT_TEMPORARY_SECRET_MAX_DURATION, Decision, DenyReason,
-    EnvironmentDecision, EnvironmentDenied, Injected, JwtDenied, JwtIdentity, JwtInjected, Policy,
-    PolicyError, ReachedEnvironment, RequestLimits, SecretLookupError, TemporarySecretProblem,
+    EnvironmentDecision, EnvironmentDenied, Injected, JwtDenied, JwtIdentity, JwtInjected,
+    OutOfForce, Policy, PolicyError, ReachedEnvironment, RequestLimits, SecretLookupError,
+    TemporarySecretProblem,
 };
 pub use principal::{Principal, PrincipalError};
 pub use redirect::{LoopbackError, LoopbackRedirect};

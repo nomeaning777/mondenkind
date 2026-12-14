@@ -964,6 +964,39 @@ async fn an_environment_gives_its_secret_back() {
 }
 
 #[tokio::test]
+async fn a_request_given_back_by_its_id_takes_its_secret_along() {
+    let world = proxybox().await;
+    let id = filled(&world).await;
+    let path = format!("/v1/requests/{id}/release");
+    // Not another environment's to give back, of the owner's or not.
+    for peer in [DEV2, OTHER] {
+        let (status, json) = world.env(peer, "POST", &path, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{json}");
+        assert_eq!(json["code"], "unknown_request");
+    }
+    assert_eq!(world.kept(), vec![id.clone()]);
+
+    let (status, json) = world.env(DEV, "POST", &path, None).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["state"], "released");
+    assert!(world.kept().is_empty());
+    assert!(!world.holds("user:alice", "temporary-pulumi"));
+    assert!(world.authorization(DEV, "api.pulumi.com").await.is_err());
+    forgotten(&world, &id, "released", None);
+    let released = world.audited("request.released");
+    assert_eq!(released.len(), 1, "{released:?}");
+    assert_eq!(released[0].via.as_deref(), Some("environment"));
+    // Neither the name nor the request is given back twice.
+    let (status, _) = world
+        .env(DEV, "POST", "/v1/secrets/temporary-pulumi/release", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, json) = world.env(DEV, "POST", &path, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{json}");
+    assert_eq!(json["code"], "not_approved");
+}
+
+#[tokio::test]
 async fn the_value_goes_when_its_environment_does_and_the_approval_stays_on_record() {
     // The environment is gone.
     let world = proxybox().await;

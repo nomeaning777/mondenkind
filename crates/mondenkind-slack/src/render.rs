@@ -1052,6 +1052,12 @@ mod tests {
                 "revoked",
                 "Revoked by alice",
             ),
+            // Any request the environment gives back, a temporary secret or none.
+            (
+                RequestState::Released { at },
+                "released",
+                "Given back by the environment on <!date^1793959500^",
+            ),
         ];
         for (state, name, expected) in cases {
             let message = render(&request(state));

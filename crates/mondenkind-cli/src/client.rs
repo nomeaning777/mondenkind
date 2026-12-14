@@ -52,6 +52,20 @@ fn code(code: api::ErrorCode) -> String {
         .unwrap_or_else(|| format!("{code:?}"))
 }
 
+/// `text` as one segment of a path: every byte but letters, digits and `-._~` is
+/// percent-encoded, so that a `/`, `?` or `#` in what was typed cannot reach another route.
+fn path_segment(text: &str) -> String {
+    let mut segment = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            segment.push(char::from(byte));
+        } else {
+            segment.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    segment
+}
+
 /// Talks to one ProxyBox.
 #[derive(Clone, Debug)]
 pub struct Client {
@@ -443,6 +457,17 @@ impl Client {
         .await
     }
 
+    /// Gives back request `id`, one of the environment's, approved and in force: the request
+    /// as it then is.
+    pub async fn release_request(&self, id: &str) -> Result<api::PermissionRequest, ClientError> {
+        self.call(
+            Method::POST,
+            &format!("/requests/{}/release", path_segment(id)),
+            None::<&()>,
+        )
+        .await
+    }
+
     /// Gives the value of the temporary secret request `id` declares, on the user API.
     pub async fn fill(
         &self,
@@ -575,5 +600,72 @@ pub(crate) mod tests {
                 status: StatusCode::INTERNAL_SERVER_ERROR
             })
         ));
+    }
+
+    /// The request line of the one call made to a ProxyBox that answers it with `body`, and
+    /// what the client made of the answer.
+    async fn one_call<T>(body: &'static str, call: impl AsyncFnOnce(Client) -> T) -> (String, T) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let read = stream.read(&mut request).await.unwrap();
+            let line = String::from_utf8_lossy(&request[..read])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(" HTTP/1.1")
+                .to_owned();
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            line
+        });
+        let answer = call(Client::new(format!("http://{address}").parse().unwrap())).await;
+        (served.await.unwrap(), answer)
+    }
+
+    #[tokio::test]
+    async fn giving_a_request_back_posts_to_it_and_reads_what_it_became() {
+        const RELEASED: &str = r#"{"id":"r1","environment":"dev","items":[{"set":"prod"}],"reason":"deploy","requested_at":"2026-11-10T12:00:00Z","state":"released","at":"2026-11-10T13:00:00Z"}"#;
+        let (line, answer) =
+            one_call(RELEASED, async |client| client.release_request("r1").await).await;
+        assert_eq!(line, "POST /v1/requests/r1/release");
+        let request = answer.unwrap();
+        assert_eq!(request.id, "r1");
+        assert!(
+            matches!(request.state, api::RequestState::Released { .. }),
+            "{request:?}"
+        );
+        // What was typed stays one segment of the path, whatever it holds.
+        let (line, _) = one_call(RELEASED, async |client| {
+            client.release_request("a/b?c#d e").await
+        })
+        .await;
+        assert_eq!(line, "POST /v1/requests/a%2Fb%3Fc%23d%20e/release");
+
+        // A refusal is said as ProxyBox said it, with what the request is.
+        let said = refusal(
+            api::ErrorCode::NotApproved,
+            "request r2 is pending; only an approval in force is given back",
+        );
+        let client = answering("409 Conflict", said).await;
+        let refused = client.release_request("r2").await.unwrap_err();
+        assert!(matches!(
+            refused,
+            ClientError::Api {
+                status: StatusCode::CONFLICT,
+                ..
+            }
+        ));
+        assert_eq!(
+            refused.to_string(),
+            "request r2 is pending; only an approval in force is given back (not_approved)"
+        );
     }
 }

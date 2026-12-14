@@ -51,10 +51,14 @@ struct Cli {
 enum Command {
     /// Show this environment, what it holds and what it may ask for.
     Status,
-    /// List this environment's permission requests, or show one.
+    /// List this environment's permission requests, or show one; give one back once the work
+    /// it was for is done (`release`).
+    #[command(args_conflicts_with_subcommands = true)]
     Requests {
         /// Id of the request to show.
         id: Option<String>,
+        #[command(subcommand)]
+        command: Option<RequestsCommand>,
     },
     /// What became of this environment's attempts, newest first: what ProxyBox refused,
     /// what was allowed but failed, what went through, and what to do about each.
@@ -230,6 +234,18 @@ struct RequestArgs {
 }
 
 #[derive(Debug, Subcommand)]
+enum RequestsCommand {
+    /// Give back one of this environment's requests, approved and not expired, once the work
+    /// it was for is done: what it grants stops applying at once, and the value of a
+    /// temporary secret it declares is forgotten. Ask again should it be needed after all.
+    /// What was read of a secret is not taken back by this.
+    Release {
+        /// The request's id, as `mondenkind requests` lists it.
+        id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum SecretCommand {
     /// List the secrets this environment may read.
     List,
@@ -251,7 +267,8 @@ enum SecretCommand {
     },
     /// Give back a temporary secret this environment holds, once the work it was for is
     /// done: the request that brought it ends, as if revoked, and ProxyBox forgets the
-    /// value. What was read of it is not taken back by this.
+    /// value, as `mondenkind requests release` of that request does. What was read of it is
+    /// not taken back by this.
     Release {
         /// Its name, as `secret list` shows it or bare.
         name: String,
@@ -754,7 +771,25 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 print!("{}", render_status(&environment));
             }
         }
-        Command::Requests { id: Some(id) } => {
+        Command::Requests {
+            command: Some(RequestsCommand::Release { id }),
+            ..
+        } => {
+            let request = client.release_request(&id).await?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&request)?);
+            } else {
+                println!(
+                    "gave back request {}, which asked for {}",
+                    request.id,
+                    render_items(&request.items).join(", ")
+                );
+            }
+        }
+        Command::Requests {
+            id: Some(id),
+            command: None,
+        } => {
             let request = client.request(&id).await?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&request)?);
@@ -762,7 +797,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
                 print!("{}", render_request(&request));
             }
         }
-        Command::Requests { id: None } => {
+        Command::Requests {
+            id: None,
+            command: None,
+        } => {
             let requests = client.requests().await?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&requests)?);
@@ -2742,6 +2780,35 @@ mod tests {
         assert!(
             matches!(cli.command, Command::Secret(SecretCommand::Release { ref name }) if name == "temporary-db")
         );
+    }
+
+    #[test]
+    fn requests_are_listed_shown_and_given_back_by_id() {
+        let parse = |line: &[&str]| Cli::try_parse_from(line).map(|cli| cli.command);
+        assert!(matches!(
+            parse(&["mondenkind", "requests"]),
+            Ok(Command::Requests {
+                id: None,
+                command: None
+            })
+        ));
+        assert!(matches!(
+            parse(&["mondenkind", "requests", "r1"]),
+            Ok(Command::Requests { id: Some(ref id), command: None }) if id == "r1"
+        ));
+        assert!(matches!(
+            parse(&["mondenkind", "requests", "release", "r1"]),
+            Ok(Command::Requests {
+                id: None,
+                command: Some(RequestsCommand::Release { ref id }),
+            }) if id == "r1"
+        ));
+        for line in [
+            &["mondenkind", "requests", "release"][..],
+            &["mondenkind", "requests", "r1", "release", "r1"][..],
+        ] {
+            assert!(parse(line).is_err(), "{line:?}");
+        }
     }
 
     #[test]

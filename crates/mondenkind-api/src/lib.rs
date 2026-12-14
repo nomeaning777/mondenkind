@@ -151,8 +151,9 @@ pub enum RequestState {
         by: String,
         at: Timestamp,
     },
-    /// Given back by the environment that asked: only a request that declares a temporary
-    /// secret is.
+    /// Given back by the environment that asked, while it was in force
+    /// (`POST /v1/requests/{id}/release`, or `POST /v1/secrets/{name}/release` for the request
+    /// that brought a temporary secret).
     Released {
         at: Timestamp,
     },
