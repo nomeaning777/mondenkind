@@ -990,13 +990,15 @@ pub struct GroupConfig {
 #[serde(deny_unknown_fields)]
 pub struct SecretConfig {
     /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app`,
-    /// `google-oauth-client` or `pagerduty-app`.
+    /// `google-oauth-client`, `pagerduty-app` or `kubernetes-service-account`.
     #[serde(default)]
     pub kind: Option<String>,
     /// File holding the value; read when the secret is used. The private key (PEM) for a
     /// GitHub App, the client secret for a GitHub App as an OAuth client, for a Google OAuth
-    /// client and for a PagerDuty App.
-    pub file: PathBuf,
+    /// client and for a PagerDuty App. Every kind but `kubernetes-service-account`, whose
+    /// tokens ProxyBox asks the cluster for, has one.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
     #[serde(default)]
     pub description: String,
     /// Whether the value is handed out to environments that hold the secret (`mondenkind
@@ -1034,6 +1036,13 @@ pub struct SecretConfig {
     /// through it.
     #[serde(default)]
     pub redirect_uri: Option<String>,
+    /// `kubernetes-service-account` only: the namespace of the service account.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// `kubernetes-service-account` only: the service account whose tokens are put into
+    /// requests.
+    #[serde(default)]
+    pub service_account: Option<String>,
 }
 
 /// One installation of a GitHub App.
@@ -1401,6 +1410,13 @@ fn secret_specs(
                 "subdomain, region, scopes and redirect_uri are for pagerduty-app, not {kind_name}"
             )));
         }
+        let has_account_fields = config.namespace.is_some() || config.service_account.is_some();
+        if has_account_fields && kind_name != KUBERNETES_SERVICE_ACCOUNT {
+            return Err(fields_error(format!(
+                "namespace and service_account are for {KUBERNETES_SERVICE_ACCOUNT}, not {kind_name}"
+            )));
+        }
+
         let json = match kind_name {
             "github-app" => {
                 if config.client_id.is_some() {
@@ -1496,6 +1512,25 @@ fn secret_specs(
                     "an ssh-key is made by ProxyBox for its owner (mondenkind user ssh-key create), not read from a file".to_owned(),
                 ));
             }
+            KUBERNETES_SERVICE_ACCOUNT => {
+                if has_app_fields || config.host.is_some() || config.client_id.is_some() {
+                    return Err(fields_error(format!(
+                        "app_id, installations, default, host and client_id are for github-app, github-oauth-app, google-oauth-client and pagerduty-app, not {KUBERNETES_SERVICE_ACCOUNT}"
+                    )));
+                }
+                let (Some(namespace), Some(service_account)) =
+                    (config.namespace.clone(), config.service_account.clone())
+                else {
+                    return Err(fields_error(format!(
+                        "a {KUBERNETES_SERVICE_ACCOUNT} needs namespace and service_account"
+                    )));
+                };
+                serde_json::to_string(&mondenkind_store::KubernetesServiceAccount {
+                    namespace,
+                    service_account,
+                })
+                .expect("plain data")
+            }
             _ => {
                 if has_app_fields || config.host.is_some() || config.client_id.is_some() {
                     return Err(fields_error(format!(
@@ -1512,6 +1547,20 @@ fn secret_specs(
                 source,
             }
         })?;
+        let source = match (kind.is_declared_only(), config.file) {
+            (true, None) => SecretSource::Issued,
+            (true, Some(_)) => {
+                return Err(fields_error(format!(
+                    "a {kind_name} has no file: ProxyBox asks the cluster for its tokens"
+                )));
+            }
+            (false, Some(file)) => SecretSource::File(file),
+            (false, None) => {
+                return Err(fields_error(format!(
+                    "file is missing: a secret of kind {kind_name} is read from one"
+                )));
+            }
+        };
         if config.readable && !kind.may_be_readable() {
             return Err(DefinitionsError::SecretFields {
                 owner: owner.to_string(),
@@ -1526,7 +1575,7 @@ fn secret_specs(
             secret_name,
             SecretSpec {
                 kind,
-                source: SecretSource::File(config.file),
+                source,
                 description: config.description,
                 readable: config.readable,
             },
@@ -1534,6 +1583,9 @@ fn secret_specs(
     }
     Ok(secrets)
 }
+
+/// The kind whose tokens ProxyBox asks the cluster for.
+const KUBERNETES_SERVICE_ACCOUNT: &str = "kubernetes-service-account";
 
 /// `[A-Za-z_][A-Za-z0-9_]*`: what every shell accepts as a variable name.
 fn is_env_name(value: &str) -> bool {
@@ -4180,6 +4232,74 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
     }
 
     #[test]
+    fn a_kubernetes_service_account_is_declared_without_a_file_and_never_handed_out() {
+        let parsed = definitions(
+            "[users.alice.secrets.kube]\nkind = \"kubernetes-service-account\"\nnamespace = \"agents\"\nservice_account = \"alice\"\n",
+        )
+        .unwrap();
+        let spec = parsed
+            .secret(
+                &Principal::User(mondenkind_core::UserId::new("alice").unwrap()),
+                &SecretName::new("kube").unwrap(),
+            )
+            .unwrap();
+        assert_eq!(spec.source, SecretSource::Issued);
+        assert_eq!(
+            spec.kind,
+            SecretKind::KubernetesServiceAccount(
+                mondenkind_store::KubernetesServiceAccount::new("agents", "alice").unwrap()
+            )
+        );
+        assert!(!spec.readable);
+        for (fields, says) in [
+            (
+                "namespace = \"agents\"\nservice_account = \"alice\"\nfile = \"/t\"\n",
+                "has no file",
+            ),
+            (
+                "namespace = \"agents\"\n",
+                "needs namespace and service_account",
+            ),
+            (
+                "namespace = \"agents\"\nservice_account = \"alice\"\nreadable = true\n",
+                "never handed out",
+            ),
+            (
+                "namespace = \"agents\"\nservice_account = \"alice\"\nclient_id = \"x\"\n",
+                "not kubernetes-service-account",
+            ),
+            (
+                "namespace = \"Agents\"\nservice_account = \"alice\"\n",
+                "is not a namespace's name",
+            ),
+        ] {
+            let error = definitions(&format!(
+                "[users.alice.secrets.kube]\nkind = \"kubernetes-service-account\"\n{fields}"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(says), "{fields}: {error}");
+        }
+        // The account's fields are for it alone, and every other kind still has its file.
+        let error = definitions(
+            "[users.alice.secrets.t]\nkind = \"github-token\"\nfile = \"/t\"\nnamespace = \"agents\"\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("namespace and service_account are for kubernetes-service-account"),
+            "{error}"
+        );
+        let error = definitions("[users.alice.secrets.t]\nkind = \"github-token\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("file is missing: a secret of kind github-token"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn kubernetes_namespaces_belong_to_one_principal_each() {
         let parsed = definitions(
             "[users.alice]\nkubernetes_namespaces = [\"dev-env\", \"lab\"]\n\
@@ -4821,7 +4941,10 @@ owner = "user:bob"
             "{error}"
         );
         let error = definitions("[users.alice.secrets.k]\n").unwrap_err();
-        assert!(matches!(error, DefinitionsError::Toml(_)), "{error}");
+        assert!(
+            matches!(error, DefinitionsError::SecretFields { ref detail, .. } if detail.starts_with("file is missing")),
+            "{error}"
+        );
         let error = definitions("[permission_sets.a]\nsecrets = [\"Bad\"]\n").unwrap_err();
         assert!(
             matches!(error, DefinitionsError::SecretParameter { ref set, ref name, .. } if set == "a" && name == "Bad"),

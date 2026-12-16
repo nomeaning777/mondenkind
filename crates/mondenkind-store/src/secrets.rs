@@ -52,6 +52,73 @@ pub enum SecretKind {
     /// An SSH key ProxyBox made and alone holds: the private key is the value, and never
     /// leaves; ProxyBox signs SSH logins with it. Only its public half is shown.
     SshKey(SshKey),
+    /// A Kubernetes service account of the cluster ProxyBox runs in: ProxyBox asks the API
+    /// server for short-lived tokens of it (TokenRequest), as its own service account, and
+    /// puts them into requests. There is no value of its own; only definitions declare one.
+    KubernetesServiceAccount(KubernetesServiceAccount),
+}
+
+/// A service account, by its namespace and its name.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesServiceAccount {
+    pub namespace: String,
+    pub service_account: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum KubernetesServiceAccountError {
+    #[error("namespace {0:?} is not a namespace's name (a DNS label: a-z, 0-9 and -, 63 at most)")]
+    Namespace(String),
+    #[error(
+        "service_account {0:?} is not a service account's name (a DNS subdomain: a-z, 0-9, - and ., 253 at most)"
+    )]
+    ServiceAccount(String),
+}
+
+impl KubernetesServiceAccount {
+    pub fn new(
+        namespace: &str,
+        service_account: &str,
+    ) -> Result<Self, KubernetesServiceAccountError> {
+        if !is_dns_label(namespace) {
+            return Err(KubernetesServiceAccountError::Namespace(
+                namespace.to_owned(),
+            ));
+        }
+        let subdomain = !service_account.is_empty()
+            && service_account.len() <= 253
+            && service_account.split('.').all(is_dns_label);
+        if !subdomain {
+            return Err(KubernetesServiceAccountError::ServiceAccount(
+                service_account.to_owned(),
+            ));
+        }
+        Ok(Self {
+            namespace: namespace.to_owned(),
+            service_account: service_account.to_owned(),
+        })
+    }
+}
+
+impl std::fmt::Display for KubernetesServiceAccount {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.namespace, self.service_account)
+    }
+}
+
+/// RFC 1123's label, as Kubernetes takes it: lowercase letters, digits and `-`, neither
+/// first nor last.
+fn is_dns_label(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 63
+        && value
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && !value.starts_with('-')
+        && !value.ends_with('-')
 }
 
 /// What is known of an `ssh-key` without opening it: its public half, as a line for an
@@ -98,7 +165,7 @@ impl SshKey {
 }
 
 /// The kinds, as written in definitions.
-pub const KIND_NAMES: [&str; 10] = [
+pub const KIND_NAMES: [&str; 11] = [
     "opaque",
     "github-token",
     "github-app",
@@ -109,6 +176,7 @@ pub const KIND_NAMES: [&str; 10] = [
     "pagerduty-app",
     "pagerduty-user",
     "ssh-key",
+    "kubernetes-service-account",
 ];
 
 impl SecretKind {
@@ -125,6 +193,7 @@ impl SecretKind {
             SecretKind::PagerdutyApp(_) => "pagerduty-app",
             SecretKind::PagerdutyUser(_) => "pagerduty-user",
             SecretKind::SshKey(_) => "ssh-key",
+            SecretKind::KubernetesServiceAccount(_) => "kubernetes-service-account",
         }
     }
 
@@ -187,6 +256,13 @@ impl SecretKind {
                 let config: SshKeyConfig = serde_json::from_str(config).map_err(config_error)?;
                 Ok(SecretKind::SshKey(SshKey::new(&config.public_key)?))
             }
+            "kubernetes-service-account" => {
+                let config: KubernetesServiceAccount =
+                    serde_json::from_str(config).map_err(config_error)?;
+                Ok(SecretKind::KubernetesServiceAccount(
+                    KubernetesServiceAccount::new(&config.namespace, &config.service_account)?,
+                ))
+            }
             other => Err(KindError::Unknown(UnknownSecretKind(other.to_owned()))),
         }
     }
@@ -220,6 +296,9 @@ impl SecretKind {
                 public_key: key.public_key.clone(),
             })
             .expect("plain data"),
+            SecretKind::KubernetesServiceAccount(account) => {
+                serde_json::to_string(account).expect("plain data")
+            }
         };
         (self.name(), config)
     }
@@ -258,8 +337,9 @@ impl SecretKind {
                     Err(ScopeError::NotScopable)
                 }
             }
-            // The whole key or nothing: where it logs in is the set's `ssh` to say.
-            SecretKind::SshKey(_) => {
+            // The whole key or nothing: where it logs in is the set's `ssh` to say. A service
+            // account's tokens do what its RBAC lets it, and nothing narrows them here.
+            SecretKind::SshKey(_) | SecretKind::KubernetesServiceAccount(_) => {
                 if scope.is_empty() {
                     Ok(())
                 } else {
@@ -305,6 +385,8 @@ pub enum KindError {
     PagerdutyUser(PagerdutyError),
     #[error("ssh-key: {0}")]
     SshKey(#[from] SshKeyError),
+    #[error("kubernetes-service-account: {0}")]
+    KubernetesServiceAccount(#[from] KubernetesServiceAccountError),
 }
 
 impl SecretKind {
@@ -324,11 +406,19 @@ impl SecretKind {
         matches!(self, SecretKind::SshKey(_))
     }
 
+    /// Whether only definitions declare secrets of this kind, never a person storing one: a
+    /// `kubernetes-service-account` is tokens ProxyBox makes as its own service account,
+    /// for whichever account the secret names, so that whoever declares one chooses whose.
+    pub fn is_declared_only(&self) -> bool {
+        matches!(self, SecretKind::KubernetesServiceAccount(_))
+    }
+
     /// Whether what is handed out is a token made on demand rather than the stored value.
     pub fn is_minted(&self) -> bool {
         matches!(
             self,
-            SecretKind::GithubApp(_)
+            SecretKind::KubernetesServiceAccount(_)
+                | SecretKind::GithubApp(_)
                 | SecretKind::GithubOauthApp(_)
                 | SecretKind::GithubUser(_)
                 | SecretKind::GoogleOauthClient(_)
@@ -340,12 +430,14 @@ impl SecretKind {
 
     /// Whether a secret of this kind may be readable at all. An OAuth client's secret is
     /// ProxyBox's own, a sign-in reaches whatever its person does on GitHub, Google or
-    /// PagerDuty, a PagerDuty App's tokens go only into requests, and an SSH key is made so
-    /// as never to leave: none is ever handed out.
+    /// PagerDuty, a PagerDuty App's tokens go only into requests, an SSH key is made so
+    /// as never to leave, and a service account's tokens go only into requests: none is
+    /// ever handed out.
     pub fn may_be_readable(&self) -> bool {
         !matches!(
             self,
-            SecretKind::GithubOauthApp(_)
+            SecretKind::KubernetesServiceAccount(_)
+                | SecretKind::GithubOauthApp(_)
                 | SecretKind::GithubUser(_)
                 | SecretKind::GoogleOauthClient(_)
                 | SecretKind::GoogleUser(_)
@@ -363,6 +455,10 @@ pub struct UnknownSecretKind(pub String);
 /// Where a secret's value comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SecretSource {
+    /// Nowhere of the secret's own: ProxyBox makes every value with credentials of its own,
+    /// as it does a `kubernetes-service-account`'s tokens with its pod's service account.
+    /// Nothing is read.
+    Issued,
     /// A file on ProxyBox, read when the secret is used; surrounding whitespace is ignored.
     /// For a GitHub App, the private key in PEM.
     File(PathBuf),
@@ -409,6 +505,9 @@ mod tests {
                     r#"{"app":"group:sre/pagerduty","client_id":"90b153bf-cfeb-4837-8b6a-864b7ff85656","subdomain":"acme","region":"us","account_id":"P9JEHMK","user_id":"P8OGMIK","sub":"alice@example.com","scopes":["incidents.read"]}"#
                 }
                 "ssh-key" => r#"{"public_key":"ssh-ed25519 AAAAC3Nz user:alice/warpgate"}"#,
+                "kubernetes-service-account" => {
+                    r#"{"namespace":"agents","service_account":"alice"}"#
+                }
                 _ => "{}",
             };
             let kind = SecretKind::from_parts(name, config).unwrap();
@@ -420,7 +519,7 @@ mod tests {
         let error = SecretKind::from_parts("aws", "{}").unwrap_err();
         assert_eq!(
             error.to_string(),
-            "unknown secret kind \"aws\"; known kinds: opaque, github-token, github-app, github-oauth-app, github-user, google-oauth-client, google-user, pagerduty-app, pagerduty-user, ssh-key"
+            "unknown secret kind \"aws\"; known kinds: opaque, github-token, github-app, github-oauth-app, github-user, google-oauth-client, google-user, pagerduty-app, pagerduty-user, ssh-key, kubernetes-service-account"
         );
         assert!(matches!(
             SecretKind::from_parts("github-app", r#"{"app_id":1}"#).unwrap_err(),
@@ -569,6 +668,52 @@ mod tests {
         ] {
             assert!(SshKey::new(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_service_account_is_declared_minted_never_handed_out_and_takes_no_scope() {
+        let account = SecretKind::from_parts(
+            "kubernetes-service-account",
+            r#"{"namespace":"agents","service_account":"alice.reader"}"#,
+        )
+        .unwrap();
+        assert!(account.is_minted());
+        assert!(account.is_declared_only());
+        assert!(!account.may_be_readable());
+        assert!(!account.is_made_by_sign_in());
+        assert_eq!(account.check_scope(&Scope::new()), Ok(()));
+        let scope = Scope::from([("namespace".to_owned(), "other".to_owned())]);
+        assert_eq!(account.check_scope(&scope), Err(ScopeError::NotScopable));
+        assert_eq!(account.check_use(true, false), Ok(()));
+        for (config, says) in [
+            (
+                r#"{"namespace":"Agents","service_account":"alice"}"#,
+                "namespace \"Agents\"",
+            ),
+            (
+                r#"{"namespace":"agents","service_account":"-alice"}"#,
+                "service_account \"-alice\"",
+            ),
+            (
+                r#"{"namespace":"","service_account":"alice"}"#,
+                "namespace \"\"",
+            ),
+        ] {
+            let error = SecretKind::from_parts("kubernetes-service-account", config)
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with("kubernetes-service-account: "), "{error}");
+            assert!(error.contains(says), "{config}: {error}");
+        }
+        // A typo is not a field left out.
+        assert!(matches!(
+            SecretKind::from_parts(
+                "kubernetes-service-account",
+                r#"{"namespace":"agents","service_acount":"alice"}"#
+            )
+            .unwrap_err(),
+            KindError::Config { ref kind, .. } if kind == "kubernetes-service-account"
+        ));
     }
 
     #[test]

@@ -11,6 +11,9 @@ a cloud key. There are two kinds of place a value comes from:
 - **What its owner gave for a request**: a temporary secret an environment declared, kept
   sealed while the request is in force and deleted when it ends
   ([Temporary secrets](#temporary-secrets)).
+- **Tokens ProxyBox asks for**: a Kubernetes service account's (`kind =
+  "kubernetes-service-account"`), made by the API server of the cluster ProxyBox runs in
+  when a request needs one (`docs/upstreams.md`, "Service account tokens").
 
 Either way ProxyBox reads the value only when an environment that holds a grant uses it.
 
@@ -44,7 +47,8 @@ readable = true # handed out to the environments that hold it; left out, it is o
   value is only ever put into requests, and reading it is refused (`secret_not_readable`).
   A set that gives such a secret as a variable (`env`, `exec_env`) is refused when the
   definitions are applied, since the variable could never be filled. A `github-oauth-app`,
-  a `google-oauth-client`, a `pagerduty-app` and a sign-in are never readable.
+  a `google-oauth-client`, a `pagerduty-app`, a `kubernetes-service-account` and a sign-in
+  are never readable.
 
 A secret says what the value is. How tools in an environment see it (which variable, or a
 placeholder for a value ProxyBox injects) is the permission set's business: see

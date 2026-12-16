@@ -347,6 +347,12 @@ async fn store_owned_secret(
             "kind: an ssh-key is made by ProxyBox, so that the private key is nowhere else: mondenkind user ssh-key create",
         ));
     }
+    if kind.is_declared_only() {
+        return Err(ApiError::invalid(format!(
+            "kind: a {}'s tokens are made by ProxyBox's own service account, so only definitions declare one",
+            kind.name()
+        )));
+    }
     if body.readable && !kind.may_be_readable() {
         return Err(ApiError::invalid(format!(
             "readable: a {} is never handed out",
@@ -1417,6 +1423,28 @@ mod tests {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
         assert!(
             json["message"].as_str().unwrap().contains("ssh-key create"),
+            "{json}"
+        );
+        // A service account is the definitions' to name: one stored by its owner would have
+        // ProxyBox make tokens of any account it may, for whoever stored it.
+        let body = json!({
+            "kind": "kubernetes-service-account", "value": "x",
+            "config": { "namespace": "kube-system", "service_account": "admin" }
+        });
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/user:alice/kube",
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert!(
+            json["message"]
+                .as_str()
+                .unwrap()
+                .contains("only definitions declare one"),
             "{json}"
         );
         // Nor does anything else stored under its name take its place: the key would be gone.

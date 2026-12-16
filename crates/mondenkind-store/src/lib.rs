@@ -33,8 +33,8 @@ pub use definitions::{
 pub use owned::OwnedSecret;
 pub use requests::{ChannelPost, RecordedEvent};
 pub use secrets::{
-    KIND_NAMES, KindError, SecretKind, SecretSource, SecretSpec, SshKey, SshKeyError,
-    UnknownSecretKind,
+    KIND_NAMES, KindError, KubernetesServiceAccount, KubernetesServiceAccountError, SecretKind,
+    SecretSource, SecretSpec, SshKey, SshKeyError, UnknownSecretKind,
 };
 pub use temporary::TemporarySecret;
 pub use warpgate::{WarpgateMark, WarpgateUser};

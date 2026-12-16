@@ -964,6 +964,9 @@ async fn run(
     let pagerduty = Arc::new(mondenkind_proxybox::pagerduty::Pagerduty::new(
         origins.clone(),
     )?);
+    // Asks the cluster ProxyBox runs in for the first token it wants, and not before.
+    let service_accounts =
+        Arc::new(mondenkind_proxybox::service_accounts::ServiceAccounts::in_cluster());
     let environment_nodes = tailscale.as_ref().map(|up| up.nodes.clone());
     let egresses = tailscale.as_ref().map(|up| up.egresses.clone());
     let connect_handler = |tls| {
@@ -986,6 +989,7 @@ async fn run(
         handler
             .with_google(google.clone())
             .with_pagerduty(pagerduty.clone())
+            .with_service_accounts(service_accounts.clone())
             .with_tls(tls, github.clone())
             .with_tcp_addresses(tcp_addresses.clone())
     };
@@ -1134,7 +1138,8 @@ async fn run(
             )
             .with_env_log(env_log.clone())
             .with_google(google.clone())
-            .with_pagerduty(pagerduty.clone());
+            .with_pagerduty(pagerduty.clone())
+            .with_service_accounts(service_accounts.clone());
             match &jwt {
                 Some(jwt) => injector.with_jwt(jwt.clone()),
                 None => injector,

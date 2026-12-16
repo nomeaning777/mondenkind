@@ -38,6 +38,7 @@ pub mod pagerduty_login;
 pub mod private_names;
 pub mod resolve;
 pub mod secrets;
+pub mod service_accounts;
 pub mod skills;
 pub mod ssh;
 pub mod state;
