@@ -159,9 +159,12 @@ env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_APP_TOKEN = "mondenkind-i
 
 # The cluster's API, as the VM's owner's service account (docs/upstreams.md): with
 # `[upstreams.kubernetes]` in proxybox.toml, the `kube` secret below and the RBAC of
-# kubernetes-api.yaml. ProxyBox puts a token of the owner's account in where kubectl sends
-# the placeholder (`kubectl config set-credentials mondenkind --token=mondenkind-injected`);
-# what the account may do is the cluster's RBAC to say, not this set's.
+# kubernetes-api.yaml. Uncomment the set and the secret, and add "kubernetes" to alice's
+# permission_sets below (or to her requestable_permission_sets, to have it asked for): until
+# then her VMs are refused the name. ProxyBox puts a token of the owner's account in where
+# kubectl sends the placeholder (`kubectl config set-credentials mondenkind
+# --token=mondenkind-injected`); what the account may do is the cluster's RBAC to say, not
+# this set's.
 # [permission_sets.kubernetes]
 # description = "the cluster's API, as the owner's service account"
 # domains = ["kubernetes.mondenkind.internal"]
@@ -179,7 +182,8 @@ env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_APP_TOKEN = "mondenkind-i
 # environments = [{ owner = "group:research", ports = [9900] }]
 
 [users.alice]
-permission_sets = ["web", "claude-code", "github"] # claude-code: this VM runs Claude Code only
+# claude-code: this VM runs Claude Code only; add "kubernetes" for the cluster's API (above)
+permission_sets = ["web", "claude-code", "github"]
 requestable_permission_sets = [
   "hermes-install",
   "hermes",

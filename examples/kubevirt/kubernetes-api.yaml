@@ -5,16 +5,26 @@
 #
 #   kubectl apply -f examples/kubevirt/kubernetes-api.yaml
 #
-# What the RBAC here is to keep (docs/upstreams.md, "Whose job is what"): ProxyBox mints
-# tokens of the accounts listed in resourceNames and of no other; alice's account has nothing
-# in mondenkind nor in dev-env, where the VMs are; and pods made in agents are not on the
-# network, ProxyBox's way or any other.
+# What the objects here are to keep (docs/upstreams.md, "Whose job is what"): ProxyBox mints
+# tokens of the accounts listed in resourceNames and of no other; alice's account is given
+# nothing in mondenkind nor in dev-env, where the VMs are; and the pods made in agents may
+# not use the host's network or files, and have their traffic closed where the cluster's
+# network plugin enforces NetworkPolicies. A pod made here may still run as any account of
+# the namespace, which is why alice's is the only one.
 apiVersion: v1
 kind: Namespace
 metadata:
   name: agents
+  labels:
+    # Pod Security Admission: no pod here on the host's network, ports or processes, with
+    # the host's files, or privileged. A NetworkPolicy does not hold a pod on the host's
+    # network, whose traffic is the node's.
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: latest
 ---
-# The account alice's VMs act as. No pod runs as it: its tokens are ProxyBox's to make.
+# The account alice's VMs act as. Its token is not put into pods unless they ask: a pod that
+# says automountServiceAccountToken: true gets it all the same, so whoever may make pods here
+# may act as it.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -93,8 +103,9 @@ roleRef:
 ---
 # The pods alice's VMs make here are on the pod network, where ProxyBox is not in the way:
 # without this they would reach whatever the cluster's network does. Closed both ways, as the
-# VMs are; open what they need knowingly. They may also run as any account of the namespace
-# (serviceAccountName), which is why alice's is the only one here.
+# VMs are, where the network plugin enforces NetworkPolicies; open what they need knowingly.
+# The namespace's Pod Security label keeps pods off the host's network, which this does not
+# reach.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

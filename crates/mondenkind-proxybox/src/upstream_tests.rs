@@ -62,9 +62,16 @@ pub(crate) struct Origin {
 /// An origin over HTTPS and HTTP/1.1, whose certificate `authority` signs for whatever name
 /// the client sends; answering with `answer`, or `hello <path>`.
 pub(crate) async fn origin(authority: &Arc<Authority>, answer: Option<Answer>) -> Origin {
+    origin_presenting((*authority.server_config().unwrap()).clone(), answer).await
+}
+
+/// As [`origin`], presenting what `tls` does.
+pub(crate) async fn origin_presenting(
+    mut tls: rustls::ServerConfig,
+    answer: Option<Answer>,
+) -> Origin {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
-    let mut tls = (*authority.server_config().unwrap()).clone();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -416,6 +423,63 @@ async fn an_upstreams_authority_verifies_no_other_host_and_no_other_authority_ve
     );
 }
 
+/// Presents one certificate, whatever the client names.
+#[derive(Debug)]
+struct Fixed(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for Fixed {
+    fn resolve(
+        &self,
+        _: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn why_tls_with_an_upstream_failed_stays_in_proxyboxs_log() {
+    let log = crate::test_log::capture();
+    let (cluster, ca) = crate::upstreams::tests::authority_file();
+    // The API server's certificate is the cluster's authority's, for a name of the cluster's
+    // own network, and not for the name ProxyBox asks for.
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(Fixed(
+        cluster.certificate_for("node-7.cluster.internal").unwrap(),
+    )));
+    let origin = origin_presenting(tls, None).await;
+    let proxy = proxy(
+        &definitions(
+            &format!("[permission_sets.kube]\ndomains = [\"{KUBE}\"]\n"),
+            "\"kube\"",
+        ),
+        upstreams(&ca, ""),
+        origin.address,
+    )
+    .await;
+    let stream = through(&proxy, KUBE, &[b"http/1.1"]).await.unwrap();
+    let (status, body) = send(stream, get(KUBE, "/api")).await;
+    // The environment hears that it failed, and nothing of what the certificate says.
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    assert!(body.contains(&format!("TLS to {KUBE} failed")), "{body}");
+    assert!(!body.contains("node-7"), "{body}");
+    assert!(!body.contains("valid for"), "{body}");
+    let entries = proxy.log.entries(&dev(), None);
+    assert!(
+        entries.iter().all(|entry| !entry.reason.contains("node-7")),
+        "{entries:?}"
+    );
+    assert!(origin.seen.lock().unwrap().is_empty());
+    // ProxyBox's own log has why.
+    let logged = log.finish();
+    assert!(logged.contains("TLS to the origin failed"), "{logged}");
+    assert!(logged.contains("node-7.cluster.internal"), "{logged}");
+}
+
 #[tokio::test]
 async fn an_upstream_is_reached_over_https_on_443_and_by_its_grantees_alone() {
     let (cluster, ca) = crate::upstreams::tests::authority_file();
@@ -562,6 +626,16 @@ async fn each_owner_reaches_the_api_server_as_their_own_service_account_and_who_
     assert_eq!(
         kube_get(&proxy, &origin, carol, placeholder).await,
         (StatusCode::FORBIDDEN, None)
+    );
+    // Where ProxyBox puts nothing in, a credential of the environment's own goes on as it
+    // is, as on any host: the API server decides what it is worth. An environment that is
+    // not to use the API at all is not granted the name.
+    assert_eq!(
+        kube_get(&proxy, &origin, carol, Some("Bearer eyJhbGciOi.carols-own")).await,
+        (
+            StatusCode::OK,
+            Some(Some("Bearer eyJhbGciOi.carols-own".to_owned()))
+        )
     );
 }
 

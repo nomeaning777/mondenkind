@@ -155,7 +155,7 @@ fn upstream_client<H: ConnectHandler>(
     let connector = |tls: Arc<rustls::ClientConfig>| {
         let connector = OriginConnector::new(HandlerDialer(handler.clone(), route.clone()), tls);
         match &server_name {
-            Some(name) => connector.verifying_as(name.clone()),
+            Some(name) => connector.verifying_as(name.clone()).quiet_about_tls(),
             None => connector,
         }
     };
@@ -231,6 +231,8 @@ pub struct OriginConnector<D> {
     dialer: D,
     tls: Arc<rustls::ClientConfig>,
     server_name: Option<ServerName<'static>>,
+    /// Whether why TLS failed is kept from the error, for the log alone.
+    quiet: bool,
 }
 
 impl<D> OriginConnector<D> {
@@ -239,7 +241,15 @@ impl<D> OriginConnector<D> {
             dialer,
             tls,
             server_name: None,
+            quiet: false,
         }
+    }
+
+    /// Says of TLS with the origin failing only that it did, and logs why: for an origin
+    /// whose certificate names what is not to go further, as a private authority's does.
+    pub fn quiet_about_tls(mut self) -> Self {
+        self.quiet = true;
+        self
     }
 
     /// Sends `name` in SNI and verifies the origin's certificate for it, whatever host the
@@ -257,6 +267,7 @@ impl<D: Clone> Clone for OriginConnector<D> {
             dialer: self.dialer.clone(),
             tls: self.tls.clone(),
             server_name: self.server_name.clone(),
+            quiet: self.quiet,
         }
     }
 }
@@ -286,6 +297,7 @@ impl<D: OriginDialer + Clone> tower_service::Service<Uri> for OriginConnector<D>
         let dialer = self.dialer.clone();
         let tls = self.tls.clone();
         let verifying_as = self.server_name.clone();
+        let quiet = self.quiet;
         Box::pin(async move {
             let host = uri
                 .host()
@@ -308,7 +320,11 @@ impl<D: OriginDialer + Clone> tower_service::Service<Uri> for OriginConnector<D>
                 .await
                 .map_err(|error| {
                     warn!(%host, %error, "TLS to the origin failed");
-                    format!("TLS to {host} failed: {error}")
+                    if quiet {
+                        format!("TLS to {host} failed (the proxy's log says why)")
+                    } else {
+                        format!("TLS to {host} failed: {error}")
+                    }
                 })?;
             debug!(%host, port, "connected to the origin");
             Ok(OriginConnection(TokioIo::new(OriginIo::Tls(Box::new(

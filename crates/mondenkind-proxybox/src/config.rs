@@ -1247,7 +1247,8 @@ impl Config {
             let written = &upstream.name;
             let name = mondenkind_core::DomainName::parse(written)
                 .map_err(|error| wrong(format!("name {written:?}: {error}")))?;
-            if written.parse::<std::net::IpAddr>().is_ok() {
+            // As it is answered and compared: `10.0.0.1.` is the address too.
+            if name.as_str().parse::<std::net::IpAddr>().is_ok() {
                 return Err(wrong(format!(
                     "name {written:?} is an address; environments reach the host under a name"
                 )));
@@ -1503,6 +1504,10 @@ state_dir = "/var/lib/mondenkind/matrix"
             ),
             (
                 "kube]\nname = \"10.0.0.1\"\nin_cluster = true",
+                "is an address",
+            ),
+            (
+                "kube]\nname = \"10.0.0.1.\"\nin_cluster = true",
                 "is an address",
             ),
             (

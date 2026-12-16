@@ -334,7 +334,9 @@ pub trait ConnectHandler: Send + Sync + 'static {
 
 /// TLS to the origins of one route, verified otherwise than the proxy's usual way: with
 /// certificates of the route's own, which verify no other route's origins, and for a name
-/// that may not be the host's.
+/// that may not be the host's. Such an origin is a private authority's, whose certificates
+/// name what the client is not to learn (addresses and names inside its network): why TLS
+/// with it failed is in the proxy's log alone, and the client hears only that it did.
 #[derive(Clone)]
 pub struct OriginTls {
     /// What the origin's certificate is verified with: the root certificates, among the

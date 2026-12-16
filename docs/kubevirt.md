@@ -270,14 +270,23 @@ The user data is a Secret in the VM's namespace (key `userdata`) that the VM nam
 ## The cluster's API from the VMs
 
 `kubernetes-api.yaml` lets alice's VMs use the cluster's API as the service account `alice`
-of the namespace `agents`, through ProxyBox: `[upstreams.kubernetes]` in `proxybox.toml`
-declares the API server, and the `kubernetes` set and the `kube` secret in
-`definitions.toml` grant it and say whose account (all commented out in the example). ProxyBox
-asks the API server for the account's tokens and puts them into the requests, so the VM
-never holds one. The RBAC in the file is what keeps it in bounds: ProxyBox may mint tokens of
-`alice` alone, `alice` may do nothing in `mondenkind` or in `dev-env`, and the pods it makes
-in `agents` reach no network. `docs/upstreams.md` has the rest, kubectl's configuration in
-the VM among it.
+of the namespace `agents`, through ProxyBox. Three things in the configuration go with it,
+all commented out in the example:
+
+- `[upstreams.kubernetes]` in `proxybox.toml` declares the API server;
+- the `kubernetes` set and the `kube` secret in `definitions.toml` grant the API server's
+  name and say whose account the VMs act as;
+- `"kubernetes"` goes into alice's `permission_sets`, or into her
+  `requestable_permission_sets` to have her VMs ask for it. Until one of them names it, her
+  VMs are refused the name.
+
+ProxyBox asks the API server for the account's tokens and puts them into the requests, so
+the VM never holds one. The objects in the file are what keep it in bounds: ProxyBox may mint
+tokens of `alice` alone, `alice` is given nothing in `mondenkind` or in `dev-env`, and the
+pods it makes in `agents` may not use the host's network or files (Pod Security Admission,
+`baseline`) and have their traffic closed by a NetworkPolicy, where the network plugin
+enforces it. What that leaves open, and kubectl's configuration in the VM, are in
+`docs/upstreams.md`.
 
 ## How the sidecar keeps up
 

@@ -78,8 +78,14 @@ the host's certificate, nor its address. So:
 With `in_cluster = true` above, an environment that holds the set reaches the API server as
 `https://kubernetes.mondenkind.internal`, through ProxyBox, with ProxyBox's certificate: a
 VM set up by `mondenkind setup` trusts it already. The API server sees ProxyBox's pod
-connect; who a request is from is the token in it. An environment whose owner holds no
-service account below sends none, and the API server takes it for `system:anonymous`.
+connect; who a request is from is the token in it.
+
+Where ProxyBox puts no token in, as for an environment whose owner holds no service account
+below, the request goes on as the environment sent it, as on any host ProxyBox puts nothing
+into. Without an `Authorization` header the API server takes it for `system:anonymous`;
+with a credential of the environment's own, for whoever that credential is. So an
+environment that is not to use the API at all is not granted the name: the grant is what
+lets it reach the API server, with whatever it brings.
 
 ### Service account tokens
 
@@ -162,7 +168,9 @@ led to ProxyBox, or `HTTPS_PROXY`).
   API server, and once the API server agrees, joins that connection to kubectl's and relays
   the bytes both ways, unseen, until either side closes. When one side has closed, the other
   gets 30 seconds to finish. The env-log notes each switch (`upgrade`, on the API server's
-  name), and the audit trail counts it (`access.allowed`, `detail.what` = `upgrade`).
+  name), and the audit trail counts it (`access.allowed`, `detail.what` = `upgrade`). An
+  env-log with such an entry is read by a CLI of this ProxyBox's, which `mondenkind setup
+  --refresh` brings; an older one does not know the entry.
   WebSocket and SPDY/3.1 are the only protocols relayed; a request that asks for another
   (`h2c`, say) goes on as an ordinary one, without the `Upgrade` header.
 
@@ -200,9 +208,15 @@ neither sees it nor checks it. The `http` rules of a set only narrow it.
   VirtualMachines or VirtualMachineInstances there can make one, and act as the principal.
   Give that to no environment unless it may be the principal.
 - **Pods that are not behind ProxyBox.** A pod an account creates is on the pod network,
-  with no ProxyBox in its way unless a NetworkPolicy puts it there, and it may run as any
-  service account of its namespace (`serviceAccountName`). An account that creates pods,
-  Deployments, Jobs and the like in a namespace can reach what the pod network reaches and
-  act as every account of that namespace. Keep the namespaces such accounts write to free
-  of accounts worth more, and their pods' egress closed (`examples/kubevirt/kubernetes-api.yaml`
-  does both).
+  with no ProxyBox in its way, and may run as any service account of its namespace
+  (`serviceAccountName`). An account's `automountServiceAccountToken: false` does not stop
+  that: a pod that says `automountServiceAccountToken: true` gets the account's token all
+  the same, since the pod's setting wins over the account's. A NetworkPolicy closes a pod's
+  traffic only where the cluster's network plugin enforces NetworkPolicies, and never that of
+  a pod on the host's network (`hostNetwork: true`), whose traffic is the node's. So an
+  account that creates pods, Deployments, Jobs and the like in a namespace can act as every
+  account of that namespace, and reach what the pod network reaches, or with `hostNetwork`
+  what the node reaches. Keep the namespaces such accounts write to free of accounts worth
+  more, close their pods' traffic with a NetworkPolicy, and refuse the host's network and
+  files there with Pod Security Admission (`baseline` or `restricted`).
+  `examples/kubevirt/kubernetes-api.yaml` does all three.
