@@ -23,6 +23,9 @@ mondenkind provides:
   one opens a port and the other's permission sets reach it ([docs/environments.md](docs/environments.md))
 - Egresses: an environment's connections to the internet, all or the ones that choose it, go
   out through a Tailscale exit node, or fail ([docs/egress.md](docs/egress.md))
+- Upstreams: hosts on private networks the operator declares by name, such as the API server
+  of the cluster ProxyBox runs in, reached at a fixed address and verified with their own
+  certificates ([docs/upstreams.md](docs/upstreams.md))
 
 # Architecture
 

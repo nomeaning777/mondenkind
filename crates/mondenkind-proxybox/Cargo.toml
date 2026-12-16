@@ -49,4 +49,5 @@ uuid = { workspace = true }
 [dev-dependencies]
 ring = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+tokio-rustls = { workspace = true }
 tower = { workspace = true, features = ["util"] }

@@ -68,12 +68,19 @@ impl<H: ConnectHandler> UpstreamClients<H> {
         }
     }
 
-    /// The clients of `route`.
+    /// The clients of `route`: their TLS verified the route's own way, where the handler
+    /// gives it one, else the proxy's.
     fn for_route(&self, route: &Route) -> UpstreamClient<H> {
         let mut by_route = self.by_route.lock().unwrap_or_else(|e| e.into_inner());
         by_route
             .entry(route.clone())
-            .or_insert_with(|| upstream_client(self.handler.clone(), self.tls.clone(), route))
+            .or_insert_with(|| {
+                let (tls, server_name) = match self.handler.origin_tls(route) {
+                    Some(origin) => (origin.config, Some(origin.server_name)),
+                    None => (self.tls.clone(), None),
+                };
+                upstream_client(self.handler.clone(), tls, server_name, route)
+            })
             .clone()
     }
 }
@@ -130,24 +137,28 @@ fn needs_http2(headers: &http::HeaderMap) -> bool {
 
 /// The clients of `route` for intercepted hosts. `tls` is how the proxy speaks TLS to
 /// origins, HTTP/2 offered where it is meant to be spoken at all; the client for HTTP/1.1
-/// offers that alone, whatever an origin would also speak.
+/// offers that alone, whatever an origin would also speak. `server_name`, when given, is
+/// what the origins' certificates must be for, in place of the host's name.
 fn upstream_client<H: ConnectHandler>(
     handler: Arc<H>,
     tls: Arc<rustls::ClientConfig>,
+    server_name: Option<ServerName<'static>>,
     route: &Route,
 ) -> UpstreamClient<H> {
     let mut http1_tls = (*tls).clone();
     http1_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     let pooled = |tls: Arc<rustls::ClientConfig>| {
+        let connector = OriginConnector::new(HandlerDialer(handler.clone(), route.clone()), tls);
+        let connector = match &server_name {
+            Some(name) => connector.verifying_as(name.clone()),
+            None => connector,
+        };
         Client::builder(TokioExecutor::new())
             .http1_preserve_header_case(true)
             .http1_title_case_headers(true)
             .pool_idle_timeout(POOL_IDLE)
             .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
-            .build(OriginConnector::new(
-                HandlerDialer(handler.clone(), route.clone()),
-                tls,
-            ))
+            .build(connector)
     };
     UpstreamClient {
         http1: pooled(Arc::new(http1_tls)),
@@ -207,15 +218,28 @@ where
 }
 
 /// Opens connections to origins for a client: the dialer dials, the TLS configuration
-/// verifies the origin.
+/// verifies the origin, for the host's name unless told another.
 pub struct OriginConnector<D> {
     dialer: D,
     tls: Arc<rustls::ClientConfig>,
+    server_name: Option<ServerName<'static>>,
 }
 
 impl<D> OriginConnector<D> {
     pub fn new(dialer: D, tls: Arc<rustls::ClientConfig>) -> Self {
-        Self { dialer, tls }
+        Self {
+            dialer,
+            tls,
+            server_name: None,
+        }
+    }
+
+    /// Sends `name` in SNI and verifies the origin's certificate for it, whatever host the
+    /// URI names: for an origin that knows itself by another name than the one it is asked
+    /// for by.
+    pub fn verifying_as(mut self, name: ServerName<'static>) -> Self {
+        self.server_name = Some(name);
+        self
     }
 }
 
@@ -224,6 +248,7 @@ impl<D: Clone> Clone for OriginConnector<D> {
         Self {
             dialer: self.dialer.clone(),
             tls: self.tls.clone(),
+            server_name: self.server_name.clone(),
         }
     }
 }
@@ -252,6 +277,7 @@ impl<D: OriginDialer + Clone> tower_service::Service<Uri> for OriginConnector<D>
     fn call(&mut self, uri: Uri) -> Self::Future {
         let dialer = self.dialer.clone();
         let tls = self.tls.clone();
+        let verifying_as = self.server_name.clone();
         Box::pin(async move {
             let host = uri
                 .host()
@@ -264,8 +290,11 @@ impl<D: OriginDialer + Clone> tower_service::Service<Uri> for OriginConnector<D>
                 debug!(%host, port, "connected to the origin, in the clear");
                 return Ok(OriginConnection(TokioIo::new(OriginIo::Plain(stream))));
             }
-            let server_name = ServerName::try_from(host.clone())
-                .map_err(|_| format!("{host} is not a valid server name"))?;
+            let server_name = match verifying_as {
+                Some(name) => name,
+                None => ServerName::try_from(host.clone())
+                    .map_err(|_| format!("{host} is not a valid server name"))?,
+            };
             let stream = TlsConnector::from(tls)
                 .connect(server_name, stream)
                 .await
@@ -409,6 +438,41 @@ pub fn upstream_tls_config() -> Result<Arc<rustls::ClientConfig>, rustls::Error>
     } else {
         debug!(roots = roots.len(), "system root certificates loaded");
     }
+    origin_config(roots)
+}
+
+/// Why certificates to trust could not be.
+#[derive(Debug, thiserror::Error)]
+pub enum TrustError {
+    #[error("{0}")]
+    Pem(#[from] rustls_pki_types::pem::Error),
+    #[error("{0}")]
+    Certificate(#[from] rustls::Error),
+    #[error("no certificate in it")]
+    Empty,
+}
+
+/// A client configuration for the proxy's own connections to origins that trust the
+/// certificates in `pem` (PEM, one or more) and nothing else: not the system's, which are not
+/// read. For an origin of a private authority's, such as a Kubernetes cluster's API server,
+/// whose authority must verify no other origin. HTTP/2 offered as in
+/// [`upstream_tls_config`].
+pub fn tls_config_trusting(pem: &[u8]) -> Result<Arc<rustls::ClientConfig>, TrustError> {
+    use rustls_pki_types::CertificateDer;
+    use rustls_pki_types::pem::PemObject;
+
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in CertificateDer::pem_slice_iter(pem) {
+        roots.add(certificate?)?;
+    }
+    if roots.is_empty() {
+        return Err(TrustError::Empty);
+    }
+    Ok(origin_config(roots)?)
+}
+
+/// The proxy's client configuration over `roots`, HTTP/2 offered before HTTP/1.1.
+fn origin_config(roots: rustls::RootCertStore) -> Result<Arc<rustls::ClientConfig>, rustls::Error> {
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

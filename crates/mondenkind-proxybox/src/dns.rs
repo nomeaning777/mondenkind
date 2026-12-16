@@ -16,6 +16,7 @@ use crate::environment_names::{EnvironmentNames, Named};
 use crate::private_names::PrivateNames;
 use crate::resolve::find_non_public_address;
 use crate::state::read;
+use crate::upstreams::Upstreams;
 
 /// How long an answer from the address book may be cached. The mapping never changes, so
 /// this only bounds how long a client keeps asking the wrong thing after a change of range.
@@ -35,6 +36,10 @@ const TCP_ADDRESS_TTL: u32 = 300;
 /// A name that lives on the tailnet is answered from the address book to an environment
 /// whose definition gives it a node there, up or not (a connection is what the node is
 /// needed for), and refused to any other, whatever is asked about it.
+///
+/// A name an upstream is declared under is answered from the address book too, to the
+/// environments granted it, and never by asking upstream: ProxyBox connects to the address
+/// the configuration says, whatever a resolver would say of the name.
 pub struct PolicyQueryHandler<R> {
     policy: SharedPolicy,
     resolver: R,
@@ -49,6 +54,8 @@ pub struct PolicyQueryHandler<R> {
     env_log: Arc<EnvLog>,
     /// The names environments have for one another.
     environment_names: EnvironmentNames,
+    /// The hosts declared under names of ProxyBox's own.
+    upstreams: Arc<Upstreams>,
 }
 
 impl<R: Resolver> PolicyQueryHandler<R> {
@@ -60,7 +67,14 @@ impl<R: Resolver> PolicyQueryHandler<R> {
             private_names: None,
             env_log: Arc::new(EnvLog::new()),
             environment_names: EnvironmentNames::default(),
+            upstreams: Arc::new(Upstreams::none()),
         }
+    }
+
+    /// Answers the names `upstreams` are declared under from the address book.
+    pub fn with_upstreams(mut self, upstreams: Arc<Upstreams>) -> Self {
+        self.upstreams = upstreams;
+        self
     }
 
     /// Names environments under `names` rather than under the default domain.
@@ -136,6 +150,60 @@ impl<R: Resolver> PolicyQueryHandler<R> {
             answers,
             authority: Vec::new(),
         })
+    }
+
+    /// The answer for a name an upstream is declared under, which the environment was
+    /// granted: its address from the book for `A`, and for any other type an answer that has
+    /// nothing. Nothing for any other name.
+    fn answer_upstream(&self, request: &QueryRequest, access: &Access) -> Option<QueryResponse> {
+        self.upstreams.get(&access.name)?;
+        let query = &request.query;
+        let mut answers = Vec::new();
+        if query.query_type == RecordType::A {
+            let address = match &self.tcp_addresses {
+                Some(book) => addresses::lock(book)
+                    .address_for(&access.name)
+                    .map_err(|e| e.to_string()),
+                None => Err("no address book".to_owned()),
+            };
+            match address {
+                Ok(address) => answers.push(Record::from_rdata(
+                    query.name.clone(),
+                    TCP_ADDRESS_TTL,
+                    RData::A(A(address)),
+                )),
+                Err(error) => {
+                    warn!(environment = %access.environment, name = %access.name, %error, "no address for an upstream's name");
+                    self.env_log.record(
+                        &access.environment,
+                        Event::failed(
+                            What::Dns,
+                            Subject::host(access.name.clone(), None),
+                            "no address left to stand for the name",
+                        )
+                        .advice("ProxyBox has run out of addresses for such names; tell the user"),
+                    );
+                    return Some(QueryResponse {
+                        rcode: ResponseCode::ServFail,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        debug!(
+            environment = %access.environment,
+            name = %access.name,
+            query_type = %query.query_type,
+            answers = answers.len(),
+            "an upstream's name, answered from the address book"
+        );
+        let response = QueryResponse {
+            rcode: ResponseCode::NoError,
+            answers,
+            authority: Vec::new(),
+        };
+        self.note(access, &response);
+        Some(response)
     }
 
     /// The answer to a query for a name under the environments' domain; nothing for any
@@ -320,6 +388,10 @@ impl<R: Resolver> QueryHandler for PolicyQueryHandler<R> {
         let Ok(access) = self.authorize(&request) else {
             return refused();
         };
+        // Before anything else is made of the name: the configuration says where it leads.
+        if let Some(response) = self.answer_upstream(&request, &access) {
+            return response;
+        }
         // Refused here rather than left to fall through: upstream would answer for the name
         // as the public DNS knows it, which may be another host altogether.
         if self.off_the_tailnet(&access).await {
@@ -489,6 +561,57 @@ mod tests {
             .handle(request(DEV_IP, "www.example.com.", RecordType::A))
             .await;
         assert_eq!(response, upstream);
+    }
+
+    #[tokio::test]
+    async fn an_upstreams_name_is_answered_from_the_book_and_never_asked_upstream() {
+        let (_, ca) = crate::upstreams::tests::authority_file();
+        let config = crate::config::Config::parse(&format!(
+            "[upstreams.kubernetes]\nname = \"kube.example.com\"\naddress = \"10.43.0.1:443\"\nca_file = {ca:?}\n"
+        ))
+        .unwrap();
+        let upstreams = Arc::new(Upstreams::load(&config.upstreams, |_| None).unwrap());
+        let book = Arc::new(std::sync::Mutex::new(
+            crate::addresses::AddressBook::in_memory("198.18.0.0/16".parse().unwrap()),
+        ));
+        // Upstream would say the name is somewhere else, a private address at that.
+        let handler = handler(Ok(answer(vec![a(
+            "kube.example.com.",
+            Ipv4Addr::new(10, 9, 9, 9),
+        )])))
+        .with_tcp_addresses(book.clone())
+        .with_upstreams(upstreams);
+
+        // `dev` is granted *.example.com: the name is answered with the book's address.
+        let response = handler
+            .handle(request(DEV_IP, "Kube.example.com.", RecordType::A))
+            .await;
+        assert_eq!(response.rcode, ResponseCode::NoError);
+        assert_eq!(response.answers.len(), 1, "{response:?}");
+        assert_eq!(
+            response.answers[0].data,
+            RData::A(A(Ipv4Addr::new(198, 18, 0, 1)))
+        );
+        // No other address, of either family or any other record.
+        for query_type in [RecordType::AAAA, RecordType::TXT, RecordType::HTTPS] {
+            let response = handler
+                .handle(request(DEV_IP, "kube.example.com.", query_type))
+                .await;
+            assert_eq!(response.rcode, ResponseCode::NoError, "{query_type}");
+            assert!(response.answers.is_empty(), "{query_type}: {response:?}");
+        }
+        assert!(handler.resolver.seen.lock().unwrap().is_empty());
+        // An environment the name is not granted to is refused it, as any name.
+        let response = handler
+            .handle(request(STRANGER_IP, "kube.example.com.", RecordType::A))
+            .await;
+        assert_eq!(response, refused());
+        // Other names are as before: asked upstream.
+        let response = handler
+            .handle(request(DEV_IP, "www.example.com.", RecordType::A))
+            .await;
+        assert_eq!(response, refused(), "a private address is refused as ever");
+        assert_eq!(handler.resolver.seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

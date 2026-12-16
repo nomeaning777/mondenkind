@@ -16,9 +16,9 @@ use mondenkind_core::{
 };
 use mondenkind_dns::Resolver;
 use mondenkind_http::{
-    ConnectHandler, Connection, DialFuture, Inspection, Interception, OriginDialer, Rejection,
-    RequestHandler, Route, StatusCode, Target, TargetKind, UpstreamFailure, UpstreamStream,
-    upstream_stream,
+    ConnectHandler, Connection, DialFuture, Inspection, Interception, OriginDialer, OriginTls,
+    Rejection, RequestHandler, Route, StatusCode, Target, TargetKind, UpstreamFailure,
+    UpstreamStream, upstream_stream,
 };
 use mondenkind_store::github::Installation;
 use mondenkind_store::{SecretKind, SecretSpec};
@@ -46,6 +46,7 @@ use crate::resolve::{ResolveError, resolve_public};
 use crate::secrets;
 use crate::state::read;
 use crate::tailnet::{self, Nodes};
+use crate::upstreams::{Upstream, Upstreams};
 
 /// The only port a `CONNECT` may target: the proxy carries HTTPS, not arbitrary TCP.
 pub const HTTPS_PORT: u16 = 443;
@@ -132,6 +133,9 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     egresses: Option<Arc<Egresses>>,
     /// What checks the requests of connections looked into, as made with `with_tls`.
     requests: Option<Arc<PolicyRequestHandler>>,
+    /// The hosts declared under names of ProxyBox's own: connections to them are looked
+    /// into, and go to the addresses the configuration says, verified their own way.
+    upstreams: Arc<Upstreams>,
 }
 
 /// How origins are reached by name: the safeguarded resolver and the host's network for
@@ -355,6 +359,8 @@ enum Road {
         other: EnvironmentId,
         to: SocketAddr,
     },
+    /// To a declared upstream, at the address the configuration says, never resolved.
+    Upstream(Arc<Upstream>),
 }
 
 /// Whether an environment can reach the tailnet now.
@@ -432,7 +438,14 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             nodes: None,
             egresses: None,
             requests: None,
+            upstreams: Arc::new(Upstreams::none()),
         }
+    }
+
+    /// Has the environments reach `upstreams` under their names, where their grants say so.
+    pub fn with_upstreams(mut self, upstreams: Arc<Upstreams>) -> Self {
+        self.upstreams = upstreams;
+        self
     }
 
     /// Names environments under `names` rather than under the default domain; the origins
@@ -591,6 +604,10 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 }
                 Named::Nothing => return self.authorize_environment(target, name, None),
             }
+            // A declared upstream is decided as a host, and reached its own way alone.
+            if let Some(upstream) = self.upstreams.get(&name) {
+                return self.authorize_upstream(target, by_address, upstream.clone());
+            }
         }
         let subject = |port| {
             DomainName::parse(host)
@@ -699,6 +716,91 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         }
     }
 
+    /// A connection to a declared upstream: over HTTPS on port 443 alone, allowed as a
+    /// connection to any host is, and always looked into, whatever the grant, so that the
+    /// environment sees ProxyBox's certificates and never the host's. No `tcp` grant reaches
+    /// it, and nothing goes to it as a tunnel.
+    fn authorize_upstream(
+        &self,
+        target: &Target,
+        by_address: bool,
+        upstream: Arc<Upstream>,
+    ) -> Result<Authorized, Rejection> {
+        let peer = target.peer;
+        let name = &upstream.name;
+        if target.kind != TargetKind::Tunnel || target.port != HTTPS_PORT {
+            let what = match target.kind {
+                TargetKind::Http => What::Http,
+                TargetKind::Tunnel => What::Connect,
+            };
+            info!(%peer, %name, port = target.port, "rejected: an upstream is reached over HTTPS on port {HTTPS_PORT} alone");
+            self.note(
+                peer.ip(),
+                Event::refused(
+                    what,
+                    Subject::host(name.clone(), Some(target.port)),
+                    "reached over HTTPS on port 443 alone",
+                )
+                .advice(format!("use https://{name}/")),
+            );
+            return Err(refused(format!(
+                "{name} is reached over HTTPS on port {HTTPS_PORT} alone"
+            )));
+        }
+        let access = match authorize_connection(&self.policy, peer.ip(), name.as_str()) {
+            Ok(ConnectionMode::Tunnel(access) | ConnectionMode::Intercept(access)) => access,
+            Err(denied @ AccessDenied::UnknownEnvironment) => {
+                warn!(%peer, %name, "rejected: {denied}");
+                return Err(forbidden(denied.to_string()));
+            }
+            Err(denied) => {
+                info!(%peer, %name, "rejected: {denied}");
+                self.note(
+                    peer.ip(),
+                    Event::refused(What::Http, Subject::host(name.clone(), None), "not granted"),
+                );
+                return Err(refused(denied));
+            }
+        };
+        let subject = Subject::host(name.clone(), Some(target.port));
+        if by_address {
+            info!(environment = %access.environment, %peer, %name, address = %target.host, "rejected: an upstream is looked into, which takes the name");
+            self.env_log.record(
+                &access.environment,
+                Event::refused(
+                    What::Connect,
+                    subject,
+                    "limited access is looked into, which takes the name",
+                )
+                .advice(format!("connect to {name} by name, not by address")),
+            );
+            return Err(refused(format!(
+                "access to {name} is looked into; connect to it by name"
+            )));
+        }
+        let Some(interception) = &self.interception else {
+            info!(environment = %access.environment, %peer, %name, "rejected: an upstream is looked into, and interception is not configured");
+            self.env_log.record(
+                &access.environment,
+                Event::refused(
+                    What::Connect,
+                    subject,
+                    "an upstream is looked into, and interception is not configured",
+                )
+                .advice("ProxyBox is not set up to look into this host's requests; tell the user"),
+            );
+            return Err(refused(
+                "this host is looked into and interception is not configured",
+            ));
+        };
+        debug!(environment = %access.environment, %peer, %name, upstream = %upstream.key, address = %upstream.address, "allowed: an upstream; intercepting");
+        Ok(Authorized {
+            access,
+            interception: Some(interception.clone()),
+            road: Road::Upstream(upstream),
+        })
+    }
+
     /// A raw TCP tunnel: allowed when a `tcp` grant covers the host and the port, and never
     /// intercepted, since there is nothing inside to look at.
     fn authorize_tcp(&self, target: &Target, host: &str) -> Result<Authorized, Rejection> {
@@ -766,6 +868,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             Road::Egress { egress, node } => self.origins.dial_out(egress, node, name, port).await,
             Road::Tailnet(node) => dial_from_node(node, name, port).await,
             Road::Environment { to, .. } => self.origins.dial_environment(name, *to).await,
+            Road::Upstream(upstream) => self.origins.dial_upstream(upstream).await,
         }
     }
 
@@ -1123,6 +1226,22 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
         }
     }
 
+    /// A connection on an environment's behalf to a declared upstream: to the address the
+    /// configuration says, over the host's network. Nothing is resolved.
+    pub async fn dial_upstream(&self, upstream: &Upstream) -> Result<UpstreamStream, DialError> {
+        let (name, address) = (&upstream.name, upstream.address);
+        match self.dial.dial(address).await {
+            Ok(stream) => {
+                debug!(%name, %address, upstream = %upstream.key, "connected to the upstream");
+                Ok(upstream_stream(stream))
+            }
+            Err(error) => {
+                warn!(%name, %address, upstream = %upstream.key, %error, "rejected: could not connect to the upstream");
+                Err(DialError::Unreachable)
+            }
+        }
+    }
+
     /// ProxyBox's own connection to `name` (the GitHub token minter's): a name that lives on
     /// the tailnet from ProxyBox's node, which resolves it there; any other through the
     /// safeguarded resolver, to the first address that answers. Never for an environment,
@@ -1284,7 +1403,7 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
         let chosen = chosen_egress(&target)?;
         let road = self.out_through_egress(road, &access, target.port, chosen)?;
         let subject = match &road {
-            Road::Host | Road::Egress { .. } | Road::Tailnet(_) => {
+            Road::Host | Road::Egress { .. } | Road::Tailnet(_) | Road::Upstream(_) => {
                 Subject::host(access.name.clone(), Some(target.port))
             }
             Road::Environment { other, .. } => {
@@ -1297,6 +1416,8 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             Some(mut interception) => {
                 match &road {
                     Road::Tailnet(_) => interception.route = tailnet_route(&access.environment),
+                    // To the address the configuration says, verified the upstream's way.
+                    Road::Upstream(upstream) => interception.route = upstream.route(),
                     Road::Egress { egress, .. } => {
                         interception.route = egress_route(egress);
                         // Every request of the connection goes out through the egress, and
@@ -1354,6 +1475,14 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             warn!(%host, %error, "rejected: malformed name");
             bad_gateway("malformed name")
         })?;
+        // A declared upstream, looked into: to its address, whatever the name.
+        if let Some(upstream) = self.upstreams.of_route(route) {
+            return self
+                .origins
+                .dial_upstream(upstream)
+                .await
+                .map_err(|error| error.rejection());
+        }
         let dialed = match (environment_of(route), egress_of(route)) {
             // A name on the tailnet, looked into: from the environment's node, while it is up.
             (Some(environment), _) => match self
@@ -1390,6 +1519,14 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             (None, None) => self.origins.dial_public(&name, port).await,
         };
         dialed.map_err(|error| error.rejection())
+    }
+
+    /// A declared upstream's certificates, and the name they are for; the proxy's own way
+    /// for every other route.
+    fn origin_tls(&self, route: &Route) -> Option<OriginTls> {
+        self.upstreams
+            .of_route(route)
+            .map(|upstream| upstream.tls.clone())
     }
 }
 

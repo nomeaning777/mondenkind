@@ -46,6 +46,9 @@ pub mod tailnet;
 mod temporary_tests;
 #[cfg(test)]
 mod test_log;
+#[cfg(test)]
+mod upstream_tests;
+pub mod upstreams;
 pub mod user_api;
 pub mod warpgate;
 pub mod warpgate_login;

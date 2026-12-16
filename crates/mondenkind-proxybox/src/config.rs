@@ -12,6 +12,14 @@
 //! transparent_tls_listen = ["0.0.0.0:3443"]   # TLS redirected from port 443 (needs netfilter)
 //! transparent_http_listen = ["0.0.0.0:3080"]  # HTTP redirected from port 80
 //!
+//! [upstreams.kubernetes]             # optional: a host on a private network, under a name of
+//!                                    # ProxyBox's own (docs/upstreams.md)
+//! name = "kubernetes.mondenkind.internal"  # what environments reach it as, over HTTPS
+//! in_cluster = true                  # the cluster ProxyBox runs in: its API server, its CA
+//! # address = "10.43.0.1:443"         # or where it is, never resolved,
+//! # ca_file = "/etc/mondenkind/cluster-ca.crt"  # the certificates it is known by, and no others,
+//! # server_name = "kubernetes.default.svc"      # and the name its certificate is for
+//!
 //! [requests]
 //! pending_timeout = "1h"
 //! default_max_duration = "1d"
@@ -141,6 +149,8 @@ pub enum ConfigError {
     Warpgate(String),
     #[error("[matrix]: {0}")]
     Matrix(String),
+    #[error("[upstreams.{name}]: {detail}")]
+    Upstream { name: String, detail: String },
     #[error(
         "[slack] and [matrix] are both configured; requests are decided over one of them, so keep one"
     )]
@@ -171,6 +181,10 @@ pub struct Config {
     /// Raw TCP to hosts granted with `tcp`.
     #[serde(default)]
     pub tcp: TcpConfig,
+    /// Hosts on private networks that environments reach under names of ProxyBox's own,
+    /// by the section's name (`docs/upstreams.md`).
+    #[serde(default)]
+    pub upstreams: BTreeMap<String, UpstreamConfig>,
     #[serde(default)]
     pub api: ApiConfig,
     /// Approvals over Slack; omit to run without.
@@ -318,6 +332,39 @@ impl Default for TcpConfig {
         }
     }
 }
+
+/// A host on a private network that environments reach under a name of ProxyBox's own,
+/// over HTTPS that ProxyBox terminates and speaks again to the host: at an address that is
+/// never resolved, verified with certificates of its own alone (`docs/upstreams.md`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamConfig {
+    /// The name environments reach it as, `kubernetes.mondenkind.internal`: answered from
+    /// `[tcp] addresses` by the DNS, and granted as any host is.
+    pub name: String,
+    /// The API server of the Kubernetes cluster ProxyBox runs in, as its pod knows it: the
+    /// address of `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`, the service
+    /// account's `ca.crt`, and `kubernetes.default.svc` for the name, unless `ca_file` or
+    /// `server_name` say otherwise. Instead of `address`.
+    #[serde(default)]
+    pub in_cluster: bool,
+    /// Where the host is, `10.43.0.1:443`: an address and a port, never a name to resolve.
+    #[serde(default)]
+    pub address: Option<SocketAddr>,
+    /// The certificates (PEM) the host's own is verified with, and the only ones: the
+    /// system's are not, and these verify no other host. Needed with `address`.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// The name the host's certificate is for, and that is sent in SNI, when it is not
+    /// `name`: `kubernetes.default.svc`, say. A name, or an address.
+    #[serde(default)]
+    pub server_name: Option<String>,
+}
+
+/// Where the service account's files are in a pod.
+pub const IN_CLUSTER_CA_FILE: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+/// The name the API server's certificate is for in every cluster.
+pub const IN_CLUSTER_SERVER_NAME: &str = "kubernetes.default.svc";
 
 /// The HTTP API.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -1169,6 +1216,86 @@ impl Config {
         Ok(())
     }
 
+    /// The `[upstreams]` sections' own consistency: the section's name is a word of `a-z`,
+    /// `0-9` and `-`; `name` is a domain name, outside the environments' domain, of no other
+    /// upstream; where the host is, is said one way, `in_cluster` or `address` (with
+    /// `ca_file`), and is a place a connection can be made to; `server_name` is a name a
+    /// certificate can be for. The files and the pod's variables are read when ProxyBox
+    /// starts ([`crate::upstreams::Upstreams::load`]).
+    pub fn check_upstreams(&self) -> Result<(), ConfigError> {
+        let environment_names = self.environment_names()?;
+        let mut seen: BTreeMap<mondenkind_core::DomainName, &str> = BTreeMap::new();
+        for (key, upstream) in &self.upstreams {
+            let wrong = |detail: String| ConfigError::Upstream {
+                name: key.clone(),
+                detail,
+            };
+            let is_word = !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+            if !is_word {
+                return Err(wrong(
+                    "the section's name is lowercase ASCII letters, digits and -".to_owned(),
+                ));
+            }
+            let written = &upstream.name;
+            let name = mondenkind_core::DomainName::parse(written)
+                .map_err(|error| wrong(format!("name {written:?}: {error}")))?;
+            if written.parse::<std::net::IpAddr>().is_ok() {
+                return Err(wrong(format!(
+                    "name {written:?} is an address; environments reach the host under a name"
+                )));
+            }
+            if environment_names.classify(&name) != crate::environment_names::Named::Host {
+                return Err(wrong(format!(
+                    "name {name} is under the environments' domain, {}, whose names are theirs",
+                    environment_names.domain()
+                )));
+            }
+            if let Some(other) = seen.insert(name.clone(), key) {
+                return Err(wrong(format!(
+                    "name {name} is [upstreams.{other}]'s too; a name leads to one host"
+                )));
+            }
+            match (upstream.in_cluster, upstream.address) {
+                (true, Some(_)) => {
+                    return Err(wrong(
+                        "in_cluster and address both say where the host is; keep one".to_owned(),
+                    ));
+                }
+                (false, None) => {
+                    return Err(wrong(
+                        "where the host is, is not said: give address (and ca_file), or in_cluster = true"
+                            .to_owned(),
+                    ));
+                }
+                (false, Some(_)) if upstream.ca_file.is_none() => {
+                    return Err(wrong(
+                        "address needs ca_file: the certificates the host is known by, as the system's are not used for it"
+                            .to_owned(),
+                    ));
+                }
+                _ => {}
+            }
+            if let Some(address) = upstream.address
+                && (address.port() == 0 || address.ip().is_unspecified())
+            {
+                return Err(wrong(format!(
+                    "address {address} is no place a connection can be made to"
+                )));
+            }
+            if let Some(server_name) = &upstream.server_name {
+                rustls::pki_types::ServerName::try_from(server_name.as_str()).map_err(|_| {
+                    wrong(format!(
+                        "server_name {server_name:?} is neither a domain name nor an address"
+                    ))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// The `[warpgate]` section's own consistency, and what it comes to: what the names of
     /// ProxyBox's users there begin with, and where environments log in to it over SSH;
     /// none without the section. `url` is an https address and nothing after it: the token
@@ -1337,6 +1464,86 @@ user = "@mondenkind:example.org"
 password_file = "/run/secrets/matrix-password"
 state_dir = "/var/lib/mondenkind/matrix"
 "#;
+
+    #[test]
+    fn upstreams_are_checked() {
+        let config = Config::parse(
+            "[upstreams.kubernetes]\nname = \"kubernetes.mondenkind.internal\"\nin_cluster = true\n\n\
+             [upstreams.grafana]\nname = \"grafana.internal.example\"\naddress = \"10.0.0.9:443\"\nca_file = \"/etc/grafana-ca.pem\"\nserver_name = \"10.0.0.9\"\n",
+        )
+        .unwrap();
+        config.check_upstreams().unwrap();
+        assert!(config.upstreams["kubernetes"].in_cluster);
+        assert_eq!(
+            config.upstreams["grafana"].address,
+            Some("10.0.0.9:443".parse().unwrap())
+        );
+
+        let error = |section: &str| {
+            let text = format!("[upstreams.{section}\n");
+            Config::parse(&text)
+                .unwrap()
+                .check_upstreams()
+                .unwrap_err()
+                .to_string()
+        };
+        for (section, says) in [
+            (
+                "Kube]\nname = \"k.example\"\nin_cluster = true",
+                "the section's name is lowercase",
+            ),
+            (
+                "kube]\nname = \"bad name\"\nin_cluster = true",
+                "name \"bad name\"",
+            ),
+            (
+                "kube]\nname = \"10.0.0.1\"\nin_cluster = true",
+                "is an address",
+            ),
+            (
+                "kube]\nname = \"dev.env.mondenkind.internal\"\nin_cluster = true",
+                "under the environments' domain",
+            ),
+            (
+                "kube]\nname = \"k.example\"\nin_cluster = true\naddress = \"10.0.0.1:443\"",
+                "keep one",
+            ),
+            (
+                "kube]\nname = \"k.example\"",
+                "where the host is, is not said",
+            ),
+            (
+                "kube]\nname = \"k.example\"\naddress = \"10.0.0.1:443\"",
+                "address needs ca_file",
+            ),
+            (
+                "kube]\nname = \"k.example\"\naddress = \"10.0.0.1:0\"\nca_file = \"/ca\"",
+                "no place a connection can be made to",
+            ),
+            (
+                "kube]\nname = \"k.example\"\nin_cluster = true\nserver_name = \"not a name\"",
+                "server_name \"not a name\"",
+            ),
+        ] {
+            let error = error(section);
+            assert!(error.contains(says), "{section}: {error}");
+            assert!(error.starts_with("[upstreams."), "{error}");
+        }
+        // A name leads to one host.
+        let error = Config::parse(
+            "[upstreams.a]\nname = \"k.example\"\nin_cluster = true\n[upstreams.b]\nname = \"K.example.\"\nin_cluster = true\n",
+        )
+        .unwrap()
+        .check_upstreams()
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("[upstreams.a]'s too"), "{error}");
+        // An address is never a name to resolve.
+        assert!(
+            Config::parse("[upstreams.a]\nname = \"k.example\"\naddress = \"kubernetes.default:443\"\nca_file = \"/ca\"\n")
+                .is_err()
+        );
+    }
 
     #[test]
     fn the_matrix_section_is_parsed_and_checked() {
