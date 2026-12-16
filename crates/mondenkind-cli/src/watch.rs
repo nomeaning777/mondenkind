@@ -11,11 +11,15 @@
 //! [`READY_WITHIN`] when ProxyBox is slow to answer: `mondenkind setup` has the user's own
 //! systemd start after that, so that their services find the variables at boot.
 //!
-//! It asks every `--interval` with the `ETag` of the last answer, and reads the secrets the
-//! variables stand for again only when the answer changed (each read is recorded by
-//! ProxyBox), or when a token read before is about to expire. A file is rewritten only when
-//! its contents change. `generation` is derived from the variables, written into `env.sh` as
-//! well, and checked at every turn, so an interrupted write is completed at the next one.
+//! It asks with the `ETag` of the last answer, and reads the secrets the variables stand for
+//! again only when the answer changed (each read is recorded by ProxyBox), or when a token
+//! read before is about to expire. ProxyBox holds the question until what the environment
+//! holds may have changed (definitions applied, a request approved, revoked or released), or
+//! `--interval` has passed, and the watcher then looks at everything and asks again:
+//! a change is in the files within a moment. An older ProxyBox answers at once, and is asked
+//! again every `--interval`. A file is rewritten only when its contents change. `generation`
+//! is derived from the variables, written into `env.sh` as well, and checked at every turn,
+//! so an interrupted write is completed at the next one.
 //! The shells' hook (`/etc/mondenkind/shell.sh`) loads `env.sh` at the next prompt when
 //! `generation` differs from what it loaded, and records the generation `env.sh` itself
 //! carries: what a shell records is always what it has. When another
@@ -36,7 +40,9 @@ pub struct WatchArgs {
     /// The directory of `env.sh` and `generation`; `/run/mondenkind/<uid>` by default.
     #[arg(long, value_name = "DIR")]
     pub dir: Option<PathBuf>,
-    /// How often to ask ProxyBox.
+    /// How long ProxyBox holds a question when nothing changes, which is how late what it is
+    /// not told of (a secret's file rewritten, an approval run out) can be; how often it is
+    /// asked when it answers at once (an older ProxyBox) or not at all.
     #[arg(long, value_name = "SPAN", default_value = "30s")]
     pub interval: Span,
     /// Write the files once and exit.
@@ -94,7 +100,7 @@ pub async fn run(client: &Client, args: &WatchArgs) -> Result<(), WatchError> {
         .ok_or(WatchError::Interval(args.interval))?;
     let mut watcher = Watcher::new(args.dir.clone().unwrap_or_else(default_dir));
     if args.once {
-        return watcher.tick(client).await;
+        return watcher.tick(client, None).await.map(|_| ());
     }
     info!(dir = %watcher.dir.display(), ?interval, "keeping the sets' variables and git configuration");
     let (agent, socket) = (client.clone(), watcher.socket());
@@ -106,8 +112,9 @@ pub async fn run(client: &Client, args: &WatchArgs) -> Result<(), WatchError> {
     });
     // Ready (`Type=notify`) once the files are written, or once ProxyBox has had READY_WITHIN to
     // answer: the user's own systemd starts after it, and their services with the variables.
-    let mut result = {
-        let mut first = std::pin::pin!(watcher.tick(client));
+    let asked = tokio::time::Instant::now();
+    let result = {
+        let mut first = std::pin::pin!(watcher.tick(client, Some(interval)));
         let early = tokio::time::timeout(READY_WITHIN, &mut first).await;
         let told = notify_ready();
         match early {
@@ -122,14 +129,50 @@ pub async fn run(client: &Client, args: &WatchArgs) -> Result<(), WatchError> {
             }
         }
     };
+    match keep_asking(&mut watcher, client, interval, asked, result).await {}
+}
+
+/// Asks ProxyBox again and again, the question before asked at `asked` and its turn ended
+/// with `result`.
+async fn keep_asking(
+    watcher: &mut Watcher,
+    client: &Client,
+    interval: Duration,
+    mut asked: tokio::time::Instant,
+    mut result: Result<bool, WatchError>,
+) -> std::convert::Infallible {
     loop {
-        if let Err(error) = result {
-            // ProxyBox away or a file unwritable: what was written stays, and so do the shells.
-            warn!("{error}");
+        match result {
+            // ProxyBox held the question until something changed or the interval passed: the
+            // next follows, though not sooner than BETWEEN_QUESTIONS after the one before.
+            Ok(true) => tokio::time::sleep_until(asked + BETWEEN_QUESTIONS).await,
+            Ok(false) => {
+                let until_due = watcher.until_due(Timestamp::now());
+                tokio::time::sleep(unheld_pause(interval, until_due)).await;
+            }
+            Err(error) => {
+                // ProxyBox away or a file unwritable: what was written stays, and so do the
+                // shells.
+                warn!("{error}");
+                tokio::time::sleep(interval).await;
+            }
         }
-        tokio::time::sleep(interval).await;
-        result = watcher.tick(client).await;
+        asked = tokio::time::Instant::now();
+        result = watcher.tick(client, Some(interval)).await;
     }
+}
+
+/// The shortest time between two questions to a ProxyBox that holds them: changes that come
+/// one after the other are taken a few at a time, and a ProxyBox that answers at once all the
+/// same is not asked without pause.
+const BETWEEN_QUESTIONS: Duration = Duration::from_secs(1);
+
+/// How long to wait for the next question after one ProxyBox answered at once, not holding
+/// questions (an older ProxyBox): the interval, or less where the variables are to be read
+/// again before (`until_due`), a token about to expire, though not less than
+/// [`BETWEEN_QUESTIONS`] for that.
+fn unheld_pause(interval: Duration, until_due: Option<Duration>) -> Duration {
+    until_due.map_or(interval, |until| interval.min(until.max(BETWEEN_QUESTIONS)))
 }
 
 /// How long the first write may take before the watcher says it is ready all the same: the
@@ -183,7 +226,7 @@ pub async fn refresh_now(client: &Client) {
     if !owned_by_me(&dir) {
         return;
     }
-    if let Err(error) = Watcher::new(dir).tick(client).await {
+    if let Err(error) = Watcher::new(dir).tick(client, None).await {
         eprintln!("mondenkind: the sets' variables could not be refreshed: {error}");
     }
 }
@@ -197,22 +240,38 @@ fn owned_by_me(dir: &Path) -> bool {
 
 struct Watcher {
     dir: PathBuf,
-    /// The `ETag` of the variables last written, when every secret could be read.
+    /// The home of the account, where git's and OpenSSH's files are kept; none where none is
+    /// said, and those are not kept then.
+    home: Option<PathBuf>,
+    /// The `ETag` of the variables last written.
     tag: Option<String>,
-    /// When a token among them is to be read again.
+    /// When they are to be read again, all the same: a token among them is about to expire,
+    /// or a secret could not be read.
     read_again_at: Option<Timestamp>,
     /// The generation this watcher last published.
     published: Option<String>,
+    /// The generation of ProxyBox's policy (`Mondenkind-Generation`) that this watcher last
+    /// looked at everything by, the git and SSH configuration too: ProxyBox does not hold a
+    /// question of a watcher that missed a change of it since.
+    seen: Option<String>,
 }
 
 impl Watcher {
     fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            home: std::env::var_os("HOME").map(PathBuf::from),
             tag: None,
             read_again_at: None,
             published: None,
+            seen: None,
         }
+    }
+
+    /// How long until the variables are to be read again all the same, if they are.
+    fn until_due(&self, now: Timestamp) -> Option<Duration> {
+        self.read_again_at
+            .map(|at| Duration::try_from(at.duration_since(now)).unwrap_or_default())
     }
 
     /// Where the SSH agent answers.
@@ -238,24 +297,55 @@ impl Watcher {
             && systemd == self.published
     }
 
-    async fn tick(&mut self, client: &Client) -> Result<(), WatchError> {
+    /// Writes the files anew where what they hold changed. With `interval`, ProxyBox is asked
+    /// to hold the question that long when nothing changed, though no longer than until the
+    /// variables are to be read again, and when they are, too; and a secret that could not be
+    /// read is read again after it. Whether ProxyBox holds questions.
+    async fn tick(
+        &mut self,
+        client: &Client,
+        interval: Option<Duration>,
+    ) -> Result<bool, WatchError> {
         if !self.files_are_mine() {
             self.tag = None;
         }
-        let due = self.read_again_at.is_some_and(|at| Timestamp::now() >= at);
+        let now = Timestamp::now();
+        let due = self.read_again_at.is_some_and(|at| now >= at);
         let tag = if due { None } else { self.tag.as_deref() };
-        if let Some((declared, tag)) = client.env_if_changed(tag).await? {
+        // Read again, the variables are asked for without the tag, and ProxyBox answers at once
+        // whatever the wait: it is asked for the interval all the same, for its answer to say
+        // whether it holds questions, and the next question to follow at once.
+        let wait = interval.map(|interval| match self.until_due(now) {
+            Some(until) if !due => until.min(interval),
+            _ => interval,
+        });
+        let answer = client
+            .env_if_changed(tag, self.seen.as_deref(), wait)
+            .await?;
+        if let Some((declared, tag)) = answer.changed {
             let (variables, complete, expires_at) = resolve(client, declared).await;
             self.published = None;
             self.published = Some(self.write_env(&variables)?);
-            // A secret that could not be read is tried again at the next turn.
-            self.tag = tag.filter(|_| complete);
+            self.tag = tag;
+            let after_interval = now.checked_add(interval.unwrap_or_default()).unwrap_or(now);
             self.read_again_at = expires_at.map(|at| {
-                at.checked_sub(Span::try_from(EXPIRY_MARGIN).expect("small"))
-                    .unwrap_or(at)
+                let early = at
+                    .checked_sub(Span::try_from(EXPIRY_MARGIN).expect("small"))
+                    .unwrap_or(at);
+                // A token that lasts less than the margin: after the interval, as when
+                // ProxyBox did not hold questions, rather than at every question.
+                if early > now { early } else { after_interval }
             });
+            if !complete {
+                // A secret that could not be read is tried again after the interval, while
+                // ProxyBox holds the questions in between, as it does for the tag.
+                self.read_again_at = Some(
+                    self.read_again_at
+                        .map_or(after_interval, |at| at.min(after_interval)),
+                );
+            }
         }
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        if let Some(home) = self.home.clone() {
             let entries = client.gitconfig().await?;
             let path = home.join(".config/mondenkind/gitconfig");
             replace(&path, &crate::setup::gitconfig(&entries), 0o644)?;
@@ -275,7 +365,10 @@ impl Watcher {
                 0o644,
             )?;
         }
-        Ok(())
+        // Everything the answer is of was looked at: what changes from now on is for the
+        // next question. A turn that failed before this asks with the generation before.
+        self.seen = answer.generation;
+        Ok(answer.waits)
     }
 
     /// Writes `env.sh`, then the generation that goes with it, each only when it differs; the
@@ -612,5 +705,275 @@ mod tests {
         Watcher::new(dir.clone()).write_env(&old).unwrap();
         assert!(!watcher.files_are_mine());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The path a question asks for.
+    fn path(request: &str) -> &str {
+        request.split_whitespace().nth(1).unwrap_or_default()
+    }
+
+    /// An answer of a fake ProxyBox: the status, more headers (each ending in CRLF) and the
+    /// body.
+    fn answer(status: &str, headers: &str, body: &str) -> (String, String) {
+        (
+            format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}"),
+            body.to_owned(),
+        )
+    }
+
+    /// What ProxyBox answers but for the variables and the secrets: no git configuration, no
+    /// SSH keys, no bastion.
+    fn the_rest(request: &str) -> (String, String) {
+        match path(request) {
+            "/v1/gitconfig" | "/v1/ssh" => answer("200 OK", "", "[]"),
+            _ => answer("404 Not Found", "", ""),
+        }
+    }
+
+    /// The questions for the variables among `asked`.
+    fn env_questions(asked: &crate::client::tests::Asked) -> Vec<String> {
+        let asked = asked.lock().unwrap();
+        asked
+            .iter()
+            .filter(|request| path(request) == "/v1/env")
+            .cloned()
+            .collect()
+    }
+
+    /// What a question says in `header`.
+    fn said<'a>(request: &'a str, header: &str) -> Option<&'a str> {
+        request
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{header}: ")))
+            .map(str::trim)
+    }
+
+    /// A watcher of a directory of its own, with a home of its own.
+    fn watcher_in(dir: &Path) -> Watcher {
+        Watcher {
+            home: Some(dir.join("home")),
+            ..Watcher::new(dir.join("run"))
+        }
+    }
+
+    const INTERVAL: Option<Duration> = Some(Duration::from_secs(30));
+
+    #[tokio::test]
+    async fn the_generation_goes_back_once_everything_of_its_answer_was_looked_at() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // A ProxyBox whose policy is a generation further at every question for the
+        // variables, which stay the same; and whose git configuration fails when broken.
+        let (questions, broken) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (counted, breaks) = (questions.clone(), broken.clone());
+        let (client, asked) = crate::client::tests::serving(move |request| {
+            match path(request) {
+                "/v1/env" => {
+                    let generation = counted.fetch_add(1, Ordering::SeqCst) + 1;
+                    let headers = format!(
+                        "etag: \"t\"\r\npreference-applied: wait=30\r\nmondenkind-generation: {generation}\r\n"
+                    );
+                    match said(request, "if-none-match") {
+                        Some(_) => answer("304 Not Modified", &headers, ""),
+                        None => answer("200 OK", &headers, "[]"),
+                    }
+                }
+                "/v1/gitconfig" if breaks.load(Ordering::SeqCst) => {
+                    answer("500 Internal Server Error", "", "")
+                }
+                _ => the_rest(request),
+            }
+        })
+        .await;
+        let dir = std::env::temp_dir().join(format!("mondenkind-watch-{}", uuid::Uuid::new_v4()));
+        let mut watcher = watcher_in(&dir);
+        assert!(watcher.tick(&client, INTERVAL).await.unwrap());
+        assert!(watcher.tick(&client, INTERVAL).await.unwrap());
+        // The answer of generation 3 comes, but git's configuration cannot be read: what
+        // changed with it is still to be looked at.
+        broken.store(true, Ordering::SeqCst);
+        assert!(watcher.tick(&client, INTERVAL).await.is_err());
+        broken.store(false, Ordering::SeqCst);
+        assert!(watcher.tick(&client, INTERVAL).await.unwrap());
+        let generations: Vec<Option<String>> = env_questions(&asked)
+            .iter()
+            .map(|request| said(request, "mondenkind-generation").map(str::to_owned))
+            .collect();
+        assert_eq!(
+            generations,
+            [None, Some("1".into()), Some("2".into()), Some("2".into())]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_secret_that_cannot_be_read_is_tried_again_after_the_interval() {
+        // A variable that stands for a secret ProxyBox cannot read now.
+        let (client, asked) = crate::client::tests::serving(|request| match path(request) {
+            "/v1/env" => {
+                let headers = "etag: \"t\"\r\npreference-applied: wait=30\r\n";
+                match said(request, "if-none-match") {
+                    Some(_) => answer("304 Not Modified", headers, ""),
+                    None => answer(
+                        "200 OK",
+                        headers,
+                        r#"[{"name":"T","secret":"user:alice/t","from":"set:x"}]"#,
+                    ),
+                }
+            }
+            "/v1/secrets/user:alice%2ft" => answer("500 Internal Server Error", "", ""),
+            _ => the_rest(request),
+        })
+        .await;
+        let secret_questions = |asked: &crate::client::tests::Asked| {
+            let asked = asked.lock().unwrap();
+            asked
+                .iter()
+                .filter(|request| path(request).starts_with("/v1/secrets/"))
+                .count()
+        };
+        let dir = std::env::temp_dir().join(format!("mondenkind-watch-{}", uuid::Uuid::new_v4()));
+        let mut watcher = watcher_in(&dir);
+        watcher.tick(&client, INTERVAL).await.unwrap();
+        assert!(
+            !std::fs::read_to_string(dir.join("run/env.sh"))
+                .unwrap()
+                .contains("T=")
+        );
+        // The next question keeps the tag, for ProxyBox to hold it until something changes
+        // or the interval has passed; it does not ask afresh at once, to read the secret
+        // again at every question.
+        watcher.tick(&client, INTERVAL).await.unwrap();
+        let questions = env_questions(&asked);
+        assert_eq!(said(&questions[1], "if-none-match"), Some("\"t\""));
+        assert!(said(&questions[1], "prefer").is_some());
+        assert_eq!(secret_questions(&asked), 1);
+        // Once the interval has passed, the variables are asked for afresh, and the secret
+        // is tried again.
+        watcher.read_again_at = Some(Timestamp::now() - Span::new().seconds(1));
+        watcher.tick(&client, INTERVAL).await.unwrap();
+        let questions = env_questions(&asked);
+        assert_eq!(said(&questions[2], "if-none-match"), None);
+        assert_eq!(said(&questions[2], "prefer"), Some("wait=30"));
+        assert_eq!(secret_questions(&asked), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_question_that_reads_again_asks_to_be_held_and_the_next_follows_at_once() {
+        // A ProxyBox that holds questions, and says so where a question asks for it. It tells
+        // when each question for the variables came.
+        let (came, mut questions) = tokio::sync::mpsc::unbounded_channel();
+        let (client, _) = crate::client::tests::serving(move |request| match path(request) {
+            "/v1/env" => {
+                let _ = came.send((tokio::time::Instant::now(), request.to_owned()));
+                let mut headers = String::from("etag: \"t\"\r\n");
+                if let Some(wait) = said(request, "prefer") {
+                    headers.push_str(&format!("preference-applied: {wait}\r\n"));
+                }
+                match said(request, "if-none-match") {
+                    Some(_) => answer("304 Not Modified", &headers, ""),
+                    None => answer("200 OK", &headers, "[]"),
+                }
+            }
+            _ => the_rest(request),
+        })
+        .await;
+        let dir = std::env::temp_dir().join(format!("mondenkind-watch-{}", uuid::Uuid::new_v4()));
+        let mut watcher = watcher_in(&dir);
+        // The variables are to be read again: a token about to expire, or a secret that could
+        // not be read.
+        watcher.read_again_at = Some(Timestamp::now() - Span::new().seconds(1));
+        let interval = Duration::from_secs(30);
+        let asked = tokio::time::Instant::now();
+        let ((first, reading), (second, next)) = tokio::select! {
+            never = keep_asking(&mut watcher, &client, interval, asked, Ok(true)) => match never {},
+            both = async {
+                (questions.recv().await.unwrap(), questions.recv().await.unwrap())
+            } => both,
+        };
+        // Asked without the tag, to read them again, and for the interval all the same:
+        // ProxyBox answers at once, and says that it holds questions.
+        assert_eq!(said(&reading, "if-none-match"), None);
+        assert_eq!(said(&reading, "prefer"), Some("wait=30"));
+        // The next question follows at once, not after the interval, with the tag, to be
+        // held.
+        assert!(second - first <= BETWEEN_QUESTIONS, "{:?}", second - first);
+        assert_eq!(said(&next, "if-none-match"), Some("\"t\""));
+        assert_eq!(said(&next, "prefer"), Some("wait=30"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_token_is_read_again_in_time_however_long_the_interval() {
+        // A token that expires in two minutes, less than the margin.
+        let expires = Timestamp::now() + Span::new().minutes(2);
+        let token = format!(
+            r#"{{"name":"user:alice/t","kind":"github-app","value":"ghs_x","expires_at":"{expires}"}}"#
+        );
+        let (client, asked) = crate::client::tests::serving(move |request| match path(request) {
+            "/v1/env" => {
+                let headers = "etag: \"t\"\r\npreference-applied: wait=30\r\n";
+                match said(request, "if-none-match") {
+                    Some(_) => answer("304 Not Modified", headers, ""),
+                    None => answer(
+                        "200 OK",
+                        headers,
+                        r#"[{"name":"T","secret":"user:alice/t","from":"set:x"}]"#,
+                    ),
+                }
+            }
+            "/v1/secrets/user:alice%2ft" => answer("200 OK", "", &token),
+            _ => the_rest(request),
+        })
+        .await;
+        let dir = std::env::temp_dir().join(format!("mondenkind-watch-{}", uuid::Uuid::new_v4()));
+        let mut watcher = watcher_in(&dir);
+        let before = Timestamp::now();
+        watcher.tick(&client, INTERVAL).await.unwrap();
+        assert!(
+            std::fs::read_to_string(dir.join("run/env.sh"))
+                .unwrap()
+                .contains("T=")
+        );
+        // It lasts less than the margin: read again after the interval, not at every question.
+        let again = watcher.read_again_at.expect("a token to read again");
+        assert!(again >= before + Span::new().seconds(30), "{again}");
+        // Due in less than a second: the question waits that long, a second rounded up, and
+        // not the whole interval past it.
+        watcher.read_again_at = Some(Timestamp::now() + Span::new().milliseconds(400));
+        watcher.tick(&client, INTERVAL).await.unwrap();
+        let questions = env_questions(&asked);
+        assert_eq!(said(&questions[1], "prefer"), Some("wait=1"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_proxybox_that_holds_no_questions_is_asked_again_in_time_for_a_token() {
+        let minutes = |m: u64| Duration::from_secs(60 * m);
+        // Nothing to read again: the interval.
+        assert_eq!(
+            unheld_pause(Duration::from_secs(30), None),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            unheld_pause(Duration::from_secs(30), Some(minutes(5))),
+            Duration::from_secs(30)
+        );
+        // A token to read again before the interval is over, ten minutes say: then.
+        assert_eq!(unheld_pause(minutes(10), Some(minutes(2))), minutes(2));
+        // Due now: not without pause, nor longer than the interval itself.
+        assert_eq!(
+            unheld_pause(Duration::from_secs(30), Some(Duration::ZERO)),
+            BETWEEN_QUESTIONS
+        );
+        assert_eq!(
+            unheld_pause(Duration::from_millis(500), Some(Duration::ZERO)),
+            Duration::from_millis(500)
+        );
     }
 }

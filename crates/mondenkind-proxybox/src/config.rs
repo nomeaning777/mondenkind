@@ -59,6 +59,8 @@
 //!
 //! [kubernetes]                       # optional: environments from a cluster's workloads
 //! definitions = "/etc/mondenkind/definitions.toml"  # the file they are added to (`kubernetes` subcommand)
+//! definitions_config_map = "proxybox-config"  # optional: the ConfigMap the file is mounted from,
+//!                                    # read and followed through the API instead, at once
 //! resync = "1m"                      # how often the cluster is listed afresh
 //!
 //! [issuer]                           # optional: ProxyBox signs tokens that say who an environment is
@@ -576,6 +578,12 @@ fn default_user_api_port() -> u16 {
 pub struct KubernetesConfig {
     /// The definitions file the cluster's environments are added to: everything but them.
     pub definitions: PathBuf,
+    /// The ConfigMap `definitions` is mounted from. When it is named, the definitions are
+    /// read from its key of the file's name through the cluster's API, and a change there is
+    /// followed at once, rather than from the file, which the kubelet refreshes only up to a
+    /// minute or so after the ConfigMap changed.
+    #[serde(default)]
+    pub definitions_config_map: Option<ConfigMapRef>,
     /// How often the cluster is listed afresh and the file re-read, besides following changes
     /// as they happen.
     #[serde(default = "default_resync")]
@@ -584,6 +592,60 @@ pub struct KubernetesConfig {
 
 fn default_resync() -> Span {
     Span::new().minutes(1)
+}
+
+/// A ConfigMap, as `name` or `namespace/name`. Without a namespace it is the one the
+/// sidecar runs in (the kubeconfig's, outside the cluster).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ConfigMapRef {
+    pub namespace: Option<String>,
+    pub name: String,
+}
+
+impl std::fmt::Display for ConfigMapRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.namespace {
+            Some(namespace) => write!(f, "{namespace}/{}", self.name),
+            None => f.write_str(&self.name),
+        }
+    }
+}
+
+impl std::str::FromStr for ConfigMapRef {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let bad = || format!("{text:?} is not a ConfigMap's `name` or `namespace/name`");
+        // Kubernetes' names of namespaces and of ConfigMaps: lowercase letters, digits, `-`
+        // and `.`, beginning and ending with a letter or a digit.
+        let is_name = |part: &str| {
+            let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+            part.len() <= 253
+                && part.bytes().next().is_some_and(plain)
+                && part.bytes().last().is_some_and(plain)
+                && part.bytes().all(|b| plain(b) || b == b'-' || b == b'.')
+        };
+        let (namespace, name) = match text.split_once('/') {
+            Some((namespace, name)) => (Some(namespace), name),
+            None => (None, text),
+        };
+        if !is_name(name) || namespace.is_some_and(|namespace| !is_name(namespace)) {
+            return Err(bad());
+        }
+        Ok(ConfigMapRef {
+            namespace: namespace.map(str::to_owned),
+            name: name.to_owned(),
+        })
+    }
+}
+
+impl TryFrom<String> for ConfigMapRef {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        text.parse()
+    }
 }
 
 /// Limits on permission requests.
@@ -1562,6 +1624,49 @@ state_dir = "/var/lib/mondenkind/matrix"
             Err(ConfigError::Tailscale(_))
         ));
         assert!(Config::parse("[tailscale]\nudp_ports = \"x\"\n").is_err());
+    }
+
+    #[test]
+    fn the_definitions_may_come_from_a_config_map() {
+        let kubernetes = |extra: &str| {
+            Config::parse(&format!(
+                "[kubernetes]\ndefinitions = \"/etc/mondenkind/definitions.toml\"\n{extra}"
+            ))
+            .map(|config| config.kubernetes.unwrap())
+        };
+        // Without it, the file alone.
+        assert_eq!(kubernetes("").unwrap().definitions_config_map, None);
+        // The sidecar's own namespace, or one named.
+        let own = kubernetes("definitions_config_map = \"proxybox-config\"\n").unwrap();
+        assert_eq!(
+            own.definitions_config_map,
+            Some(ConfigMapRef {
+                namespace: None,
+                name: "proxybox-config".to_owned()
+            })
+        );
+        let named = kubernetes("definitions_config_map = \"mondenkind/proxybox-config\"\n")
+            .unwrap()
+            .definitions_config_map
+            .unwrap();
+        assert_eq!(named.namespace.as_deref(), Some("mondenkind"));
+        assert_eq!(named.name, "proxybox-config");
+        assert_eq!(named.to_string(), "mondenkind/proxybox-config");
+        for bad in [
+            "",
+            "/proxybox-config",
+            "mondenkind/",
+            "a/b/c",
+            "Proxybox-Config",
+            "-proxybox",
+            "proxybox-",
+            "proxy box",
+        ] {
+            assert!(
+                kubernetes(&format!("definitions_config_map = {bad:?}\n")).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

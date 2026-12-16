@@ -194,18 +194,19 @@ and idempotently:
   instead, and a later run that can redirect removes them.
 - **The sets' variables** (`GH_TOKEN=mondenkind-injected` and the like) come from
   `mondenkind watch`, a service running as the user (`mondenkind-watch`). It asks ProxyBox
-  every 30 seconds whether they changed and keeps them in `/run/mondenkind/<uid>/env.sh`, a
-  file of the user's alone, reading a secret again only when it changed or a token is about
-  to expire. bash and zsh load the file when a shell starts (tmux windows included) and, at
-  each prompt, again when it changed: what an approval adds is there at the next prompt, and
-  what ends is unset. The hook is `/etc/mondenkind/shell.sh`, sourced from
-  `/etc/profile.d/mondenkind.sh`, `/etc/bash.bashrc` and `/etc/zsh/zshrc`; it reads two small
-  files and asks ProxyBox nothing. Where no watcher runs (another user, `--skip watch`), a
-  login shell asks ProxyBox itself, as before. Every service of the user's own systemd
-  (`systemctl --user`, such as the gateway `hermes gateway install` makes) has them too, as
-  they were when it started: restart it after an approval. They come from
-  `/run/mondenkind/<uid>/env`, which a drop-in for all the user's services,
-  `~/.config/systemd/user/service.d/mondenkind.conf`, names:
+  whether they changed, and ProxyBox holds the question until definitions are applied, a
+  request is approved, revoked or released, or 30 seconds have passed; the watcher keeps them
+  in `/run/mondenkind/<uid>/env.sh`, a file of the user's alone, reading a secret again only
+  when it changed or a token is about to expire. bash and zsh load the file when a shell
+  starts (tmux windows included) and, at each prompt, again when it changed: what an approval
+  adds is there at the next prompt, and what ends is unset. The hook is
+  `/etc/mondenkind/shell.sh`, sourced from `/etc/profile.d/mondenkind.sh`, `/etc/bash.bashrc`
+  and `/etc/zsh/zshrc`; it reads two small files and asks ProxyBox nothing. Where no watcher
+  runs (another user, `--skip watch`), a login shell asks ProxyBox itself, as before. Every
+  service of the user's own systemd (`systemctl --user`, such as the gateway
+  `hermes gateway install` makes) has them too, as they were when it started: restart it after
+  an approval. They come from `/run/mondenkind/<uid>/env`, which a drop-in for all the user's
+  services, `~/.config/systemd/user/service.d/mondenkind.conf`, names:
 
   ```ini
   [Service]
@@ -271,10 +272,19 @@ The user data is a Secret in the VM's namespace (key `userdata`) that the VM nam
 `mondenkind-proxybox kubernetes`, the second container of the pod, reads `definitions.toml`,
 lists the labelled VMs of every claimed namespace, adds an environment for each and applies
 the whole over the admin API on the pod's loopback. Then it watches the VMs: a VM that starts,
-stops or moves changes the definitions within a moment. It also re-reads the file every
-`resync` (a minute by default) and whenever the file changes, so changing permission sets or
-users is `kubectl apply -k examples/kubevirt` and waiting for the ConfigMap to refresh in the
-pod (up to about a minute); nobody runs `apply` by hand, and ProxyBox starts with `run` alone.
+stops or moves changes the definitions within a moment. It watches the definitions too, in the
+ConfigMap `proxybox-config` (`definitions_config_map` in `proxybox.toml`), and reads them
+again every `resync` (a minute by default) and whenever they change there. So changing
+permission sets or users is `kubectl apply -k examples/kubevirt`, and they apply within a
+moment; nobody runs `apply` by hand, and ProxyBox starts with `run` alone. The sidecar reads
+the ConfigMap itself, through the cluster's API, with a Role of `proxybox.yaml` that lets it
+read that ConfigMap and nothing else: the file mounted from it follows only when the kubelet
+refreshes it, up to a minute or so later. Without `definitions_config_map` the sidecar reads
+the file and looks at it every two seconds, and a change waits for that refresh.
+
+What the VMs keep in files from the sets (their variables, git's configuration and the SSH
+configuration, below) follows as soon as the definitions are applied: `mondenkind watch` in
+each VM has its question wait at ProxyBox until something changes.
 
 A VM that cannot be an environment is left out and said so in the sidecar's log, while the
 others are applied: its name is one the file defines or another VM carries, its namespace is
@@ -284,7 +294,8 @@ environment written in it stays as written, and a VM of the same name is left ou
 
 ```sh
 kubectl -n mondenkind logs deploy/proxybox -c kubernetes
-# the definitions the sidecar would apply right now, from a machine with a kubeconfig:
+# the definitions the sidecar would apply right now, from a machine with a kubeconfig whose
+# namespace is mondenkind (where the ConfigMap is read from):
 mondenkind-proxybox --config proxybox.toml kubernetes --print
 ```
 

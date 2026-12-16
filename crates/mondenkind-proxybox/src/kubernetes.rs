@@ -12,7 +12,10 @@
 //! the ports it says it opens to other environments and the egress it goes out through, and
 //! applies the result over the admin API. Then it follows the
 //! cluster: a change is applied within a moment, and the whole picture is taken afresh every
-//! `resync` and whenever the file changes.
+//! `resync` and whenever the file changes. Where the file is mounted from a ConfigMap
+//! (`definitions_config_map`), the definitions are read from the ConfigMap through the
+//! cluster's API instead, and a change there is followed within a moment as well: the kubelet
+//! refreshes the mounted file only up to a minute or so later.
 //!
 //! The file is the operator's. A workload chooses among the principals the operator opened
 //! its namespace to, and nobody else; those are one user and groups, never two users, since
@@ -25,20 +28,21 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-use futures_util::StreamExt;
 use futures_util::stream::select_all;
+use futures_util::{Stream, StreamExt};
+use k8s_openapi::api::core::v1::ConfigMap;
 use kube::Client;
 use kube::api::{Api, ApiResource, DynamicObject, ListParams};
-use kube::runtime::watcher::{self, Event};
+use kube::runtime::watcher::{self, Event, watch_object};
 use kube::runtime::{WatchStreamExt, watcher as watch};
 use mondenkind_core::{GroupId, PermissionSetId, Principal};
 use tracing::{debug, info, warn};
 
 use crate::admin::{AdminApi, AdminError, put_definitions};
-use crate::config::KubernetesConfig;
+use crate::config::{ConfigMapRef, KubernetesConfig};
 use crate::definitions::{DefinitionsError, DefinitionsFile};
 use crate::duration::{DurationError, span_to_duration};
 use crate::tailnet::{EnvironmentTags, NodeTagError};
@@ -719,6 +723,18 @@ pub enum KubernetesError {
         #[source]
         source: std::io::Error,
     },
+    #[error("[kubernetes] definitions {0:?} names no file, whose name is the ConfigMap's key")]
+    NoKey(PathBuf),
+    #[error("reading ConfigMap {config_map}: {source}")]
+    ReadConfigMap {
+        config_map: String,
+        #[source]
+        source: kube::Error,
+    },
+    #[error("ConfigMap {config_map} is not there")]
+    NoConfigMap { config_map: String },
+    #[error("ConfigMap {config_map} has no key {key}")]
+    NoDefinitions { config_map: String, key: String },
     #[error(transparent)]
     Compile(#[from] CompileError),
     #[error("kubernetes: {0}")]
@@ -740,9 +756,11 @@ pub async fn run(
     mondenkind_tailnet::ensure_crypto_provider();
     let resync = span_to_duration(config.resync)?.unsigned_abs();
     let client = Client::try_default().await?;
+    let source = Source::new(config, &client)?;
     loop {
-        let (base, modified) = read_base(&config.definitions)?;
-        let namespaces: Vec<String> = DefinitionsFile::parse(&base)
+        let read = source.read().await?;
+        let base = &read.text;
+        let namespaces: Vec<String> = DefinitionsFile::parse(base)
             .and_then(DefinitionsFile::into_definitions)
             .map_err(CompileError::from)?
             .kubernetes_namespaces
@@ -752,7 +770,7 @@ pub async fn run(
             warn!("no user or group claims a kubernetes namespace; there is nothing to follow");
         }
         let workloads = list_workloads(&client, &namespaces).await?;
-        let compiled = compile(&base, &workloads, tags)?;
+        let compiled = compile(base, &workloads, tags)?;
         report(&compiled);
         if options.print {
             print!("{}", compiled.text);
@@ -764,26 +782,161 @@ pub async fn run(
         }
         apply_patiently(admin, &compiled).await?;
         follow(
-            &client,
+            cluster_events(&client, &namespaces),
             admin,
-            &config.definitions,
-            modified,
+            source.changed(&read),
             resync,
-            &namespaces,
-            |workloads| compile(&base, workloads, tags),
+            |workloads| compile(base, workloads, tags),
         )
         .await?;
     }
 }
 
-fn read_base(path: &Path) -> Result<(String, Option<SystemTime>), KubernetesError> {
-    let read = |source| KubernetesError::Read {
-        path: path.to_owned(),
-        source,
-    };
-    let text = std::fs::read_to_string(path).map_err(read)?;
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    Ok((text, modified))
+/// Where the definitions the environments are added to are read from.
+// There is one, for as long as the subcommand runs; boxing the client would gain nothing.
+#[allow(clippy::large_enum_variant)]
+enum Source {
+    /// The file, looked at every [`FILE_POLL`].
+    File(PathBuf),
+    /// The key of a ConfigMap, read and watched through the cluster's API.
+    ConfigMap {
+        api: Api<ConfigMap>,
+        /// `namespace/name`, for the log.
+        shown: String,
+        name: String,
+        key: String,
+    },
+}
+
+/// The definitions as read, and what tells whether they changed since.
+struct Read {
+    text: String,
+    /// The file's modification time; none for a ConfigMap, whose text is compared.
+    modified: Option<SystemTime>,
+}
+
+impl Source {
+    fn new(config: &KubernetesConfig, client: &Client) -> Result<Self, KubernetesError> {
+        let Some(ConfigMapRef { namespace, name }) = &config.definitions_config_map else {
+            return Ok(Source::File(config.definitions.clone()));
+        };
+        // The key the kubelet makes the file of.
+        let key = config
+            .definitions
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| KubernetesError::NoKey(config.definitions.clone()))?;
+        let namespace = namespace.as_deref().unwrap_or(client.default_namespace());
+        Ok(Source::ConfigMap {
+            api: Api::namespaced(client.clone(), namespace),
+            shown: format!("{namespace}/{name}"),
+            name: name.clone(),
+            key: key.to_owned(),
+        })
+    }
+
+    async fn read(&self) -> Result<Read, KubernetesError> {
+        match self {
+            Source::File(path) => {
+                let read = |source| KubernetesError::Read {
+                    path: path.to_owned(),
+                    source,
+                };
+                let text = std::fs::read_to_string(path).map_err(read)?;
+                let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                Ok(Read { text, modified })
+            }
+            Source::ConfigMap {
+                api,
+                shown,
+                name,
+                key,
+            } => {
+                let config_map =
+                    api.get_opt(name)
+                        .await
+                        .map_err(|source| KubernetesError::ReadConfigMap {
+                            config_map: shown.clone(),
+                            source,
+                        })?;
+                let config_map = config_map.ok_or_else(|| KubernetesError::NoConfigMap {
+                    config_map: shown.clone(),
+                })?;
+                let text = definitions_in(&config_map, key).ok_or_else(|| {
+                    KubernetesError::NoDefinitions {
+                        config_map: shown.clone(),
+                        key: key.clone(),
+                    }
+                })?;
+                Ok(Read {
+                    text: text.to_owned(),
+                    modified: None,
+                })
+            }
+        }
+    }
+
+    /// Comes back once the definitions are no longer what `read` has. A ConfigMap that is
+    /// gone counts as changed: reading it again says so.
+    async fn changed(&self, read: &Read) {
+        match self {
+            Source::File(path) => {
+                let mut poll = tokio::time::interval(FILE_POLL);
+                poll.tick().await;
+                loop {
+                    poll.tick().await;
+                    let now = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                    if now != read.modified {
+                        info!(file = %path.display(), "definitions file changed");
+                        return;
+                    }
+                }
+            }
+            Source::ConfigMap {
+                api,
+                shown,
+                name,
+                key,
+            } => {
+                let events = watch_object(api.clone(), name).default_backoff();
+                until_changed(events, shown, key, &read.text).await;
+            }
+        }
+    }
+}
+
+/// The definitions a ConfigMap holds under `key`.
+fn definitions_in<'a>(config_map: &'a ConfigMap, key: &str) -> Option<&'a str> {
+    config_map.data.as_ref()?.get(key).map(String::as_str)
+}
+
+/// Waits until `events`, those of the ConfigMap `shown` ([`watch_object`]), say that its
+/// `key` holds anything but `text`, or that it is gone. Its other keys are not looked at: a
+/// change of `proxybox.toml` beside the definitions is for ProxyBox to be restarted with.
+async fn until_changed(
+    events: impl Stream<Item = Result<Option<ConfigMap>, watcher::Error>>,
+    shown: &str,
+    key: &str,
+    text: &str,
+) {
+    let mut events = std::pin::pin!(events);
+    while let Some(event) = events.next().await {
+        match event {
+            Ok(Some(config_map)) if definitions_in(&config_map, key) == Some(text) => {}
+            Ok(Some(_)) => {
+                info!(config_map = shown, key, "definitions changed");
+                return;
+            }
+            Ok(None) => {
+                warn!(config_map = shown, "the definitions' ConfigMap is gone");
+                return;
+            }
+            Err(error) => {
+                warn!(config_map = shown, %error, "watching the definitions' ConfigMap failed; trying again");
+            }
+        }
+    }
+    // A watcher's stream does not end; were it to, reading afresh is what is left.
 }
 
 fn report(compiled: &Compiled) {
@@ -823,18 +976,13 @@ async fn apply_patiently(admin: &AdminApi, compiled: &Compiled) -> Result<(), Ad
     }
 }
 
-/// Follows the cluster, applying changes as they settle, until the file changes or `resync`
-/// has passed; the caller then starts over from the file.
-async fn follow(
-    client: &Client,
-    admin: &AdminApi,
-    file: &Path,
-    modified: Option<SystemTime>,
-    resync: Duration,
-    namespaces: &[String],
-    compile: impl Fn(&[Workload]) -> Result<Compiled, CompileError>,
-) -> Result<(), KubernetesError> {
-    let streams = namespaces.iter().map(|namespace| {
+/// What the cluster says of a claimed namespace's labelled workloads, with the namespace.
+type ClusterEvent = (String, Result<Event<DynamicObject>, watcher::Error>);
+
+/// What the cluster says of the labelled workloads of `namespaces`, as it happens; nothing at
+/// all, and at once, where there are none.
+fn cluster_events(client: &Client, namespaces: &[String]) -> impl Stream<Item = ClusterEvent> {
+    select_all(namespaces.iter().map(|namespace| {
         let stream = watch(
             vmi_api(client, namespace),
             watcher::Config::default().labels(ENVIRONMENT_LABEL),
@@ -842,8 +990,22 @@ async fn follow(
         .default_backoff();
         let namespace = namespace.clone();
         stream.map(move |event| (namespace.clone(), event)).boxed()
-    });
-    let mut events = select_all(streams);
+    }))
+}
+
+/// Follows the cluster, applying changes as they settle, until the definitions have changed
+/// (`changed` has come back) or `resync` has passed; the caller then starts over from the
+/// definitions.
+async fn follow(
+    events: impl Stream<Item = ClusterEvent>,
+    admin: &AdminApi,
+    changed: impl Future<Output = ()>,
+    resync: Duration,
+    compile: impl Fn(&[Workload]) -> Result<Compiled, CompileError>,
+) -> Result<(), KubernetesError> {
+    let mut events = std::pin::pin!(events);
+    // Until the cluster has nothing more to say: at once, where no namespace is claimed.
+    let mut listening = true;
     let mut objects: BTreeMap<(String, String), DynamicObject> = BTreeMap::new();
     let mut initial: BTreeMap<String, BTreeMap<(String, String), DynamicObject>> = BTreeMap::new();
     let mut settled = false;
@@ -856,15 +1018,17 @@ async fn follow(
     };
     let resync_at = tokio::time::sleep(resync);
     tokio::pin!(resync_at);
-    let mut file_poll = tokio::time::interval(FILE_POLL);
-    file_poll.tick().await;
+    tokio::pin!(changed);
     loop {
         let settle = tokio::time::sleep(SETTLE);
         tokio::pin!(settle);
         tokio::select! {
-            next = events.next() => {
+            next = events.next(), if listening => {
                 let Some((namespace, event)) = next else {
-                    return Ok(());
+                    // Only the definitions and the resync can change anything now. Starting
+                    // over at once would read and apply them again and again, without pause.
+                    listening = false;
+                    continue;
                 };
                 match event {
                     Ok(Event::Init) => {
@@ -904,13 +1068,7 @@ async fn follow(
                 debug!("resync");
                 return Ok(());
             }
-            _ = file_poll.tick() => {
-                let now = std::fs::metadata(file).and_then(|m| m.modified()).ok();
-                if now != modified {
-                    info!(file = %file.display(), "definitions file changed");
-                    return Ok(());
-                }
-            }
+            () = &mut changed => return Ok(()),
         }
     }
 }
@@ -1624,5 +1782,113 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    fn config_map(definitions: Option<&str>, configuration: &str) -> ConfigMap {
+        let mut data = BTreeMap::from([("proxybox.toml".to_owned(), configuration.to_owned())]);
+        if let Some(definitions) = definitions {
+            data.insert("definitions.toml".to_owned(), definitions.to_owned());
+        }
+        ConfigMap {
+            data: Some(data),
+            ..ConfigMap::default()
+        }
+    }
+
+    #[test]
+    fn the_definitions_are_the_config_maps_key_of_the_files_name() {
+        let both = config_map(Some("[users.alice]\n"), "[dns]\n");
+        assert_eq!(
+            definitions_in(&both, "definitions.toml"),
+            Some("[users.alice]\n")
+        );
+        assert_eq!(definitions_in(&both, "other.toml"), None);
+        assert_eq!(
+            definitions_in(&config_map(None, "[dns]\n"), "definitions.toml"),
+            None
+        );
+        assert_eq!(
+            definitions_in(&ConfigMap::default(), "definitions.toml"),
+            None
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_config_map_has_changed_once_its_definitions_have() {
+        use futures_util::stream;
+
+        // Whether `until_changed` is still waiting after the events, with nothing after them.
+        let waits = |events: Vec<Result<Option<ConfigMap>, watcher::Error>>| async move {
+            let events = stream::iter(events).chain(stream::pending());
+            tokio::time::timeout(
+                Duration::from_secs(600),
+                until_changed(
+                    events,
+                    "mondenkind/proxybox-config",
+                    "definitions.toml",
+                    "A",
+                ),
+            )
+            .await
+            .is_err()
+        };
+        // The definitions as read, whatever changes beside them, and a watch that fails for a
+        // while: nothing to start over for.
+        assert!(
+            waits(vec![
+                Ok(Some(config_map(Some("A"), "x"))),
+                Ok(Some(config_map(Some("A"), "y"))),
+                Err(watcher::Error::NoResourceVersion),
+                Ok(Some(config_map(Some("A"), "y"))),
+            ])
+            .await
+        );
+        // Other definitions, none, or no ConfigMap any more: the caller starts over, and
+        // reading it again says what is wrong.
+        assert!(
+            !waits(vec![
+                Ok(Some(config_map(Some("A"), "x"))),
+                Ok(Some(config_map(Some("B"), "x"))),
+            ])
+            .await
+        );
+        assert!(!waits(vec![Ok(Some(config_map(None, "x")))]).await);
+        assert!(!waits(vec![Ok(None)]).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn with_no_namespace_to_follow_it_waits_for_the_definitions_or_the_resync() {
+        use futures_util::stream;
+
+        // Nothing is ever applied: no workload comes or goes.
+        let admin = AdminApi::new("127.0.0.1:9".parse().unwrap(), String::new());
+        let compile =
+            |_: &[Workload]| -> Result<Compiled, CompileError> { panic!("nothing to compile") };
+        let resync = Duration::from_secs(60);
+        // No namespace claimed: the cluster says nothing, and is done at once. The definitions
+        // are read again after the resync, not straight away and over and over.
+        let started = tokio::time::Instant::now();
+        follow(
+            stream::empty::<ClusterEvent>(),
+            &admin,
+            std::future::pending(),
+            resync,
+            compile,
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.elapsed(), resync);
+        // Or when they change, whenever that is.
+        let started = tokio::time::Instant::now();
+        follow(
+            stream::empty::<ClusterEvent>(),
+            &admin,
+            tokio::time::sleep(Duration::from_secs(5)),
+            resync,
+            compile,
+        )
+        .await
+        .unwrap();
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
     }
 }

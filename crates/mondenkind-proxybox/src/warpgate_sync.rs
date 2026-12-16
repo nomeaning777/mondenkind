@@ -1204,11 +1204,11 @@ struct Pace {
     due: tokio::time::Instant,
     /// What tells that what the policy gives changed
     /// ([`PersistentPolicy::changes`](state::PersistentPolicy::changes)).
-    changes: watch::Receiver<()>,
+    changes: watch::Receiver<u64>,
 }
 
 impl Pace {
-    fn new(changes: watch::Receiver<()>) -> Self {
+    fn new(changes: watch::Receiver<u64>) -> Self {
         let due = tokio::time::Instant::now();
         Self { due, changes }
     }
@@ -1234,7 +1234,7 @@ impl Pace {
 
 /// Waits to be told that what the policy gives changed. Where nothing can change it any
 /// more, the policy being gone, this waits for good, and rounds are set off by time alone.
-async fn told(changes: &mut watch::Receiver<()>) {
+async fn told(changes: &mut watch::Receiver<u64>) {
     if changes.changed().await.is_err() {
         std::future::pending::<()>().await;
     }
