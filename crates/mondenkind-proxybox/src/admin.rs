@@ -18,6 +18,13 @@ pub enum AdminError {
     },
     #[error("the admin API refused: {0}")]
     Refused(String),
+    /// ProxyBox answered that it failed (a 5xx), such as when its store did not save: it did
+    /// not refuse what it was asked, and may take it when asked again.
+    #[error("the admin API failed ({status}): {message}")]
+    Failed {
+        status: http::StatusCode,
+        message: String,
+    },
     #[error(
         "admin token {path}: {source} (ProxyBox makes it when it starts; `[api] admin_token_file` says where)"
     )]
@@ -236,6 +243,27 @@ impl AdminError {
     pub fn is_transport(&self) -> bool {
         matches!(self, AdminError::Transport { .. })
     }
+
+    /// Whether asking again may be answered otherwise: ProxyBox was not reached, or failed
+    /// rather than refused what it was asked. Either way, what it has now is not known.
+    pub fn is_temporary(&self) -> bool {
+        matches!(
+            self,
+            AdminError::Transport { .. } | AdminError::Failed { .. }
+        )
+    }
+}
+
+/// The error ProxyBox's answer `status`, not a success, with `body` says.
+fn answered_error(status: http::StatusCode, body: &[u8]) -> AdminError {
+    let message = serde_json::from_slice::<api::Error>(body)
+        .map(|e| e.message)
+        .unwrap_or_else(|_| format!("HTTP {status}"));
+    if status.is_server_error() {
+        AdminError::Failed { status, message }
+    } else {
+        AdminError::Refused(message)
+    }
 }
 
 /// The running ProxyBox's audit trail since `since` (`24h`), for one environment or all, as
@@ -285,10 +313,7 @@ pub async fn get_audit(
         .map_err(|e| transport(Box::new(e)))?
         .to_bytes();
     if !status.is_success() {
-        let message = serde_json::from_slice::<api::Error>(&body)
-            .map(|e| e.message)
-            .unwrap_or_else(|_| format!("HTTP {status}"));
-        return Err(AdminError::Refused(message));
+        return Err(answered_error(status, &body));
     }
     serde_json::from_slice(&body).map_err(|e| transport(Box::new(e)))
 }
@@ -325,10 +350,7 @@ pub async fn put_definitions(
         .map_err(|e| transport(Box::new(e)))?
         .to_bytes();
     if !status.is_success() {
-        let message = serde_json::from_slice::<api::Error>(&body)
-            .map(|e| e.message)
-            .unwrap_or_else(|_| format!("HTTP {status}"));
-        return Err(AdminError::Refused(message));
+        return Err(answered_error(status, &body));
     }
     serde_json::from_slice(&body).map_err(|e| transport(Box::new(e)))
 }
@@ -426,6 +448,31 @@ mod tests {
         }
         assert!(same(b"abc", b"abc"));
         assert!(!same(b"abc", b"abd") && !same(b"abc", b"ab"));
+    }
+
+    #[test]
+    fn a_failure_is_told_from_a_refusal() {
+        let body = br#"{"code":"internal","message":"the store did not save"}"#;
+        let failed = answered_error(http::StatusCode::INTERNAL_SERVER_ERROR, body);
+        assert!(failed.is_temporary() && !failed.is_transport(), "{failed}");
+        assert!(
+            failed.to_string().contains("the store did not save"),
+            "{failed}"
+        );
+        let unavailable = answered_error(http::StatusCode::SERVICE_UNAVAILABLE, b"");
+        assert!(unavailable.is_temporary(), "{unavailable}");
+        for status in [
+            http::StatusCode::BAD_REQUEST,
+            http::StatusCode::UNAUTHORIZED,
+            http::StatusCode::UNPROCESSABLE_ENTITY,
+        ] {
+            let refused = answered_error(status, b"not json");
+            assert!(
+                matches!(&refused, AdminError::Refused(message) if message.contains(status.as_str())),
+                "{refused}"
+            );
+            assert!(!refused.is_temporary(), "{refused}");
+        }
     }
 
     #[test]

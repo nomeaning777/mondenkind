@@ -857,7 +857,8 @@ pub async fn run(
             resync,
             Following {
                 cluster: Cluster::listed(listed),
-                answered: compiled.text,
+                reported: Reported::of(&compiled),
+                answered: Some(compiled.text),
             },
             |workloads| compile(&base, workloads, tags),
         )
@@ -873,6 +874,22 @@ fn read_base(path: &Path) -> Result<(String, Option<SystemTime>), KubernetesErro
     let text = std::fs::read_to_string(path).map_err(read)?;
     let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     Ok((text, modified))
+}
+
+/// What `report` says of compiled definitions: the workloads left out, and the warnings.
+#[derive(Debug, PartialEq, Eq)]
+struct Reported {
+    skipped: Vec<(String, String)>,
+    warnings: Vec<(String, String)>,
+}
+
+impl Reported {
+    fn of(compiled: &Compiled) -> Self {
+        Reported {
+            skipped: compiled.skipped.clone(),
+            warnings: compiled.warnings.clone(),
+        }
+    }
 }
 
 fn report(compiled: &Compiled) {
@@ -917,16 +934,19 @@ async fn apply_patiently(admin: &AdminApi, compiled: &Compiled) -> Result<(), Ad
 struct Following {
     /// The cluster as it was listed, then as the watches have it.
     cluster: Cluster,
-    /// The definitions ProxyBox last took, or refused: asking it again for them would change
-    /// nothing.
-    answered: String,
+    /// What the log last said of the definitions compiled.
+    reported: Reported,
+    /// The definitions ProxyBox last took, or refused as wrong: asking it again for them
+    /// would change nothing. `None` when what it has is not known, as when it did not answer.
+    answered: Option<String>,
 }
 
 /// Follows the cluster through `events`, its watches, and has `apply` give ProxyBox the
 /// definitions when what the changes make of them is new, until the file changes or `resync`
 /// has passed; the caller then starts over from the file. Changes are applied `SETTLE` after
-/// the first of them, together with those that came since; when ProxyBox does not answer,
-/// they are tried again `RETRY` later.
+/// the first of them, together with those that came since; when ProxyBox does not answer, or
+/// fails, the cluster as it is then is tried `RETRY` later. What is left out, and the
+/// warnings, are said whenever they change, whether ProxyBox is asked or not.
 async fn follow(
     mut events: impl Stream<Item = WatchEvent> + Unpin,
     mut apply: impl AsyncFnMut(&Compiled) -> Result<(), AdminError>,
@@ -960,21 +980,27 @@ async fn follow(
             () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
                 due = None;
                 let compiled = compile(&state.cluster.workloads())?;
+                let reported = Reported::of(&compiled);
+                if reported != state.reported {
+                    report(&compiled);
+                    state.reported = reported;
+                }
                 // Most changes of a VMI (its conditions, what the guest agent says) are none
                 // of the definitions'.
-                if compiled.text == state.answered {
+                if state.answered.as_ref() == Some(&compiled.text) {
                     continue;
                 }
-                report(&compiled);
                 match apply(&compiled).await {
-                    Ok(()) => state.answered = compiled.text,
-                    Err(error) if error.is_transport() => {
-                        warn!(%error, "ProxyBox does not answer; trying again in {RETRY:?}");
+                    Ok(()) => state.answered = Some(compiled.text),
+                    Err(error) if error.is_temporary() => {
+                        warn!(%error, "definitions not applied; trying again in {RETRY:?}");
+                        // It may have taken them all the same, and its answer been lost.
+                        state.answered = None;
                         due = Some(Instant::now() + RETRY);
                     }
                     Err(error) => {
                         warn!(%error, "definitions not applied; keeping the previous ones");
-                        state.answered = compiled.text;
+                        state.answered = Some(compiled.text);
                     }
                 }
             }
@@ -1767,14 +1793,25 @@ mod tests {
     /// `BASE`.
     fn listed(objects: Vec<DynamicObject>) -> Following {
         let cluster = Cluster::listed(objects);
-        let answered = compile(BASE, &cluster.workloads(), None).unwrap().text;
-        Following { cluster, answered }
+        let compiled = compile(BASE, &cluster.workloads(), None).unwrap();
+        Following {
+            cluster,
+            reported: Reported::of(&compiled),
+            answered: Some(compiled.text),
+        }
     }
 
     fn transport_error() -> AdminError {
         AdminError::Transport {
             address: "127.0.0.1:1".parse().unwrap(),
             source: "connection refused".into(),
+        }
+    }
+
+    fn failure() -> AdminError {
+        AdminError::Failed {
+            status: http::StatusCode::INTERNAL_SERVER_ERROR,
+            message: "the definitions could not be saved".into(),
         }
     }
 
@@ -1869,23 +1906,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn definitions_proxybox_did_not_answer_for_are_tried_again() {
+    async fn definitions_proxybox_did_not_answer_for_or_failed_to_take_are_tried_again() {
         let vm = vmi("dev-env", "vm-1", &[LABEL], &[], &["10.42.0.9"]);
-        let given = follow_events(
-            listed(vec![]),
-            vec![(0, Event::Apply(vm.clone()))],
-            Duration::from_secs(10),
-            |n| {
-                if n == 0 {
-                    Err(transport_error())
-                } else {
-                    Ok(())
-                }
-            },
-        )
-        .await;
-        assert_eq!(at(&given), [SETTLE, SETTLE + RETRY], "{given:?}");
-        assert_eq!(given[0].1, given[1].1);
+        for error in [transport_error, failure] {
+            let given = follow_events(
+                listed(vec![]),
+                vec![(0, Event::Apply(vm.clone()))],
+                Duration::from_secs(10),
+                |n| if n == 0 { Err(error()) } else { Ok(()) },
+            )
+            .await;
+            assert_eq!(at(&given), [SETTLE, SETTLE + RETRY], "{given:?}");
+            assert_eq!(given[0].1, given[1].1);
+
+            // ProxyBox may have taken what it did not answer for: the cluster as it is by the
+            // next try is sent, even when it is what ProxyBox had before.
+            let given = follow_events(
+                listed(vec![]),
+                vec![
+                    (0, Event::Apply(vm.clone())),
+                    (1000, Event::Delete(vm.clone())),
+                ],
+                Duration::from_secs(10),
+                |n| if n == 0 { Err(error()) } else { Ok(()) },
+            )
+            .await;
+            assert_eq!(at(&given), [SETTLE, SETTLE + RETRY], "{given:?}");
+            assert!(given[0].1.contains("10.42.0.9/32"), "{}", given[0].1);
+            assert_eq!(given[1].1, listed(vec![]).answered.unwrap());
+        }
 
         // Definitions ProxyBox refused are not sent again before they change.
         let news = serde_json::json!({ "id": "ubuntu" });
@@ -1900,5 +1949,38 @@ mod tests {
         )
         .await;
         assert_eq!(at(&given), [SETTLE], "{given:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_is_left_out_is_said_though_proxybox_is_not_asked() {
+        // bob claims no namespace: the VM is left out, and the definitions stay as they were.
+        let vm = vmi(
+            "dev-env",
+            "vm-1",
+            &[LABEL],
+            &[(OWNER_ANNOTATION, "user:bob")],
+            &["10.42.0.9"],
+        );
+        let news = serde_json::json!({ "id": "ubuntu" });
+        let log = crate::test_log::capture();
+        let given = follow_events(
+            listed(vec![]),
+            vec![
+                (0, Event::Apply(vm.clone())),
+                (1000, Event::Apply(with_status(vm, "guestOSInfo", news))),
+            ],
+            Duration::from_secs(10),
+            |_| Ok(()),
+        )
+        .await;
+        let log = log.finish();
+        assert!(given.is_empty(), "{given:?}");
+        // Once: the VM's news changes nothing of it.
+        assert_eq!(
+            log.matches("left out: user:bob does not claim namespace dev-env")
+                .count(),
+            1,
+            "{log}"
+        );
     }
 }

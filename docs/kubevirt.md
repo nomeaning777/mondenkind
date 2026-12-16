@@ -272,12 +272,15 @@ The user data is a Secret in the VM's namespace (key `userdata`) that the VM nam
 lists the labelled VMs of every claimed namespace, adds an environment for each and applies the
 whole over the admin API on the pod's loopback. Then it watches the VMs: a VM that starts, stops
 or moves changes the definitions half a second after KubeVirt says so, however much else the VMs
-report meanwhile. What they report that the definitions do not use (their conditions, what the
-guest agent says) leaves ProxyBox alone: it is given definitions only when they differ from
-those it has, and again two seconds later when it did not answer. It also re-reads the file
-every `resync` (a minute by default) and whenever the file changes, so changing permission sets
-or users is `kubectl apply -k examples/kubevirt` and waiting for the ConfigMap to refresh in the
-pod (up to about a minute); nobody runs `apply` by hand, and ProxyBox starts with `run` alone.
+report meanwhile. Half a second is while ProxyBox answers: definitions it did not answer for, or
+failed to take (an HTTP 5xx), are tried again two seconds later, with whatever changed by then.
+What the VMs report that the definitions do not use (their conditions, what the guest agent
+says) leaves ProxyBox alone: it is given definitions only when they differ from those it took,
+or refused as wrong; what is left out, and why, is in the log all the same. It also re-reads the
+file every `resync` (a minute by default) and whenever the file changes, so changing permission
+sets or users is `kubectl apply -k examples/kubevirt` and waiting for the ConfigMap to refresh
+in the pod (up to about a minute); nobody runs `apply` by hand, and ProxyBox starts with `run`
+alone.
 
 A VM that cannot be an environment is left out and said so in the sidecar's log, while the
 others are applied: its name is one the file defines or another VM carries, its namespace is
