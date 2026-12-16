@@ -55,6 +55,10 @@ What does not change:
 - **Names on the tailnet** (under its split DNS suffixes) are reached from the
   environment's own tailnet node as before (`docs/tailscale.md`), whatever its egress.
 - **Other environments** are reached as before (`docs/environments.md`).
+- **A Cloud SQL instance's private address** (`docs/cloudsql.md`), one the Admin API says
+  is `PRIVATE`, is reached over the host's network as before, whatever its range: it is the
+  instance's VPC, not the internet. Its public address, one it says is `PRIMARY`, goes out
+  through the egress, as raw TCP to a host does, at the address ProxyBox learnt for it.
 - **ProxyBox's own calls** go out as before, over the host's network: the tokens of GitHub
   Apps, Google's and PagerDuty's tokens, the calls to Warpgate's API, and the MCP servers
   ProxyBox relays.

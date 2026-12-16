@@ -71,7 +71,9 @@ One exception: a request whose `Authorization` ProxyBox fills with a person's Go
 sign-in (`google-user`, [secrets.md](secrets.md#with-gcps-pinned-credentials)), chosen over
 every other secret and token that wanted the header, is not held to the pinning. What goes
 to Google is then ProxyBox's own credential. It is never made on `sts`, `oauth2` and
-`iamcredentials.googleapis.com`.
+`iamcredentials.googleapis.com`; and a request for a Cloud SQL certificate is looked into all
+the same, since the sign-in takes the place of the header alone and the login token in its
+body is the environment's ([cloudsql.md](cloudsql.md#what-proxybox-watches)).
 
 What stays: the Google tokens live in the environment for an hour, as they do on a GCE VM.
 
@@ -169,7 +171,10 @@ took another audience would take such a token as if it carried a role.
    `google.subject` is the environment's id, so an environment can be bound on its own too
    (`principal://.../subject/dev`), and `attribute.owner` is `user:alice` or `group:infra`.
 
-3. **GKE.** The same tokens authenticate `kubectl` through gcloud (`gke-gcloud-auth-plugin`
+3. **Cloud SQL.** The roles log in to databases as their service accounts, through the
+   connectors: [cloudsql.md](cloudsql.md).
+
+4. **GKE.** The same tokens authenticate `kubectl` through gcloud (`gke-gcloud-auth-plugin`
    uses gcloud's credentials). Bind `roles/container.developer` (or your own) to the role,
    and use the cluster's **DNS-based endpoint** (`gcloud container clusters get-credentials
    --dns-endpoint`, hosts under `*.gke.goog`): ProxyBox refuses connections to addresses, and

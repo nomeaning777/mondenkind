@@ -38,7 +38,8 @@ a host on raw TCP ports (`tcp`), call tools of a relayed MCP server (`mcp`), hol
 an audience (`jwt`), reach the ports other environments open (`environments`: every
 environment of an owner, or one of them; carried by sets alone, never asked for by itself),
 hold a role at a Warpgate bastion (`warpgate`, carried by sets alone too), go out through an
-egress (`egress`, carried by sets alone too), or use a principal's secret (`secrets`).
+egress (`egress`, carried by sets alone too), connect to a Cloud SQL instance through its
+connectors (`cloudsql`, `docs/cloudsql.md`), or use a principal's secret (`secrets`).
 
 **Permission set** (`PermissionSet`) — A named template of permissions, secrets, environment
 variables (`env`), git configuration (`gitconfig`) and a request limit
