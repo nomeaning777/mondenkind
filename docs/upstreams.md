@@ -73,7 +73,73 @@ the host's certificate, nor its address. So:
 With `in_cluster = true` above, an environment that holds the set reaches the API server as
 `https://kubernetes.mondenkind.internal`, through ProxyBox, with ProxyBox's certificate: a
 VM set up by `mondenkind setup` trusts it already. The API server sees ProxyBox's pod
-connect; who a request is from is the token in it.
+connect; who a request is from is the token in it. An environment whose owner holds no
+service account below sends none, and the API server takes it for `system:anonymous`.
+
+### Service account tokens
+
+A secret of kind `kubernetes-service-account` is a service account of that cluster.
+ProxyBox asks the API server for its tokens (a TokenRequest), as ProxyBox's own service
+account, and puts them into requests; the environment never sees one.
+
+```toml
+# definitions.toml
+[users.alice.secrets.kube]
+kind = "kubernetes-service-account"
+namespace = "agents"
+service_account = "alice"
+
+[users.bob.secrets.kube]
+kind = "kubernetes-service-account"
+namespace = "agents"
+service_account = "bob"
+
+[permission_sets.kubernetes]
+description = "the cluster's API, as the owner's service account"
+domains = ["kubernetes.mondenkind.internal"]
+secrets = ["kube"]
+inject = [
+  { secret = "kube", domain = "kubernetes.mondenkind.internal", header = "Authorization", format = "Bearer {value}" },
+]
+```
+
+- `namespace` and `service_account` name the account. There is no `file`: ProxyBox makes
+  every value.
+- A set's `secrets` are the bound principal's, so the one set above gives alice's
+  environments alice's account and bob's environments bob's.
+- Only the definitions declare one. An owner cannot store one through the user API
+  (`mondenkind user secret put` refuses the kind), and a VM's annotations choose permission
+  sets, never secrets: no environment picks whose account it acts as.
+- It is never readable, and no set's variable can be one.
+- A token is asked for to last an hour (the API server may make it last longer), for the
+  API server's own audience, bound to nothing. ProxyBox keeps it for the account and asks
+  for the next when four fifths of its life have gone, as the kubelet does for pods.
+- The environment asks for it as for any injected secret, with the placeholder
+  (`Authorization: Bearer mondenkind-injected`; see `docs/secrets.md`, "Injecting them into
+  requests"). A request that brings a token of its own is refused, and one that brings none
+  goes on without.
+- When the API server refuses ProxyBox the token, the request is answered `502` and not
+  sent; the env-log names the secret, and ProxyBox's log has the API server's words
+  (usually that ProxyBox's account may not `create` `serviceaccounts/token` for that one).
+
+ProxyBox's pod needs nothing more for this than its service account, which it has: it reads
+the token and the CA from the pod, as for any client of the API. Which accounts it may ask
+for is the RBAC's to say ([Whose job is what](#whose-job-is-what)).
+
+### kubectl in an environment
+
+kubectl needs the server, and the placeholder for a token:
+
+```sh
+kubectl config set-cluster mondenkind --server=https://kubernetes.mondenkind.internal
+kubectl config set-credentials mondenkind --token=mondenkind-injected
+kubectl config set-context mondenkind --cluster=mondenkind --user=mondenkind --namespace=agents
+kubectl config use-context mondenkind
+```
+
+No `certificate-authority` is given: kubectl then trusts the system's store, which `mondenkind
+setup` put ProxyBox's CA in. kubectl reaches ProxyBox as any HTTPS client does there (port 443
+led to ProxyBox, or `HTTPS_PROXY`).
 
 ## Whose job is what
 
@@ -84,4 +150,31 @@ connect; who a request is from is the token in it.
 - an upstream's certificates verify that upstream and nothing else, and the system's do not
   verify it;
 - the environment sees ProxyBox's certificate for the name, never the host's, nor the host's
-  address.
+  address;
+- a service account's tokens go into requests alone: no environment reads one, no variable
+  holds one, and neither log has one.
+
+**The RBAC author's**: what the cluster lets each account do is the boundary, and ProxyBox
+neither sees it nor checks it. The `http` rules of a set only narrow it.
+
+- **Which accounts ProxyBox may mint tokens for.** ProxyBox asks for whichever account the
+  definitions name, so its role decides which it gets. Give it `create` on
+  `serviceaccounts/token` with `resourceNames` listing those accounts, in their namespaces
+  alone. Without `resourceNames`, whoever writes the definitions can have ProxyBox act as any
+  account of the namespace, and a ClusterRole without them, as any account of the cluster.
+- **The mondenkind namespace.** ProxyBox's Secrets, its ConfigMap (the definitions), its
+  state volume and its pod are all there: an account that reads those Secrets, writes that
+  ConfigMap, or may `exec` into the pod or change its Deployment, takes ProxyBox over. Give
+  no environment's account anything in it.
+- **Workloads in claimed namespaces.** A VM labelled `mondenkind/environment` in a namespace
+  a principal claims (`kubernetes_namespaces`) becomes that principal's environment, with its
+  sets and its secrets, the service account among them. An account that may create
+  VirtualMachines or VirtualMachineInstances there can make one, and act as the principal.
+  Give that to no environment unless it may be the principal.
+- **Pods that are not behind ProxyBox.** A pod an account creates is on the pod network,
+  with no ProxyBox in its way unless a NetworkPolicy puts it there, and it may run as any
+  service account of its namespace (`serviceAccountName`). An account that creates pods,
+  Deployments, Jobs and the like in a namespace can reach what the pod network reaches and
+  act as every account of that namespace. Keep the namespaces such accounts write to free
+  of accounts worth more, and their pods' egress closed (`examples/kubevirt/kubernetes-api.yaml`
+  does both).

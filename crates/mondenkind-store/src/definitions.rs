@@ -232,7 +232,11 @@ impl Definitions {
                             continue;
                         };
                         let unreadable = self.secret(principal, name).is_some_and(|spec| {
-                            !spec.readable && matches!(spec.source, SecretSource::File(_))
+                            !spec.readable
+                                && matches!(
+                                    spec.source,
+                                    SecretSource::File(_) | SecretSource::Issued
+                                )
                         });
                         if unreadable {
                             return Err(Box::new(UnreadableVariable {
@@ -270,6 +274,7 @@ const KIND_ENVIRONMENT: &str = "environment";
 const KIND_WARPGATE: &str = "warpgate";
 const KIND_EGRESS: &str = "egress";
 const SOURCE_FILE: &str = "file";
+const SOURCE_ISSUED: &str = "issued";
 const MODE_GRANTED: &str = "granted";
 const MODE_REQUESTABLE: &str = "requestable";
 const MODE_SELECTABLE: &str = "selectable";
@@ -515,6 +520,7 @@ pub(crate) fn replace(
         for (name, spec) in secrets {
             let (source_kind, source) = match &spec.source {
                 SecretSource::File(path) => (SOURCE_FILE, path.to_string_lossy().into_owned()),
+                SecretSource::Issued => (SOURCE_ISSUED, String::new()),
                 // Owners' own secrets live in their own table, not among the definitions.
                 SecretSource::Stored { .. } => continue,
             };
@@ -856,6 +862,7 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
                 .map_err(|e| corrupt("secrets", format!("{e}")))?;
             let source = match source_kind.as_str() {
                 SOURCE_FILE => SecretSource::File(PathBuf::from(source)),
+                SOURCE_ISSUED => SecretSource::Issued,
                 other => {
                     return Err(corrupt("secrets", format!("unknown source kind {other:?}")));
                 }
@@ -1381,6 +1388,17 @@ mod tests {
                             source: SecretSource::File("/run/secrets/infra-app.pem".into()),
                             description: String::new(), readable: false, },
                     ),
+                    (
+                        SecretName::new("kube").unwrap(),
+                        SecretSpec {
+                            kind: SecretKind::from_parts(
+                                "kubernetes-service-account",
+                                r#"{"namespace":"agents","service_account":"infra"}"#,
+                            )
+                            .unwrap(),
+                            source: SecretSource::Issued,
+                            description: String::new(), readable: false, },
+                    ),
                 ]),
             )]),
         };
@@ -1457,7 +1475,7 @@ mod tests {
             policy
                 .declared_secrets(&Principal::Group(GroupId::new("infra").unwrap()))
                 .count(),
-            2
+            3
         );
         // `dev` names infra; alice, its owner, draws on infra and on shared.
         let dev = policy

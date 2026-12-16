@@ -231,8 +231,13 @@ pub(crate) fn test_vault() -> &'static Vault {
 }
 
 /// Reads a value from `source`: a file, or what its owner stored, opened with the vault.
+/// A secret ProxyBox issues has no value of its own to read.
 pub fn read_source(secret: &SecretRef, source: &SecretSource) -> Result<Secret, SecretError> {
     match source {
+        SecretSource::Issued => Err(SecretError::Unavailable {
+            secret: secret.clone(),
+            reason: "it has no value of its own: ProxyBox makes each one".to_owned(),
+        }),
         SecretSource::Stored { nonce, sealed } => {
             let unavailable = |reason: &str| SecretError::Unavailable {
                 secret: secret.clone(),
@@ -314,7 +319,8 @@ pub async fn resolve(
         | SecretKind::GoogleUser(_)
         | SecretKind::PagerdutyApp(_)
         | SecretKind::PagerdutyUser(_)
-        | SecretKind::SshKey(_) => Err(SecretError::NotReadable(secret.clone())),
+        | SecretKind::SshKey(_)
+        | SecretKind::KubernetesServiceAccount(_) => Err(SecretError::NotReadable(secret.clone())),
     }
 }
 

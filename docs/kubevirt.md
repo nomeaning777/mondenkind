@@ -267,6 +267,18 @@ and idempotently:
 The user data is a Secret in the VM's namespace (key `userdata`) that the VM names in
 `cloudInitNoCloud.secretRef`, kept with the other objects; nothing in it is secret.
 
+## The cluster's API from the VMs
+
+`kubernetes-api.yaml` lets alice's VMs use the cluster's API as the service account `alice`
+of the namespace `agents`, through ProxyBox: `[upstreams.kubernetes]` in `proxybox.toml`
+declares the API server, and the `kubernetes` set and the `kube` secret in
+`definitions.toml` grant it and say whose account (all commented out in the example). ProxyBox
+asks the API server for the account's tokens and puts them into the requests, so the VM
+never holds one. The RBAC in the file is what keeps it in bounds: ProxyBox may mint tokens of
+`alice` alone, `alice` may do nothing in `mondenkind` or in `dev-env`, and the pods it makes
+in `agents` reach no network. `docs/upstreams.md` has the rest, kubectl's configuration in
+the VM among it.
+
 ## How the sidecar keeps up
 
 `mondenkind-proxybox kubernetes`, the second container of the pod, reads `definitions.toml`,

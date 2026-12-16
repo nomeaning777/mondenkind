@@ -76,6 +76,14 @@ definitions = "/etc/mondenkind/definitions.toml"
 definitions_config_map = "proxybox-config"
 resync = "1m"
 
+# The cluster's API server, for VMs whose sets grant the name (docs/upstreams.md). ProxyBox
+# reaches it at the pod's KUBERNETES_SERVICE_HOST with the service account's CA, and the VMs at
+# this name, through ProxyBox alone; the account each acts as is definitions.toml's `kube`
+# secret, and what it may do kubernetes-api.yaml's RBAC.
+# [upstreams.kubernetes]
+# name = "kubernetes.mondenkind.internal"
+# in_cluster = true
+
 [requests]
 pending_timeout = "30m"
 default_max_duration = "2h"

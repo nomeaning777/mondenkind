@@ -157,6 +157,19 @@ env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_APP_TOKEN = "mondenkind-i
 # description = "the staging database"
 # tcp = [{ domain = "db.example.net", ports = [5432] }]
 
+# The cluster's API, as the VM's owner's service account (docs/upstreams.md): with
+# `[upstreams.kubernetes]` in proxybox.toml, the `kube` secret below and the RBAC of
+# kubernetes-api.yaml. ProxyBox puts a token of the owner's account in where kubectl sends
+# the placeholder (`kubectl config set-credentials mondenkind --token=mondenkind-injected`);
+# what the account may do is the cluster's RBAC to say, not this set's.
+# [permission_sets.kubernetes]
+# description = "the cluster's API, as the owner's service account"
+# domains = ["kubernetes.mondenkind.internal"]
+# secrets = ["kube"]
+# inject = [
+#   { secret = "kube", domain = "kubernetes.mondenkind.internal", header = "Authorization", format = "Bearer {value}" },
+# ]
+
 # Other environments, for agents that call one another: the ports a VM opens with the
 # annotation `mondenkind/serve`, for every environment of an owner or for one of them. The
 # VMs reach `<environment>.env.mondenkind.internal` the way they reach the hosts above, and
@@ -228,6 +241,14 @@ description = "a Claude subscription's token for Claude Code, from `claude setup
 [users.alice.secrets.anthropic-key]
 file = "/etc/mondenkind/secrets/anthropic-key"
 description = "an Anthropic API key"
+
+# The service account alice's VMs act as on the cluster's API, with the `kubernetes` set
+# above; ProxyBox may make its tokens because kubernetes-api.yaml lets it, for this account
+# alone. A VM's annotations choose sets, never secrets: a VM of alice's is always alice.
+# [users.alice.secrets.kube]
+# kind = "kubernetes-service-account"
+# namespace = "agents"
+# service_account = "alice"
 
 # Environments come from the VMs (environment.yaml): one in dev-env labelled
 # `mondenkind/environment: <name>` is alice's environment <name>, at its launcher pod's

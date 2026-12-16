@@ -44,6 +44,7 @@ use crate::pagerduty::Pagerduty;
 use crate::private_names::PrivateNames;
 use crate::resolve::{ResolveError, resolve_public};
 use crate::secrets;
+use crate::service_accounts::ServiceAccounts;
 use crate::state::read;
 use crate::tailnet::{self, Nodes};
 use crate::upstreams::{Upstream, Upstreams};
@@ -122,6 +123,9 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     /// Makes the tokens of PagerDuty Apps and sign-ins that are injected; none in tests that
     /// inject none.
     pagerduty: Option<Arc<Pagerduty>>,
+    /// Makes the tokens of the cluster's service accounts that are injected; none in tests
+    /// that inject none.
+    service_accounts: Option<Arc<ServiceAccounts>>,
     /// The names environments have for one another: a connection to one is a connection
     /// into that environment, decided for it and led to where its definition says.
     environment_names: EnvironmentNames,
@@ -434,6 +438,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             environment_names: EnvironmentNames::default(),
             nodes: None,
             egresses: None,
@@ -519,6 +524,13 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         self
     }
 
+    /// Has `accounts` make the tokens of the cluster's service accounts that are injected.
+    /// Before [`with_tls`](Self::with_tls).
+    pub fn with_service_accounts(mut self, accounts: Arc<ServiceAccounts>) -> Self {
+        self.service_accounts = Some(accounts);
+        self
+    }
+
     /// Notes `event` for the environment at `peer`, if the address is one's.
     fn note(&self, peer: IpAddr, event: Event) {
         if let Some(environment) = read(&self.policy).identify(peer) {
@@ -576,6 +588,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             jwt: self.jwt.clone(),
             google: self.google.clone(),
             pagerduty: self.pagerduty.clone(),
+            service_accounts: self.service_accounts.clone(),
         });
         self.requests = Some(requests.clone());
         self.interception = Some(Interception {
@@ -1705,6 +1718,8 @@ pub struct PolicyRequestHandler {
     google: Option<Arc<Google>>,
     /// Makes the tokens of PagerDuty Apps and sign-ins that are injected.
     pagerduty: Option<Arc<Pagerduty>>,
+    /// Makes the tokens of the cluster's service accounts that are injected.
+    service_accounts: Option<Arc<ServiceAccounts>>,
 }
 
 /// The PagerDuty tokens put into a request, by secret: kept on the request, so that the
@@ -1740,6 +1755,10 @@ enum Plan {
     /// An access token acting as the person signed in to PagerDuty.
     PagerdutyUser {
         user: mondenkind_store::pagerduty::PagerdutyUser,
+    },
+    /// A token of a service account of the cluster ProxyBox runs in.
+    ServiceAccount {
+        account: mondenkind_store::KubernetesServiceAccount,
     },
     /// A stored value read already, for the pinning to judge it: put in as it is.
     Ready(crate::secrets::Secret),
@@ -1806,7 +1825,8 @@ impl Planned {
                 | Plan::User { .. }
                 | Plan::Google { .. }
                 | Plan::PagerdutyApp { .. }
-                | Plan::PagerdutyUser { .. } => Writer::Minted,
+                | Plan::PagerdutyUser { .. }
+                | Plan::ServiceAccount { .. } => Writer::Minted,
             });
         }
         self.tokens
@@ -1862,6 +1882,7 @@ impl PolicyRequestHandler {
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
         }
     }
 
@@ -1901,6 +1922,12 @@ impl PolicyRequestHandler {
     /// Has `pagerduty` make the tokens of PagerDuty Apps and sign-ins that are injected.
     pub fn with_pagerduty(mut self, pagerduty: Arc<Pagerduty>) -> Self {
         self.pagerduty = Some(pagerduty);
+        self
+    }
+
+    /// Has `accounts` make the tokens of the cluster's service accounts that are injected.
+    pub fn with_service_accounts(mut self, accounts: Arc<ServiceAccounts>) -> Self {
+        self.service_accounts = Some(accounts);
         self
     }
 
@@ -2515,6 +2542,11 @@ impl PolicyRequestHandler {
                     // what the person allowed, narrowed by the set's `http`.
                     SecretKind::GoogleUser(user) => Plan::Google { user: user.clone() },
                     SecretKind::PagerdutyUser(user) => Plan::PagerdutyUser { user: user.clone() },
+                    // The account's token, for every request: what it may do is what the
+                    // cluster's RBAC lets the account, narrowed by the set's `http`.
+                    SecretKind::KubernetesServiceAccount(account) => Plan::ServiceAccount {
+                        account: account.clone(),
+                    },
                     SecretKind::PagerdutyApp(app) => {
                         // Not asked for: the scope is not looked at.
                         if !asked_here {
@@ -2785,6 +2817,19 @@ impl PolicyRequestHandler {
                         .map_err(|e| unavailable(e.to_string(), "token could not be made"))?;
                     pagerduty_sent.push((injected.secret.clone(), made.serial));
                     made.token
+                }
+                Plan::ServiceAccount { account } => {
+                    let accounts = self.service_accounts.as_ref().ok_or_else(|| {
+                        unavailable(
+                            "this ProxyBox makes no service account tokens".to_owned(),
+                            "token could not be made",
+                        )
+                    })?;
+                    accounts
+                        .token(&account)
+                        .await
+                        .map_err(|e| unavailable(e.to_string(), "token could not be made"))?
+                        .token
                 }
             };
             let header = HeaderName::from_bytes(injected.injection.header().as_bytes())
@@ -3887,6 +3932,7 @@ mod tests {
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
@@ -4946,6 +4992,7 @@ addresses = ["{DEV_IP}/32"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let graphql = |credential: &str| {
@@ -5312,6 +5359,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
@@ -5550,6 +5598,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
@@ -5744,6 +5793,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         (handler, fake)
@@ -5860,6 +5910,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: Some(Arc::new(crate::google::tests::test_google(base))),
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         (handler, fake)
@@ -6133,6 +6184,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let mut bare = exchange(None);
@@ -7100,6 +7152,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
@@ -7178,6 +7231,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
@@ -7228,6 +7282,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));

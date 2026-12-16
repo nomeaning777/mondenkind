@@ -207,7 +207,19 @@ pub(crate) async fn read_head(stream: &mut TcpStream) -> String {
 
 /// A `CONNECT` to `host:port`: the stream once the proxy said yes, or what it said.
 pub(crate) async fn tunnel(proxy: &Proxy, host: &str, port: u16) -> Result<TcpStream, String> {
-    let mut stream = TcpStream::connect(proxy.address).await.unwrap();
+    tunnel_from(proxy, Ipv4Addr::LOCALHOST, host, port).await
+}
+
+/// As [`tunnel`], from `from`: another environment's address on this machine's loopback.
+pub(crate) async fn tunnel_from(
+    proxy: &Proxy,
+    from: Ipv4Addr,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, String> {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(SocketAddr::from((from, 0))).unwrap();
+    let mut stream = socket.connect(proxy.address).await.unwrap();
     stream
         .write_all(
             format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes(),
@@ -228,7 +240,17 @@ pub(crate) async fn through(
     host: &str,
     alpn: &[&[u8]],
 ) -> Result<TlsStream<TcpStream>, String> {
-    let stream = tunnel(proxy, host, 443).await?;
+    through_from(proxy, Ipv4Addr::LOCALHOST, host, alpn).await
+}
+
+/// As [`through`], from `from`.
+pub(crate) async fn through_from(
+    proxy: &Proxy,
+    from: Ipv4Addr,
+    host: &str,
+    alpn: &[&[u8]],
+) -> Result<TlsStream<TcpStream>, String> {
+    let stream = tunnel_from(proxy, from, host, 443).await?;
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_slice(proxy.authority.certificate_pem().as_bytes()).unwrap())
@@ -427,4 +449,155 @@ async fn an_upstream_is_reached_over_https_on_443_and_by_its_grantees_alone() {
     assert!(granted.dialed.lock().unwrap().is_empty());
     assert!(other.dialed.lock().unwrap().is_empty());
     assert!(origin.seen.lock().unwrap().is_empty());
+}
+
+/// A request to the API server from the environment at `from`, with `authorization`: what the
+/// API server saw of it, if it got there, and the status the client got.
+async fn kube_get(
+    proxy: &Proxy,
+    origin: &Origin,
+    from: Ipv4Addr,
+    authorization: Option<&str>,
+) -> (StatusCode, Option<Option<String>>) {
+    let before = origin.seen.lock().unwrap().len();
+    let stream = through_from(proxy, from, KUBE, &[b"http/1.1"])
+        .await
+        .unwrap();
+    let mut request = get(KUBE, "/api/v1/namespaces/agents/pods");
+    if let Some(authorization) = authorization {
+        request
+            .headers_mut()
+            .insert(http::header::AUTHORIZATION, authorization.parse().unwrap());
+    }
+    let (status, _) = send(stream, request).await;
+    let seen = origin.seen.lock().unwrap();
+    (
+        status,
+        seen.get(before).map(|seen| seen.authorization.clone()),
+    )
+}
+
+#[tokio::test]
+async fn each_owner_reaches_the_api_server_as_their_own_service_account_and_who_holds_none_as_nobody()
+ {
+    use crate::service_accounts::ServiceAccounts;
+    use crate::service_accounts::tests::FakeIssuer;
+
+    let (cluster, ca) = crate::upstreams::tests::authority_file();
+    let origin = origin(&cluster, None).await;
+    let account = |name: &str| {
+        format!(
+            "kind = \"kubernetes-service-account\"\nnamespace = \"agents\"\nservice_account = \"{name}\"\n"
+        )
+    };
+    let definitions = format!(
+        "[permission_sets.kube]\ndomains = [\"{KUBE}\"]\nsecrets = [\"kube\"]\n\
+         inject = [{{ secret = \"kube\", domain = \"{KUBE}\", header = \"Authorization\", format = \"Bearer {{value}}\" }}]\n\
+         [permission_sets.kube-anonymous]\ndomains = [\"{KUBE}\"]\n\
+         [users.alice]\npermission_sets = [\"kube\"]\n[users.alice.secrets.kube]\n{alice}\
+         [users.bob]\npermission_sets = [\"kube\"]\n[users.bob.secrets.kube]\n{bob}\
+         [users.carol]\npermission_sets = [\"kube-anonymous\"]\n\
+         [environments.alice-dev]\nowner = \"user:alice\"\naddresses = [\"127.0.0.1/32\"]\n\
+         [environments.bob-dev]\nowner = \"user:bob\"\naddresses = [\"127.0.0.2/32\"]\n\
+         [environments.carol-dev]\nowner = \"user:carol\"\naddresses = [\"127.0.0.3/32\"]\n",
+        alice = account("alice"),
+        bob = account("bob"),
+    );
+    let issuer = Arc::new(FakeIssuer::new());
+    let accounts = Arc::new(ServiceAccounts::new(issuer.clone()));
+    let proxy = proxy_with(
+        &definitions,
+        upstreams(&ca, ""),
+        origin.address,
+        |handler, _| handler.with_service_accounts(accounts),
+    )
+    .await;
+    let (alice, bob, carol) = (
+        Ipv4Addr::new(127, 0, 0, 1),
+        Ipv4Addr::new(127, 0, 0, 2),
+        Ipv4Addr::new(127, 0, 0, 3),
+    );
+    let placeholder = Some("Bearer mondenkind-injected");
+
+    // The placeholder is replaced by a token of the owner's own account, kept for the next
+    // request; another owner's environment gets a token of theirs.
+    let alice_token = Some(Some("Bearer agents/alice#1".to_owned()));
+    assert_eq!(
+        kube_get(&proxy, &origin, alice, placeholder).await,
+        (StatusCode::OK, alice_token.clone())
+    );
+    assert_eq!(
+        kube_get(&proxy, &origin, bob, placeholder).await,
+        (StatusCode::OK, Some(Some("Bearer agents/bob#2".to_owned())))
+    );
+    assert_eq!(
+        kube_get(&proxy, &origin, alice, placeholder).await,
+        (StatusCode::OK, alice_token)
+    );
+    assert_eq!(issuer.issued.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // Asked for by nothing, nothing is put in.
+    assert_eq!(
+        kube_get(&proxy, &origin, alice, None).await,
+        (StatusCode::OK, Some(None))
+    );
+    // A token of the environment's own is refused where ProxyBox puts one in: it would reach
+    // the cluster as someone the grant was not given for.
+    assert_eq!(
+        kube_get(&proxy, &origin, alice, Some("Bearer eyJhbGciOi.stolen")).await,
+        (StatusCode::FORBIDDEN, None)
+    );
+    // An environment whose owner holds no account reaches the API server as nobody, and the
+    // placeholder does not go on as a token.
+    assert_eq!(
+        kube_get(&proxy, &origin, carol, None).await,
+        (StatusCode::OK, Some(None))
+    );
+    assert_eq!(
+        kube_get(&proxy, &origin, carol, placeholder).await,
+        (StatusCode::FORBIDDEN, None)
+    );
+}
+
+#[tokio::test]
+async fn a_service_account_the_cluster_refuses_leaves_the_request_unsent() {
+    use crate::service_accounts::ServiceAccounts;
+    use crate::service_accounts::tests::FakeIssuer;
+
+    let (cluster, ca) = crate::upstreams::tests::authority_file();
+    let origin = origin(&cluster, None).await;
+    let refused = mondenkind_store::KubernetesServiceAccount::new("agents", "alice").unwrap();
+    let accounts = Arc::new(ServiceAccounts::new(Arc::new(FakeIssuer {
+        refused: vec![refused],
+        ..FakeIssuer::new()
+    })));
+    let proxy = proxy_with(
+        &definitions(
+            &format!(
+                "[permission_sets.kube]\ndomains = [\"{KUBE}\"]\nsecrets = [\"kube\"]\n\
+                 inject = [{{ secret = \"kube\", domain = \"{KUBE}\", header = \"Authorization\", format = \"Bearer {{value}}\" }}]\n\
+                 [users.alice.secrets.kube]\nkind = \"kubernetes-service-account\"\nnamespace = \"agents\"\nservice_account = \"alice\"\n"
+            ),
+            "\"kube\"",
+        ),
+        upstreams(&ca, ""),
+        origin.address,
+        |handler, _| handler.with_service_accounts(accounts),
+    )
+    .await;
+    let (status, seen) = kube_get(
+        &proxy,
+        &origin,
+        Ipv4Addr::LOCALHOST,
+        Some("Bearer mondenkind-injected"),
+    )
+    .await;
+    assert_eq!((status, seen), (StatusCode::BAD_GATEWAY, None));
+    // The environment is told which secret it was, in words of its own.
+    let entries = proxy.log.entries(&dev(), None);
+    assert!(
+        entries.iter().any(|entry| entry.outcome == Outcome::Failed
+            && entry.what == What::Secret
+            && entry.target == "user:alice/kube"),
+        "{entries:?}"
+    );
 }
