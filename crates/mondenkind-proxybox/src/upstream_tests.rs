@@ -47,6 +47,8 @@ pub(crate) struct Seen {
     pub(crate) method: String,
     pub(crate) path: String,
     pub(crate) authorization: Option<String>,
+    /// What the request asked to switch to.
+    pub(crate) upgrade: Option<String>,
 }
 
 /// How the origin answers a request, given what it saw of it.
@@ -86,6 +88,11 @@ pub(crate) async fn origin(authority: &Arc<Authority>, answer: Option<Answer>) -
                         authorization: request
                             .headers()
                             .get(http::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .map(str::to_owned),
+                        upgrade: request
+                            .headers()
+                            .get(http::header::UPGRADE)
                             .and_then(|value| value.to_str().ok())
                             .map(str::to_owned),
                     });
@@ -600,4 +607,305 @@ async fn a_service_account_the_cluster_refuses_leaves_the_request_unsent() {
             && entry.target == "user:alice/kube"),
         "{entries:?}"
     );
+}
+
+/// The API server's side of `exec`: a request that asks to switch to WebSocket or SPDY/3.1 is
+/// switched, the protocol of the channel answered as Kubernetes does, and what comes after
+/// echoed; one that asks for nothing is told it must, as the API server tells it.
+fn exec_endpoint() -> Answer {
+    Arc::new(|mut request: Request<Incoming>| {
+        let asked = request
+            .headers()
+            .get(http::header::UPGRADE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let Some(protocol) = asked else {
+            return Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(full("Upgrade request required"))
+                .unwrap();
+        };
+        let switched = hyper::upgrade::on(&mut request);
+        tokio::spawn(async move {
+            let mut io = TokioIo::new(switched.await.unwrap());
+            let mut buffer = [0; 1024];
+            loop {
+                match io.read(&mut buffer).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => {
+                        if io.write_all(&buffer[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        let response = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(http::header::CONNECTION, "Upgrade")
+            .header(http::header::UPGRADE, &protocol);
+        let response = if protocol.eq_ignore_ascii_case("websocket") {
+            response
+                .header("Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                .header("Sec-WebSocket-Protocol", "v5.channel.k8s.io")
+        } else {
+            response.header("X-Stream-Protocol-Version", "v4.channel.k8s.io")
+        };
+        response.body(full("")).unwrap()
+    })
+}
+
+/// The service account `alice` of `agents` for alice, and the set that puts its token in.
+fn kube_with_account() -> String {
+    definitions(
+        &format!(
+            "[permission_sets.kube]\ndomains = [\"{KUBE}\"]\nsecrets = [\"kube\"]\n\
+             inject = [{{ secret = \"kube\", domain = \"{KUBE}\", header = \"Authorization\", format = \"Bearer {{value}}\" }}]\n\
+             [users.alice.secrets.kube]\nkind = \"kubernetes-service-account\"\nnamespace = \"agents\"\nservice_account = \"alice\"\n"
+        ),
+        "\"kube\"",
+    )
+}
+
+async fn kube_proxy(origin: &Origin, ca: &std::path::Path, more: &str) -> Proxy {
+    use crate::service_accounts::ServiceAccounts;
+    use crate::service_accounts::tests::FakeIssuer;
+
+    let accounts = Arc::new(ServiceAccounts::new(Arc::new(FakeIssuer::new())));
+    proxy_with(
+        &kube_with_account(),
+        upstreams(ca, more),
+        origin.address,
+        |handler, _| handler.with_service_accounts(accounts),
+    )
+    .await
+}
+
+/// Sends `exec`'s request asking to switch to `protocol` over HTTP/1.1, as kubectl does: the
+/// head of the answer, and the stream after it.
+async fn exec(proxy: &Proxy, protocol: &str) -> (String, TlsStream<TcpStream>) {
+    let mut stream = through(proxy, KUBE, &[b"http/1.1"]).await.unwrap();
+    let extra = if protocol == "websocket" {
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Protocol: v5.channel.k8s.io\r\n"
+    } else {
+        "X-Stream-Protocol-Version: v4.channel.k8s.io\r\n"
+    };
+    let head = format!(
+        "GET /api/v1/namespaces/agents/pods/p/exec?command=sh&stdin=true&stdout=true HTTP/1.1\r\n\
+         Host: {KUBE}\r\nAuthorization: Bearer mondenkind-injected\r\n\
+         Connection: Upgrade\r\nUpgrade: {protocol}\r\n{extra}\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        match timeout(IO, stream.read(&mut byte)).await.unwrap() {
+            Ok(0) | Err(_) => break,
+            Ok(_) => head.push(byte[0]),
+        }
+    }
+    (String::from_utf8_lossy(&head).into_owned(), stream)
+}
+
+#[tokio::test]
+async fn exec_switches_to_websocket_or_spdy_with_the_owners_token_and_is_relayed_both_ways() {
+    let (cluster, ca) = crate::upstreams::tests::authority_file();
+    let origin = origin(&cluster, Some(exec_endpoint())).await;
+    let proxy = kube_proxy(&origin, &ca, "upgrade = true\n").await;
+    for (protocol, says) in [
+        ("websocket", "sec-websocket-protocol: v5.channel.k8s.io"),
+        ("SPDY/3.1", "x-stream-protocol-version: v4.channel.k8s.io"),
+    ] {
+        let (head, mut stream) = exec(&proxy, protocol).await;
+        let lower = head.to_ascii_lowercase();
+        assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+        assert!(
+            lower.contains(&format!("upgrade: {}", protocol.to_ascii_lowercase())),
+            "{head}"
+        );
+        assert!(lower.contains("connection: upgrade"), "{head}");
+        assert!(lower.contains(says), "{head}");
+        // The request was decided and written to as any: the owner's token went in, the
+        // placeholder did not, and the API server was asked to switch.
+        let seen = origin.seen.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(seen.authorization.as_deref(), Some("Bearer agents/alice#1"));
+        assert_eq!(seen.upgrade.as_deref(), Some(protocol));
+        assert_eq!(seen.path, "/api/v1/namespaces/agents/pods/p/exec");
+        // Then the bytes go both ways as they are, as long as either side keeps at it.
+        for round in ["ls\n", "a longer line, with a pause before it\n"] {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stream.write_all(round.as_bytes()).await.unwrap();
+            let mut echoed = vec![0; round.len()];
+            timeout(IO, stream.read_exact(&mut echoed))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(echoed, round.as_bytes());
+        }
+    }
+    // The environment's log has each switch, on the API server's name.
+    let entries = proxy.log.entries(&dev(), None);
+    let switched = entries
+        .iter()
+        .find(|entry| entry.what == What::Upgrade && entry.target == KUBE)
+        .unwrap_or_else(|| panic!("{entries:?}"));
+    assert_eq!((switched.outcome, switched.count), (Outcome::Allowed, 2));
+}
+
+#[tokio::test]
+async fn without_upgrade_a_request_to_switch_goes_on_as_an_ordinary_one() {
+    let (cluster, ca) = crate::upstreams::tests::authority_file();
+    let origin = origin(&cluster, Some(exec_endpoint())).await;
+    let proxy = kube_proxy(&origin, &ca, "").await;
+    let (head, _) = exec(&proxy, "websocket").await;
+    // The API server is not asked to switch, and says it must be.
+    assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+    let seen = origin.seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(seen.upgrade, None);
+    assert_eq!(seen.authorization.as_deref(), Some("Bearer agents/alice#1"));
+    assert!(
+        !proxy
+            .log
+            .entries(&dev(), None)
+            .iter()
+            .any(|entry| entry.what == What::Upgrade)
+    );
+
+    // Where upgrades are relayed, HTTP/2 in the clear is still not one: it would carry
+    // requests nobody decides.
+    let proxy = kube_proxy(&origin, &ca, "upgrade = true\n").await;
+    let (head, _) = exec(&proxy, "h2c").await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{head}");
+    assert_eq!(origin.seen.lock().unwrap().last().unwrap().upgrade, None);
+}
+
+#[tokio::test]
+async fn a_request_to_switch_is_decided_by_the_sets_http_rules_first() {
+    let (cluster, ca) = crate::upstreams::tests::authority_file();
+    let origin = origin(&cluster, Some(exec_endpoint())).await;
+    // Pods may be read, and nothing else: exec is not among it.
+    let proxy = proxy(
+        &definitions(
+            &format!(
+                "[permission_sets.kube]\nhttp = [{{ domain = \"{KUBE}\", methods = [\"GET\"], paths = [\"/api/v1/namespaces/agents/pods\"] }}]\n"
+            ),
+            "\"kube\"",
+        ),
+        upstreams(&ca, "upgrade = true\n"),
+        origin.address,
+    )
+    .await;
+    let (head, _) = exec(&proxy, "websocket").await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{head}");
+    assert!(origin.seen.lock().unwrap().is_empty());
+    let entries = proxy.log.entries(&dev(), None);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.what == What::Http && entry.outcome == Outcome::Refused),
+        "{entries:?}"
+    );
+    assert!(!entries.iter().any(|entry| entry.what == What::Upgrade));
+}
+
+/// A response the test writes as it goes, as `kubectl logs -f` and `--watch` get them: each
+/// chunk sent when the test says.
+fn streaming(chunks: tokio::sync::mpsc::Receiver<Bytes>) -> Answer {
+    let chunks = Mutex::new(Some(chunks));
+    Arc::new(move |_request| {
+        let chunks = chunks.lock().unwrap().take().expect("one request");
+        let stream = futures_util::stream::unfold(chunks, |mut chunks| async move {
+            let chunk = chunks.recv().await?;
+            Some((Ok::<_, Infallible>(hyper::body::Frame::data(chunk)), chunks))
+        });
+        Response::new(http_body_util::StreamBody::new(stream).boxed())
+    })
+}
+
+/// Watches through ProxyBox over `alpn`: each chunk reaches the client as soon as the API
+/// server sends it, however long it waits before the next.
+async fn watch_through(alpn: &[u8], pause: Duration) {
+    let (cluster, ca) = crate::upstreams::tests::authority_file();
+    let (send, chunks) = tokio::sync::mpsc::channel(4);
+    let origin = origin(&cluster, Some(streaming(chunks))).await;
+    let proxy = kube_proxy(&origin, &ca, "").await;
+    let stream = through(&proxy, KUBE, &[alpn]).await.unwrap();
+    let path = "/api/v1/namespaces/agents/pods?watch=true";
+    let mut response = if alpn == b"h2" {
+        assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+        let (mut sender, connection) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(),
+            TokioIo::new(stream),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(connection);
+        let request = Request::get(format!("https://{KUBE}{path}"))
+            .header(http::header::AUTHORIZATION, "Bearer mondenkind-injected")
+            .body(Full::<Bytes>::default())
+            .unwrap();
+        timeout(IO, sender.send_request(request))
+            .await
+            .unwrap()
+            .unwrap()
+    } else {
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let mut request = get(KUBE, path);
+        request.headers_mut().insert(
+            http::header::AUTHORIZATION,
+            "Bearer mondenkind-injected".parse().unwrap(),
+        );
+        timeout(IO, sender.send_request(request))
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(response.status(), StatusCode::OK);
+    let expected = if alpn == b"h2" {
+        http::Version::HTTP_2
+    } else {
+        http::Version::HTTP_11
+    };
+    assert_eq!(response.version(), expected);
+    for event in ["{\"type\":\"ADDED\"}\n", "{\"type\":\"MODIFIED\"}\n"] {
+        send.send(Bytes::from(event)).await.unwrap();
+        // Nothing more is sent until this one is in: a proxy that held the answer back
+        // until it ended would never hand it over.
+        let frame = timeout(IO, response.body_mut().frame())
+            .await
+            .unwrap_or_else(|_| panic!("{event} did not come through while the answer went on"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.into_data().unwrap(), event.as_bytes());
+        tokio::time::sleep(pause).await;
+    }
+    // The API server ends it, and so does the client's answer, with nothing more in it.
+    drop(send);
+    let rest = timeout(IO, response.into_body().collect())
+        .await
+        .unwrap()
+        .unwrap()
+        .to_bytes();
+    assert!(rest.is_empty(), "{rest:?}");
+    let seen = origin.seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(seen.authorization.as_deref(), Some("Bearer agents/alice#1"));
+}
+
+#[tokio::test]
+async fn a_watch_streams_through_over_http1_and_http2() {
+    watch_through(b"http/1.1", Duration::from_secs(2)).await;
+    watch_through(b"h2", Duration::from_secs(2)).await;
+}
+
+/// The same, quiet for longer than a minute between events: nothing on the way gives up on
+/// an answer that goes on. Slow, so run by hand (`cargo test -- --ignored`).
+#[tokio::test]
+#[ignore]
+async fn a_watch_quiet_for_minutes_is_not_cut() {
+    watch_through(b"http/1.1", Duration::from_secs(150)).await;
+    watch_through(b"h2", Duration::from_secs(150)).await;
 }

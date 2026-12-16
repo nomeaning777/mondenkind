@@ -35,6 +35,8 @@ pub struct Upstream {
     pub address: SocketAddr,
     /// How its certificate is verified: with its own authority's, for its server name.
     pub tls: OriginTls,
+    /// Whether requests to switch protocols are relayed (`upgrade = true`).
+    pub upgrade: bool,
 }
 
 impl Upstream {
@@ -51,6 +53,7 @@ impl std::fmt::Debug for Upstream {
             .field("name", &self.name)
             .field("address", &self.address)
             .field("server_name", &self.tls.server_name)
+            .field("upgrade", &self.upgrade)
             .finish_non_exhaustive()
     }
 }
@@ -183,6 +186,7 @@ fn load_one(
             key: key.to_owned(),
             server_name,
         })?;
+    let upgrade = config.upgrade;
     let config = trusting(key, &ca_file)?;
     Ok(Upstream {
         key: key.to_owned(),
@@ -192,6 +196,7 @@ fn load_one(
             config,
             server_name,
         },
+        upgrade,
     })
 }
 

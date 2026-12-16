@@ -359,6 +359,11 @@ pub struct UpstreamConfig {
     /// `name`: `kubernetes.default.svc`, say. A name, or an address.
     #[serde(default)]
     pub server_name: Option<String>,
+    /// Whether a request may switch the connection to WebSocket or SPDY/3.1, as kubectl's
+    /// `exec`, `attach` and `port-forward` do: decided and written to as any request, then
+    /// relayed both ways unseen. Off, the `Upgrade` header goes, as it does for any other host.
+    #[serde(default)]
+    pub upgrade: bool,
 }
 
 /// Where the service account's files are in a pod.

@@ -83,6 +83,7 @@ resync = "1m"
 # [upstreams.kubernetes]
 # name = "kubernetes.mondenkind.internal"
 # in_cluster = true
+# upgrade = true # kubectl exec, attach and port-forward switch to WebSocket or SPDY/3.1
 
 [requests]
 pending_timeout = "30m"

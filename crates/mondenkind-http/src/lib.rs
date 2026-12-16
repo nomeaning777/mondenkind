@@ -181,6 +181,20 @@ pub trait RequestHandler: Send + Sync + 'static {
     async fn failed(&self, peer: SocketAddr, host: &str, port: u16, failure: &UpstreamFailure) {
         let _ = (peer, host, port, failure);
     }
+
+    /// Told when the origin agreed to switch a request [`inspect`](Self::inspect) let through
+    /// to `protocol` (`websocket`, `SPDY/3.1`), on a connection whose interception relays
+    /// upgrades: from now on the bytes go both ways as they are, unseen. Nothing, unless the
+    /// handler says otherwise.
+    async fn upgraded(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        protocol: &str,
+    ) {
+        let _ = (peer, host, request, protocol);
+    }
 }
 
 /// What it takes to look inside a connection: the certificates to present, who checks the
@@ -192,6 +206,11 @@ pub struct Interception {
     /// The way the proxy's connections to the host go for this connection's requests, as
     /// the handler named it when it allowed the connection.
     pub route: Route,
+    /// Whether a request to switch protocols (`Upgrade: websocket` or `SPDY/3.1`) is relayed:
+    /// decided and written to as any request, sent on a connection of its own, and once the
+    /// origin agrees, the two connections joined. Otherwise the `Upgrade` header goes as the
+    /// hop-by-hop header it is, and the request goes on as an ordinary one.
+    pub upgrade: bool,
 }
 
 /// A way to origins, named by the [`ConnectHandler`]; [`Route::default`] is its ordinary

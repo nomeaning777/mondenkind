@@ -23,7 +23,8 @@ ProxyBox keeps a trail of what was decided, applied, handed out and used, in its
 
 A counted event is one row per environment, subject, detail and hour, with `count` and the
 first and last time in that hour (`at`, `last_at`): a secret sent to two hosts is two rows, a
-thousand requests to one host one. `detail.what` is `dns`, `connect`, `http` or `mcp` (or
+thousand requests to one host one. `detail.what` is `dns`, `connect`, `http`, `mcp` or `upgrade` (a connection to an upstream
+switched to WebSocket or SPDY/3.1, `docs/upstreams.md`) (or
 `secret`, `gcp`, `jwt` for a refusal of those, and `ssh` for a login at a Warpgate bastion
 that was not signed, `docs/warpgate.md`). The attempts are what `mondenkind env-log` shows
 an environment, counted: the env-log keeps a day in memory with an example of each, the trail

@@ -15,6 +15,7 @@ Kubernetes's.
 [upstreams.kubernetes]
 name = "kubernetes.mondenkind.internal" # what environments reach it as
 in_cluster = true # the API server of the cluster ProxyBox runs in
+upgrade = true # kubectl exec, attach and port-forward
 
 [upstreams.grafana]
 name = "grafana.internal.example"
@@ -38,6 +39,10 @@ server_name = "grafana.svc" # optional: the name its certificate is for
   address of `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`, the service account's
   `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`, and `kubernetes.default.svc` for
   the name. `ca_file` and `server_name` may still be given.
+- `upgrade = true` relays requests that switch the connection to WebSocket or SPDY/3.1
+  ([Streams, exec and port-forward](#streams-exec-and-port-forward)). Left out, the
+  `Upgrade` header is taken out of requests to the host, as for any host ProxyBox looks into,
+  and the host answers them as ordinary ones.
 
 `mondenkind-proxybox check` checks the sections and reads what they name: the certificates,
 and for `in_cluster` the pod's variables, so it is run where ProxyBox runs (`kubectl exec`
@@ -141,6 +146,26 @@ No `certificate-authority` is given: kubectl then trusts the system's store, whi
 setup` put ProxyBox's CA in. kubectl reaches ProxyBox as any HTTPS client does there (port 443
 led to ProxyBox, or `HTTPS_PROXY`).
 
+### Streams, exec and port-forward
+
+- **`kubectl get`, `apply` and the like** are ordinary requests. kubectl speaks HTTP/2 to
+  ProxyBox, and ProxyBox HTTP/1.1 to the API server, a pooled connection for each request in
+  flight.
+- **`kubectl logs -f` and `--watch`** are answers that go on for as long as the API server
+  sends: ProxyBox passes each part on as it comes, and gives up on none, over HTTP/2 or
+  HTTP/1.1. Nothing on its way has a time limit; a watch ends when the API server ends it,
+  as its own timeout says, and kubectl starts another.
+- **`kubectl exec`, `attach`, `cp` and `port-forward`** ask to switch the connection to
+  WebSocket (`v5.channel.k8s.io`) or SPDY/3.1, over HTTP/1.1. With `upgrade = true` the
+  request is decided as any other, by its method and path against the set's `http` rules,
+  and gets the service account's token. ProxyBox sends it on a connection of its own to the
+  API server, and once the API server agrees, joins that connection to kubectl's and relays
+  the bytes both ways, unseen, until either side closes. When one side has closed, the other
+  gets 30 seconds to finish. The env-log notes each switch (`upgrade`, on the API server's
+  name), and the audit trail counts it (`access.allowed`, `detail.what` = `upgrade`).
+  WebSocket and SPDY/3.1 are the only protocols relayed; a request that asks for another
+  (`h2c`, say) goes on as an ordinary one, without the `Upgrade` header.
+
 ## Whose job is what
 
 **ProxyBox's**, and nothing configured changes it:
@@ -152,7 +177,10 @@ led to ProxyBox, or `HTTPS_PROXY`).
 - the environment sees ProxyBox's certificate for the name, never the host's, nor the host's
   address;
 - a service account's tokens go into requests alone: no environment reads one, no variable
-  holds one, and neither log has one.
+  holds one, and neither log has one;
+- what goes over a connection after a switch of protocols is not looked into: the request
+  that asked for it is the last thing decided, so `upgrade = true` is for a host whose own
+  access control covers what is done over it, as the API server's covers `exec`.
 
 **The RBAC author's**: what the cluster lets each account do is the boundary, and ProxyBox
 neither sees it nor checks it. The `http` rules of a set only narrow it.

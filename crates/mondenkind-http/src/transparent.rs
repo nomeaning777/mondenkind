@@ -219,6 +219,7 @@ async fn splice_tls<H: ConnectHandler>(
                 target,
                 interception,
                 upstream,
+                grace,
             )
             .await;
             return;
