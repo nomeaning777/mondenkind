@@ -11,8 +11,10 @@
 //! (with the tags it names among those `[tailscale] environment_extra_tags` allows),
 //! the ports it says it opens to other environments and the egress it goes out through, and
 //! applies the result over the admin API. Then it follows the
-//! cluster: a change is applied within a moment, and the whole picture is taken afresh every
-//! `resync` and whenever the file changes.
+//! cluster through its watches: a change is applied within `SETTLE` of it, however many follow,
+//! a VMI whose VM has stopped is no environment from then on, and ProxyBox is not asked again
+//! for definitions it already has; the whole picture is taken afresh every `resync` and
+//! whenever the file changes.
 //!
 //! The file is the operator's. A workload chooses among the principals the operator opened
 //! its namespace to, and nobody else; those are one user and groups, never two users, since
@@ -28,13 +30,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use futures_util::StreamExt;
 use futures_util::stream::select_all;
+use futures_util::{Stream, StreamExt};
 use kube::Client;
 use kube::api::{Api, ApiResource, DynamicObject, ListParams};
 use kube::runtime::watcher::{self, Event};
 use kube::runtime::{WatchStreamExt, watcher as watch};
 use mondenkind_core::{GroupId, PermissionSetId, Principal};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use crate::admin::{AdminApi, AdminError, put_definitions};
@@ -74,12 +77,18 @@ pub const EGRESS_ANNOTATION: &str = "mondenkind/egress";
 /// left out with a warning.
 pub const TAILNET_TAGS_ANNOTATION: &str = "mondenkind/tailnet-tags";
 
-/// How long changes are left to settle before the definitions are applied.
+/// How long changes are left to settle before the definitions are applied, counted from the
+/// first of them: those that follow within it are applied with it, and none holds it up (a VM
+/// starting reports one change after another).
 const SETTLE: Duration = Duration::from_millis(500);
 /// How often the definitions file is looked at for changes.
 const FILE_POLL: Duration = Duration::from_secs(2);
 /// How long to wait for ProxyBox when it does not answer yet.
 const RETRY: Duration = Duration::from_secs(2);
+/// The phases of a VMI whose VM has stopped for good. Such a VMI stays a while after its
+/// virt-launcher pod has gone (until someone deletes it, when no VirtualMachine does), and the
+/// address it reported may by then be another pod's.
+const FINISHED_PHASES: [&str; 2] = ["Succeeded", "Failed"];
 
 /// A workload that is an environment: what its object says.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +132,8 @@ pub enum WorkloadError {
     Unlabelled,
     #[error("no address yet")]
     NoAddress,
+    #[error("its VM has stopped (phase {0})")]
+    Stopped(String),
     #[error("annotation {FORWARD_ANNOTATION}: {0:?} is not `port` or `port:port`, both non-zero")]
     Forward(String),
     #[error("annotation {FORWARD_ANNOTATION}: port {0} is forwarded twice")]
@@ -151,6 +162,13 @@ impl Workload {
             .and_then(|labels| labels.get(ENVIRONMENT_LABEL))
             .cloned()
             .ok_or(WorkloadError::Unlabelled)?;
+        // Before the annotations: what they say no longer matters.
+        if let Some(phase) = object.data["status"]["phase"]
+            .as_str()
+            .filter(|phase| FINISHED_PHASES.contains(phase))
+        {
+            return Err(WorkloadError::Stopped(phase.to_owned()));
+        }
         let annotation = |key: &str| {
             metadata
                 .annotations
@@ -665,6 +683,14 @@ fn vmi_api(client: &Client, namespace: &str) -> Api<DynamicObject> {
 fn report_unusable(namespace: &str, name: &str, error: &WorkloadError) {
     match error {
         WorkloadError::NoAddress => debug!(namespace, name, "workload has no address yet"),
+        WorkloadError::Stopped(phase) => {
+            debug!(
+                namespace,
+                name,
+                phase = phase.as_str(),
+                "workload has stopped"
+            );
+        }
         other => warn!(
             namespace,
             name, "workload is not usable as an environment: {other}"
@@ -689,17 +715,99 @@ fn workloads_of<'a>(objects: impl Iterator<Item = &'a DynamicObject>) -> Vec<Wor
         .collect()
 }
 
-/// The labelled workloads of `namespaces`, as the cluster has them now.
-pub async fn list_workloads(
+/// The labelled VMIs of `namespaces`, as the cluster has them now.
+pub async fn list_vmis(
     client: &Client,
     namespaces: &[String],
-) -> Result<Vec<Workload>, kube::Error> {
+) -> Result<Vec<DynamicObject>, kube::Error> {
     let params = ListParams::default().labels(ENVIRONMENT_LABEL);
     let mut objects = Vec::new();
     for namespace in namespaces {
         objects.extend(vmi_api(client, namespace).list(&params).await?);
     }
-    Ok(workloads_of(objects.iter()))
+    Ok(objects)
+}
+
+/// What a namespace's watch says, with the namespace.
+type WatchEvent = (String, Result<Event<DynamicObject>, watcher::Error>);
+
+/// The watches of the labelled VMIs of `namespaces`, as one stream. Each lists its namespace
+/// first, and again whenever it has to start over.
+fn watch_vmis(client: &Client, namespaces: &[String]) -> impl Stream<Item = WatchEvent> + Unpin {
+    select_all(namespaces.iter().map(|namespace| {
+        let stream = watch(
+            vmi_api(client, namespace),
+            watcher::Config::default().labels(ENVIRONMENT_LABEL),
+        )
+        .default_backoff();
+        let namespace = namespace.clone();
+        stream.map(move |event| (namespace.clone(), event)).boxed()
+    }))
+}
+
+/// The labelled VMIs of the namespaces followed, as their watches have them.
+#[derive(Debug)]
+struct Cluster {
+    objects: BTreeMap<(String, String), DynamicObject>,
+    /// What a namespace's watch has listed so far, while it lists; its namespace's objects
+    /// stay as they were until it is done.
+    listing: BTreeMap<String, BTreeMap<(String, String), DynamicObject>>,
+}
+
+impl Cluster {
+    /// The cluster as a listing of it found it.
+    fn listed(objects: impl IntoIterator<Item = DynamicObject>) -> Self {
+        Cluster {
+            objects: objects
+                .into_iter()
+                .map(|object| (Self::key(&object), object))
+                .collect(),
+            listing: BTreeMap::new(),
+        }
+    }
+
+    fn key(object: &DynamicObject) -> (String, String) {
+        (
+            object.metadata.namespace.clone().unwrap_or_default(),
+            object.metadata.name.clone().unwrap_or_default(),
+        )
+    }
+
+    /// Takes what `namespace`'s watch says; whether the objects may have changed with it.
+    fn take(&mut self, namespace: &str, event: Event<DynamicObject>) -> bool {
+        match event {
+            Event::Init => {
+                self.listing.insert(namespace.to_owned(), BTreeMap::new());
+                false
+            }
+            Event::InitApply(object) => {
+                self.listing
+                    .entry(namespace.to_owned())
+                    .or_default()
+                    .insert(Self::key(&object), object);
+                false
+            }
+            Event::InitDone => {
+                let fresh = self.listing.remove(namespace).unwrap_or_default();
+                self.objects.retain(|(ns, _), _| ns != namespace);
+                self.objects.extend(fresh);
+                // Whatever changed since the cluster was last listed is in this listing.
+                true
+            }
+            Event::Apply(object) => {
+                self.objects.insert(Self::key(&object), object);
+                true
+            }
+            Event::Delete(object) => {
+                self.objects.remove(&Self::key(&object));
+                true
+            }
+        }
+    }
+
+    fn workloads(&self) -> Vec<Workload> {
+        workloads_of(self.objects.values())
+    }
 }
 
 /// How the subcommand runs.
@@ -751,8 +859,8 @@ pub async fn run(
         if namespaces.is_empty() {
             warn!("no user or group claims a kubernetes namespace; there is nothing to follow");
         }
-        let workloads = list_workloads(&client, &namespaces).await?;
-        let compiled = compile(&base, &workloads, tags)?;
+        let listed = list_vmis(&client, &namespaces).await?;
+        let compiled = compile(&base, &workloads_of(listed.iter()), tags)?;
         report(&compiled);
         if options.print {
             print!("{}", compiled.text);
@@ -764,12 +872,15 @@ pub async fn run(
         }
         apply_patiently(admin, &compiled).await?;
         follow(
-            &client,
-            admin,
+            watch_vmis(&client, &namespaces),
+            async |compiled: &Compiled| apply(admin, compiled).await,
             &config.definitions,
             modified,
             resync,
-            &namespaces,
+            Following {
+                cluster: Cluster::listed(listed),
+                answered: compiled.text,
+            },
             |workloads| compile(&base, workloads, tags),
         )
         .await?;
@@ -823,81 +934,70 @@ async fn apply_patiently(admin: &AdminApi, compiled: &Compiled) -> Result<(), Ad
     }
 }
 
-/// Follows the cluster, applying changes as they settle, until the file changes or `resync`
-/// has passed; the caller then starts over from the file.
+/// What `follow` starts from, and keeps.
+#[derive(Debug)]
+struct Following {
+    /// The cluster as it was listed, then as the watches have it.
+    cluster: Cluster,
+    /// The definitions ProxyBox last took, or refused: asking it again for them would change
+    /// nothing.
+    answered: String,
+}
+
+/// Follows the cluster through `events`, its watches, and has `apply` give ProxyBox the
+/// definitions when what the changes make of them is new, until the file changes or `resync`
+/// has passed; the caller then starts over from the file. Changes are applied `SETTLE` after
+/// the first of them, together with those that came since; when ProxyBox does not answer,
+/// they are tried again `RETRY` later.
 async fn follow(
-    client: &Client,
-    admin: &AdminApi,
+    mut events: impl Stream<Item = WatchEvent> + Unpin,
+    mut apply: impl AsyncFnMut(&Compiled) -> Result<(), AdminError>,
     file: &Path,
     modified: Option<SystemTime>,
     resync: Duration,
-    namespaces: &[String],
+    mut state: Following,
     compile: impl Fn(&[Workload]) -> Result<Compiled, CompileError>,
 ) -> Result<(), KubernetesError> {
-    let streams = namespaces.iter().map(|namespace| {
-        let stream = watch(
-            vmi_api(client, namespace),
-            watcher::Config::default().labels(ENVIRONMENT_LABEL),
-        )
-        .default_backoff();
-        let namespace = namespace.clone();
-        stream.map(move |event| (namespace.clone(), event)).boxed()
-    });
-    let mut events = select_all(streams);
-    let mut objects: BTreeMap<(String, String), DynamicObject> = BTreeMap::new();
-    let mut initial: BTreeMap<String, BTreeMap<(String, String), DynamicObject>> = BTreeMap::new();
-    let mut settled = false;
-    let mut dirty = false;
-    let key = |object: &DynamicObject| {
-        (
-            object.metadata.namespace.clone().unwrap_or_default(),
-            object.metadata.name.clone().unwrap_or_default(),
-        )
-    };
     let resync_at = tokio::time::sleep(resync);
     tokio::pin!(resync_at);
     let mut file_poll = tokio::time::interval(FILE_POLL);
     file_poll.tick().await;
+    // When what has changed is to be applied; nothing is waiting while it is `None`.
+    let mut due: Option<Instant> = None;
     loop {
-        let settle = tokio::time::sleep(SETTLE);
-        tokio::pin!(settle);
         tokio::select! {
             next = events.next() => {
                 let Some((namespace, event)) = next else {
                     return Ok(());
                 };
                 match event {
-                    Ok(Event::Init) => {
-                        initial.insert(namespace, BTreeMap::new());
-                    }
-                    Ok(Event::InitApply(object)) => {
-                        initial.entry(namespace).or_default().insert(key(&object), object);
-                    }
-                    Ok(Event::InitDone) => {
-                        let fresh = initial.remove(&namespace).unwrap_or_default();
-                        objects.retain(|(ns, _), _| *ns != namespace);
-                        objects.extend(fresh);
-                        // The first listing is what `run` just applied; only changes count.
-                        dirty |= settled;
-                        settled = true;
-                    }
-                    Ok(Event::Apply(object)) => {
-                        objects.insert(key(&object), object);
-                        dirty = true;
-                    }
-                    Ok(Event::Delete(object)) => {
-                        objects.remove(&key(&object));
-                        dirty = true;
+                    Ok(event) => {
+                        if state.cluster.take(&namespace, event) && due.is_none() {
+                            due = Some(Instant::now() + SETTLE);
+                        }
                     }
                     Err(error) => warn!(%namespace, %error, "watching the cluster failed; trying again"),
                 }
             }
-            _ = &mut settle, if dirty => {
-                dirty = false;
-                let compiled = compile(&workloads_of(objects.values()))?;
+            () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                due = None;
+                let compiled = compile(&state.cluster.workloads())?;
+                // Most changes of a VMI (its conditions, what the guest agent says) are none
+                // of the definitions'.
+                if compiled.text == state.answered {
+                    continue;
+                }
                 report(&compiled);
-                if let Err(error) = apply(admin, &compiled).await {
-                    warn!(%error, "definitions not applied; keeping the previous ones");
+                match apply(&compiled).await {
+                    Ok(()) => state.answered = compiled.text,
+                    Err(error) if error.is_transport() => {
+                        warn!(%error, "ProxyBox does not answer; trying again in {RETRY:?}");
+                        due = Some(Instant::now() + RETRY);
+                    }
+                    Err(error) => {
+                        warn!(%error, "definitions not applied; keeping the previous ones");
+                        state.answered = compiled.text;
+                    }
                 }
             }
             _ = &mut resync_at => {
@@ -1624,5 +1724,251 @@ mod tests {
                 "{id}"
             );
         }
+    }
+
+    // ---- following the cluster ----
+
+    /// `object` with `status.<field>` set to `value`.
+    fn with_status(
+        mut object: DynamicObject,
+        field: &str,
+        value: serde_json::Value,
+    ) -> DynamicObject {
+        object.data["status"][field] = value;
+        object
+    }
+
+    #[test]
+    fn a_vmi_whose_vm_has_stopped_is_no_workload() {
+        let vm = vmi("dev-env", "vm-1", &[LABEL], &[], &["10.0.0.1"]);
+        for phase in ["Succeeded", "Failed"] {
+            let stopped = with_status(vm.clone(), "phase", serde_json::json!(phase));
+            assert!(
+                matches!(Workload::from_vmi(&stopped), Err(WorkloadError::Stopped(p)) if p == phase),
+                "{phase}"
+            );
+        }
+        // Its annotations no longer matter either.
+        let malformed = vmi(
+            "dev-env",
+            "vm-1",
+            &[LABEL],
+            &[(FORWARD_ANNOTATION, "ssh")],
+            &["10.0.0.1"],
+        );
+        assert!(matches!(
+            Workload::from_vmi(&with_status(
+                malformed,
+                "phase",
+                serde_json::json!("Failed")
+            )),
+            Err(WorkloadError::Stopped(_))
+        ));
+        // A VM that runs, or that KubeVirt has lost touch with for now, is still there.
+        for phase in ["Running", "Unknown"] {
+            let running = with_status(vm.clone(), "phase", serde_json::json!(phase));
+            assert!(Workload::from_vmi(&running).is_ok(), "{phase}");
+        }
+    }
+
+    #[test]
+    fn a_namespace_listed_afresh_keeps_its_objects_until_the_listing_is_done() {
+        let dev = vmi("dev-env", "vm-1", &[LABEL], &[], &["10.42.0.1"]);
+        let two = vmi(
+            "dev-env",
+            "vm-2",
+            &[(ENVIRONMENT_LABEL, "two")],
+            &[],
+            &["10.42.0.2"],
+        );
+        let ops = vmi(
+            "ops-env",
+            "vm-1",
+            &[(ENVIRONMENT_LABEL, "ops")],
+            &[],
+            &["10.42.1.1"],
+        );
+        let names = |cluster: &Cluster| {
+            cluster
+                .workloads()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        let mut cluster = Cluster::listed([dev, ops.clone()]);
+        assert!(!cluster.take("dev-env", Event::Init));
+        assert!(!cluster.take("dev-env", Event::InitApply(two.clone())));
+        assert_eq!(names(&cluster), ["dev-env/vm-1", "ops-env/vm-1"]);
+        // What the listing did not find is gone; the other namespace stays as it was.
+        assert!(cluster.take("dev-env", Event::InitDone));
+        assert_eq!(names(&cluster), ["dev-env/vm-2", "ops-env/vm-1"]);
+        assert!(cluster.take("ops-env", Event::Delete(ops)));
+        assert_eq!(names(&cluster), ["dev-env/vm-2"]);
+        let moved = vmi(
+            "dev-env",
+            "vm-2",
+            &[(ENVIRONMENT_LABEL, "two")],
+            &[],
+            &["10.42.0.3"],
+        );
+        assert!(cluster.take("dev-env", Event::Apply(moved)));
+        assert_eq!(
+            cluster.workloads()[0].addresses,
+            ["10.42.0.3".parse::<IpAddr>().unwrap()]
+        );
+    }
+
+    /// What `follow` starts from when `run` has listed `objects` and applied what they make of
+    /// `BASE`.
+    fn listed(objects: Vec<DynamicObject>) -> Following {
+        let cluster = Cluster::listed(objects);
+        let answered = compile(BASE, &cluster.workloads(), None).unwrap().text;
+        Following { cluster, answered }
+    }
+
+    fn transport_error() -> AdminError {
+        AdminError::Transport {
+            address: "127.0.0.1:1".parse().unwrap(),
+            source: "connection refused".into(),
+        }
+    }
+
+    /// Follows `dev-env` from `state` for `time`, its watch giving each of `events` that many
+    /// milliseconds after the start. Returns what ProxyBox was given, and when; `answer` says
+    /// how it answers the n-th time (from 0).
+    async fn follow_events(
+        state: Following,
+        events: Vec<(u64, Event<DynamicObject>)>,
+        time: Duration,
+        answer: impl Fn(usize) -> Result<(), AdminError>,
+    ) -> Vec<(Duration, String)> {
+        let start = Instant::now();
+        let events = futures_util::stream::iter(events)
+            .then(move |(at, event)| async move {
+                tokio::time::sleep_until(start + Duration::from_millis(at)).await;
+                ("dev-env".to_owned(), Ok::<_, watcher::Error>(event))
+            })
+            .chain(futures_util::stream::pending())
+            .boxed();
+        let mut given = Vec::new();
+        let following = follow(
+            events,
+            async |compiled: &Compiled| {
+                given.push((start.elapsed(), compiled.text.clone()));
+                answer(given.len() - 1)
+            },
+            Path::new("/nonexistent/definitions.toml"),
+            None,
+            Duration::from_secs(3600),
+            state,
+            |workloads| compile(BASE, workloads, None),
+        );
+        let outcome = tokio::time::timeout(time, following).await;
+        assert!(outcome.is_err(), "follow ended: {outcome:?}");
+        given
+    }
+
+    fn at(given: &[(Duration, String)]) -> Vec<Duration> {
+        given.iter().map(|(at, _)| *at).collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_change_is_applied_within_settle_however_many_follow() {
+        let vm = vmi("dev-env", "vm-1", &[LABEL], &[], &["10.42.0.9"]);
+        // The VM comes up, then reports one change after another for three seconds.
+        let mut events = vec![(0, Event::Apply(vm.clone()))];
+        for n in 1..=30 {
+            let news = serde_json::json!({ "id": "ubuntu", "kernelRelease": n });
+            events.push((
+                n * 100,
+                Event::Apply(with_status(vm.clone(), "guestOSInfo", news)),
+            ));
+        }
+        let given =
+            follow_events(listed(vec![]), events, Duration::from_secs(10), |_| Ok(())).await;
+        // Applied once, without waiting for the reports to stop: they change nothing of the
+        // definitions, and are not sent again.
+        assert_eq!(at(&given), [SETTLE], "{given:?}");
+        assert!(given[0].1.contains("10.42.0.9/32"), "{}", given[0].1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_changed_while_the_watch_listed_is_applied_and_nothing_else() {
+        let vm = vmi("dev-env", "vm-1", &[LABEL], &[], &["10.42.0.9"]);
+        let listing = |vm: &DynamicObject| {
+            vec![
+                (0, Event::Init),
+                (0, Event::InitApply(vm.clone())),
+                (0, Event::InitDone),
+            ]
+        };
+        // `run` listed no VM, and one came up before the watch listed the namespace.
+        let given = follow_events(
+            listed(vec![]),
+            listing(&vm),
+            Duration::from_secs(10),
+            |_| Ok(()),
+        )
+        .await;
+        assert_eq!(at(&given), [SETTLE], "{given:?}");
+        assert!(given[0].1.contains("10.42.0.9/32"), "{}", given[0].1);
+        // The watch finds what `run` found: ProxyBox has it already.
+        let given = follow_events(
+            listed(vec![vm.clone()]),
+            listing(&vm),
+            Duration::from_secs(10),
+            |_| Ok(()),
+        )
+        .await;
+        assert!(given.is_empty(), "{given:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_vm_that_has_stopped_leaves_before_its_vmi_is_deleted() {
+        let vm = vmi("dev-env", "vm-1", &[LABEL], &[], &["10.42.0.9"]);
+        let stopped = with_status(vm.clone(), "phase", serde_json::json!("Succeeded"));
+        let given = follow_events(
+            listed(vec![vm]),
+            vec![(0, Event::Apply(stopped))],
+            Duration::from_secs(10),
+            |_| Ok(()),
+        )
+        .await;
+        assert_eq!(at(&given), [SETTLE], "{given:?}");
+        assert!(!given[0].1.contains("10.42.0.9"), "{}", given[0].1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn definitions_proxybox_did_not_answer_for_are_tried_again() {
+        let vm = vmi("dev-env", "vm-1", &[LABEL], &[], &["10.42.0.9"]);
+        let given = follow_events(
+            listed(vec![]),
+            vec![(0, Event::Apply(vm.clone()))],
+            Duration::from_secs(10),
+            |n| {
+                if n == 0 {
+                    Err(transport_error())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        assert_eq!(at(&given), [SETTLE, SETTLE + RETRY], "{given:?}");
+        assert_eq!(given[0].1, given[1].1);
+
+        // Definitions ProxyBox refused are not sent again before they change.
+        let news = serde_json::json!({ "id": "ubuntu" });
+        let given = follow_events(
+            listed(vec![]),
+            vec![
+                (0, Event::Apply(vm.clone())),
+                (1000, Event::Apply(with_status(vm, "guestOSInfo", news))),
+            ],
+            Duration::from_secs(10),
+            |_| Err(AdminError::Refused("no".into())),
+        )
+        .await;
+        assert_eq!(at(&given), [SETTLE], "{given:?}");
     }
 }

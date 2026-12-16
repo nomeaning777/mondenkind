@@ -269,18 +269,24 @@ The user data is a Secret in the VM's namespace (key `userdata`) that the VM nam
 ## How the sidecar keeps up
 
 `mondenkind-proxybox kubernetes`, the second container of the pod, reads `definitions.toml`,
-lists the labelled VMs of every claimed namespace, adds an environment for each and applies
-the whole over the admin API on the pod's loopback. Then it watches the VMs: a VM that starts,
-stops or moves changes the definitions within a moment. It also re-reads the file every
-`resync` (a minute by default) and whenever the file changes, so changing permission sets or
-users is `kubectl apply -k examples/kubevirt` and waiting for the ConfigMap to refresh in the
+lists the labelled VMs of every claimed namespace, adds an environment for each and applies the
+whole over the admin API on the pod's loopback. Then it watches the VMs: a VM that starts, stops
+or moves changes the definitions half a second after KubeVirt says so, however much else the VMs
+report meanwhile. What they report that the definitions do not use (their conditions, what the
+guest agent says) leaves ProxyBox alone: it is given definitions only when they differ from
+those it has, and again two seconds later when it did not answer. It also re-reads the file
+every `resync` (a minute by default) and whenever the file changes, so changing permission sets
+or users is `kubectl apply -k examples/kubevirt` and waiting for the ConfigMap to refresh in the
 pod (up to about a minute); nobody runs `apply` by hand, and ProxyBox starts with `run` alone.
 
 A VM that cannot be an environment is left out and said so in the sidecar's log, while the
 others are applied: its name is one the file defines or another VM carries, its namespace is
 claimed by nobody, its node's name is taken, or its forward annotation is malformed. A VM
-without an address yet is simply not there until it has one. The file is the operator's: an
-environment written in it stays as written, and a VM of the same name is left out.
+without an address yet is simply not there until it has one. A VM that has stopped (its VMI
+`Succeeded` or `Failed`) is gone at once, though its VMI stays a while, or until someone deletes
+it when no VirtualMachine does: by then its address may be another pod's. The file is the
+operator's: an environment written in it stays as written, and a VM of the same name is left
+out.
 
 ```sh
 kubectl -n mondenkind logs deploy/proxybox -c kubernetes
