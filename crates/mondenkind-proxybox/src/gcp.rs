@@ -262,6 +262,27 @@ impl Pinning {
             };
         }
         let carried = self.carried(environment, request, now)?;
+        // Cloud SQL's connectors: the instance's addresses are learnt from the settings, and
+        // the token a certificate logs in to the database with is held to what the
+        // `Authorization` is ([`Pinning::check_login_token`]). Without a credential, Google
+        // answers neither; nothing is learnt from what it says then, and no certificate is
+        // asked for without one, whatever the method says.
+        if carried && crate::cloudsql::settings_call(host, method, path).is_some() {
+            return Ok(watch_answer);
+        }
+        if crate::cloudsql::asks_for_a_certificate(path) {
+            return if carried {
+                Ok(Inspection {
+                    request_body: Some(EXCHANGE_BODY_LIMIT),
+                    response_body: None,
+                })
+            } else {
+                Err(PinRefusal {
+                    reason: "a Cloud SQL certificate asked for without a known credential",
+                    advice: ADVICE_USE_OWN,
+                })
+            };
+        }
         // Credentials made from known ones: a service account's, a registry's.
         let makes_credentials = (host == "iamcredentials.googleapis.com"
             && (path.ends_with(":generateAccessToken") || path.ends_with(":generateIdToken")))
@@ -373,6 +394,35 @@ impl Pinning {
                 reason: "an exchange of another environment's token",
                 advice: ADVICE_USE_OWN,
             });
+        }
+        Ok(())
+    }
+
+    /// The body of a request for a Cloud SQL client certificate: every token it would log in
+    /// to the database with must be a credential ProxyBox saw made from this environment's
+    /// own tokens, as the `Authorization` must. A certificate for another account's login
+    /// would let the environment into the instance as that account.
+    pub fn check_login_token(
+        &self,
+        environment: &EnvironmentId,
+        body: &[u8],
+        now: Timestamp,
+    ) -> Result<(), PinRefusal> {
+        let tokens = crate::cloudsql::login_tokens(body).map_err(|reason| PinRefusal {
+            reason,
+            advice: ADVICE_USE_OWN,
+        })?;
+        for token in tokens {
+            match self.knowledge(environment, &token, now) {
+                Knowledge::Known => {}
+                Knowledge::Expired => return Err(expired()),
+                Knowledge::Unknown => {
+                    return Err(PinRefusal {
+                        reason: "a database login token ProxyBox did not see made for this environment",
+                        advice: ADVICE_USE_OWN,
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -561,6 +611,56 @@ mod tests {
                 "Basic {}",
                 base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
             )
+        }
+
+        /// A service account whose name holds a certificate method's (`createephemeral-db`)
+        /// is impersonated as any other: the answer that makes its token is watched, and the
+        /// token learnt serves the Admin API next. Its name is not taken for the method.
+        #[test]
+        fn a_service_account_named_like_a_certificate_method_is_impersonated_as_any() {
+            let now = Timestamp::from_second(1_700_000_000).unwrap();
+            let pinning = Pinning::new(Some(gcp()));
+            let dev = env("dev");
+            pinning.remember(&dev, "federated", now + SignedDuration::from_hours(1), now);
+            // Where `mondenkind gcp adc --impersonate` has the ADC file make the token.
+            let url: http::Uri = mondenkind_api::AdcFile::new(
+                "aud",
+                "url",
+                Some("createephemeral-db@proj.iam.gserviceaccount.com"),
+            )
+            .service_account_impersonation_url
+            .unwrap()
+            .parse()
+            .unwrap();
+            let mint = parts("POST", url.path(), Some("Bearer federated"));
+            assert_eq!(
+                pinning.check(&dev, url.host().unwrap(), &mint, now),
+                Ok(Inspection {
+                    request_body: None,
+                    response_body: Some(EXCHANGE_BODY_LIMIT),
+                })
+            );
+            assert_eq!(
+                pinning.learn(
+                    &dev,
+                    http::StatusCode::OK,
+                    br#"{"accessToken": "ya29.db", "expireTime": "2023-11-14T23:13:20Z"}"#,
+                    now,
+                ),
+                Learned::Credential
+            );
+            let settings = parts(
+                "GET",
+                "/sql/v1beta4/projects/proj/instances/main/connectSettings",
+                Some("Bearer ya29.db"),
+            );
+            assert_eq!(
+                pinning.check(&dev, crate::cloudsql::ADMIN_HOST, &settings, now),
+                Ok(Inspection {
+                    request_body: None,
+                    response_body: Some(EXCHANGE_BODY_LIMIT),
+                })
+            );
         }
 
         #[test]

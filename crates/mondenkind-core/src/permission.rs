@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use crate::CloudSqlInstance;
 use crate::{
     DomainMatcher, DomainName, EgressName, EnvironmentAccess, GcpRole, HttpAccess, Injection,
     JwtAccess, McpAccess, Scope, SecretRef, TcpAccess, WarpgateRole, display_scope,
@@ -63,6 +64,12 @@ pub enum Permission {
     /// connection may reach is said by the other kinds, whichever way it goes out. Only sets
     /// carry this: an environment does not ask for it by itself.
     Egress(EgressName),
+    /// Connect to a Cloud SQL instance through its connectors: to the server side proxy's
+    /// port ([`crate::CLOUDSQL_SERVER_PORT`]) of the addresses the Admin API gives for the
+    /// instance, which ProxyBox learns by watching that API on hosts that pin Google's
+    /// credentials. Nothing inside is checked: the connection is TLS with a certificate
+    /// the Admin API made for the caller, and IAM decides who logs in as whom.
+    CloudSql(CloudSqlInstance),
 }
 
 impl Permission {
@@ -95,6 +102,8 @@ impl Permission {
             Self::Warpgate(_) => false,
             // Which way a connection goes out is not what it may reach.
             Self::Egress(_) => false,
+            // An instance is reached by its address, never by a name.
+            Self::CloudSql(_) => false,
         }
     }
 
@@ -110,7 +119,8 @@ impl Permission {
             | Self::Jwt(_)
             | Self::Environment(_)
             | Self::Warpgate(_)
-            | Self::Egress(_) => &[],
+            | Self::Egress(_)
+            | Self::CloudSql(_) => &[],
         }
     }
 
@@ -127,7 +137,8 @@ impl Permission {
             | Self::Jwt(_)
             | Self::Environment(_)
             | Self::Warpgate(_)
-            | Self::Egress(_) => false,
+            | Self::Egress(_)
+            | Self::CloudSql(_) => false,
         }
     }
 
@@ -143,7 +154,8 @@ impl Permission {
             | Self::Jwt(_)
             | Self::Environment(_)
             | Self::Warpgate(_)
-            | Self::Egress(_) => false,
+            | Self::Egress(_)
+            | Self::CloudSql(_) => false,
         }
     }
 
@@ -159,7 +171,8 @@ impl Permission {
             | Self::Jwt(_)
             | Self::Environment(_)
             | Self::Warpgate(_)
-            | Self::Egress(_) => None,
+            | Self::Egress(_)
+            | Self::CloudSql(_) => None,
         }
     }
 
@@ -174,7 +187,8 @@ impl Permission {
             | Self::Jwt(_)
             | Self::Environment(_)
             | Self::Warpgate(_)
-            | Self::Egress(_) => None,
+            | Self::Egress(_)
+            | Self::CloudSql(_) => None,
             Self::Secret { secret, scope, .. } => Some((secret, scope)),
         }
     }
@@ -190,7 +204,8 @@ impl Permission {
             | Self::GcpHost(_)
             | Self::Environment(_)
             | Self::Warpgate(_)
-            | Self::Egress(_) => &[],
+            | Self::Egress(_)
+            | Self::CloudSql(_) => &[],
             Self::Secret { inject, .. } => inject,
             Self::Jwt(access) => &access.inject,
         }
@@ -208,7 +223,8 @@ impl Permission {
             | Self::Jwt(_)
             | Self::Environment(_)
             | Self::Warpgate(_)
-            | Self::Egress(_) => None,
+            | Self::Egress(_)
+            | Self::CloudSql(_) => None,
         }
     }
 
@@ -224,7 +240,8 @@ impl Permission {
             | Self::Jwt(_)
             | Self::Environment(_)
             | Self::Warpgate(_)
-            | Self::Egress(_) => None,
+            | Self::Egress(_)
+            | Self::CloudSql(_) => None,
         }
     }
 
@@ -240,7 +257,8 @@ impl Permission {
             | Self::Jwt(_)
             | Self::Environment(_)
             | Self::Warpgate(_)
-            | Self::Egress(_) => None,
+            | Self::Egress(_)
+            | Self::CloudSql(_) => None,
         }
     }
 
@@ -256,7 +274,8 @@ impl Permission {
             | Self::Jwt(_)
             | Self::Environment(_)
             | Self::Warpgate(_)
-            | Self::Egress(_) => None,
+            | Self::Egress(_)
+            | Self::CloudSql(_) => None,
         }
     }
 
@@ -272,7 +291,8 @@ impl Permission {
             | Self::GcpHost(_)
             | Self::Environment(_)
             | Self::Warpgate(_)
-            | Self::Egress(_) => None,
+            | Self::Egress(_)
+            | Self::CloudSql(_) => None,
         }
     }
 
@@ -288,7 +308,8 @@ impl Permission {
             | Self::GcpHost(_)
             | Self::Jwt(_)
             | Self::Warpgate(_)
-            | Self::Egress(_) => None,
+            | Self::Egress(_)
+            | Self::CloudSql(_) => None,
         }
     }
 
@@ -304,7 +325,8 @@ impl Permission {
             | Self::GcpHost(_)
             | Self::Jwt(_)
             | Self::Environment(_)
-            | Self::Egress(_) => None,
+            | Self::Egress(_)
+            | Self::CloudSql(_) => None,
         }
     }
 
@@ -320,7 +342,25 @@ impl Permission {
             | Self::GcpHost(_)
             | Self::Jwt(_)
             | Self::Environment(_)
-            | Self::Warpgate(_) => None,
+            | Self::Warpgate(_)
+            | Self::CloudSql(_) => None,
+        }
+    }
+
+    /// The Cloud SQL instance this permission lets connections to, if it is one.
+    pub fn cloudsql(&self) -> Option<&CloudSqlInstance> {
+        match self {
+            Self::CloudSql(instance) => Some(instance),
+            Self::Http(_)
+            | Self::Secret { .. }
+            | Self::Mcp(_)
+            | Self::Tcp(_)
+            | Self::Gcp(_)
+            | Self::GcpHost(_)
+            | Self::Jwt(_)
+            | Self::Environment(_)
+            | Self::Warpgate(_)
+            | Self::Egress(_) => None,
         }
     }
 }
@@ -338,6 +378,7 @@ impl fmt::Display for Permission {
             // In quotes: the name is Warpgate's administrators', and may have spaces in it.
             Self::Warpgate(role) => write!(f, "warpgate role {:?}", role.as_str()),
             Self::Egress(name) => write!(f, "egress {name}"),
+            Self::CloudSql(instance) => write!(f, "cloudsql {instance}"),
             Self::Secret {
                 secret,
                 scope,

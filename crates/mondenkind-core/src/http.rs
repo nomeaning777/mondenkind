@@ -156,7 +156,7 @@ fn dot_segment_in(path: &[u8]) -> bool {
 }
 
 /// `text` with each `%XX` turned into its byte, once; what is not an escape stays.
-fn percent_decoded(text: &[u8]) -> Vec<u8> {
+pub fn percent_decoded(text: &[u8]) -> Vec<u8> {
     let hex = |byte: Option<&u8>| byte.and_then(|byte| (*byte as char).to_digit(16));
     let mut decoded = Vec::with_capacity(text.len());
     let mut at = 0;

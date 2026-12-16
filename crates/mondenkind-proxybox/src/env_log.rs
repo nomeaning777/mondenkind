@@ -125,6 +125,9 @@ pub enum Subject {
     /// connection was to go out through: the environment's own, or the one it asked for.
     /// The host it was for is the event's example.
     Egress(EgressName),
+    /// A Cloud SQL instance, connected to through its connectors at an address the Admin
+    /// API gave for it.
+    CloudSql(mondenkind_core::CloudSqlInstance),
 }
 
 impl Subject {
@@ -193,6 +196,7 @@ impl std::fmt::Display for Subject {
             Subject::Jwt(audience) => write!(f, "{audience}"),
             Subject::Warpgate(user) => write!(f, "warpgate:{user}"),
             Subject::Egress(egress) => write!(f, "egress:{egress}"),
+            Subject::CloudSql(instance) => write!(f, "cloudsql:{instance}"),
         }
     }
 }
@@ -602,6 +606,7 @@ pub fn judge(
         Subject::Egress(egress) => Now::Advice(format!(
             "no permission set you may ask for gives egress {egress}, and an egress is not asked for by itself; tell the user"
         )),
+        Subject::CloudSql(instance) => Now::Ask(format!("--cloudsql {instance}")),
     }
 }
 
@@ -701,6 +706,9 @@ fn granted_now(
         Subject::Egress(egress) => policy
             .check_egress(&environment.id, egress, now)
             .is_allowed(),
+        Subject::CloudSql(instance) => policy
+            .cloudsql_decision(&environment.id, instance, now)
+            .is_allowed(),
     }
 }
 
@@ -747,8 +755,9 @@ fn covers(
             Permission::GcpHost(domain) => Subject::is_http_port(*port) && domain.matches(name),
             Permission::Secret { ssh, .. } => ssh.iter().any(|target| at(target, name, *port)),
             Permission::Mcp(_) | Permission::Gcp(_) | Permission::Jwt(_) => false,
-            // An environment is not a host: its name is not decided as one.
-            Permission::Environment(_) => false,
+            // An environment is not a host: its name is not decided as one, and an
+            // instance is reached at its address.
+            Permission::Environment(_) | Permission::CloudSql(_) => false,
             // A role names no host by itself: it reaches the bastion, where the policy was
             // told that is. Its name for a lookup, and the port it takes logins on.
             Permission::Warpgate(_) => match port {
@@ -785,6 +794,7 @@ fn covers(
         // asked to sign with that key, the environment has its user at the bastion already.
         Subject::Warpgate(_) => false,
         Subject::Egress(egress) => permission.egress() == Some(egress),
+        Subject::CloudSql(instance) => permission.cloudsql() == Some(instance),
     }
 }
 

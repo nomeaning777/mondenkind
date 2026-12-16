@@ -273,6 +273,7 @@ const KIND_JWT: &str = "jwt";
 const KIND_ENVIRONMENT: &str = "environment";
 const KIND_WARPGATE: &str = "warpgate";
 const KIND_EGRESS: &str = "egress";
+const KIND_CLOUDSQL: &str = "cloudsql";
 const SOURCE_FILE: &str = "file";
 const SOURCE_ISSUED: &str = "issued";
 const MODE_GRANTED: &str = "granted";
@@ -319,6 +320,7 @@ fn permission_row(permission: &Permission) -> (&'static str, String) {
         Permission::Environment(access) => (KIND_ENVIRONMENT, environment_value(access)),
         Permission::Warpgate(role) => (KIND_WARPGATE, role.to_string()),
         Permission::Egress(name) => (KIND_EGRESS, name.to_string()),
+        Permission::CloudSql(instance) => (KIND_CLOUDSQL, instance.to_string()),
     }
 }
 
@@ -350,6 +352,10 @@ fn permission_from_row(kind: &str, value: &str) -> Result<Permission, StoreError
             .parse::<mondenkind_core::EgressName>()
             .map(Permission::Egress)
             .map_err(|e| corrupt("permissions", format!("egress {value:?}: {e}"))),
+        KIND_CLOUDSQL => value
+            .parse::<mondenkind_core::CloudSqlInstance>()
+            .map(Permission::CloudSql)
+            .map_err(|e| corrupt("permissions", format!("cloudsql instance {value:?}: {e}"))),
         other => Err(corrupt(
             "permissions",
             format!("unknown permission kind {other:?}"),
@@ -1240,6 +1246,9 @@ mod tests {
         ));
         web.permissions.push(mondenkind_core::Permission::Warpgate(
             mondenkind_core::WarpgateRole::new("DB Admins").unwrap(),
+        ));
+        web.permissions.push(mondenkind_core::Permission::CloudSql(
+            "proj:asia-northeast1:main".parse().unwrap(),
         ));
         web.permissions.push(mondenkind_core::Permission::GcpHost(
             "*.googleapis.com".parse().unwrap(),
