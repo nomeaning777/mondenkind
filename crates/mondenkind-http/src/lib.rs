@@ -17,8 +17,8 @@ mod server;
 mod transparent;
 
 pub use intercept::{
-    DialFuture, OriginClient, OriginConnection, OriginConnector, OriginDialer, origin_client,
-    upstream_tls_config,
+    DialFuture, OriginClient, OriginConnection, OriginConnector, OriginDialer, TrustError,
+    origin_client, tls_config_trusting, upstream_tls_config,
 };
 pub use server::{EGRESS_USER_PREFIX, HttpProxy};
 pub use transparent::{TransparentProxy, original_destination};
@@ -303,4 +303,35 @@ pub trait ConnectHandler: Send + Sync + 'static {
         host: &str,
         port: u16,
     ) -> impl Future<Output = Result<UpstreamStream, Rejection>> + Send;
+
+    /// How the proxy's TLS to origins is verified on `route`, when the route has a way of
+    /// its own; none, the default, for the proxy's usual one: the configuration it was made
+    /// with, and the host's name. Asked once per route, when its clients are made.
+    fn origin_tls(&self, route: &Route) -> Option<OriginTls> {
+        let _ = route;
+        None
+    }
+}
+
+/// TLS to the origins of one route, verified otherwise than the proxy's usual way: with
+/// certificates of the route's own, which verify no other route's origins, and for a name
+/// that may not be the host's. Such an origin is a private authority's, whose certificates
+/// name what the client is not to learn (addresses and names inside its network): why TLS
+/// with it failed is in the proxy's log alone, and the client hears only that it did.
+#[derive(Clone)]
+pub struct OriginTls {
+    /// What the origin's certificate is verified with: the root certificates, among the
+    /// rest. HTTP/2 offered where it is meant to be spoken, as in the proxy's own
+    /// ([`upstream_tls_config`]).
+    pub config: Arc<rustls::ClientConfig>,
+    /// The name sent in SNI and that the certificate must be for, in place of the host's.
+    pub server_name: rustls_pki_types::ServerName<'static>,
+}
+
+impl std::fmt::Debug for OriginTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OriginTls")
+            .field("server_name", &self.server_name)
+            .finish_non_exhaustive()
+    }
 }
