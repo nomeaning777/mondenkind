@@ -64,6 +64,9 @@ pub enum What {
     /// environment's own user at the Warpgate bastion. A login with a secret's key is
     /// that secret's use, and a [`What::Secret`].
     Ssh,
+    /// A connection to an intercepted host switched to another protocol (WebSocket,
+    /// SPDY/3.1) after a request, and relayed from then on unseen.
+    Upgrade,
 }
 
 impl What {
@@ -77,6 +80,7 @@ impl What {
             What::Gcp => "gcp",
             What::Jwt => "jwt",
             What::Ssh => "ssh",
+            What::Upgrade => "upgrade",
         }
     }
 }

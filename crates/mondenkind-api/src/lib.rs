@@ -235,6 +235,9 @@ pub enum LogWhat {
     /// key it holds for the environment's own user there. The target of such an entry is
     /// that key, as `GET /v1/ssh` calls it: `warpgate:mk.user.alice.dev`.
     Ssh,
+    /// A connection to an intercepted host that switched to another protocol (WebSocket,
+    /// SPDY/3.1) after a request, and was relayed from then on unseen.
+    Upgrade,
 }
 
 impl LogWhat {
@@ -248,6 +251,7 @@ impl LogWhat {
             Self::Gcp => "gcp",
             Self::Jwt => "jwt",
             Self::Ssh => "ssh",
+            Self::Upgrade => "upgrade",
         }
     }
 }

@@ -597,6 +597,8 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             // The host's network; a connection to a name on the tailnet gets its
             // environment's node's route when it is allowed.
             route: Route::default(),
+            // Only an upstream that says so has upgrades relayed.
+            upgrade: false,
         });
         self
     }
@@ -1430,7 +1432,10 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
                 match &road {
                     Road::Tailnet(_) => interception.route = tailnet_route(&access.environment),
                     // To the address the configuration says, verified the upstream's way.
-                    Road::Upstream(upstream) => interception.route = upstream.route(),
+                    Road::Upstream(upstream) => {
+                        interception.route = upstream.route();
+                        interception.upgrade = upstream.upgrade;
+                    }
                     Road::Egress { egress, .. } => {
                         interception.route = egress_route(egress);
                         // Every request of the connection goes out through the egress, and
@@ -1692,6 +1697,16 @@ impl RequestHandler for ThroughEgress {
 
     async fn failed(&self, peer: SocketAddr, host: &str, port: u16, failure: &UpstreamFailure) {
         self.inner.failed(peer, host, port, failure).await;
+    }
+
+    async fn upgraded(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        protocol: &str,
+    ) {
+        self.inner.upgraded(peer, host, request, protocol).await;
     }
 }
 
@@ -3455,6 +3470,36 @@ impl RequestHandler for PolicyRequestHandler {
             Event::failed(What::Http, subject, reason).advice(
                 "the host did not answer; not a matter of permission: try again later, or tell the user",
             ),
+        );
+    }
+
+    /// Noted in the environment's log, and counted on the audit trail, as an attempt of its
+    /// own: from now on what goes over the connection is not seen, request by request.
+    async fn upgraded(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        protocol: &str,
+    ) {
+        let Some(environment) = read(&self.policy).identify(peer.ip()).map(|e| e.id.clone()) else {
+            return;
+        };
+        let Ok(name) = DomainName::parse(host) else {
+            return;
+        };
+        info!(
+            %environment,
+            %peer,
+            %name,
+            method = %request.method,
+            path = request.uri.path(),
+            protocol,
+            "switched protocols; relayed unseen from now on"
+        );
+        self.env_log.record(
+            &environment,
+            Event::allowed(What::Upgrade, Subject::host(name, None)),
         );
     }
 }

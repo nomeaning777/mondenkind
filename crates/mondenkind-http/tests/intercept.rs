@@ -357,6 +357,7 @@ async fn setup() -> Setup {
         tls: proxy_ca.server_config().unwrap(),
         requests: checker.clone(),
         route: Route::default(),
+        upgrade: false,
     };
     Setup {
         proxy_ca,

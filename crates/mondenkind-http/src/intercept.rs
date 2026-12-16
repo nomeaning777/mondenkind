@@ -24,7 +24,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::{debug, info, warn};
 
-use crate::server::{Body, bad_request, reply, strip_hop_by_hop};
+use crate::server::{Body, bad_request, relay, reply, strip_hop_by_hop};
 use crate::{
     ConnectHandler, Inspection, Interception, Rejection, RequestHandler, Route, Target,
     UpstreamFailure, UpstreamStream,
@@ -97,6 +97,9 @@ impl<H: ConnectHandler> UpstreamClients<H> {
 pub(crate) struct UpstreamClient<H> {
     http1: PooledClient<H>,
     http2: PooledClient<H>,
+    /// Opens a connection of its own, over HTTP/1.1, for a request that is to switch
+    /// protocols: it is never pooled, since it ends up carrying the new protocol.
+    dedicated: OriginConnector<HandlerDialer<H>>,
 }
 
 impl<H> Clone for UpstreamClient<H> {
@@ -104,6 +107,7 @@ impl<H> Clone for UpstreamClient<H> {
         Self {
             http1: self.http1.clone(),
             http2: self.http2.clone(),
+            dedicated: self.dedicated.clone(),
         }
     }
 }
@@ -147,22 +151,26 @@ fn upstream_client<H: ConnectHandler>(
 ) -> UpstreamClient<H> {
     let mut http1_tls = (*tls).clone();
     http1_tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let pooled = |tls: Arc<rustls::ClientConfig>| {
+    let http1_tls = Arc::new(http1_tls);
+    let connector = |tls: Arc<rustls::ClientConfig>| {
         let connector = OriginConnector::new(HandlerDialer(handler.clone(), route.clone()), tls);
-        let connector = match &server_name {
+        match &server_name {
             Some(name) => connector.verifying_as(name.clone()).quiet_about_tls(),
             None => connector,
-        };
+        }
+    };
+    let pooled = |tls: Arc<rustls::ClientConfig>| {
         Client::builder(TokioExecutor::new())
             .http1_preserve_header_case(true)
             .http1_title_case_headers(true)
             .pool_idle_timeout(POOL_IDLE)
             .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
-            .build(connector)
+            .build(connector(tls))
     };
     UpstreamClient {
-        http1: pooled(Arc::new(http1_tls)),
+        http1: pooled(http1_tls.clone()),
         http2: pooled(tls),
+        dedicated: connector(http1_tls),
     }
 }
 
@@ -421,8 +429,8 @@ impl ClientConnection for OriginConnection {
 
 /// The failure behind a client error: the connect handler's own rejection when connecting
 /// is what failed, else a bad gateway naming the failure of the exchange.
-fn client_failure(error: hyper_util::client::legacy::Error, host: &str) -> UpstreamFailure {
-    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+fn client_failure(error: &(dyn std::error::Error + 'static), host: &str) -> UpstreamFailure {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
     while let Some(current) = source {
         if let Some(rejection) = current.downcast_ref::<ConnectError>() {
             return UpstreamFailure::Connect(rejection.0.clone());
@@ -431,7 +439,7 @@ fn client_failure(error: hyper_util::client::legacy::Error, host: &str) -> Upstr
     }
     UpstreamFailure::Exchange(Rejection::new(
         http::StatusCode::BAD_GATEWAY,
-        format!("request to {host} failed: {}", crate::error_chain(&error)),
+        format!("request to {host} failed: {}", crate::error_chain(error)),
     ))
 }
 
@@ -500,12 +508,14 @@ fn origin_config(roots: rustls::RootCertStore) -> Result<Arc<rustls::ClientConfi
 }
 
 /// Terminates TLS on `client`, a connection to `target` that was allowed, and serves its
-/// requests over the pooled clients of the interception's route.
+/// requests over the pooled clients of the interception's route. A connection switched to
+/// another protocol is relayed with `grace` for a side to finish once the other has.
 pub(crate) async fn intercept_tls<S, H>(
     client: S,
     target: Target,
     interception: Interception,
     upstreams: UpstreamClients<H>,
+    grace: Duration,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     H: ConnectHandler,
@@ -539,19 +549,21 @@ pub(crate) async fn intercept_tls<S, H>(
         port,
         interception,
         upstream,
+        grace,
     });
     let service = service_fn(move |request| {
         let session = session.clone();
         async move { Ok::<_, Infallible>(session.handle(request).await) }
     });
-    // HTTP/2 or HTTP/1.1, whichever the client speaks; the TLS offered both.
+    // HTTP/2 or HTTP/1.1, whichever the client speaks; the TLS offered both. Over HTTP/1.1
+    // a request may switch protocols, where the interception relays that.
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder
         .http1()
         .preserve_header_case(true)
         .title_case_headers(true);
     if let Err(error) = builder
-        .serve_connection(TokioIo::new(stream), service)
+        .serve_connection_with_upgrades(TokioIo::new(stream), service)
         .await
     {
         debug!(%peer, %error, "intercepted connection ended with an error");
@@ -565,6 +577,8 @@ struct Session<H> {
     port: u16,
     interception: Interception,
     upstream: UpstreamClient<H>,
+    /// How long one side of a relayed upgrade gets once the other has finished.
+    grace: Duration,
 }
 
 impl<H: ConnectHandler> Session<H> {
@@ -578,7 +592,14 @@ impl<H: ConnectHandler> Session<H> {
         })
     }
 
-    async fn forward(&self, request: Request<Incoming>) -> Result<Response<Body>, Rejection> {
+    async fn forward(&self, mut request: Request<Incoming>) -> Result<Response<Body>, Rejection> {
+        // A switch of protocols, where it is relayed: what it asks for is read before the
+        // hop-by-hop headers go, and the client's side of it taken.
+        let upgrade = if self.interception.upgrade {
+            upgrade_asked(&request).map(|protocols| (protocols, hyper::upgrade::on(&mut request)))
+        } else {
+            None
+        };
         let (mut parts, body) = request.into_parts();
         // The request must be for the host the client named in TLS and that was checked: the
         // Host header over HTTP/1.1, `:authority` over HTTP/2.
@@ -612,6 +633,11 @@ impl<H: ConnectHandler> Session<H> {
         ask_uncoded(&mut parts.headers, inspection);
         // What was sent, for the handler to place the response by.
         let sent = parts.clone();
+        if let Some((protocols, client)) = upgrade {
+            return self
+                .switch(parts, body, &protocols, client, &sent, inspection)
+                .await;
+        }
 
         // The pooled client wants an absolute URI to pick a connection by, and names the host
         // from it: as the Host header over HTTP/1.1, as `:authority` over HTTP/2. The Host
@@ -639,7 +665,7 @@ impl<H: ConnectHandler> Session<H> {
         let response = match upstream.request(request).await {
             Ok(response) => response,
             Err(error) => {
-                let failure = client_failure(error, &self.host);
+                let failure = client_failure(&error, &self.host);
                 self.interception
                     .requests
                     .failed(self.peer, &self.host, self.port, &failure)
@@ -659,6 +685,199 @@ impl<H: ConnectHandler> Session<H> {
             inspection,
         )
         .await
+    }
+}
+
+/// The protocols a request may switch to, of those relayed: what its `Upgrade` header asks
+/// for, when `Connection` says so too, over HTTP/1.1. A switch to anything else, HTTP/2 in the
+/// clear (`h2c`) say, would carry requests nobody looks at.
+fn upgrade_asked<B>(request: &Request<B>) -> Option<String> {
+    if request.version() != http::Version::HTTP_11 {
+        return None;
+    }
+    let says_upgrade = request
+        .headers()
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"));
+    if !says_upgrade {
+        return None;
+    }
+    let protocols: Vec<&str> = request
+        .headers()
+        .get_all(header::UPGRADE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|protocol| is_relayed(protocol))
+        .collect();
+    (!protocols.is_empty()).then(|| protocols.join(", "))
+}
+
+/// The protocols a connection is relayed in once switched to: WebSocket, and SPDY/3.1, which
+/// Kubernetes's `exec`, `attach` and `port-forward` still speak besides WebSocket.
+const RELAYED_UPGRADES: [&str; 2] = ["websocket", "SPDY/3.1"];
+
+fn is_relayed(protocol: &str) -> bool {
+    RELAYED_UPGRADES
+        .iter()
+        .any(|relayed| relayed.eq_ignore_ascii_case(protocol))
+}
+
+impl<H: ConnectHandler> Session<H> {
+    /// Sends a request that asks to switch to `protocols` on a connection of its own, and
+    /// when the origin agrees, joins that connection to the client's, `client` once hyper has
+    /// handed it over. Otherwise the origin's answer is the client's, as for any request.
+    async fn switch(
+        &self,
+        mut parts: http::request::Parts,
+        body: Body,
+        protocols: &str,
+        client: hyper::upgrade::OnUpgrade,
+        sent: &http::request::Parts,
+        inspection: crate::Inspection,
+    ) -> Result<Response<Body>, Rejection> {
+        let authority = if self.port == 443 {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        };
+        let fail = async |failure: UpstreamFailure| {
+            self.interception
+                .requests
+                .failed(self.peer, &self.host, self.port, &failure)
+                .await;
+            failure.into_rejection()
+        };
+        let uri: Uri = format!("https://{authority}/")
+            .parse()
+            .map_err(|_| bad_request("the host cannot be connected to"))?;
+        let connection =
+            match tower_service::Service::call(&mut self.upstream.dedicated.clone(), uri).await {
+                Ok(connection) => connection,
+                Err(error) => return Err(fail(client_failure(&*error, &self.host)).await),
+            };
+        let exchange_failed = |error: hyper::Error| {
+            UpstreamFailure::Exchange(Rejection::new(
+                http::StatusCode::BAD_GATEWAY,
+                format!(
+                    "request to {} failed: {}",
+                    self.host,
+                    crate::error_chain(&error)
+                ),
+            ))
+        };
+        let (mut sender, connection) = match hyper::client::conn::http1::Builder::new()
+            .preserve_header_case(true)
+            .title_case_headers(true)
+            .handshake::<_, Body>(connection)
+            .await
+        {
+            Ok(handshake) => handshake,
+            Err(error) => return Err(fail(exchange_failed(error)).await),
+        };
+        let (peer, host) = (self.peer, self.host.clone());
+        tokio::spawn(async move {
+            if let Err(error) = connection.with_upgrades().await {
+                debug!(%peer, %host, %error, "the connection for an upgrade ended with an error");
+            }
+        });
+        // Over HTTP/1.1, by path, with the host it was checked for and what it asks to switch
+        // to: the hop-by-hop headers that say so went with the others.
+        parts.uri = parts
+            .uri
+            .path_and_query()
+            .map_or("/", |p| p.as_str())
+            .parse()
+            .map_err(|_| bad_request("the request path cannot be sent on"))?;
+        parts.version = http::Version::HTTP_11;
+        let value = |text: &str| {
+            http::HeaderValue::from_str(text).map_err(|_| bad_request("a header cannot be sent on"))
+        };
+        parts.headers.insert(header::HOST, value(&authority)?);
+        parts.headers.insert(
+            header::CONNECTION,
+            http::HeaderValue::from_static("Upgrade"),
+        );
+        parts.headers.insert(header::UPGRADE, value(protocols)?);
+        let mut response = match sender.send_request(Request::from_parts(parts, body)).await {
+            Ok(response) => response,
+            Err(error) => return Err(fail(exchange_failed(error)).await),
+        };
+        if response.status() != http::StatusCode::SWITCHING_PROTOCOLS {
+            debug!(peer = %self.peer, host = %self.host, status = %response.status(), "forwarded; no switch");
+            let (mut parts, body) = response.into_parts();
+            strip_hop_by_hop(&mut parts.headers);
+            return response_body(
+                &*self.interception.requests,
+                self.peer,
+                &self.host,
+                sent,
+                Response::from_parts(parts, body.boxed()),
+                inspection,
+            )
+            .await;
+        }
+        // What the origin switched to must be one of those asked for, or the bytes to come
+        // are of a protocol nobody chose.
+        let chosen = response
+            .headers()
+            .get(header::UPGRADE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|chosen| {
+                is_relayed(chosen)
+                    && protocols
+                        .split(',')
+                        .any(|asked| asked.trim().eq_ignore_ascii_case(chosen))
+            })
+            .map(str::to_owned);
+        let Some(chosen) = chosen else {
+            let failure = UpstreamFailure::Exchange(Rejection::new(
+                http::StatusCode::BAD_GATEWAY,
+                format!("{} switched to a protocol not asked for", self.host),
+            ));
+            return Err(fail(failure).await);
+        };
+        let origin = hyper::upgrade::on(&mut response);
+        let requests = &self.interception.requests;
+        requests
+            .answered(self.peer, &self.host, sent, response.status())
+            .await;
+        requests
+            .upgraded(self.peer, &self.host, sent, &chosen)
+            .await;
+        info!(peer = %self.peer, host = %self.host, protocol = %chosen, "switched protocols; relaying");
+        let (peer, host, grace) = (self.peer, self.host.clone(), self.grace);
+        tokio::spawn(async move {
+            let (client, origin) = match tokio::try_join!(client, origin) {
+                Ok(both) => both,
+                Err(error) => {
+                    debug!(%peer, %host, %error, "a side did not switch protocols");
+                    return;
+                }
+            };
+            let outcome = relay(TokioIo::new(client), TokioIo::new(origin), grace).await;
+            debug!(
+                %peer,
+                %host,
+                sent = outcome.sent,
+                received = outcome.received,
+                "switched connection closed: {}",
+                outcome.end
+            );
+        });
+        let (mut parts, _) = response.into_parts();
+        strip_hop_by_hop(&mut parts.headers);
+        parts.headers.insert(
+            header::CONNECTION,
+            http::HeaderValue::from_static("Upgrade"),
+        );
+        parts.headers.insert(header::UPGRADE, value(&chosen)?);
+        Ok(Response::from_parts(parts, full(bytes::Bytes::new())))
     }
 }
 
