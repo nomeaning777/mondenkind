@@ -68,8 +68,12 @@ advertise_hosts = ["192.0.2.10"]
 
 # The `kubernetes` sidecar: environments come from the VMs of the namespaces the users and
 # groups claim in definitions.toml. It applies the definitions, so `run` takes no --apply.
+# It reads them from the ConfigMap the file is mounted from, through the cluster's API, so
+# that a change is applied as soon as `kubectl apply -k` has made it, not when the kubelet
+# has refreshed the file (proxybox.yaml gives it the right to read that ConfigMap).
 [kubernetes]
 definitions = "/etc/mondenkind/definitions.toml"
+definitions_config_map = "proxybox-config"
 resync = "1m"
 
 [requests]

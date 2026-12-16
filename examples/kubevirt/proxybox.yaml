@@ -15,6 +15,31 @@ kind: ServiceAccount
 metadata:
   name: proxybox
 ---
+# And it reads the definitions from the ConfigMap itself (`definitions_config_map` in
+# proxybox.toml), which tells it of a change at once; the mounted file follows only when the
+# kubelet refreshes it. That ConfigMap alone, and only to read it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: proxybox-config-reader
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["proxybox-config"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: proxybox-config-reader
+subjects:
+  - kind: ServiceAccount
+    name: proxybox
+roleRef:
+  kind: Role
+  name: proxybox-config-reader
+  apiGroup: rbac.authorization.k8s.io
+---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

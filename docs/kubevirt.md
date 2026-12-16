@@ -271,10 +271,15 @@ The user data is a Secret in the VM's namespace (key `userdata`) that the VM nam
 `mondenkind-proxybox kubernetes`, the second container of the pod, reads `definitions.toml`,
 lists the labelled VMs of every claimed namespace, adds an environment for each and applies
 the whole over the admin API on the pod's loopback. Then it watches the VMs: a VM that starts,
-stops or moves changes the definitions within a moment. It also re-reads the file every
-`resync` (a minute by default) and whenever the file changes, so changing permission sets or
-users is `kubectl apply -k examples/kubevirt` and waiting for the ConfigMap to refresh in the
-pod (up to about a minute); nobody runs `apply` by hand, and ProxyBox starts with `run` alone.
+stops or moves changes the definitions within a moment. It watches the definitions too, in the
+ConfigMap `proxybox-config` (`definitions_config_map` in `proxybox.toml`), and reads them
+again every `resync` (a minute by default) and whenever they change there. So changing
+permission sets or users is `kubectl apply -k examples/kubevirt`, and they apply within a
+moment; nobody runs `apply` by hand, and ProxyBox starts with `run` alone. The sidecar reads
+the ConfigMap itself, through the cluster's API, with a Role of `proxybox.yaml` that lets it
+read that ConfigMap and nothing else: the file mounted from it follows only when the kubelet
+refreshes it, up to a minute or so later. Without `definitions_config_map` the sidecar reads
+the file and looks at it every two seconds, and a change waits for that refresh.
 
 A VM that cannot be an environment is left out and said so in the sidecar's log, while the
 others are applied: its name is one the file defines or another VM carries, its namespace is
@@ -284,7 +289,8 @@ environment written in it stays as written, and a VM of the same name is left ou
 
 ```sh
 kubectl -n mondenkind logs deploy/proxybox -c kubernetes
-# the definitions the sidecar would apply right now, from a machine with a kubeconfig:
+# the definitions the sidecar would apply right now, from a machine with a kubeconfig whose
+# namespace is mondenkind (where the ConfigMap is read from):
 mondenkind-proxybox --config proxybox.toml kubernetes --print
 ```
 
