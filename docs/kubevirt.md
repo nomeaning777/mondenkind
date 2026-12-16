@@ -194,18 +194,19 @@ and idempotently:
   instead, and a later run that can redirect removes them.
 - **The sets' variables** (`GH_TOKEN=mondenkind-injected` and the like) come from
   `mondenkind watch`, a service running as the user (`mondenkind-watch`). It asks ProxyBox
-  every 30 seconds whether they changed and keeps them in `/run/mondenkind/<uid>/env.sh`, a
-  file of the user's alone, reading a secret again only when it changed or a token is about
-  to expire. bash and zsh load the file when a shell starts (tmux windows included) and, at
-  each prompt, again when it changed: what an approval adds is there at the next prompt, and
-  what ends is unset. The hook is `/etc/mondenkind/shell.sh`, sourced from
-  `/etc/profile.d/mondenkind.sh`, `/etc/bash.bashrc` and `/etc/zsh/zshrc`; it reads two small
-  files and asks ProxyBox nothing. Where no watcher runs (another user, `--skip watch`), a
-  login shell asks ProxyBox itself, as before. Every service of the user's own systemd
-  (`systemctl --user`, such as the gateway `hermes gateway install` makes) has them too, as
-  they were when it started: restart it after an approval. They come from
-  `/run/mondenkind/<uid>/env`, which a drop-in for all the user's services,
-  `~/.config/systemd/user/service.d/mondenkind.conf`, names:
+  whether they changed, and ProxyBox holds the question until definitions are applied, a
+  request is approved, revoked or released, or 30 seconds have passed; the watcher keeps them
+  in `/run/mondenkind/<uid>/env.sh`, a file of the user's alone, reading a secret again only
+  when it changed or a token is about to expire. bash and zsh load the file when a shell
+  starts (tmux windows included) and, at each prompt, again when it changed: what an approval
+  adds is there at the next prompt, and what ends is unset. The hook is
+  `/etc/mondenkind/shell.sh`, sourced from `/etc/profile.d/mondenkind.sh`, `/etc/bash.bashrc`
+  and `/etc/zsh/zshrc`; it reads two small files and asks ProxyBox nothing. Where no watcher
+  runs (another user, `--skip watch`), a login shell asks ProxyBox itself, as before. Every
+  service of the user's own systemd (`systemctl --user`, such as the gateway
+  `hermes gateway install` makes) has them too, as they were when it started: restart it after
+  an approval. They come from `/run/mondenkind/<uid>/env`, which a drop-in for all the user's
+  services, `~/.config/systemd/user/service.d/mondenkind.conf`, names:
 
   ```ini
   [Service]
@@ -280,6 +281,10 @@ the ConfigMap itself, through the cluster's API, with a Role of `proxybox.yaml` 
 read that ConfigMap and nothing else: the file mounted from it follows only when the kubelet
 refreshes it, up to a minute or so later. Without `definitions_config_map` the sidecar reads
 the file and looks at it every two seconds, and a change waits for that refresh.
+
+What the VMs keep in files from the sets (their variables, git's configuration and the SSH
+configuration, below) follows as soon as the definitions are applied: `mondenkind watch` in
+each VM has its question wait at ProxyBox until something changes.
 
 A VM that cannot be an environment is left out and said so in the sidecar's log, while the
 others are applied: its name is one the file defines or another VM carries, its namespace is

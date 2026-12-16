@@ -148,8 +148,8 @@ pub struct PersistentPolicy {
     /// The audit trail's counts, which the proxies and the API add to.
     audit: Arc<crate::audit::Audit>,
     /// Tells whoever waits for it that what the policy gives changed
-    /// ([`PersistentPolicy::changes`]).
-    changes: watch::Sender<()>,
+    /// ([`PersistentPolicy::changes`]), with the generation it is now.
+    changes: watch::Sender<u64>,
 }
 
 impl Deref for PersistentPolicy {
@@ -168,7 +168,7 @@ impl PersistentPolicy {
             definitions,
             audit: Arc::new(crate::audit::Audit::new(store.clone())),
             store,
-            changes: watch::Sender::new(()),
+            changes: watch::Sender::new(0),
         }
     }
 
@@ -188,16 +188,19 @@ impl PersistentPolicy {
     /// one changes what a permission can hand out, not which permissions an environment
     /// holds.
     ///
-    /// What is told carries nothing, and is there to be waited for
-    /// ([`watch::Receiver::changed`]). Changes that come while nobody waits are one change
-    /// to whoever waits next.
-    pub fn changes(&self) -> watch::Receiver<()> {
+    /// What is told is there to be waited for ([`watch::Receiver::changed`]). Changes that
+    /// come while nobody waits are one change to whoever waits next. It carries the policy's
+    /// generation: how many times it was told since ProxyBox started. Whoever reads it with
+    /// the policy, under the same lock, knows later by it whether anything was told since,
+    /// though nobody was waiting then.
+    pub fn changes(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
     }
 
     /// Tells that what the policy gives may have changed.
     fn changed(&self) {
-        self.changes.send_replace(());
+        self.changes
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     /// The policy as the store describes it, with every recorded request put back.

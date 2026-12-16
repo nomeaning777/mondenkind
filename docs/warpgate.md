@@ -103,11 +103,11 @@ the name in the same way. A few things to know:
   `mondenkind ssh warpgate` prints in quotes. A target whose name has a character that not
   every OpenSSH takes in a login (a quote, `$`, `%`, `\`, `;`, `&`, `|`, `<`, `(`, `{` and
   the like) has no command at all: ask Warpgate's administrator to call it otherwise.
-- **The names follow the watcher.** It looks every 30 seconds unless `--interval` says
-  otherwise, so a target that a role was given a moment ago has its name after that, and
-  the bastion itself is known to `ssh` after that too. Until then `mondenkind ssh warpgate`
-  prints the command under the login. Where no watcher runs (`mondenkind ssh agent` alone),
-  there are no names.
+- **The names follow the watcher.** It looks whenever what the environment holds changes, and
+  every 30 seconds besides unless `--interval` says otherwise, so a target that a role was
+  given a moment ago has its name within that time, and the bastion itself is known to `ssh`
+  then too. Until then `mondenkind ssh warpgate` prints the command under the login. Where no
+  watcher runs (`mondenkind ssh agent` alone), there are no names.
 - A server of a set's `ssh` rule that happens to be called like such a name keeps the name;
   the target is then logged in to under its login.
 

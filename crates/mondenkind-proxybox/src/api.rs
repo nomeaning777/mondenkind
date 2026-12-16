@@ -1033,26 +1033,114 @@ async fn setup(
 /// kept in a file that one of them stands for: `mondenkind watch` asks with `If-None-Match`
 /// and reads the secrets again only when it changed. A minted token is not in it; its
 /// expiry says when to read it again.
+///
+/// Asked with `Prefer: wait=<seconds>` as well (RFC 7240), the answer that would be "not
+/// modified" waits until what the environment holds may have changed
+/// ([`PersistentPolicy::changes`]: definitions applied, a request approved, revoked or
+/// released) or the seconds have passed, at most [`ENV_MAX_WAIT`], and is then given as the
+/// variables are by then. `mondenkind watch` thus hears of a change at once, and asks again
+/// as soon as it has its answer. Such an answer says `Preference-Applied: wait=<seconds>`,
+/// with the seconds it waits for: an older ProxyBox answers at once and says nothing, and
+/// is asked again only after a while.
+///
+/// Every answer says the generation of the policy it is of (`Mondenkind-Generation`). A
+/// question that says one, the generation of the answer the caller then looked at its git
+/// and SSH configuration by, is not held when the policy was told of a change since: what
+/// changed while the caller was not asking is not missed, though it left the variables as
+/// they were.
+///
+/// What changes without the policy being told (a secret's file rewritten, an approval run
+/// out) is seen when the seconds have passed.
 async fn environment_env(
     State(ApiState { policy, .. }): State<ApiState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
-    let policy = read(&policy);
-    let environment = identify(&policy, peer.ip())?;
-    let variables = declared_env(&policy, environment);
-    let tag = env_tag(&policy, &variables);
-    let unchanged = headers
-        .get_all(axum::http::header::IF_NONE_MATCH)
+    let wait = preferred_wait(&headers);
+    let unchanged = |tag: &str| {
+        headers
+            .get_all(axum::http::header::IF_NONE_MATCH)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|candidate| candidate.trim() == tag)
+    };
+    // The variables, their tag, and the generation of the policy they are of, read under one
+    // lock: a change is told under the write lock.
+    let current = |changes: &mut tokio::sync::watch::Receiver<u64>| {
+        let policy = read(&policy);
+        let generation = *changes.borrow_and_update();
+        let environment = identify(&policy, peer.ip())?;
+        let variables = declared_env(&policy, environment);
+        let tag = env_tag(&policy, &variables);
+        Ok::<_, ApiError>((variables, tag, generation))
+    };
+    let mut changes = read(&policy).changes();
+    let (mut variables, mut tag, mut generation) = current(&mut changes)?;
+    // What the policy was told since the generation the caller last looked at everything by
+    // (`Mondenkind-Generation`), before it asked again, is not waited for: it is there.
+    let told_since = seen_generation(&headers).is_some_and(|seen| seen != generation);
+    if let Some(wait) = wait
+        && unchanged(&tag)
+        && !told_since
+    {
+        tokio::select! {
+            Ok(()) = changes.changed() => {}
+            () = tokio::time::sleep(wait) => {}
+        }
+        (variables, tag, generation) = current(&mut changes)?;
+    }
+    let mut response = if unchanged(&tag) {
+        (StatusCode::NOT_MODIFIED, [(axum::http::header::ETAG, tag)]).into_response()
+    } else {
+        ([(axum::http::header::ETAG, tag)], Json(variables)).into_response()
+    };
+    response
+        .headers_mut()
+        .insert(GENERATION, axum::http::HeaderValue::from(generation));
+    if let Some(wait) = wait {
+        response.headers_mut().insert(
+            axum::http::HeaderName::from_static("preference-applied"),
+            axum::http::HeaderValue::try_from(format!("wait={}", wait.as_secs())).expect("digits"),
+        );
+    }
+    Ok(response)
+}
+
+/// The header of `GET /v1/env` that says the generation of the policy
+/// ([`PersistentPolicy::changes`]) an answer is of, and in a question the generation of the
+/// answer the caller last looked at everything by.
+const GENERATION: axum::http::HeaderName =
+    axum::http::HeaderName::from_static("mondenkind-generation");
+
+/// The generation the question says the caller last looked at everything by; none where it
+/// says none that can be read.
+fn seen_generation(headers: &axum::http::HeaderMap) -> Option<u64> {
+    headers.get(GENERATION)?.to_str().ok()?.trim().parse().ok()
+}
+
+/// The longest `GET /v1/env` waits for a change.
+const ENV_MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How long the request would have an answer wait (`Prefer: wait=<seconds>`, RFC 7240), up
+/// to [`ENV_MAX_WAIT`]; none where it says nothing of it, or no time at all.
+fn preferred_wait(headers: &axum::http::HeaderMap) -> Option<std::time::Duration> {
+    let seconds = headers
+        .get_all(axum::http::HeaderName::from_static("prefer"))
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
-        .any(|candidate| candidate.trim() == tag);
-    let etag = [(axum::http::header::ETAG, tag)];
-    if unchanged {
-        return Ok((StatusCode::NOT_MODIFIED, etag).into_response());
-    }
-    Ok((etag, Json(variables)).into_response())
+        .find_map(|preference| {
+            // A preference's own parameters follow `;`; `wait` has none.
+            let preference = preference.split(';').next()?;
+            let (name, value) = preference.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("wait")
+                .then(|| value.trim().trim_matches('"').parse::<u64>().ok())
+                .flatten()
+        })?;
+    let wait = std::time::Duration::from_secs(seconds).min(ENV_MAX_WAIT);
+    (!wait.is_zero()).then_some(wait)
 }
 
 /// The `ETag` of `GET /v1/env`: a keyed hash of the variables and of the values of the secrets
@@ -4039,6 +4127,212 @@ addresses = ["10.0.0.7/32"]
         let (status, rotated) = ask(Some(tag.clone())).await;
         assert_eq!(status, StatusCode::OK);
         assert_ne!(rotated.as_deref(), Some(tag.as_str()));
+    }
+
+    /// What `GET /v1/env` answered the development environment, and how long it took.
+    struct EnvAsked {
+        status: StatusCode,
+        tag: Option<String>,
+        /// `Preference-Applied`.
+        applied: Option<String>,
+        /// `Mondenkind-Generation`.
+        generation: Option<String>,
+        took: std::time::Duration,
+    }
+
+    /// Asks `GET /v1/env` as the development environment, with the tag, the preference and
+    /// the generation given.
+    async fn ask_env(
+        policy: &SharedPolicy,
+        tag: Option<String>,
+        prefer: Option<&str>,
+        generation: Option<String>,
+    ) -> EnvAsked {
+        let mut request = Request::builder().uri("/v1/env");
+        if let Some(tag) = tag {
+            request = request.header(header::IF_NONE_MATCH, tag);
+        }
+        if let Some(prefer) = prefer {
+            request = request.header("prefer", prefer);
+        }
+        if let Some(generation) = generation {
+            request = request.header("mondenkind-generation", generation);
+        }
+        let mut request = request.body(Body::empty()).unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((DEV_IP, 40000))));
+        let started = tokio::time::Instant::now();
+        let response = environment_router(state(policy))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+        EnvAsked {
+            status: response.status(),
+            tag: header("etag"),
+            applied: header("preference-applied"),
+            generation: header("mondenkind-generation"),
+            took: started.elapsed(),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_was_told_since_the_generation_asked_with_is_not_waited_for() {
+        use std::time::Duration;
+
+        let (policy, _dir) = policy_with_secrets();
+        let first = ask_env(&policy, None, None, None).await;
+        let tag = first.tag.expect("an ETag");
+        let seen = first.generation.expect("a generation");
+        // Nothing told since the caller looked at everything: held, as without a generation.
+        let held = ask_env(
+            &policy,
+            Some(tag.clone()),
+            Some("wait=30"),
+            Some(seen.clone()),
+        )
+        .await;
+        assert_eq!(held.status, StatusCode::NOT_MODIFIED);
+        assert_eq!(held.took, Duration::from_secs(30));
+        assert_eq!(held.generation.as_deref(), Some(seen.as_str()));
+
+        // Between two questions, while nobody waits, the sets change git's configuration
+        // alone: the variables and their tag stay as they were.
+        let mut changed = read(&policy).definitions().clone();
+        let vault = changed
+            .permission_sets
+            .iter_mut()
+            .find(|set| set.id.as_str() == "vault")
+            .unwrap();
+        vault.gitconfig.insert(
+            "url.https://git.example.com/.insteadOf".into(),
+            "git@git.example.com:".into(),
+        );
+        write(&policy)
+            .replace_definitions(changed, Via::AdminApi, None)
+            .unwrap();
+        // The caller that looked at everything before is answered at once, and told the
+        // generation now, though the variables are not modified.
+        let told = ask_env(
+            &policy,
+            Some(tag.clone()),
+            Some("wait=30"),
+            Some(seen.clone()),
+        )
+        .await;
+        assert_eq!(told.status, StatusCode::NOT_MODIFIED);
+        assert_eq!(told.tag.as_deref(), Some(tag.as_str()));
+        assert_eq!(told.took, Duration::ZERO);
+        let now = told.generation.expect("a generation");
+        assert_ne!(now, seen);
+        // With that one, it is held again; and a generation that cannot be read is none.
+        for generation in [now, "soon".to_owned()] {
+            let held = ask_env(
+                &policy,
+                Some(tag.clone()),
+                Some("wait=30"),
+                Some(generation),
+            )
+            .await;
+            assert_eq!(held.status, StatusCode::NOT_MODIFIED);
+            assert_eq!(held.took, Duration::from_secs(30));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_variables_wait_for_a_change_when_asked_to() {
+        use std::time::Duration;
+
+        let (policy, _dir) = policy_with_secrets();
+        // The answer's status, its tag, the wait it says it applied, and how long it took.
+        let ask = |tag: Option<String>, prefer: Option<&'static str>| {
+            let policy = policy.clone();
+            async move {
+                let asked = ask_env(&policy, tag, prefer, None).await;
+                (asked.status, asked.tag, asked.applied, asked.took)
+            }
+        };
+        let (status, tag, applied, took) = ask(None, None).await;
+        assert_eq!(
+            (status, applied, took),
+            (StatusCode::OK, None, Duration::ZERO)
+        );
+        let tag = tag.expect("an ETag");
+
+        // Nothing changes: not modified, once the wait is over.
+        let (status, again, applied, took) = ask(Some(tag.clone()), Some("wait=30")).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert_eq!(again.as_deref(), Some(tag.as_str()));
+        assert_eq!(applied.as_deref(), Some("wait=30"));
+        assert_eq!(took, Duration::from_secs(30));
+        // Among other preferences, and no longer than ProxyBox waits at most.
+        let (_, _, applied, took) = ask(Some(tag.clone()), Some("respond-async, wait=5")).await;
+        assert_eq!(
+            (applied.as_deref(), took),
+            (Some("wait=5"), Duration::from_secs(5))
+        );
+        let (_, _, applied, took) = ask(Some(tag.clone()), Some("wait=100000")).await;
+        assert_eq!((applied.as_deref(), took), (Some("wait=300"), ENV_MAX_WAIT));
+        // No wait asked, none at all, or none that can be read: the answer at once.
+        for prefer in [
+            None,
+            Some("wait=0"),
+            Some("wait=soon"),
+            Some("respond-async"),
+        ] {
+            let (status, _, applied, took) = ask(Some(tag.clone()), prefer).await;
+            assert_eq!(
+                (status, applied, took),
+                (StatusCode::NOT_MODIFIED, None, Duration::ZERO),
+                "{prefer:?}"
+            );
+        }
+        // Variables that differ from the tag asked with are no reason to wait.
+        let (status, _, applied, took) = ask(Some("\"old\"".to_owned()), Some("wait=30")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (applied.as_deref(), took),
+            (Some("wait=30"), Duration::ZERO)
+        );
+
+        // The definitions applied again, as they were, while it waits: the answer comes then,
+        // not modified, so that the rest is looked at again.
+        let waiting = tokio::spawn(ask(Some(tag.clone()), Some("wait=30")));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let definitions = read(&policy).definitions().clone();
+        write(&policy)
+            .replace_definitions(definitions.clone(), Via::AdminApi, None)
+            .unwrap();
+        let (status, again, _, took) = waiting.await.unwrap();
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert_eq!(again.as_deref(), Some(tag.as_str()));
+        assert_eq!(took, Duration::from_secs(5));
+        // Definitions that give the environment other variables: the new ones, at once.
+        let waiting = tokio::spawn(ask(Some(tag.clone()), Some("wait=30")));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let mut changed = definitions;
+        let vault = changed
+            .permission_sets
+            .iter_mut()
+            .find(|set| set.id.as_str() == "vault")
+            .unwrap();
+        vault.env.insert(
+            "VAULT_ADDR".into(),
+            mondenkind_core::EnvValue::Literal("https://vault2.example.com".into()),
+        );
+        write(&policy)
+            .replace_definitions(changed, Via::AdminApi, None)
+            .unwrap();
+        let (status, new, _, took) = waiting.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(new.as_deref(), Some(tag.as_str()));
+        assert_eq!(took, Duration::from_secs(5));
     }
 
     #[test]

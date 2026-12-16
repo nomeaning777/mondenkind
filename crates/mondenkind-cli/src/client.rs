@@ -44,6 +44,42 @@ fn root_cause(error: &(dyn std::error::Error + 'static)) -> String {
     cause.to_string()
 }
 
+/// What `GET /v1/env` answered ([`Client::env_if_changed`]).
+#[derive(Debug)]
+pub struct EnvAnswer {
+    /// The variables with the tag of the answer; none when they are still those of the tag
+    /// asked with.
+    pub changed: Option<(Vec<api::EnvVariable>, Option<String>)>,
+    /// Whether ProxyBox holds back an answer as asked (`Preference-Applied: wait`): then the
+    /// next question can follow at once. An older one answers at once and says nothing.
+    pub waits: bool,
+    /// The generation of ProxyBox's policy the answer is of (`Mondenkind-Generation`), to be
+    /// given back with the next question once everything it is of was looked at; none from
+    /// an older ProxyBox.
+    pub generation: Option<String>,
+}
+
+/// The header of `GET /v1/env` that carries the generation of ProxyBox's policy.
+const GENERATION: &str = "mondenkind-generation";
+
+/// Whether the answer says it applied a wait of a second or more (`Preference-Applied`).
+fn applies_wait(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all("preference-applied")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|preference| preference.split_once('='))
+        .any(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("wait")
+                && value
+                    .trim()
+                    .trim_matches('"')
+                    .parse::<u64>()
+                    .is_ok_and(|s| s > 0)
+        })
+}
+
 /// The wire name of an error code, as in `not_requestable`.
 fn code(code: api::ErrorCode) -> String {
     serde_json::to_value(code)
@@ -338,12 +374,19 @@ impl Client {
         .await
     }
 
-    /// The variables, unless they are still those of `tag` (`None` then), with the tag of the
-    /// answer.
+    /// The variables, unless they are still those of `tag`, with the tag of the answer.
+    ///
+    /// With `wait`, ProxyBox is asked to hold back an answer that would be "not modified"
+    /// until what the environment holds may have changed, or `wait` has passed, in whole
+    /// seconds rounded up (`Prefer: wait=<seconds>`); the answer says whether it would. And
+    /// with `seen`, the generation of ProxyBox's policy of an answer before
+    /// (`Mondenkind-Generation`), it is not held where the policy was told of a change since.
     pub async fn env_if_changed(
         &self,
         tag: Option<&str>,
-    ) -> Result<Option<(Vec<api::EnvVariable>, Option<String>)>, ClientError> {
+        seen: Option<&str>,
+        wait: Option<std::time::Duration>,
+    ) -> Result<EnvAnswer, ClientError> {
         let uri = format!(
             "{}{}/env",
             self.endpoint.to_string().trim_end_matches('/'),
@@ -352,6 +395,16 @@ impl Client {
         let mut request = Request::get(uri);
         if let Some(tag) = tag {
             request = request.header(http::header::IF_NONE_MATCH, tag);
+        }
+        if let Some(seen) = seen {
+            request = request.header(GENERATION, seen);
+        }
+        // Rounded up: a wait of less than a second is still one.
+        let seconds = wait.map_or(0, |wait| {
+            wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
+        });
+        if seconds > 0 {
+            request = request.header("prefer", format!("wait={seconds}"));
         }
         let request = request
             .body(Full::new(Bytes::new()))
@@ -365,8 +418,18 @@ impl Client {
                     source: Box::new(source),
                 })?;
         let status = response.status();
+        let waits = seconds > 0 && applies_wait(response.headers());
+        let generation = response
+            .headers()
+            .get(GENERATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
         if status == StatusCode::NOT_MODIFIED {
-            return Ok(None);
+            return Ok(EnvAnswer {
+                changed: None,
+                waits,
+                generation,
+            });
         }
         let tag = response
             .headers()
@@ -387,7 +450,11 @@ impl Client {
         }
         let variables =
             serde_json::from_slice(&bytes).map_err(|_| ClientError::Unexpected { status })?;
-        Ok(Some((variables, tag)))
+        Ok(EnvAnswer {
+            changed: Some((variables, tag)),
+            waits,
+            generation,
+        })
     }
 
     /// The git configuration the sets this environment holds declare.
@@ -549,6 +616,161 @@ pub(crate) mod tests {
             }
         });
         Client::new(format!("http://{address}").parse().unwrap())
+    }
+
+    /// The questions a ProxyBox of [`serving`] was asked, as they came, in lowercase.
+    pub(crate) type Asked = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A ProxyBox that answers each question (its request line and headers, in lowercase)
+    /// with what `answer` makes of it: the status line and headers, and the body. It keeps
+    /// the questions.
+    pub(crate) async fn serving(
+        answer: impl Fn(&str) -> (String, String) + Send + 'static,
+    ) -> (Client, Asked) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Asked::default();
+        let kept = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 4096];
+                let read = stream.read(&mut request).await.unwrap();
+                let request = String::from_utf8_lossy(&request[..read]).to_lowercase();
+                let (head, body) = answer(&request);
+                kept.lock().unwrap().push(request);
+                let answer = format!(
+                    "{head}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let client = Client::new(format!("http://{address}").parse().unwrap());
+        (client, asked)
+    }
+
+    /// A ProxyBox that answers whatever it is asked with `head` (the status line and headers)
+    /// and `body`, and keeps the questions.
+    async fn answering_with(head: &'static str, body: &'static str) -> (Client, Asked) {
+        serving(move |_| (head.to_owned(), body.to_owned())).await
+    }
+
+    #[tokio::test]
+    async fn the_variables_are_asked_for_with_a_wait_and_the_answer_says_whether_it_is_kept() {
+        use std::time::Duration;
+
+        let wait = Some(Duration::from_secs(30));
+        // A ProxyBox that holds the question: asked with the tag and the wait, it says so.
+        let (client, asked) = answering_with(
+            "HTTP/1.1 304 Not Modified\r\netag: \"t\"\r\npreference-applied: wait=30\r\n",
+            "",
+        )
+        .await;
+        let answer = client
+            .env_if_changed(Some("\"t\""), None, wait)
+            .await
+            .unwrap();
+        assert!(answer.changed.is_none());
+        assert!(answer.waits);
+        assert_eq!(answer.generation, None);
+        let request = asked.lock().unwrap()[0].clone();
+        assert!(request.starts_with("get /v1/env "), "{request}");
+        assert!(request.contains("if-none-match: \"t\"\r\n"), "{request}");
+        assert!(request.contains("prefer: wait=30\r\n"), "{request}");
+        assert!(!request.contains("mondenkind-generation"), "{request}");
+        // An older ProxyBox answers at once, and says nothing of it.
+        let (client, _) = answering_with("HTTP/1.1 304 Not Modified\r\netag: \"t\"\r\n", "").await;
+        let answer = client
+            .env_if_changed(Some("\"t\""), None, wait)
+            .await
+            .unwrap();
+        assert!(answer.changed.is_none());
+        assert!(!answer.waits);
+        // Other variables, with their tag.
+        let (client, _) = answering_with(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\netag: \"u\"\r\npreference-applied: wait=30\r\n",
+            r#"[{"name":"A","value":"1","from":"set:x"}]"#,
+        )
+        .await;
+        let answer = client
+            .env_if_changed(Some("\"t\""), None, wait)
+            .await
+            .unwrap();
+        let (variables, tag) = answer.changed.unwrap();
+        assert_eq!(variables.len(), 1);
+        assert_eq!(variables[0].name, "A");
+        assert_eq!(tag.as_deref(), Some("\"u\""));
+        assert!(answer.waits);
+        // No wait, or none at all: none asked for, whatever the answer says.
+        for wait in [None, Some(Duration::ZERO)] {
+            let (client, asked) = answering_with(
+                "HTTP/1.1 304 Not Modified\r\npreference-applied: wait=30\r\n",
+                "",
+            )
+            .await;
+            let answer = client
+                .env_if_changed(Some("\"t\""), None, wait)
+                .await
+                .unwrap();
+            assert!(!answer.waits, "{wait:?}");
+            let request = asked.lock().unwrap()[0].clone();
+            assert!(!request.contains("prefer:"), "{request}");
+        }
+        // Part of a second is a second, as is 1.2 seconds two: the wait is not cut short to
+        // nothing when a token is to be read again in less than a second.
+        for (wait, asked_for) in [(500, "wait=1"), (1200, "wait=2")] {
+            let (client, asked) = answering_with(
+                "HTTP/1.1 304 Not Modified\r\npreference-applied: wait=1\r\n",
+                "",
+            )
+            .await;
+            let wait = Some(Duration::from_millis(wait));
+            let answer = client
+                .env_if_changed(Some("\"t\""), None, wait)
+                .await
+                .unwrap();
+            assert!(answer.waits, "{wait:?}");
+            let request = asked.lock().unwrap()[0].clone();
+            assert!(
+                request.contains(&format!("prefer: {asked_for}\r\n")),
+                "{request}"
+            );
+        }
+        // The generation of the answer before goes with the question, and the answer's comes
+        // back.
+        let (client, asked) = answering_with(
+            "HTTP/1.1 304 Not Modified\r\npreference-applied: wait=30\r\nmondenkind-generation: 8\r\n",
+            "",
+        )
+        .await;
+        let answer = client
+            .env_if_changed(Some("\"t\""), Some("7"), Some(Duration::from_secs(30)))
+            .await
+            .unwrap();
+        assert_eq!(answer.generation.as_deref(), Some("8"));
+        let request = asked.lock().unwrap()[0].clone();
+        assert!(
+            request.contains("mondenkind-generation: 7\r\n"),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn a_wait_applied_is_one_of_a_second_or_more() {
+        let applies = |value: &str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("preference-applied", value.parse().unwrap());
+            applies_wait(&headers)
+        };
+        assert!(applies("wait=30"));
+        assert!(applies("respond-async, Wait = \"5\""));
+        for value in ["wait=0", "wait=soon", "respond-async", "return=minimal"] {
+            assert!(!applies(value), "{value}");
+        }
+        assert!(!applies_wait(&http::HeaderMap::new()));
     }
 
     fn refusal(code: api::ErrorCode, message: &str) -> String {
