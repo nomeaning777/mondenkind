@@ -12,9 +12,8 @@
 //! the ports it says it opens to other environments and the egress it goes out through, and
 //! applies the result over the admin API. Then it follows the
 //! cluster through its watches: a change is applied within `SETTLE` of it, however many follow,
-//! a VMI whose VM has stopped is no environment from then on, and ProxyBox is not asked again
-//! for definitions it already has; the whole picture is taken afresh every `resync` and
-//! whenever the file changes.
+//! and ProxyBox is not asked again for definitions it already has; the whole picture is taken
+//! afresh every `resync` and whenever the file changes.
 //!
 //! The file is the operator's. A workload chooses among the principals the operator opened
 //! its namespace to, and nobody else; those are one user and groups, never two users, since
@@ -85,10 +84,6 @@ const SETTLE: Duration = Duration::from_millis(500);
 const FILE_POLL: Duration = Duration::from_secs(2);
 /// How long to wait for ProxyBox when it does not answer yet.
 const RETRY: Duration = Duration::from_secs(2);
-/// The phases of a VMI whose VM has stopped for good. Such a VMI stays a while after its
-/// virt-launcher pod has gone (until someone deletes it, when no VirtualMachine does), and the
-/// address it reported may by then be another pod's.
-const FINISHED_PHASES: [&str; 2] = ["Succeeded", "Failed"];
 
 /// A workload that is an environment: what its object says.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,8 +127,6 @@ pub enum WorkloadError {
     Unlabelled,
     #[error("no address yet")]
     NoAddress,
-    #[error("its VM has stopped (phase {0})")]
-    Stopped(String),
     #[error("annotation {FORWARD_ANNOTATION}: {0:?} is not `port` or `port:port`, both non-zero")]
     Forward(String),
     #[error("annotation {FORWARD_ANNOTATION}: port {0} is forwarded twice")]
@@ -162,13 +155,6 @@ impl Workload {
             .and_then(|labels| labels.get(ENVIRONMENT_LABEL))
             .cloned()
             .ok_or(WorkloadError::Unlabelled)?;
-        // Before the annotations: what they say no longer matters.
-        if let Some(phase) = object.data["status"]["phase"]
-            .as_str()
-            .filter(|phase| FINISHED_PHASES.contains(phase))
-        {
-            return Err(WorkloadError::Stopped(phase.to_owned()));
-        }
         let annotation = |key: &str| {
             metadata
                 .annotations
@@ -683,14 +669,6 @@ fn vmi_api(client: &Client, namespace: &str) -> Api<DynamicObject> {
 fn report_unusable(namespace: &str, name: &str, error: &WorkloadError) {
     match error {
         WorkloadError::NoAddress => debug!(namespace, name, "workload has no address yet"),
-        WorkloadError::Stopped(phase) => {
-            debug!(
-                namespace,
-                name,
-                phase = phase.as_str(),
-                "workload has stopped"
-            );
-        }
         other => warn!(
             namespace,
             name, "workload is not usable as an environment: {other}"
@@ -1739,39 +1717,6 @@ mod tests {
     }
 
     #[test]
-    fn a_vmi_whose_vm_has_stopped_is_no_workload() {
-        let vm = vmi("dev-env", "vm-1", &[LABEL], &[], &["10.0.0.1"]);
-        for phase in ["Succeeded", "Failed"] {
-            let stopped = with_status(vm.clone(), "phase", serde_json::json!(phase));
-            assert!(
-                matches!(Workload::from_vmi(&stopped), Err(WorkloadError::Stopped(p)) if p == phase),
-                "{phase}"
-            );
-        }
-        // Its annotations no longer matter either.
-        let malformed = vmi(
-            "dev-env",
-            "vm-1",
-            &[LABEL],
-            &[(FORWARD_ANNOTATION, "ssh")],
-            &["10.0.0.1"],
-        );
-        assert!(matches!(
-            Workload::from_vmi(&with_status(
-                malformed,
-                "phase",
-                serde_json::json!("Failed")
-            )),
-            Err(WorkloadError::Stopped(_))
-        ));
-        // A VM that runs, or that KubeVirt has lost touch with for now, is still there.
-        for phase in ["Running", "Unknown"] {
-            let running = with_status(vm.clone(), "phase", serde_json::json!(phase));
-            assert!(Workload::from_vmi(&running).is_ok(), "{phase}");
-        }
-    }
-
-    #[test]
     fn a_namespace_listed_afresh_keeps_its_objects_until_the_listing_is_done() {
         let dev = vmi("dev-env", "vm-1", &[LABEL], &[], &["10.42.0.1"]);
         let two = vmi(
@@ -1921,21 +1866,6 @@ mod tests {
         )
         .await;
         assert!(given.is_empty(), "{given:?}");
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_vm_that_has_stopped_leaves_before_its_vmi_is_deleted() {
-        let vm = vmi("dev-env", "vm-1", &[LABEL], &[], &["10.42.0.9"]);
-        let stopped = with_status(vm.clone(), "phase", serde_json::json!("Succeeded"));
-        let given = follow_events(
-            listed(vec![vm]),
-            vec![(0, Event::Apply(stopped))],
-            Duration::from_secs(10),
-            |_| Ok(()),
-        )
-        .await;
-        assert_eq!(at(&given), [SETTLE], "{given:?}");
-        assert!(!given[0].1.contains("10.42.0.9"), "{}", given[0].1);
     }
 
     #[tokio::test(start_paused = true)]

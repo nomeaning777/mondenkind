@@ -282,11 +282,8 @@ pod (up to about a minute); nobody runs `apply` by hand, and ProxyBox starts wit
 A VM that cannot be an environment is left out and said so in the sidecar's log, while the
 others are applied: its name is one the file defines or another VM carries, its namespace is
 claimed by nobody, its node's name is taken, or its forward annotation is malformed. A VM
-without an address yet is simply not there until it has one. A VM that has stopped (its VMI
-`Succeeded` or `Failed`) is gone at once, though its VMI stays a while, or until someone deletes
-it when no VirtualMachine does: by then its address may be another pod's. The file is the
-operator's: an environment written in it stays as written, and a VM of the same name is left
-out.
+without an address yet is simply not there until it has one. The file is the operator's: an
+environment written in it stays as written, and a VM of the same name is left out.
 
 ```sh
 kubectl -n mondenkind logs deploy/proxybox -c kubernetes
