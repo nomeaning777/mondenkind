@@ -107,14 +107,30 @@ fn decode(segment: &str) -> Option<String> {
     is_segment(&decoded).then_some(decoded)
 }
 
+/// What the Admin API says an address of an instance is (`ipAddresses[].type`). Only the
+/// public one is the internet, and the type says which that is, not the range: a VPC may use
+/// public ranges as its own (privately used public IPs), and its instances' private addresses
+/// with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// `PRIMARY`: the address the instance is reached at over the internet.
+    Primary,
+    /// `PRIVATE`: the address in the instance's VPC, whatever its range.
+    Private,
+}
+
+/// An address the Admin API gave for an instance, with what it said the address is.
+pub type TypedAddress = (IpAddr, Kind);
+
 /// The instance an answer of `connectSettings` is about and the addresses a connector may
-/// connect to: the public one (`PRIMARY`) and the private one (`PRIVATE`). The instance's
-/// own outgoing address and the names of Private Service Connect are none of them.
+/// connect to, each with what it is: the public one (`PRIMARY`) and the private one
+/// (`PRIVATE`). The instance's own outgoing address and the names of Private Service Connect
+/// are none of them.
 pub fn connect_settings(
     project: &str,
     instance: &str,
     body: &[u8],
-) -> Result<(CloudSqlInstance, Vec<IpAddr>), &'static str> {
+) -> Result<(CloudSqlInstance, Vec<TypedAddress>), &'static str> {
     let answer: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| "the answer is not JSON")?;
     let region = answer
@@ -128,13 +144,15 @@ pub fn connect_settings(
         .and_then(serde_json::Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|entry| {
-            matches!(
-                entry.get("type").and_then(serde_json::Value::as_str),
-                Some("PRIMARY" | "PRIVATE")
-            )
+        .filter_map(|entry| {
+            let kind = match entry.get("type")?.as_str()? {
+                "PRIMARY" => Kind::Primary,
+                "PRIVATE" => Kind::Private,
+                _ => return None,
+            };
+            let address = entry.get("ipAddress")?.as_str()?.parse::<IpAddr>().ok()?;
+            Some((address, kind))
         })
-        .filter_map(|entry| entry.get("ipAddress")?.as_str()?.parse::<IpAddr>().ok())
         .collect();
     Ok((instance, addresses))
 }
@@ -199,9 +217,10 @@ impl<'de> serde::Deserialize<'de> for Fields {
     }
 }
 
-/// The addresses learnt, and the instances they stand for, each with when it was last seen.
-/// An address says what, never who: the policy is asked for the connecting environment on
-/// every connection, and what one environment's connector learnt serves every environment.
+/// The addresses learnt, and the instances they stand for, each with what the address is to
+/// it and when it was last seen. An address says what, never who: the policy is asked for the
+/// connecting environment on every connection, and what one environment's connector learnt
+/// serves every environment.
 #[derive(Default)]
 pub struct Addresses {
     learnt: Mutex<Learnt>,
@@ -210,7 +229,7 @@ pub struct Addresses {
 #[derive(Default)]
 struct Learnt {
     by_instance: HashMap<CloudSqlInstance, Seen>,
-    by_address: HashMap<IpAddr, BTreeMap<CloudSqlInstance, Timestamp>>,
+    by_address: HashMap<IpAddr, BTreeMap<CloudSqlInstance, (Kind, Timestamp)>>,
 }
 
 struct Seen {
@@ -223,13 +242,22 @@ impl Addresses {
         Self::default()
     }
 
-    /// Notes that the Admin API said, at `now`, that `instance` is at `addresses`: these
-    /// replace what was learnt of it before.
-    pub fn learn(&self, instance: &CloudSqlInstance, addresses: &[IpAddr], now: Timestamp) {
+    /// Notes that the Admin API said, at `now`, that `instance` is at `addresses`, each what
+    /// it says it is: these replace what was learnt of it before, unless that was learnt from
+    /// an answer later than `now`, which an answer whose handling was held up must not undo.
+    /// An address said to be both is taken to be private.
+    pub fn learn(&self, instance: &CloudSqlInstance, addresses: &[TypedAddress], now: Timestamp) {
         let mut learnt = self
             .learnt
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if learnt
+            .by_instance
+            .get(instance)
+            .is_some_and(|seen| seen.at > now)
+        {
+            return;
+        }
         learnt.forget(instance);
         if learnt.by_instance.len() >= CAP
             && let Some(oldest) = learnt
@@ -240,24 +268,29 @@ impl Addresses {
         {
             learnt.forget(&oldest);
         }
-        for address in addresses {
-            learnt
+        for (address, kind) in addresses {
+            let (known, _) = learnt
                 .by_address
                 .entry(*address)
                 .or_default()
-                .insert(instance.clone(), now);
+                .entry(instance.clone())
+                .or_insert((*kind, now));
+            if *kind == Kind::Private {
+                *known = Kind::Private;
+            }
         }
         learnt.by_instance.insert(
             instance.clone(),
             Seen {
-                addresses: addresses.to_vec(),
+                addresses: addresses.iter().map(|(address, _)| *address).collect(),
                 at: now,
             },
         );
     }
 
-    /// The instances `address` stands for at `now`, as last learnt, in name order.
-    pub fn instances_at(&self, address: IpAddr, now: Timestamp) -> Vec<CloudSqlInstance> {
+    /// The instances `address` stands for at `now`, as last learnt, in name order, each with
+    /// what the address is to it.
+    pub fn instances_at(&self, address: IpAddr, now: Timestamp) -> Vec<(CloudSqlInstance, Kind)> {
         let learnt = self
             .learnt
             .lock()
@@ -267,8 +300,8 @@ impl Addresses {
             .get(&address)
             .into_iter()
             .flatten()
-            .filter(|(_, seen)| now.duration_since(**seen) < KEEP)
-            .map(|(instance, _)| instance.clone())
+            .filter(|(_, (_, seen))| now.duration_since(*seen) < KEEP)
+            .map(|(instance, (kind, _))| (instance.clone(), *kind))
             .collect()
     }
 }
@@ -410,16 +443,19 @@ mod tests {
             "ipAddresses": [
                 {"type": "PRIMARY", "ipAddress": "34.84.1.2"},
                 {"type": "OUTGOING", "ipAddress": "34.84.9.9"},
-                {"type": "PRIVATE", "ipAddress": "10.20.0.3"}
+                {"type": "PRIVATE", "ipAddress": "10.20.0.3"},
+                {"type": "PRIVATE", "ipAddress": "11.20.0.3"}
             ]
         }"#;
         let (found, addresses) = connect_settings("proj", "main", body).unwrap();
         assert_eq!(found, instance("proj:asia-northeast1:main"));
+        // Each is what the type says, whatever its range.
         assert_eq!(
             addresses,
             [
-                "34.84.1.2".parse::<IpAddr>().unwrap(),
-                "10.20.0.3".parse().unwrap()
+                ("34.84.1.2".parse::<IpAddr>().unwrap(), Kind::Primary),
+                ("10.20.0.3".parse().unwrap(), Kind::Private),
+                ("11.20.0.3".parse().unwrap(), Kind::Private)
             ]
         );
         assert!(connect_settings("proj", "main", b"{}").is_err());
@@ -451,28 +487,83 @@ mod tests {
         assert!(login_tokens(br#"{"access_token": 3}"#).is_err());
     }
 
+    /// An answer learnt late, after one that came later than it: what the later one said
+    /// stands, the addresses and their types alike, whichever way the types went.
+    #[test]
+    fn an_answer_learnt_late_does_not_undo_a_later_one() {
+        let main = instance("proj:asia-northeast1:main");
+        let pupi: IpAddr = "11.20.0.3".parse().unwrap();
+        let other: IpAddr = "34.84.1.3".parse().unwrap();
+        for (earlier, later) in [
+            (Kind::Primary, Kind::Private),
+            (Kind::Private, Kind::Primary),
+        ] {
+            let addresses = Addresses::new();
+            addresses.learn(&main, &[(pupi, later)], at(60));
+            // The earlier answer, about the same address and another, comes in after.
+            addresses.learn(&main, &[(pupi, earlier), (other, earlier)], at(30));
+            assert_eq!(
+                addresses.instances_at(pupi, at(90)),
+                [(main.clone(), later)],
+                "{earlier:?} then {later:?}"
+            );
+            assert!(
+                addresses.instances_at(other, at(90)).is_empty(),
+                "{earlier:?} then {later:?}"
+            );
+            // Nor is it taken for when the instance was last seen: the later answer keeps its
+            // day, which the earlier one's would have ended sooner.
+            assert_eq!(
+                addresses.instances_at(pupi, at(86_430)),
+                [(main.clone(), later)]
+            );
+            // An answer later still replaces it, as ever.
+            addresses.learn(&main, &[(other, earlier)], at(120));
+            assert!(addresses.instances_at(pupi, at(150)).is_empty());
+            assert_eq!(
+                addresses.instances_at(other, at(150)),
+                [(main.clone(), earlier)]
+            );
+        }
+    }
+
     #[test]
     fn addresses_stand_for_what_was_last_learnt_for_a_day() {
         let addresses = Addresses::new();
         let main = instance("proj:asia-northeast1:main");
         let public: IpAddr = "34.84.1.2".parse().unwrap();
         let moved: IpAddr = "34.84.1.3".parse().unwrap();
+        let primary = |address| (address, Kind::Primary);
         assert!(addresses.instances_at(public, at(0)).is_empty());
-        addresses.learn(&main, &[public], at(0));
+        addresses.learn(&main, &[primary(public)], at(0));
         assert_eq!(
             addresses.instances_at(public, at(60)),
-            std::slice::from_ref(&main)
+            [(main.clone(), Kind::Primary)]
         );
         // Gone a day after it was last seen; seen again, it stays.
         assert!(addresses.instances_at(public, at(86_400)).is_empty());
-        addresses.learn(&main, &[public], at(86_000));
+        addresses.learn(&main, &[primary(public)], at(86_000));
         assert_eq!(
             addresses.instances_at(public, at(86_400)),
-            std::slice::from_ref(&main)
+            [(main.clone(), Kind::Primary)]
         );
         // A new answer replaces the old one.
-        addresses.learn(&main, &[moved], at(90_000));
+        addresses.learn(&main, &[primary(moved)], at(90_000));
         assert!(addresses.instances_at(public, at(90_000)).is_empty());
-        assert_eq!(addresses.instances_at(moved, at(90_000)), [main]);
+        assert_eq!(
+            addresses.instances_at(moved, at(90_000)),
+            [(main.clone(), Kind::Primary)]
+        );
+        // An address said to be both is private, whichever comes first.
+        for both in [
+            [primary(moved), (moved, Kind::Private)],
+            [(moved, Kind::Private), primary(moved)],
+        ] {
+            addresses.learn(&main, &both, at(90_000));
+            assert_eq!(
+                addresses.instances_at(moved, at(90_000)),
+                [(main.clone(), Kind::Private)]
+            );
+        }
     }
 }

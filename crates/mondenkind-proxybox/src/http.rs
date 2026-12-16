@@ -369,10 +369,20 @@ enum Road {
     /// To a declared upstream, at the address the configuration says, never resolved.
     Upstream(Arc<Upstream>),
     /// To a Cloud SQL instance's server side proxy, at the address the Admin API gave for
-    /// it, over the host's network.
+    /// it, and said is the public or the private one (`kind`), over the host's network.
     CloudSql {
         instance: mondenkind_core::CloudSqlInstance,
         to: SocketAddr,
+        kind: crate::cloudsql::Kind,
+    },
+    /// To a Cloud SQL instance's server side proxy, at the address the Admin API gave for it
+    /// and said is the public one, through an egress: from its node, by way of the tailnet's
+    /// exit node, and in no other way.
+    CloudSqlEgress {
+        instance: mondenkind_core::CloudSqlInstance,
+        to: SocketAddr,
+        egress: EgressName,
+        node: Arc<dyn Node>,
     },
 }
 
@@ -882,7 +892,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         }
         let now = Timestamp::now();
         let instances = self.cloudsql.instances_at(address, now);
-        let first = instances.first()?.clone();
+        let (first, _) = instances.first()?.clone();
         let (peer, port) = (target.peer, target.port);
         let (environment, granted) = {
             let policy = read(&self.policy);
@@ -890,16 +900,18 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 warn!(%peer, %address, port, "rejected: {}", AccessDenied::UnknownEnvironment);
                 return Some(Err(forbidden(AccessDenied::UnknownEnvironment.to_string())));
             };
-            let granted = instances.iter().find_map(|instance| {
+            let granted = instances.iter().find_map(|(instance, kind)| {
                 match policy.cloudsql_decision(&environment, instance, now) {
-                    mondenkind_core::Decision::Allow(grant) => Some((instance.clone(), grant)),
+                    mondenkind_core::Decision::Allow(grant) => {
+                        Some((instance.clone(), *kind, grant))
+                    }
                     mondenkind_core::Decision::Deny(_) => None,
                 }
             });
             (environment, granted)
         };
         Some(match granted {
-            Some((instance, grant)) if crate::cloudsql::is_server_port(port) => {
+            Some((instance, kind, grant)) if crate::cloudsql::is_server_port(port) => {
                 info!(
                     %environment,
                     %peer,
@@ -919,10 +931,11 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                     road: Road::CloudSql {
                         instance,
                         to: SocketAddr::new(address, port),
+                        kind,
                     },
                 })
             }
-            Some((instance, _)) => {
+            Some((instance, _, _)) => {
                 info!(%environment, %peer, %instance, %address, port, "rejected: a Cloud SQL instance is reached on its server side proxy's port alone");
                 self.env_log.record(
                     &environment,
@@ -1027,7 +1040,13 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             Road::Tailnet(node) => dial_from_node(node, name, port).await,
             Road::Environment { to, .. } => self.origins.dial_environment(name, *to).await,
             Road::Upstream(upstream) => self.origins.dial_upstream(upstream).await,
-            Road::CloudSql { instance, to } => self.origins.dial_cloudsql(instance, *to).await,
+            Road::CloudSql { instance, to, .. } => self.origins.dial_cloudsql(instance, *to).await,
+            Road::CloudSqlEgress {
+                instance,
+                to,
+                egress,
+                node,
+            } => dial_cloudsql_out(instance, *to, egress, node).await,
         }
     }
 
@@ -1070,12 +1089,15 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         }
     }
 
-    /// Where the policy sent a connection to a host off the tailnet, when it is to go out
-    /// through an egress: the one the connection chose (`chosen`), or else the one the
-    /// environment's definition names. Through it, while a set of the environment's gives
-    /// it and its node is on the tailnet; refused when no set gives it, failed when it is not
-    /// there. Never directly instead. A name on the tailnet, another environment, and a host
-    /// for which no egress is named stay as they were.
+    /// Where the policy sent a connection to a host off the tailnet, or to a Cloud SQL
+    /// instance's public address (one the Admin API said is `PRIMARY`, in a public range),
+    /// when it is to go out through an egress: the one the connection chose (`chosen`), or
+    /// else the one the environment's definition names. Through it, while a set of the
+    /// environment's gives it and its node is on the tailnet; refused when no set gives it,
+    /// failed when it is not there. Never directly instead. A name on the tailnet, another
+    /// environment, a declared upstream, an instance's private address (`PRIVATE`, whatever
+    /// its range: the instance's VPC, not the internet), and a connection for which no egress
+    /// is named stay as they were.
     fn out_through_egress(
         &self,
         road: Road,
@@ -1083,9 +1105,15 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         port: u16,
         chosen: Option<EgressName>,
     ) -> Result<Road, Rejection> {
-        if !matches!(road, Road::Host) {
-            return Ok(road);
-        }
+        let subject = match &road {
+            Road::Host => Subject::host(access.name.clone(), Some(port)),
+            Road::CloudSql {
+                instance,
+                to,
+                kind: crate::cloudsql::Kind::Primary,
+            } if crate::is_public_address(to.ip()) => Subject::CloudSql(instance.clone()),
+            _ => return Ok(road),
+        };
         let environment = &access.environment;
         let (egress, allowed) = {
             let policy = read(&self.policy);
@@ -1099,7 +1127,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 .is_allowed();
             (egress, allowed)
         };
-        let (name, subject) = (&access.name, Subject::host(access.name.clone(), Some(port)));
+        let name = &access.name;
         if !allowed {
             info!(%environment, %name, port, %egress, "rejected: the egress is not given to the environment");
             self.env_log.record(
@@ -1118,7 +1146,15 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         let error = match self.egresses.as_ref().map(|egresses| egresses.way(&egress)) {
             Some(Way::Node(node)) => {
                 debug!(%environment, %name, port, %egress, "out through the egress");
-                return Ok(Road::Egress { egress, node });
+                return Ok(match road {
+                    Road::CloudSql { instance, to, .. } => Road::CloudSqlEgress {
+                        instance,
+                        to,
+                        egress,
+                        node,
+                    },
+                    _ => Road::Egress { egress, node },
+                });
             }
             Some(Way::NotJoined) => DialError::EgressNotUp {
                 egress,
@@ -1136,7 +1172,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     /// environment's, which counts it on the audit trail too (`egress:<name>`): the exit
     /// node sees the egress node alone, and this is where it says which environment it was.
     fn note_egress(&self, road: &Road, access: &Access, port: u16) {
-        let Road::Egress { egress, .. } = road else {
+        let (Road::Egress { egress, .. } | Road::CloudSqlEgress { egress, .. }) = road else {
             return;
         };
         info!(environment = %access.environment, name = %access.name, port, %egress, "out through the egress");
@@ -1571,6 +1607,42 @@ pub async fn dial_from_node(
     }
 }
 
+/// Connects to the server side proxy of the Cloud SQL instance `instance` at `to`, a public
+/// address the Admin API gave for it, through `egress`, whose node is `node`: reached from the
+/// node, through the exit node. There is no name to resolve, and nothing is dialed over the
+/// host's network; while the exit node is not up, it fails.
+async fn dial_cloudsql_out(
+    instance: &mondenkind_core::CloudSqlInstance,
+    to: SocketAddr,
+    egress: &EgressName,
+    node: &Arc<dyn Node>,
+) -> Result<UpstreamStream, DialError> {
+    let address = mondenkind_tailnet::Target::Address(to.ip());
+    let attempt = node.connect(&address, to.port());
+    let node = node.hostname();
+    match tokio::time::timeout(DEFAULT_DIAL_TIMEOUT, attempt).await {
+        Ok(Ok(stream)) => {
+            debug!(%instance, %to, %egress, node, "connected to the cloud sql instance through the egress");
+            Ok(upstream_stream(stream))
+        }
+        Ok(Err(TailnetError::ExitNodeNotUp(reason))) => {
+            warn!(%instance, %to, %egress, %reason, "rejected: the egress is not up");
+            Err(DialError::EgressNotUp {
+                egress: egress.clone(),
+                reason,
+            })
+        }
+        Ok(Err(error)) => {
+            warn!(%instance, %to, %egress, %error, "rejected: could not connect to the cloud sql instance through the egress");
+            Err(DialError::Unreachable)
+        }
+        Err(_elapsed) => {
+            warn!(%instance, %to, %egress, "rejected: connection to the cloud sql instance through the egress timed out");
+            Err(DialError::Unreachable)
+        }
+    }
+}
+
 impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
     async fn connect(&self, target: Target) -> Result<Connection, Rejection> {
         let Authorized {
@@ -1588,7 +1660,9 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             Road::Environment { other, .. } => {
                 Subject::environment(other.clone(), access.name.clone(), Some(target.port))
             }
-            Road::CloudSql { instance, .. } => Subject::CloudSql(instance.clone()),
+            Road::CloudSql { instance, .. } | Road::CloudSqlEgress { instance, .. } => {
+                Subject::CloudSql(instance.clone())
+            }
         };
         match interception {
             // The proxy connects to intercepted hosts itself, as requests come, from its pool:
@@ -1624,7 +1698,10 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
                             });
                         }
                     }
-                    Road::Host | Road::Environment { .. } | Road::CloudSql { .. } => {}
+                    Road::Host
+                    | Road::Environment { .. }
+                    | Road::CloudSql { .. }
+                    | Road::CloudSqlEgress { .. } => {}
                 }
                 self.env_log
                     .record(&access.environment, Event::allowed(What::Connect, subject));
@@ -9645,7 +9722,7 @@ members = ["alice"]
             .await;
         assert_eq!(
             addresses.instances_at("34.84.1.2".parse().unwrap(), Timestamp::now()),
-            std::slice::from_ref(&main)
+            [(main.clone(), crate::cloudsql::Kind::Primary)]
         );
         assert!(
             addresses
@@ -9817,6 +9894,279 @@ members = ["alice"]
         assert_eq!(
             logged(&log, "other"),
             [(Outcome::Refused, instance, "not granted".to_owned())]
+        );
+    }
+
+    /// Where `main` was learnt to be: its public address (`PRIMARY`), and two private ones
+    /// (`PRIVATE`), the second in a public range its VPC uses as its own.
+    const CLOUDSQL_PUBLIC: Ipv4Addr = Ipv4Addr::new(34, 84, 1, 2);
+    const CLOUDSQL_PRIVATE: Ipv4Addr = Ipv4Addr::new(10, 20, 0, 3);
+    const CLOUDSQL_PRIVATE_IN_A_PUBLIC_RANGE: Ipv4Addr = Ipv4Addr::new(11, 20, 0, 3);
+    const MAIN: &str = "cloudsql:proj:asia-northeast1:main";
+
+    /// The Cloud SQL instance `main`, learnt at [`CLOUDSQL_PUBLIC`], [`CLOUDSQL_PRIVATE`] and
+    /// [`CLOUDSQL_PRIVATE_IN_A_PUBLIC_RANGE`], which the set `db` alice holds gives `dev`; and the egresses of
+    /// [`policy_going_out`](crate::access::tests::policy_going_out): `dev` goes out through
+    /// `named`, when one is named, and alice holds the egresses `held` names, and may ask for
+    /// the other.
+    fn cloudsql_going_out(
+        named: Option<&str>,
+        held: &[&str],
+    ) -> (SharedPolicy, Arc<crate::cloudsql::Addresses>) {
+        use mondenkind_core::{
+            Attachment, IsolatedEnvironment, Permission, PermissionSet, PermissionSetId, UserId,
+        };
+        use mondenkind_store::Definitions;
+
+        let main: mondenkind_core::CloudSqlInstance = "proj:asia-northeast1:main".parse().unwrap();
+        let egress = |name: &str| EgressName::new(name).unwrap();
+        let set = |name: &str| PermissionSetId::new(name).unwrap();
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        let dev = EnvironmentId::new("dev").unwrap();
+        let mut environment = IsolatedEnvironment::new(dev.clone(), alice.clone());
+        environment
+            .addresses
+            .insert(format!("{DEV_IP}/32").parse().unwrap());
+        let (granted, requestable): (Vec<_>, Vec<_>) = ["jp", "vultr-sgp"]
+            .into_iter()
+            .partition(|name| held.contains(name));
+        let egress_set = |name: &str| set(&format!("egress-{name}"));
+        let mut permission_sets = vec![PermissionSet::new(
+            set("db"),
+            vec![Permission::CloudSql(main.clone())],
+        )];
+        permission_sets.extend(["jp", "vultr-sgp"].map(|name| {
+            PermissionSet::new(egress_set(name), vec![Permission::Egress(egress(name))])
+        }));
+        let definitions = Definitions {
+            permission_sets,
+            attachments: BTreeMap::from([(
+                alice,
+                Attachment {
+                    granted: std::iter::once(set("db"))
+                        .chain(granted.into_iter().map(egress_set))
+                        .collect(),
+                    requestable: requestable.into_iter().map(egress_set).collect(),
+                    selectable: Vec::new(),
+                },
+            )]),
+            environments: vec![environment],
+            egress: named.map(|name| (dev, egress(name))).into_iter().collect(),
+            ..Definitions::default()
+        };
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let addresses = Arc::new(crate::cloudsql::Addresses::new());
+        use crate::cloudsql::Kind;
+        addresses.learn(
+            &main,
+            &[
+                (CLOUDSQL_PUBLIC.into(), Kind::Primary),
+                (CLOUDSQL_PRIVATE.into(), Kind::Private),
+                (CLOUDSQL_PRIVATE_IN_A_PUBLIC_RANGE.into(), Kind::Private),
+            ],
+            Timestamp::now(),
+        );
+        (policy, addresses)
+    }
+
+    /// Cloud SQL and egresses: a connection that is to go out through an egress (the
+    /// environment's, or the one it chose) reaches an instance's public address from the
+    /// egress node, through the exit node, by the address alone, as raw TCP to a host does.
+    /// Its private addresses, which are not the internet, it reaches over the host's network
+    /// as before: the one the Admin API said is private, whatever its range.
+    #[tokio::test]
+    async fn a_cloud_sql_instance_is_reached_through_the_egress_at_its_public_address() {
+        let out = going_out(Ok(())).await;
+        out.tailnet.add_internet(
+            SocketAddr::from((CLOUDSQL_PUBLIC, 3307)),
+            out.internet.local_addr().unwrap(),
+        );
+        let (policy, addresses) = cloudsql_going_out(Some("jp"), &["jp"]);
+        let f = fixture_on(policy, Ok(answer(vec![])), vec![], vec![]).await;
+        let handler = f
+            .handler
+            .with_egresses(out.egresses.clone())
+            .with_cloudsql(addresses);
+
+        // The public address: from the egress node, the bytes as they are.
+        let connection = handler
+            .connect(target(DEV_IP, &CLOUDSQL_PUBLIC.to_string(), 3307))
+            .await
+            .unwrap();
+        let mut stream = connection.tunnel().unwrap();
+        let (mut accepted, _) = out.internet.accept().await.unwrap();
+        stream.write_all(b"hi").await.unwrap();
+        let mut buf = [0; 2];
+        accepted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+        // The private addresses: over the host's network, the one in a public range too, and
+        // not tried at the egress node.
+        for private in [CLOUDSQL_PRIVATE, CLOUDSQL_PRIVATE_IN_A_PUBLIC_RANGE] {
+            let connection = handler
+                .connect(target(DEV_IP, &private.to_string(), 3307))
+                .await
+                .unwrap();
+            assert!(
+                matches!(connection, Connection::Tunnel(_)),
+                "{connection:?}"
+            );
+        }
+        assert_eq!(
+            out.tailnet.dialed(),
+            [(JP_NODE.to_owned(), CLOUDSQL_PUBLIC.to_string(), 3307)]
+        );
+        assert_eq!(
+            *f.dialed.lock().unwrap(),
+            [
+                SocketAddr::from((CLOUDSQL_PRIVATE, 3307)),
+                SocketAddr::from((CLOUDSQL_PRIVATE_IN_A_PUBLIC_RANGE, 3307))
+            ]
+        );
+        // Nothing is resolved, at the egress or by the host's resolver.
+        assert!(out.tailnet.looked_up().is_empty());
+        assert!(handler.origins.resolver.seen.lock().unwrap().is_empty());
+        // The instance for each, and the egress for the one that went out through it.
+        let allowed = dev_entries(&f.log, Outcome::Allowed);
+        let count = |of: &str| {
+            allowed
+                .iter()
+                .find(|entry| entry.target == of)
+                .map(|entry| entry.count)
+        };
+        assert_eq!(allowed.len(), 2, "{allowed:?}");
+        assert_eq!(count(MAIN), Some(3));
+        assert_eq!(count("egress:jp"), Some(1));
+
+        // An environment that names no egress: through the one a connection chooses, and
+        // directly otherwise.
+        let (policy, addresses) = cloudsql_going_out(None, &["jp"]);
+        let f = fixture_on(policy, Ok(answer(vec![])), vec![], vec![]).await;
+        let handler = f
+            .handler
+            .with_egresses(out.egresses.clone())
+            .with_cloudsql(addresses);
+        let choosing = Target {
+            egress: Some("jp".to_owned()),
+            ..target(DEV_IP, &CLOUDSQL_PUBLIC.to_string(), 3307)
+        };
+        handler.connect(choosing).await.unwrap();
+        assert_eq!(out.tailnet.dialed().len(), 2);
+        assert!(f.dialed.lock().unwrap().is_empty());
+        handler
+            .connect(target(DEV_IP, &CLOUDSQL_PUBLIC.to_string(), 3307))
+            .await
+            .unwrap();
+        assert_eq!(out.tailnet.dialed().len(), 2);
+        assert_eq!(
+            *f.dialed.lock().unwrap(),
+            [SocketAddr::from((CLOUDSQL_PUBLIC, 3307))]
+        );
+    }
+
+    /// A Cloud SQL instance's public address, when the egress the connection is to go out
+    /// through is not given to the environment: refused, and not reached directly instead.
+    /// The log says which egress, and for which instance.
+    #[tokio::test]
+    async fn a_cloud_sql_instance_through_an_egress_not_granted_is_not_reached_directly() {
+        let out = going_out(Ok(())).await;
+        // `dev` is to go out through vultr-sgp, which alice may ask for but does not hold.
+        let (policy, addresses) = cloudsql_going_out(Some("vultr-sgp"), &["jp"]);
+        let f = fixture_on(policy, Ok(answer(vec![])), vec![], vec![]).await;
+        let handler = f
+            .handler
+            .with_egresses(out.egresses.clone())
+            .with_cloudsql(addresses);
+
+        let rejection = handler
+            .connect(target(DEV_IP, &CLOUDSQL_PUBLIC.to_string(), 3307))
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        assert!(
+            rejection
+                .reason
+                .starts_with("egress vultr-sgp is not granted to this environment"),
+            "{}",
+            rejection.reason
+        );
+        assert!(f.dialed.lock().unwrap().is_empty());
+        assert!(out.tailnet.dialed().is_empty());
+        let refused = dev_entries(&f.log, Outcome::Refused);
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert_eq!(refused[0].target, "egress:vultr-sgp");
+        assert_eq!(refused[0].reason, "not granted");
+        assert_eq!(refused[0].example.as_deref(), Some(MAIN));
+
+        // The private addresses are not the internet: reached as before, whatever the egress.
+        for private in [CLOUDSQL_PRIVATE, CLOUDSQL_PRIVATE_IN_A_PUBLIC_RANGE] {
+            handler
+                .connect(target(DEV_IP, &private.to_string(), 3307))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            *f.dialed.lock().unwrap(),
+            [
+                SocketAddr::from((CLOUDSQL_PRIVATE, 3307)),
+                SocketAddr::from((CLOUDSQL_PRIVATE_IN_A_PUBLIC_RANGE, 3307))
+            ]
+        );
+        assert!(out.tailnet.dialed().is_empty());
+    }
+
+    /// A Cloud SQL instance's public address, when the egress the connection is to go out
+    /// through is not up: the connection fails, and is not made directly instead.
+    #[tokio::test]
+    async fn a_cloud_sql_instance_through_an_egress_that_is_not_up_is_not_reached_directly() {
+        let connect = |out: Option<&GoingOut>| {
+            let egresses = out.map(|out| out.egresses.clone());
+            async move {
+                let (policy, addresses) = cloudsql_going_out(Some("jp"), &["jp"]);
+                let f = fixture_on(policy, Ok(answer(vec![])), vec![], vec![]).await;
+                let mut handler = f.handler.with_cloudsql(addresses);
+                if let Some(egresses) = egresses {
+                    handler = handler.with_egresses(egresses);
+                }
+                let rejection = handler
+                    .connect(target(DEV_IP, &CLOUDSQL_PUBLIC.to_string(), 3307))
+                    .await
+                    .unwrap_err();
+                assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+                assert!(f.dialed.lock().unwrap().is_empty());
+                let failed = dev_entries(&f.log, Outcome::Failed);
+                assert_eq!(failed.len(), 1, "{failed:?}");
+                assert_eq!(failed[0].target, "egress:jp");
+                assert_eq!(failed[0].example.as_deref(), Some(MAIN));
+                (rejection.reason, failed[0].reason.clone())
+            }
+        };
+
+        // The exit node offline: the egress node tries, and gets nowhere.
+        let out = going_out(Err("jp-exit is offline")).await;
+        out.tailnet.add_internet(
+            SocketAddr::from((CLOUDSQL_PUBLIC, 3307)),
+            out.internet.local_addr().unwrap(),
+        );
+        assert_eq!(
+            connect(Some(&out)).await,
+            (
+                "egress jp is not up; the connection does not go out another way".to_owned(),
+                "egress jp is not up: jp-exit is offline".to_owned()
+            )
+        );
+        // Its node not on the tailnet.
+        let out = going_out(Ok(())).await;
+        out.egresses.shutdown().await;
+        assert_eq!(
+            connect(Some(&out)).await.1,
+            "egress jp is not up: its node is not on the tailnet"
+        );
+        assert!(out.tailnet.dialed().is_empty());
+        // No egresses configured at all.
+        assert_eq!(
+            connect(None).await.1,
+            "egress jp is not configured on this ProxyBox"
         );
     }
 
