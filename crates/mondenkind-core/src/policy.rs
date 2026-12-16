@@ -217,6 +217,51 @@ pub enum PolicyError {
     /// A value was given for a request that declares no temporary secret.
     #[error("request {0} declares no temporary secret; it is approved as any other")]
     NoTemporarySecret(RequestId),
+    /// An environment gives back only an approval in force; the request is not one.
+    #[error("request {request} is {state}; only an approval in force is given back")]
+    NotInForce {
+        request: RequestId,
+        state: OutOfForce,
+    },
+}
+
+/// What a request that is not in force is, as a refusal to give it back says.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OutOfForce {
+    #[error("pending")]
+    Pending,
+    #[error("denied by {0}")]
+    Denied(UserId),
+    #[error("expired without a decision")]
+    Expired,
+    #[error("revoked by {0}")]
+    Revoked(UserId),
+    #[error("given back already")]
+    Released,
+    /// Approved until a time that has passed.
+    #[error("approved until {0}, which has passed")]
+    Lapsed(Timestamp),
+    /// Approved before owners were kept, by a user who no longer approves for the
+    /// environment.
+    #[error("approved by {0}, who no longer approves for the environment")]
+    NotStanding(UserId),
+}
+
+impl OutOfForce {
+    /// What `request` is, which is not in force at `now` for an environment it is.
+    fn of(request: &PermissionRequest, now: Timestamp) -> Self {
+        match &request.state {
+            RequestState::Pending => Self::Pending,
+            RequestState::Denied { by, .. } => Self::Denied(by.clone()),
+            RequestState::Expired => Self::Expired,
+            RequestState::Revoked { by, .. } => Self::Revoked(by.clone()),
+            RequestState::Released { .. } => Self::Released,
+            RequestState::Approved { by, expires_at, .. } => match expires_at {
+                Some(end) if *end <= now => Self::Lapsed(*end),
+                _ => Self::NotStanding(by.clone()),
+            },
+        }
+    }
 }
 
 /// What is wrong with a request that declares a temporary secret.
@@ -1307,9 +1352,11 @@ impl Policy {
         Ok(())
     }
 
-    /// Gives back an approved request, for the environment that made it; its grants stop
-    /// applying at once. Only a request that declares a temporary secret is given back, and
-    /// only by an environment it is: the one of its name, while that is still its owner's.
+    /// Gives back an approved request, for the environment that made it, once what it asked
+    /// for is done with; its grants stop applying at once. Only a request in force at `at` is
+    /// given back ([`in_force`](Self::in_force)), whatever it asks for, and only by an
+    /// environment it is: the one of its name, while that is still its owner's. To any other
+    /// environment the request is unknown.
     pub fn release_request(
         &mut self,
         id: &RequestId,
@@ -1327,8 +1374,11 @@ impl Policy {
         if !theirs {
             return Err(PolicyError::UnknownRequest(id.clone()));
         }
-        if request.temporary_secret().is_none() {
-            return Err(PolicyError::NoTemporarySecret(id.clone()));
+        if !self.in_force(request, at) {
+            return Err(PolicyError::NotInForce {
+                request: id.clone(),
+                state: OutOfForce::of(request, at),
+            });
         }
         let request = self.requests.get_mut(id).expect("checked above");
         request.release(at)?;
@@ -4168,6 +4218,14 @@ mod tests {
         let dev = bobs.environment(&env_id("dev")).unwrap();
         assert_eq!(bobs.requests_of(dev).count(), 1);
         assert!(bobs.held_sets(dev, now()).is_empty());
+        // Not in force, it is not given back, and the refusal says why.
+        assert_eq!(
+            bobs.release_request(&request_id("old"), &env_id("dev"), now()),
+            Err(PolicyError::NotInForce {
+                request: request_id("old"),
+                state: OutOfForce::NotStanding(alice()),
+            })
+        );
         bobs.revoke_request(&request_id("old"), &bob, now())
             .unwrap();
 
@@ -6233,7 +6291,10 @@ mod tests {
         // Not before it is approved.
         assert_eq!(
             policy.release_request(&id, &env_id("dev"), released_at),
-            Err(RequestError::NotApproved(id.clone()).into())
+            Err(PolicyError::NotInForce {
+                request: id.clone(),
+                state: OutOfForce::Pending,
+            })
         );
         policy
             .approve_with_value(
@@ -6260,21 +6321,120 @@ mod tests {
         );
         assert!(temporary_grants(&policy, "dev", released_at).is_empty());
         assert!(!policy.in_force(policy.request(&id).unwrap(), released_at));
-        // Only a request that declares a secret is given back.
+    }
+
+    #[test]
+    fn an_environment_gives_back_any_approval_in_force_and_nothing_else() {
+        let mut policy = temporary_policy();
+        let nodejs = |id: &str| request(id, "dev", vec![RequestedItem::Set(set_id("nodejs"))]);
+        let reaches = |policy: &Policy, at: Timestamp| {
+            policy
+                .check_domain(&env_id("dev"), &name("registry.npmjs.org"), at)
+                .is_allowed()
+        };
+        let released_at = now() + SignedDuration::from_mins(30);
+        let ends_at = now() + SignedDuration::from_hours(1);
+
+        // A request that declares no temporary secret is given back as well.
+        policy.submit_request(nodejs("r1")).unwrap();
+        let r1 = request_id("r1");
         policy
-            .submit_request(request(
-                "r2",
-                "dev",
-                vec![RequestedItem::Set(set_id("nodejs"))],
-            ))
+            .approve_request(&r1, &alice(), now(), Some(ends_at))
             .unwrap();
+        assert!(reaches(&policy, released_at));
+        // Not by another environment, of the owner's or not: to it the request is unknown.
+        for other in ["dev2", "other", "gone"] {
+            assert_eq!(
+                policy.release_request(&r1, &env_id(other), released_at),
+                Err(PolicyError::UnknownRequest(r1.clone())),
+                "{other}"
+            );
+        }
+        assert_eq!(
+            policy.release_request(&request_id("nope"), &env_id("dev"), released_at),
+            Err(PolicyError::UnknownRequest(request_id("nope")))
+        );
         policy
-            .approve_request(&request_id("r2"), &alice(), now(), None)
+            .release_request(&r1, &env_id("dev"), released_at)
             .unwrap();
         assert_eq!(
-            policy.release_request(&request_id("r2"), &env_id("dev"), released_at),
-            Err(PolicyError::NoTemporarySecret(request_id("r2")))
+            policy.request(&r1).unwrap().state,
+            RequestState::Released { at: released_at }
         );
+        assert!(!reaches(&policy, released_at));
+
+        // What is not in force is refused, saying what it is.
+        let refusal = |policy: &mut Policy, id: &str, at: Timestamp| {
+            let error = policy
+                .release_request(&request_id(id), &env_id("dev"), at)
+                .unwrap_err();
+            let PolicyError::NotInForce { request, state } = &error else {
+                panic!("{id}: {error}");
+            };
+            assert_eq!(*request, request_id(id));
+            (state.clone(), error.to_string())
+        };
+        assert_eq!(
+            refusal(&mut policy, "r1", released_at),
+            (
+                OutOfForce::Released,
+                "request r1 is given back already; only an approval in force is given back"
+                    .to_owned()
+            )
+        );
+        policy.submit_request(nodejs("pending")).unwrap();
+        assert_eq!(
+            refusal(&mut policy, "pending", released_at).0,
+            OutOfForce::Pending
+        );
+        policy.submit_request(nodejs("denied")).unwrap();
+        policy
+            .deny_request(&request_id("denied"), &alice(), now(), None)
+            .unwrap();
+        assert_eq!(
+            refusal(&mut policy, "denied", released_at),
+            (
+                OutOfForce::Denied(alice()),
+                "request denied is denied by alice; only an approval in force is given back"
+                    .to_owned()
+            )
+        );
+        let mut expired = nodejs("expired");
+        expired.requested_at = now() - SignedDuration::from_hours(48);
+        policy.submit_request(expired).unwrap();
+        policy.expire_overdue_requests(now());
+        assert_eq!(
+            refusal(&mut policy, "expired", released_at).0,
+            OutOfForce::Expired
+        );
+        policy.submit_request(nodejs("revoked")).unwrap();
+        policy
+            .approve_request(&request_id("revoked"), &alice(), now(), None)
+            .unwrap();
+        policy
+            .revoke_request(&request_id("revoked"), &alice(), now())
+            .unwrap();
+        assert_eq!(
+            refusal(&mut policy, "revoked", released_at).0,
+            OutOfForce::Revoked(alice())
+        );
+        // Approved still, but past its expiry: nothing is left to give back.
+        policy.submit_request(nodejs("lapsed")).unwrap();
+        policy
+            .approve_request(&request_id("lapsed"), &alice(), now(), Some(ends_at))
+            .unwrap();
+        assert_eq!(
+            refusal(&mut policy, "lapsed", ends_at),
+            (
+                OutOfForce::Lapsed(ends_at),
+                "request lapsed is approved until 2026-11-05T13:00:00Z, which has passed; only an approval in force is given back"
+                    .to_owned()
+            )
+        );
+        assert!(matches!(
+            policy.request(&request_id("lapsed")).unwrap().state,
+            RequestState::Approved { .. }
+        ));
     }
 
     #[test]

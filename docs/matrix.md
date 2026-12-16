@@ -187,7 +187,9 @@ the bot reacts with ✅ and ❌; tap either to add your own.
 
 After a decision, the message is edited to show the outcome, and the bot takes its own ✅
 and ❌ back. Decisions made elsewhere, such as over the admin API, or a request expiring
-undecided, edit the message too. An edit does not notify anyone again. Taking your reaction
+undecided, edit the message too. So does the end of an approval before it expires: revoked,
+or given back by the environment once its work is done (`mondenkind requests release`), which
+the message shows as "Given back by the environment". An edit does not notify anyone again. Taking your reaction
 back does not undo a decision. A reaction to a request that was already decided changes
 nothing and is not answered. A reply with a command to such a request is answered that it
 is no longer pending.

@@ -56,8 +56,7 @@ pub enum RequestState {
     /// Approved, then withdrawn before the grants expired.
     Revoked { by: UserId, at: Timestamp },
     /// Approved, then given back by the environment that asked, before the grants expired:
-    /// what it asked for is done with. Only a request that declares a temporary secret is
-    /// given back.
+    /// what it asked for is done with.
     Released { at: Timestamp },
 }
 

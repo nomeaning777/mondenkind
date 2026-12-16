@@ -103,7 +103,10 @@ Slack has no button that revokes an approval, for any request: it is revoked ove
 API or the admin API.
 
 After a decision the message is rewritten with the outcome. Decisions made elsewhere, such
-as over the admin API, or a request expiring undecided, update the message too.
+as over the admin API, or a request expiring undecided, update the message too. So does the
+end of an approval before it expires: revoked, or given back by the environment once its work
+is done (`mondenkind requests release`), which the message shows as "Given back by the
+environment".
 
 If a decision is refused, for example because the expiry is longer than allowed or the
 request was already decided, the reason appears in the dialog or as a message only the

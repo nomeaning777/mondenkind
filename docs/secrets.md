@@ -1245,6 +1245,9 @@ stops being so:
 | The environment gives it back (`mondenkind secret release temporary-pulumi`)     | In the same write; the request is `released`                                         |
 | The environment is gone, or is another owner's                                   | When the definitions are applied; the approval stays on record                       |
 
+Giving the request back by its id (`mondenkind requests release <id>`) deletes the value the
+same way.
+
 Deleting the row and overwriting where it was are two steps. The store has SQLite overwrite
 what it deletes (`PRAGMA secure_delete`), but it writes ahead to a log (WAL): until the next
 checkpoint, which SQLite makes on its own as the log grows, the database file may still hold

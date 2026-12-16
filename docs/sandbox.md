@@ -167,6 +167,21 @@ at it. `--wait` returns once the request is decided: exit status 0 when approved
 denied.
 [agent-skill.md](agent-skill.md) tells an agent the same in its own terms.
 
+Once the work is done, the sandbox gives the approval back rather than keeping it until it
+expires:
+
+```sh
+mondenkind requests                    # the requests, with their ids and states
+mondenkind requests release <id>       # gave back request <id>, which asked for ...
+```
+
+That is `POST /v1/requests/{id}/release` on the environment API. What the request grants
+stops applying at once, the value of a temporary secret it declares is deleted, and the
+request is `released`. Only the environment's own requests are given back: another
+environment's, and one that does not exist, are `404 unknown_request`. Only an approval in
+force is: a request that is pending, denied, expired, revoked or given back already, or
+approved but past its expiry, is `409 not_in_force`, and the message says which.
+
 ## Secrets
 
 alice also holds `demo-secret`, a set that lends the sandbox her `demo-token` (a sample

@@ -64,8 +64,9 @@ missing: requestable sets, single permissions, secrets, GCP roles, MCP tools, fo
 duration. The **approver** (the owner, or any member of the owning group) decides over an
 **approval channel**, Slack or Matrix, whichever is configured (`docs/slack.md`,
 `docs/matrix.md`), or over the admin API. Approval grants at once; expiry, denial and
-revocation end it, and so does an environment giving back a request that declared a
-temporary secret. An approved set grants only while a principal of the
+revocation end it, and so does the environment **giving it back** once the work it was for
+is done (`mondenkind requests release <id>`), which takes an approval in force and nothing
+else. An approved set grants only while a principal of the
 environment still offers it, as requestable or selectable; an approved secret is lent only
 while its owner is still one of the environment's principals. A request is the
 environment's under the owner it had when the request was made: an environment that stops
@@ -103,8 +104,9 @@ it into requests (`--inject`), that the environment reads it (`--readable`), or 
 how long. It is the owner's and the declaring environment's alone. The owner's giving its
 value (`mondenkind user secret fill`) is what approves the request, and nothing else does;
 ProxyBox keeps the value sealed while the request is in force and deletes it when the request
-expires, is revoked, is **given back** by the environment (`mondenkind secret release`), or
-its environment is gone (`docs/secrets.md`).
+expires, is revoked, is given back by the environment (`mondenkind secret release`, or
+`mondenkind requests release` with the request's id), or its environment is gone
+(`docs/secrets.md`).
 
 **Sign-in** (`mondenkind user github login`, `mondenkind user google login`) — A person
 signing in to GitHub through a `github-oauth-app`, entering a code on GitHub, or to Google
@@ -128,10 +130,10 @@ intercepted; hosts allowed whole (`domains`) are tunnelled untouched.
 intercepted, as the grants decide.
 
 **Environment API** — Plain HTTP on the isolated network (`/v1/...`), where the environment
-is known by its address: status, requests, secrets, variables, git configuration, MCP
-relay, skills, the CLI itself. The **user API** is the same program's face to people, on
-ProxyBox's tailnet node; the **admin API** stays on the pod's loopback and takes the token
-ProxyBox keeps in its state (`admin.token`).
+is known by its address: status, requests (asking, and giving back), secrets, variables, git
+configuration, MCP relay, skills, the CLI itself. The **user API** is the same program's face
+to people, on ProxyBox's tailnet node; the **admin API** stays on the pod's loopback and takes
+the token ProxyBox keeps in its state (`admin.token`).
 
 **CLI** (`mondenkind`) — What environments run: `status`, `env-log`, `request`, `env`,
 `gitconfig`, `secret`, `mcp`, `gcp`, `jwt`, `ssh`, `skill`, `ca`, `relay`, `watch`, `setup`. `mondenkind setup`
