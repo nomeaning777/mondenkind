@@ -237,6 +237,8 @@ pub enum LocalError {
     NoProxyBox,
     #[error("ProxyBox does not answer: {detail}\n{logs}")]
     NotReady { detail: String, logs: String },
+    #[error("ProxyBox, started from the image {image}, has ended. It said last:\n{logs}")]
+    Ended { image: String, logs: String },
     #[error("ProxyBox has no CLI for {0}, the machine the environment is built for")]
     NoCli(String),
     #[error("ProxyBox refuses the configuration: {0}")]

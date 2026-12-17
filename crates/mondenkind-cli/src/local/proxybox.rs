@@ -462,11 +462,43 @@ pub fn start(config: &Config, environments: &[Environment]) -> Result<(), LocalE
     // Set again however ProxyBox came to run: a container started again has none of them, and
     // without them an environment reaches nothing. The rules are first, as they are what keeps
     // an environment that is connected to what ProxyBox serves environments.
-    set_rules(config, environments)?;
-    for environment in environments {
-        connect(config, environment.slot)?;
-    }
-    link_again(config, environments)
+    let connected = || {
+        set_rules(config, environments)?;
+        for environment in environments {
+            connect(config, environment.slot)?;
+        }
+        link_again(config, environments)
+    };
+    // One that refuses its configuration is gone before its rules are set.
+    connected().map_err(|error| ended().unwrap_or(error))
+}
+
+/// That ProxyBox was started and runs no more, with what it said last. None while it runs, and
+/// where there is no container.
+fn ended() -> Option<LocalError> {
+    let state = docker::output([
+        "container",
+        "inspect",
+        "--format",
+        "{{.State.Running}} {{.Config.Image}}",
+        CONTAINER,
+    ])
+    .ok()?;
+    let image = state.strip_prefix("false ")?.to_owned();
+    Some(LocalError::Ended {
+        image,
+        logs: logs(),
+    })
+}
+
+fn logs() -> String {
+    docker::command(["logs", "--tail", "20", CONTAINER])
+        .output()
+        .map(|output| {
+            let text = [output.stdout, output.stderr].concat();
+            String::from_utf8_lossy(&text).trim_end().to_owned()
+        })
+        .unwrap_or_default()
 }
 
 fn create(
@@ -571,17 +603,13 @@ pub async fn ready() -> Result<Client, LocalError> {
             },
             Err(error) => error,
         };
+        if let Some(ended) = ended() {
+            return Err(ended);
+        }
         if !docker::is_running(CONTAINER) || started.elapsed() > START_TIMEOUT {
-            let logs = docker::command(["logs", "--tail", "20", CONTAINER])
-                .output()
-                .map(|output| {
-                    let text = [output.stdout, output.stderr].concat();
-                    String::from_utf8_lossy(&text).into_owned()
-                })
-                .unwrap_or_default();
             return Err(LocalError::NotReady {
                 detail: error.to_string(),
-                logs,
+                logs: logs(),
             });
         }
         tokio::time::sleep(Duration::from_millis(200)).await;

@@ -286,6 +286,7 @@ The containers, networks and volumes are named `mondenkind-local-*` and carry th
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `is not running`, after a reboot                        | `mondenkind local up`                                                                                        |
 | nothing can be reached, not even what is allowed        | `mondenkind local up`: ProxyBox's container or the environment's was started again without it                |
+| `ProxyBox, started from the image …, has ended`         | its last words follow; an `unknown field` is an image older than the CLI: see `proxybox_image`               |
 | GitHub answers with a 502                               | `gh auth token` fails on your machine, or the resident process is gone: `mondenkind local status` says which |
 | `the definitions changed while its value was asked for` | try again: an `up` or a `down` came in between                                                               |
 | no notification                                         | `mondenkind local requests`; on Linux, `notify-send hello` has to show something                             |
