@@ -26,6 +26,8 @@ mondenkind provides:
 - Upstreams: hosts on private networks the operator declares by name, such as the API server
   of the cluster ProxyBox runs in, reached at a fixed address and verified with their own
   certificates ([docs/upstreams.md](docs/upstreams.md))
+- The same on one machine with Docker alone, for a person who works with an agent:
+  `mondenkind local` ([docs/local.md](docs/local.md))
 - Cloud SQL through its connectors, with IAM database authentication: the instances a
   permission set names, for now at the addresses ProxyBox learns from the Admin API, a way
   that may change without the definitions changing ([docs/cloudsql.md](docs/cloudsql.md))
@@ -100,5 +102,5 @@ For example, set up a development agent environment like the following:
 # Releases
 
 Each release publishes the ProxyBox image at `ghcr.io/nomeaning777/mondenkind` and attaches
-the CLI for environments, `mondenkind-linux-x86_64`, to its GitHub Release. How releases are
-made: [docs/release.md](docs/release.md).
+the CLI, for Linux and for macOS (`mondenkind-<system>-<architecture>`), to its GitHub Release.
+How releases are made: [docs/release.md](docs/release.md).

@@ -1,0 +1,532 @@
+//! The one ProxyBox behind the local environments: its container, its configuration, and the
+//! networks between it and them.
+//!
+//! Every environment has a network of its own that leads nowhere but to ProxyBox: `internal`,
+//! so that Docker gives it no way out, and with its gateway `isolated`, so that the bridge has
+//! no address on this machine through which an environment would reach what listens here.
+//! ProxyBox joins each, and a network of its own with a way out. What environments send to
+//! ports 80 and 443 and to the raw TCP range is redirected to its transparent listeners, by
+//! rules set from a container that then exits; its ports for this machine (the admin API, and
+//! the ones leading to the environments' SSH) are published on the loopback alone, and closed
+//! to the environments' networks.
+
+use std::time::{Duration, Instant};
+
+use sha2::Digest;
+
+use super::config::{Config, SLOTS, Slot};
+use super::state::Environment;
+use super::{LocalError, docker};
+use crate::client::Client;
+
+/// The label every container, network and volume of `local`'s carries.
+pub const LABEL: &str = "dev.mondenkind.local";
+/// The label of ProxyBox's container that says what it was started with.
+const CONFIG_LABEL: &str = "dev.mondenkind.local.config";
+pub const CONTAINER: &str = "mondenkind-local-proxybox";
+/// ProxyBox's way out.
+const EGRESS: &str = "mondenkind-local-egress";
+/// Keeps ProxyBox's CA, the requests and the record of what was done.
+pub const STATE_VOLUME: &str = "mondenkind-local-state";
+/// The user of the definitions: whoever runs `mondenkind local`.
+pub const USER: &str = "local";
+/// Names an image of ProxyBox's to use instead of the release, for trying a build.
+const IMAGE_ENV: &str = "MONDENKIND_LOCAL_IMAGE";
+const ADMIN_PORT: u16 = 9090;
+/// How long ProxyBox has to answer once started.
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The image the rules and routes are set from, as the tag it is built under.
+fn netfilter_image() -> Result<String, LocalError> {
+    const DOCKERFILE: &str = include_str!("images/netfilter.Dockerfile");
+    build("netfilter", DOCKERFILE, &[])
+}
+
+/// Builds `dockerfile` with `args`, unless it was built before: the tag is made of what it is
+/// built from.
+pub fn build(name: &str, dockerfile: &str, args: &[(&str, String)]) -> Result<String, LocalError> {
+    let tag = image_tag(name, dockerfile, args);
+    if docker::has_image(&tag) {
+        return Ok(tag);
+    }
+    eprintln!("mondenkind: building the image {tag} (the first time only)");
+    let mut command = vec![
+        "build".to_owned(),
+        "--tag".to_owned(),
+        tag.clone(),
+        "--label".to_owned(),
+        LABEL.to_owned(),
+    ];
+    for (key, value) in args {
+        command.extend(["--build-arg".to_owned(), format!("{key}={value}")]);
+    }
+    command.push("-".to_owned());
+    docker::visibly(command, Some(dockerfile.as_bytes()))?;
+    Ok(tag)
+}
+
+fn image_tag(name: &str, dockerfile: &str, args: &[(&str, String)]) -> String {
+    let mut from = dockerfile.to_owned();
+    for (key, value) in args {
+        from.push_str(&format!("\n{key}={value}"));
+    }
+    format!("mondenkind-local-{name}:{}", &digest(&from)[..12])
+}
+
+fn digest(text: &str) -> String {
+    sha2::Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Runs `script` as a shell in the network namespace of `container`, allowed to change it,
+/// and is gone.
+pub fn in_network_of(container: &str, script: &str) -> Result<(), LocalError> {
+    let image = netfilter_image()?;
+    docker::output_with(
+        [
+            "run",
+            "--rm",
+            "--interactive",
+            "--label",
+            LABEL,
+            "--network",
+            &format!("container:{container}"),
+            "--cap-drop",
+            "ALL",
+            "--cap-add",
+            "NET_ADMIN",
+            &image,
+            "sh",
+            "-eu",
+        ],
+        script.as_bytes(),
+    )
+    .map(|_| ())
+}
+
+/// A new SSH key pair, private and public half.
+pub fn ssh_key(comment: &str) -> Result<(String, String), LocalError> {
+    let image = netfilter_image()?;
+    let both = docker::output([
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        &image,
+        "sh",
+        "-euc",
+        "ssh-keygen -q -t ed25519 -N '' -C \"$1\" -f /tmp/key && cat /tmp/key /tmp/key.pub",
+        "sh",
+        comment,
+    ])?;
+    let (private, public) =
+        both.trim_end()
+            .rsplit_once('\n')
+            .ok_or_else(|| LocalError::Docker {
+                command: "ssh-keygen".to_owned(),
+                detail: "it printed no key pair".to_owned(),
+            })?;
+    Ok((format!("{private}\n"), format!("{public}\n")))
+}
+
+/// ProxyBox's image: what the environment variable or the configuration names, else the
+/// release of this CLI's version.
+fn image(config: &Config) -> String {
+    std::env::var(IMAGE_ENV)
+        .ok()
+        .filter(|image| !image.is_empty())
+        .or_else(|| config.proxybox_image.clone())
+        .unwrap_or_else(|| {
+            format!(
+                "ghcr.io/nomeaning777/mondenkind:{}",
+                env!("CARGO_PKG_VERSION")
+            )
+        })
+}
+
+/// `proxybox.toml`. Names are resolved by Docker's resolver, which asks this machine's.
+fn configuration(config: &Config) -> String {
+    let mut text = format!(
+        "# Written by `mondenkind local`.\n\
+         [dns]\nlisten = [\"0.0.0.0:53\"]\nupstream = [\"127.0.0.11:53\"]\n\n\
+         [http]\nlisten = [\"0.0.0.0:3128\"]\n\
+         transparent_tls_listen = [\"0.0.0.0:3443\"]\n\
+         transparent_http_listen = [\"0.0.0.0:3080\"]\n\n\
+         [tcp]\naddresses = \"198.18.0.0/16\"\ntransparent_listen = [\"0.0.0.0:3940\"]\n\n\
+         [api]\nlisten = [\"0.0.0.0:8080\"]\nadmin_listen = [\"0.0.0.0:{ADMIN_PORT}\"]\n\n\
+         [requests]\npending_timeout = \"30m\"\n\n\
+         [state]\npath = \"/var/lib/mondenkind/proxybox.db\"\n",
+    );
+    for index in 0..SLOTS {
+        text.push_str(&format!(
+            "\n[[forward]]\nlisten = \"0.0.0.0:{}\"\nto = \"{}:22\"\n",
+            config.port(index),
+            config.slot(index).environment()
+        ));
+    }
+    text
+}
+
+/// The definitions: one user, who owns every environment and approves for it, and holds the
+/// sets and secrets the configuration says.
+pub fn definitions(config: &Config, environments: &[Environment]) -> String {
+    use toml::{Table, Value};
+
+    let list = |names: &[String]| Value::from(names.to_vec());
+    let secrets: Table = config
+        .all_secrets()
+        .into_iter()
+        .map(|(name, secret)| {
+            let spec = Table::from_iter([
+                ("kind".to_owned(), Value::from(secret.kind)),
+                ("supplied".to_owned(), Value::from(true)),
+            ]);
+            (name, Value::from(spec))
+        })
+        .collect();
+    let user = Table::from_iter([
+        ("permission_sets".to_owned(), list(&config.granted)),
+        (
+            "requestable_permission_sets".to_owned(),
+            list(&config.requestable),
+        ),
+        ("secrets".to_owned(), Value::from(secrets)),
+    ]);
+    let environments: Table = environments
+        .iter()
+        .map(|environment| {
+            let addresses = config.slot(environment.slot).addresses();
+            let spec = Table::from_iter([
+                ("owner".to_owned(), Value::from(format!("user:{USER}"))),
+                ("addresses".to_owned(), list(&addresses)),
+            ]);
+            (environment.name.clone(), Value::from(spec))
+        })
+        .collect();
+    Table::from_iter([
+        (
+            "permission_sets".to_owned(),
+            Value::from(config.permission_sets.clone()),
+        ),
+        (
+            "users".to_owned(),
+            Value::from(Table::from_iter([(USER.to_owned(), Value::from(user))])),
+        ),
+        ("environments".to_owned(), Value::from(environments)),
+    ])
+    .to_string()
+}
+
+/// The rules in ProxyBox's network namespace, the same however often they are set. For
+/// connections from the environments' range: ports 80 and 443, the raw TCP range and Cloud
+/// SQL's port are led to the transparent listeners; what ProxyBox serves environments is
+/// open, and nothing else of it; nothing is forwarded, for anyone.
+fn rules(config: &Config) -> String {
+    format!(
+        "iptables-restore --noflush <<'RULES'\n\
+         *nat\n\
+         :MONDENKIND - [0:0]\n\
+         -A MONDENKIND -p tcp --dport 443 -j REDIRECT --to-ports 3443\n\
+         -A MONDENKIND -p tcp --dport 80 -j REDIRECT --to-ports 3080\n\
+         -A MONDENKIND -d 198.18.0.0/16 -p tcp -j REDIRECT --to-ports 3940\n\
+         -A MONDENKIND -p tcp --dport 3307 -j REDIRECT --to-ports 3940\n\
+         COMMIT\n\
+         *filter\n\
+         :FORWARD DROP [0:0]\n\
+         :MONDENKIND - [0:0]\n\
+         -A MONDENKIND -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n\
+         -A MONDENKIND -p udp --dport 53 -j ACCEPT\n\
+         -A MONDENKIND -p tcp -m multiport --dports 53,3080,3128,3443,3940,8080 -j ACCEPT\n\
+         -A MONDENKIND -p icmp --icmp-type echo-request -j ACCEPT\n\
+         -A MONDENKIND -j DROP\n\
+         COMMIT\n\
+         RULES\n\
+         iptables -t nat -C PREROUTING -s {subnet} -j MONDENKIND 2>/dev/null \
+         || iptables -t nat -A PREROUTING -s {subnet} -j MONDENKIND\n\
+         iptables -C INPUT -s {subnet} -j MONDENKIND 2>/dev/null \
+         || iptables -I INPUT -s {subnet} -j MONDENKIND\n",
+        subnet = config.subnet
+    )
+}
+
+/// The network of an environment's.
+pub fn network(index: u8) -> String {
+    format!("mondenkind-local-{index}")
+}
+
+/// Makes the network of slot `index`, unless it is there, and has ProxyBox on it.
+pub fn connect(config: &Config, index: u8) -> Result<(), LocalError> {
+    let name = network(index);
+    let slot = config.slot(index);
+    if !docker::succeeds(["network", "inspect", &name]) {
+        create_network(&name, slot)?;
+    }
+    let joined = docker::output([
+        "container",
+        "inspect",
+        "--format",
+        &format!(
+            "{{{{with index .NetworkSettings.Networks {name:?}}}}}{{{{.IPAddress}}}}{{{{end}}}}"
+        ),
+        CONTAINER,
+    ])?;
+    if joined.is_empty() {
+        docker::output([
+            "network",
+            "connect",
+            "--ip",
+            &slot.proxybox().to_string(),
+            &name,
+            CONTAINER,
+        ])
+        .map_err(|error| match error {
+            LocalError::Docker { detail, .. } if detail.contains("no configured subnet") => {
+                LocalError::OtherSubnet
+            }
+            other => other,
+        })?;
+    }
+    Ok(())
+}
+
+fn create_network(name: &str, slot: Slot) -> Result<(), LocalError> {
+    docker::output([
+        "network",
+        "create",
+        "--internal",
+        "--ipv6=false",
+        "--opt",
+        "com.docker.network.bridge.gateway_mode_ipv4=isolated",
+        "--subnet",
+        &slot.network(),
+        "--gateway",
+        &slot.gateway().to_string(),
+        "--ip-range",
+        &slot.others(),
+        "--label",
+        LABEL,
+        name,
+    ])
+    .map(|_| ())
+    .map_err(|error| match error {
+        LocalError::Docker { detail, .. } if detail.contains("overlaps") => LocalError::Subnet {
+            network: slot.network(),
+            detail,
+        },
+        other => other,
+    })
+}
+
+/// Starts ProxyBox unless it runs with this configuration already, and sets its rules. An
+/// earlier one with another configuration is replaced; its state is kept, and the
+/// environments there are stay connected.
+pub fn start(config: &Config, environments: &[Environment]) -> Result<(), LocalError> {
+    let image = image(config);
+    if !docker::has_image(&image) {
+        docker::visibly(["pull", &image], None)?;
+    }
+    let id = docker::output(["image", "inspect", "--format", "{{.Id}}", &image])?;
+    let text = configuration(config);
+    let started_with = digest(&format!("{id}\n{text}"));
+    let label = docker::output([
+        "container",
+        "inspect",
+        "--format",
+        &format!("{{{{index .Config.Labels {CONFIG_LABEL:?}}}}}"),
+        CONTAINER,
+    ]);
+    if label.ok().as_deref() != Some(&started_with) || !docker::is_running(CONTAINER) {
+        create(config, &image, &text, &started_with)?;
+    }
+    // Set again however ProxyBox came to run: a container started again has none of them, and
+    // without them an environment reaches nothing.
+    in_network_of(CONTAINER, &rules(config))?;
+    for environment in environments {
+        connect(config, environment.slot)?;
+    }
+    Ok(())
+}
+
+fn create(
+    config: &Config,
+    image: &str,
+    configuration: &str,
+    started_with: &str,
+) -> Result<(), LocalError> {
+    if !docker::succeeds(["network", "inspect", EGRESS]) {
+        docker::output([
+            "network",
+            "create",
+            "--label",
+            LABEL,
+            // Within the smallest MTU on the way out: with a larger one, the first handshake
+            // with a host stalls wherever path-MTU discovery has to find it.
+            "--opt",
+            "com.docker.network.driver.mtu=1280",
+            EGRESS,
+        ])?;
+    }
+    docker::output(["volume", "create", "--label", LABEL, STATE_VOLUME])?;
+    let _ = docker::output(["container", "rm", "--force", CONTAINER]);
+    let last = config.port(SLOTS - 1);
+    docker::output([
+        "container",
+        "create",
+        "--name",
+        CONTAINER,
+        "--label",
+        LABEL,
+        "--label",
+        &format!("{CONFIG_LABEL}={started_with}"),
+        "--network",
+        EGRESS,
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--sysctl",
+        "net.ipv4.ip_unprivileged_port_start=0",
+        // Nothing is routed through this container, whether or not its rules are set.
+        "--sysctl",
+        "net.ipv4.ip_forward=0",
+        "--volume",
+        &format!("{STATE_VOLUME}:/var/lib/mondenkind"),
+        "--publish",
+        &format!("127.0.0.1::{ADMIN_PORT}"),
+        "--publish",
+        &format!("127.0.0.1:{0}-{last}:{0}-{last}", config.ssh_port),
+        image,
+    ])?;
+    docker::write(CONTAINER, "/etc/mondenkind/proxybox.toml", configuration)?;
+    docker::output(["container", "start", CONTAINER])
+        .map(|_| ())
+        .map_err(|error| match error {
+            LocalError::Docker { detail, .. }
+                if detail.contains("already allocated") || detail.contains("already in use") =>
+            {
+                LocalError::Ports {
+                    first: config.ssh_port,
+                    last,
+                    detail,
+                }
+            }
+            other => other,
+        })
+}
+
+/// The admin API of the ProxyBox that runs, with its token. The token stays in ProxyBox's
+/// volume, which takes Docker to read, and in the memory of whoever asked.
+pub fn admin() -> Result<Client, LocalError> {
+    if !docker::is_running(CONTAINER) {
+        return Err(LocalError::NoProxyBox);
+    }
+    let token = docker::output([
+        "container",
+        "exec",
+        CONTAINER,
+        "cat",
+        "/var/lib/mondenkind/admin.token",
+    ])?;
+    let address = docker::output(["container", "port", CONTAINER, &ADMIN_PORT.to_string()])?;
+    let address = address.lines().next().unwrap_or_default();
+    let endpoint = format!("http://{address}")
+        .parse()
+        .map_err(|_| LocalError::Docker {
+            command: "docker container port".to_owned(),
+            detail: format!("{address:?} is no address"),
+        })?;
+    Ok(Client::new(endpoint).with_token(&token)?)
+}
+
+/// Waits for ProxyBox to answer, and returns its admin API.
+pub async fn ready() -> Result<Client, LocalError> {
+    let started = Instant::now();
+    loop {
+        let error = match admin() {
+            Ok(client) => match client.approvers_requests(Some("pending")).await {
+                Ok(_) => return Ok(client),
+                Err(error) => LocalError::from(error),
+            },
+            Err(error) => error,
+        };
+        if !docker::is_running(CONTAINER) || started.elapsed() > START_TIMEOUT {
+            let logs = docker::command(["logs", "--tail", "20", CONTAINER])
+                .output()
+                .map(|output| {
+                    let text = [output.stdout, output.stderr].concat();
+                    String::from_utf8_lossy(&text).into_owned()
+                })
+                .unwrap_or_default();
+            return Err(LocalError::NotReady {
+                detail: error.to_string(),
+                logs,
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Removes ProxyBox and its network; its state with it when `volumes`.
+pub fn stop(volumes: bool) -> Result<(), LocalError> {
+    let _ = docker::output(["container", "rm", "--force", CONTAINER]);
+    let _ = docker::output(["network", "rm", EGRESS]);
+    if volumes {
+        docker::output(["volume", "rm", "--force", STATE_VOLUME])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_image_is_built_again_when_what_it_is_built_from_changed() {
+        let tag = |dockerfile, uid: &str| image_tag("x", dockerfile, &[("UID", uid.to_owned())]);
+        assert_eq!(tag("FROM a", "1000"), tag("FROM a", "1000"));
+        assert_ne!(tag("FROM a", "1000"), tag("FROM a", "1001"));
+        assert_ne!(tag("FROM a", "1000"), tag("FROM b", "1000"));
+        assert!(tag("FROM a", "1000").starts_with("mondenkind-local-x:"));
+    }
+
+    #[test]
+    fn every_slot_has_a_port_that_leads_to_its_ssh() {
+        let text = configuration(&Config::default());
+        let parsed: toml::Table = text.parse().unwrap();
+        let forwards = parsed["forward"].as_array().unwrap();
+        assert_eq!(forwards.len(), usize::from(SLOTS));
+        assert_eq!(forwards[1]["listen"].as_str(), Some("0.0.0.0:2201"));
+        assert_eq!(forwards[1]["to"].as_str(), Some("10.213.0.19:22"));
+    }
+
+    #[test]
+    fn the_definitions_have_one_user_whose_environments_are_the_containers() {
+        let config: Config = toml::from_str(
+            "granted = [\"builtin:github\", \"mine\"]\nrequestable = []\n\
+             [permission_sets.mine]\ndomains = [\"example.com\"]\n",
+        )
+        .unwrap();
+        let environments = [Environment::new("app", 0, "/src/app".into())];
+        let definitions: toml::Table = definitions(&config, &environments).parse().unwrap();
+        let user = &definitions["users"][USER];
+        assert_eq!(user["permission_sets"][1].as_str(), Some("mine"));
+        assert_eq!(user["secrets"]["github"]["supplied"].as_bool(), Some(true));
+        let app = &definitions["environments"]["app"];
+        assert_eq!(app["owner"].as_str(), Some("user:local"));
+        assert_eq!(app["addresses"][0].as_str(), Some("10.213.0.3/32"));
+        assert_eq!(
+            definitions["permission_sets"]["mine"]["domains"][0].as_str(),
+            Some("example.com")
+        );
+    }
+
+    #[test]
+    fn the_rules_name_the_environments_range() {
+        let config: Config = toml::from_str("subnet = \"10.9.8.0/24\"").unwrap();
+        let rules = rules(&config);
+        assert!(rules.contains("-A PREROUTING -s 10.9.8.0/24 -j MONDENKIND"));
+        assert!(rules.contains("-I INPUT -s 10.9.8.0/24 -j MONDENKIND"));
+    }
+}

@@ -1,0 +1,263 @@
+# Local environments
+
+`mondenkind local` runs an agent in a container on your own machine, with ProxyBox in another
+container beside it. It needs Docker and, for GitHub, `gh`; no Tailscale, no cluster and no
+definitions to write.
+
+```sh
+cd ~/src/app
+mondenkind local up            # ProxyBox, and an environment for this repository
+mondenkind local run -- claude # or codex, or bash
+mondenkind local down          # removes the environment, and ProxyBox with the last one
+```
+
+It is for a person who works with an agent, and gives them three things:
+
+- **What the agent connects to is what you allowed.** The environment has no way out but
+  ProxyBox, which resolves and lets through the destinations of its permission sets alone.
+- **Tokens stay outside.** ProxyBox puts your GitHub login into the requests to GitHub; inside,
+  there is only a placeholder.
+- **More is allowed on the spot.** The agent asks with `mondenkind request`, a notification
+  appears on your desktop, and one click decides.
+
+It is a safety valve and not a wall: the agent shares your repository and your machine's kernel.
+Read [what it does not protect](#what-it-does-not-protect) before relying on it. For agents that
+run on their own, use an isolated machine with ProxyBox as its gateway ([README](../README.md)).
+
+## What it needs
+
+- Docker Engine 28 or later, or Docker Desktop with one: its networks can be isolated from your
+  machine. Linux, macOS and Windows with WSL; in WSL, run the Linux CLI.
+- The CLI, from the [release](https://github.com/nomeaning777/mondenkind/releases):
+  `mondenkind-linux-x86_64`, `mondenkind-linux-aarch64`, `mondenkind-darwin-aarch64` (Apple
+  silicon) or `mondenkind-darwin-x86_64`. Put it on your `PATH` as `mondenkind`. On macOS,
+  download it with `curl` or `gh release download`: macOS refuses to start one a browser
+  downloaded, as it is not signed with a developer's certificate.
+- `gh`, logged in (`gh auth login`), for GitHub.
+- On Linux, `notify-send` (libnotify) for notifications. Without it, requests are decided in a
+  terminal.
+
+Everything else is an image: ProxyBox's is the release of the CLI's own version, and the others
+are built on your machine the first time.
+
+Inside an environment `mondenkind local` refuses to run: it is for the machine around it.
+
+## Commands
+
+| Command                                 | What it does                                                                   |
+| --------------------------------------- | ------------------------------------------------------------------------------ |
+| `mondenkind local up`                   | makes the environment of the repository you are in, or has it run again        |
+| `mondenkind local run -- <command>`     | runs a command inside, in the same directory; a shell without one              |
+| `mondenkind local ssh`                  | logs in over SSH                                                               |
+| `mondenkind local ssh-config`           | prints the environments for `~/.ssh/config`                                    |
+| `mondenkind local status`               | lists the environments, with how to log in to each                             |
+| `mondenkind local requests`             | lists what was asked for; `approve <id>`, `deny <id>` and `revoke <id>` decide |
+| `mondenkind local down`                 | removes the environment and what was approved for it; `--all` removes all      |
+| `mondenkind local down --all --volumes` | also the agents' logins, and ProxyBox's CA and its records                     |
+
+`up` can be run again at any time, and has to be after a reboot. The repository is mounted at the
+same path as outside (a `devcontainer.json` decides for itself), so that what you and the agent
+say about files is the same. A git worktree works too: the repository it belongs to is mounted
+with it. There can be 16 environments at a time.
+
+## What an environment may reach
+
+From the start: GitHub with your login, Claude Code's and Codex's services, VSCode's server and
+extensions, and the registries of Node, Python, Rust, Go, Ruby and mise and the packages of Debian
+and Ubuntu, which are fetched from only. They are [built-in sets](builtin-sets.md); GitHub's is
+`builtin:github`, and your login can do inside what it can do outside: its permissions are not
+narrowed.
+
+For anything else, the agent is refused and told to ask:
+
+```sh
+mondenkind env-log                                                   # what was refused
+mondenkind request --domain example.com --reason "read the docs" --for 1h --wait
+```
+
+A notification shows what is asked for and why, with the choices **Allow for 1h** (what was asked,
+or an hour), **Allow this session** (until the environment is removed) and **Deny**. Closing it
+decides nothing. The same in a terminal:
+
+```sh
+mondenkind local requests                        # newest last
+mondenkind local requests approve <id> --for 8h  # without --for: what was asked, or this session
+mondenkind local requests revoke <id>            # stops at once
+```
+
+A request that is too long to be shown whole has no button that allows it: look at it in the
+terminal first. A request nobody decides expires after 30 minutes.
+
+The notification is `notify-send`'s on Linux, a dialog on macOS, and a message box of Windows's
+from WSL.
+
+## Configuration
+
+None is needed. `~/.config/mondenkind/local.toml` changes what every environment gets:
+
+```toml
+# In place of the defaults above: what every environment may reach from the start.
+granted = ["builtin:github", "builtin:claude-code", "builtin:node", "cloud"]
+# What an environment may ask for by name. Single domains it can always ask for.
+requestable = ["builtin:rust"]
+
+# Permission sets of your own, written as in docs/sandbox.md.
+[permission_sets.cloud]
+domains = ["storage.googleapis.com"]
+secrets = ["gcloud"]
+inject = [
+  { secret = "gcloud", domain = "storage.googleapis.com", header = "Authorization", format = "Bearer {value}" },
+]
+
+# A secret is what a command on this machine prints.
+[secrets.gcloud]
+command = ["gcloud", "auth", "print-access-token"]
+cache = "5m" # how long ProxyBox uses it before the command is run again
+
+# Directories of this machine's for the agents' logins and settings, in place of volumes.
+[mounts]
+claude = "~/.claude"
+codex = "~/.codex"
+
+# Added to every image a devcontainer.json names.
+[devcontainer_features]
+"ghcr.io/anthropics/devcontainer-features/claude-code:1" = {}
+```
+
+Further keys: `image` (the image of environments without a `devcontainer.json`; it needs a shell
+and the `ca-certificates` package, and `openssh-server` for SSH), `proxybox_image`, `ssh_port`
+(the first of 16 ports, 2200) and `subnet` (a /24 that nothing else on your machine uses,
+10.213.0.0/24).
+
+The sets, the secrets, `proxybox_image` and `ssh_port` apply with the next `mondenkind local up`;
+`image`, `[mounts]` and `[devcontainer_features]` when the environment is made anew (`down`, then
+`up`); `subnet` when all are (`down --all`). The file is yours alone: a repository cannot bring
+one, since an agent that may write to the repository would then decide what it is allowed.
+
+### Secrets
+
+GitHub's is the output of `gh auth token`, run on your machine when a request needs it and kept in
+ProxyBox's memory for 5 minutes. A secret of `[secrets]` works the same way: a process that `up`
+leaves running on your machine runs the command when ProxyBox asks for it. ProxyBox writes none
+of them down. Inside, a secret can be used as its permission set says and cannot be read
+(`mondenkind secret get` is refused). When a command fails, the request gets a 502 that says which
+program failed, and what it printed is in `~/.local/state/mondenkind/local/resident.log`.
+
+To use another token for GitHub than your login, one with fewer permissions for instance:
+
+```toml
+[secrets.github]
+command = ["pass", "show", "github/agents"]
+kind = "github-token"
+```
+
+### Claude Code and Codex
+
+The agents log in inside: run `claude` and follow `/login`, or `codex login --device-auth`, since
+Codex's other login waits for your browser on a port of the environment's. Their directories (`~/.claude`,
+`~/.codex`) are Docker volumes that all local environments share, so one login is enough, and it
+survives `down`. With `[mounts]` they are directories of your machine instead, which the agent may
+write to; on macOS, Claude Code keeps its login in the Keychain, so log in inside once
+nevertheless. Unlike GitHub's, these logins can be read inside.
+
+## devcontainer.json
+
+When the repository has a `devcontainer.json`, the environment is made from it by the official
+`devcontainer` CLI: the one you have installed, or else one in an image built on your machine.
+Features, Compose files and `remoteEnv` work as they do there. What differs:
+
+- **The network** is ProxyBox's. Network options of `runArgs` and published ports are left out, with
+  a warning. All services of a Compose file are on the one network, and go out through ProxyBox
+  with the same permissions.
+- **The image is built**, and features are installed, on your machine's own network. What runs in
+  the container from `onCreateCommand` on, `postCreateCommand` for instance, goes through ProxyBox.
+  Where that is refused something it needs, `up` says so; allow it, and run `up` again.
+- **An SSH server** is added to the image (the feature `sshd`), which works on Debian, Ubuntu and
+  the like. Use `--no-ssh` for other images.
+- **The agents** are not: add them in the repository, or for yourself with
+  `[devcontainer_features]`.
+
+The repository itself is not changed. `--devcontainer <file>` chooses among several, and
+`--no-devcontainer` uses the default image.
+
+`up` warns of what gives an environment more than it should have: a mounted `docker.sock`,
+`~/.ssh`, `~/.config/gh` or the like, `privileged`, and an `initializeCommand`, which runs on your
+machine. It does not refuse them: the file is yours to trust. Remove the mounts you do not need;
+for GitHub none is needed.
+
+## SSH and VSCode
+
+Each environment answers SSH on a port of `127.0.0.1`, from 2200 on, which only your machine
+reaches. Your public keys (`~/.ssh/*.pub`, and those of your SSH agent) log in, with nothing to
+set up:
+
+```sh
+ssh -p 2200 dev@localhost   # `mondenkind local status` says the port and the user
+```
+
+The host key is the same for every local environment. To have a name for each, and for
+VSCode's Remote-SSH, which reads the same file:
+
+```sh
+mondenkind local ssh-config >> ~/.ssh/config
+ssh mondenkind-app
+```
+
+VSCode's server and the extensions of its marketplace are let through. VSCode on Windows uses the
+keys of Windows: put their public half into `~/.ssh` in WSL, then run `up` again.
+
+`mondenkind local ssh` works without a key of your own, with one it makes.
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph machine["Your machine"]
+    cli["mondenkind local<br>(resident process)"]
+    subgraph docker["Docker"]
+      env["environment"] -- "its own isolated network" --> proxybox["ProxyBox"]
+    end
+    cli -- "admin API, on 127.0.0.1:<br>requests, secrets' values" --> proxybox
+  end
+  proxybox --> internet["allowed destinations"]
+```
+
+- Every environment has a Docker network of its own with ProxyBox and nothing else on it:
+  `internal`, and with an `isolated` gateway, so that not even your machine can be reached. Its
+  default route and its resolver are ProxyBox's. Ports 80 and 443 and the [raw TCP](tcp.md)
+  destinations are redirected to ProxyBox's transparent listeners, so that nothing has to be told
+  of a proxy.
+- ProxyBox's admin API is published on a port of `127.0.0.1`. Its token is in ProxyBox's volume,
+  and its rules close the port to the environments.
+- The resident process asks ProxyBox for pending requests and for the secrets it needs. Nothing
+  listens on your machine for it. It ends with the last environment.
+- SSH arrives at a port of ProxyBox's that leads to the environment (`[[forward]]` in
+  `proxybox.toml`). Environments cannot use these ports.
+
+The containers, networks and volumes are named `mondenkind-local-*` and carry the label
+`dev.mondenkind.local`. What the CLI keeps is in `~/.local/state/mondenkind/local/`.
+
+## What it does not protect
+
+- **Your repository.** It is mounted to be written to, its `.git` included. A hook or a
+  `devcontainer.json` the agent wrote runs on your machine when you use git or `up` there: look at
+  what changed, as you would with a pull request.
+- **What your GitHub login may do.** The agent cannot read the token, and can do with it whatever
+  it allows, in every repository it reaches.
+- **The agents' own logins**, which are inside, shared by all local environments.
+- **The kernel.** An environment is an ordinary container; whoever breaks out of it is on your
+  machine. One that is privileged or has `docker.sock` need not break out.
+- **What leaves through what is allowed.** A destination that takes uploads, GitHub first of all,
+  can be sent whatever the agent reads.
+
+## Troubleshooting
+
+| What you see                                     | What to do                                                                                                   |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| `is not running`, after a reboot                 | `mondenkind local up`                                                                                        |
+| GitHub answers with a 502                        | `gh auth token` fails on your machine, or the resident process is gone: `mondenkind local status` says which |
+| no notification                                  | `mondenkind local requests`; on Linux, `notify-send hello` has to show something                             |
+| `something here uses 10.213.0.0/24 already`      | set `subnet`                                                                                                 |
+| `one of the ports 2200 to 2215 is taken`         | set `ssh_port`                                                                                               |
+| `no system certificate store found`              | install `ca-certificates` in the image                                                                       |
+| volumes of a Compose file are there after `down` | they are kept, as the project's data: `docker volume ls`, then `docker volume rm`                            |

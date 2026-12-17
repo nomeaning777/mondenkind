@@ -89,6 +89,11 @@ pub struct SetupArgs {
     /// Steps to leave out; repeatable.
     #[arg(long, value_name = "STEP", value_enum)]
     pub skip: Vec<Step>,
+    /// This machine's network already leads ports 80 and 443 and the raw TCP range to
+    /// ProxyBox, its default gateway (a container of `mondenkind local`'s, say): no proxy
+    /// variables, and the steps redirect and relay are left out.
+    #[arg(long)]
+    pub gateway: bool,
     /// The run at boot: the same, but quiet about what did not change.
     #[arg(long)]
     pub refresh: bool,
@@ -144,7 +149,8 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
     let api = client.endpoint();
     let root = &args.root;
     let mut report = Report::default();
-    let wanted = |step: Step| !args.skip.contains(&step);
+    let led = |step: Step| args.gateway && matches!(step, Step::Redirect | Step::Relay);
+    let wanted = |step: Step| !args.skip.contains(&step) && !led(step);
 
     if wanted(Step::Cli) {
         match std::env::var(REPLACED) {
@@ -186,7 +192,7 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
     // environment file needs the proxy variables, and only a redirect seen in place counts.
     // A failure here still lets the file get them before setup reports it.
     let mut redirect_failure = None;
-    let mut redirected = false;
+    let mut redirected = args.gateway && web_is_redirected(&setup);
     if wanted(Step::Redirect) {
         match redirect(&setup, root) {
             Ok((done, web)) => {
@@ -1108,6 +1114,9 @@ fn boot_unit(api: &str, args: &SetupArgs) -> String {
     for step in &args.skip {
         command.push_str(&format!(" --skip {}", step.name()));
     }
+    if args.gateway {
+        command.push_str(" --gateway");
+    }
     format!(
         "[Unit]\n\
 Description=Keep this machine set up for mondenkind ProxyBox (CLI, CA, skills)\n\
@@ -1296,7 +1305,7 @@ fn root_is_system(root: &Path) -> bool {
     root == Path::new("/")
 }
 
-fn which(binary: &str) -> Option<PathBuf> {
+pub(crate) fn which(binary: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|paths| {
         std::env::split_paths(&paths)
             .chain([PathBuf::from("/usr/sbin"), PathBuf::from("/sbin")])
@@ -2018,6 +2027,7 @@ SSH_AUTH_SOCK=/tmp/forwarded; __mondenkind_load; echo "another's: $SSH_AUTH_SOCK
         let args = SetupArgs {
             user: Some("ubuntu".into()),
             skip: vec![Step::UserServices],
+            gateway: false,
             refresh: false,
             root: PathBuf::from("/"),
         };
@@ -2026,6 +2036,12 @@ SSH_AUTH_SOCK=/tmp/forwarded; __mondenkind_load; echo "another's: $SSH_AUTH_SOCK
             unit.contains("--user ubuntu --skip user-services\n"),
             "{unit}"
         );
+        let led = SetupArgs {
+            gateway: true,
+            ..args
+        };
+        let unit = boot_unit("http://10.43.0.53:8080", &led);
+        assert!(unit.contains("--skip user-services --gateway\n"), "{unit}");
         // What the boot unit says is what the command line takes.
         use clap::ValueEnum;
         assert_eq!(
