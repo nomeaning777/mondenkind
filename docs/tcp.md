@@ -45,6 +45,10 @@ mondenkind request --tcp 203.0.113.5:1337 --reason "the CTF's pwn 100" --for 6h 
 nc 203.0.113.5 1337
 ```
 
+`203.0.113.5` stands for the server's own address, here and in the examples: write the one
+you were given. It is from a range kept for documentation, which is not on the internet, so
+that definitions and requests that name it unchanged are refused.
+
 Such a request is approved, runs out, is revoked and given back as any other.
 
 - The grant is for that one address, on those ports. Addresses and names do not stand for
@@ -54,6 +58,11 @@ Such a request is approved, runs out, is revoked and given back as any other.
   cloud's metadata service among them) or any other that is not on the internet is refused
   in the definitions and in requests, as it is when a name resolves to one. There are no
   ranges of addresses: each is named.
+- Some addresses are in a public range and still not the internet's, where a network uses
+  such a range as its own. A grant for one changes nothing: an environment's address (in
+  its `addresses`) is not reached by address at all, a Cloud SQL instance's in its VPC, once
+  ProxyBox has learnt it ([cloudsql.md](cloudsql.md)), takes a `cloudsql` grant, and one
+  that ProxyBox handed out for a name stands for that name.
 - Prefer the name where there is one. An address says little to whoever approves, and
   ProxyBox does not follow the server when it moves.
 - Ports 443 and 80 of an address are led to the transparent HTTP(S) proxy, like those of any
@@ -61,6 +70,23 @@ Such a request is approved, runs out, is revoked and given back as any other.
   nothing does, since TLS to an address carries no name to tell the server by. The forward
   proxy takes both ports as raw TCP: `curl -p -x http://proxybox:3128 ...`,
   `nc -X connect -x proxybox:3128 203.0.113.5 443`.
+
+### Upgrading a ProxyBox from before addresses
+
+Up to 0.5.0 an address in a `tcp` rule was taken and did nothing. Look through the definitions
+for such rules before upgrading:
+
+- One with an address that is not public is now an error. The definitions are refused when they
+  are next applied, and a ProxyBox that applies them as it starts (`run --apply`, as in
+  `examples/compose`) does not start until the rule is taken out.
+- One with a public address takes effect at once, without being applied again: a set in the
+  store grants the address from the first start on, and so does a request for one that was
+  approved and has not run out.
+
+The environment's network has to lead such connections to ProxyBox too
+([below](#reaching-the-host)).
+
+### Other environments
 
 Another environment is no host and takes no `tcp` grant. It is reached under a name of
 ProxyBox's own, by the same ways as below, where its own definition and the other's sets say
@@ -112,7 +138,10 @@ ProxyBox as well:
 - When it is not, `mondenkind setup` writes a rule that leads connections to every public
   address to the relay, and leaves private networks (containers' in the environment, say)
   alone. A machine set up by an earlier version gets it when it next boots, or from
-  `mondenkind setup`.
+  `mondenkind setup`. ProxyBox may be at a public address itself, and its name may come to
+  resolve to another: the rules leave the relay's own connections alone by the mark they carry
+  (`SO_MARK`, for which the service has `CAP_NET_ADMIN`), and the relay passes other
+  connections to ProxyBox's address straight on.
 
 A connection to an address that no grant names thus reaches ProxyBox and is refused there: the
 client sees it open and close at once, and `mondenkind env-log` has the address and the port
