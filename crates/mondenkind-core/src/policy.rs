@@ -1,7 +1,7 @@
 //! The policy: every environment, permission set and grant, and the questions asked of them.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
@@ -1928,6 +1928,29 @@ impl Policy {
             .find(|grant| self.allows_tcp(&grant.permission, name, port))
             .map(Decision::Allow)
             .unwrap_or(Decision::Deny(DenyReason::NoMatchingGrant))
+    }
+
+    /// The grant that lets `environment` open a raw TCP connection to `address` on `port` now:
+    /// a `tcp` grant for that very address. No grant for names answers here, whatever the
+    /// names resolve to.
+    pub fn tcp_address_decision(
+        &self,
+        environment: &EnvironmentId,
+        address: Ipv4Addr,
+        port: u16,
+        now: Timestamp,
+    ) -> Decision {
+        let Some(environment) = self.environment(environment) else {
+            return Decision::Deny(DenyReason::UnknownEnvironment);
+        };
+        self.effective_grants(environment, now)
+            .find(|grant| {
+                grant
+                    .permission
+                    .tcp()
+                    .is_some_and(|access| access.allows_address(address, port))
+            })
+            .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
     }
 
     /// The grant under which `environment` may look the environment `other` up by name now:
@@ -4406,6 +4429,63 @@ mod tests {
                 .cloudsql_decision(&dev.id, &other, now())
                 .is_allowed()
         );
+    }
+
+    #[test]
+    fn an_address_is_reached_by_a_grant_for_it_alone_held_or_asked_for() {
+        let tcp = |host: &str, ports: &str| {
+            Permission::Tcp(crate::TcpAccess::from_parts(host, &[ports.to_owned()]).unwrap())
+        };
+        let (held, asked) = (Ipv4Addr::new(192, 0, 2, 10), Ipv4Addr::new(192, 0, 2, 20));
+        let sets = vec![
+            PermissionSet::new(set_id("ctf"), vec![tcp("192.0.2.10", "1337")]),
+            // Every name there is, on every port: no address.
+            PermissionSet::new(set_id("names"), vec![tcp("regex:.*", "1-65535")]),
+        ];
+        let mut dev = IsolatedEnvironment::new(env_id("dev"), user("alice"));
+        dev.addresses.insert("10.0.0.5/32".parse().unwrap());
+        let mut policy = Policy::new(
+            sets,
+            BTreeMap::from([(
+                user("alice"),
+                Attachment {
+                    granted: vec![set_id("ctf"), set_id("names")],
+                    requestable: Vec::new(),
+                    selectable: Vec::new(),
+                },
+            )]),
+            vec![dev.clone()],
+        )
+        .unwrap();
+        let allowed = |policy: &Policy, address, port, at| {
+            policy
+                .tcp_address_decision(&dev.id, address, port, at)
+                .is_allowed()
+        };
+        assert!(allowed(&policy, held, 1337, now()));
+        assert!(!allowed(&policy, held, 1338, now()));
+        assert!(!allowed(&policy, asked, 1337, now()));
+        assert!(
+            !policy
+                .tcp_address_decision(&env_id("nobody"), held, 1337, now())
+                .is_allowed()
+        );
+        // Another is asked for, by itself, and is in force for as long as was approved.
+        policy
+            .submit_request(request(
+                "r1",
+                "dev",
+                vec![RequestedItem::Permission(tcp("192.0.2.20", "31337"))],
+            ))
+            .unwrap();
+        assert!(!allowed(&policy, asked, 31337, now()));
+        let end = now() + SignedDuration::from_mins(30);
+        policy
+            .approve_request(&request_id("r1"), &alice(), now(), Some(end))
+            .unwrap();
+        assert!(allowed(&policy, asked, 31337, now()));
+        assert!(!allowed(&policy, asked, 1337, now()));
+        assert!(!allowed(&policy, asked, 31337, end));
     }
 
     /// `dev`, alice's: the set `staging` held, and `prod-db` (which gives `staging` too) and

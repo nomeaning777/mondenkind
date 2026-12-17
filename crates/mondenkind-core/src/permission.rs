@@ -30,9 +30,9 @@ pub enum Permission {
     },
     /// Call the tools of a relayed MCP server, within the access's limits.
     Mcp(McpAccess),
-    /// Open raw TCP connections to the matching hosts on the listed ports; nothing inside is
-    /// checked. On ports 80 and 443 the HTTP(S) rules come first wherever an `Http` grant
-    /// covers the host.
+    /// Open raw TCP connections to the matching hosts, or to one address, on the listed
+    /// ports; nothing inside is checked. On ports 80 and 443 the HTTP(S) rules come first
+    /// wherever an `Http` grant covers the host.
     Tcp(TcpAccess),
     /// Take a role towards GCP: ProxyBox issues the environment tokens that carry it, and the
     /// workload identity pool decides what the role may do. Nothing is reached through it;

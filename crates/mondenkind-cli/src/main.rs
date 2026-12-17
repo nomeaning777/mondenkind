@@ -177,7 +177,9 @@ struct RequestArgs {
     /// A relayed MCP server to ask for, every tool or `server:tool,tool`; repeatable.
     #[arg(long = "mcp", value_name = "SERVER[:TOOLS]", group = "items")]
     mcp: Vec<String>,
-    /// Raw TCP to a host on ports, as `host:22` or `host:22,6000-6010`; repeatable.
+    /// Raw TCP to a host on ports, as `host:22` or `host:22,6000-6010`; repeatable. The
+    /// host is a name, or the public IPv4 address of a server that has none
+    /// (`198.51.100.7:1337`).
     #[arg(long = "tcp", value_name = "HOST:PORTS", group = "items")]
     tcp: Vec<String>,
     /// A role towards GCP to ask for, by name; repeatable. See `mondenkind gcp` for the
@@ -2699,6 +2701,36 @@ mod tests {
             "user:alice/github-token      github-token  not handed out  from set:github  -> api.github.com Authorization as mondenkind-injected:bot, uploads.github.com Authorization POST,PUT /repos/** always  PAT\n\
              group:infra/app              opaque  readable  from request:r1 until 2026-11-06T05:00:00Z  {repositories=x/*}\n\
              user:alice/temporary-pulumi  opaque  not handed out  temporary  from request:r2 until 2026-11-06T07:00:00Z  -> api.pulumi.com Authorization\n"
+        );
+    }
+
+    #[test]
+    fn raw_tcp_is_asked_for_by_name_or_by_address() {
+        let cli = Cli::try_parse_from([
+            "mondenkind",
+            "request",
+            "--tcp",
+            "198.51.100.7:1337",
+            "--tcp",
+            "db.example.com:22,6000-6010",
+            "--reason",
+            "pwn 100",
+        ])
+        .unwrap();
+        let Command::Request(args) = cli.command else {
+            panic!("not request: {:?}", cli.command);
+        };
+        let body = submission(&args).unwrap();
+        assert_eq!(
+            serde_json::to_value(&body.items).unwrap(),
+            serde_json::json!([
+                {"permission": {"tcp": {"domain": "198.51.100.7", "ports": ["1337"]}}},
+                {"permission": {"tcp": {"domain": "db.example.com", "ports": ["22", "6000-6010"]}}},
+            ])
+        );
+        assert_eq!(
+            render_items(&body.items),
+            ["tcp 198.51.100.7:1337", "tcp db.example.com:22,6000-6010"]
         );
     }
 

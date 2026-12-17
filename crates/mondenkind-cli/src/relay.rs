@@ -1,11 +1,17 @@
 //! `mondenkind relay`: raw TCP out of an environment that cannot route through ProxyBox.
 //!
 //! Names granted over raw TCP resolve to addresses of ProxyBox's own, which the environment's
-//! netfilter rules redirect to this relay. Each connection's original destination is read from
-//! the socket and asked of ProxyBox's forward proxy with `CONNECT address:port`; ProxyBox knows
-//! the name the address stands for and applies the policy. Allowed, the bytes flow both ways;
+//! netfilter rules redirect to this relay, as they do connections to any address on the
+//! internet. Each connection's original destination is read from the socket and asked of
+//! ProxyBox's forward proxy with `CONNECT address:port`; ProxyBox knows the name the address
+//! stands for, or takes it as the address it is, and applies the policy. Allowed, the bytes flow both ways;
 //! refused, the connection is closed, and the reason is logged here, since raw TCP has no way
 //! to carry it to the client.
+//!
+//! ProxyBox may be at a public address itself, whichever its name resolves to now, and what is
+//! bound for it must not be asked of it. The relay's own connections carry a mark ([`MARK`])
+//! that the rules leave alone, so that none is led back here; another program's, to an address
+//! of ProxyBox's that the rules do not know, goes straight there.
 
 use std::io;
 use std::net::SocketAddr;
@@ -14,13 +20,16 @@ use std::sync::Arc;
 use clap::Args;
 use http::Uri;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tracing::{debug, info};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tracing::{debug, info, warn};
 
 use crate::DEFAULT_PROXY_PORT;
 
 /// Port the relay listens on by default; the redirect rules name it.
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:3940";
+/// The mark (`SO_MARK`) on the relay's own connections; the redirect rules leave them alone
+/// by it. Setting one takes `CAP_NET_ADMIN`.
+pub const MARK: u32 = 0x3940;
 /// Longest response head accepted from the proxy.
 const MAX_HEAD: usize = 8 * 1024;
 
@@ -58,6 +67,10 @@ enum ConnectError {
     Malformed(String),
     #[error("refused by the proxy: {status} {reason}")]
     Refused { status: u16, reason: String },
+    #[error(
+        "{0} is ProxyBox itself, and a connection there would be led back here: the relay cannot mark its own"
+    )]
+    LedBack(SocketAddr),
     #[error("{0}")]
     Io(#[from] io::Error),
 }
@@ -77,25 +90,40 @@ pub async fn run(args: RelayArgs, api: &Uri) -> Result<(), RelayError> {
             address: args.listen,
             source,
         })?;
+    let marks = match TcpSocket::new_v4().and_then(|socket| mark(&socket)) {
+        Ok(()) => true,
+        Err(error) => {
+            warn!(
+                "cannot mark the relay's own connections, which takes CAP_NET_ADMIN: {error}; \
+                 where ProxyBox is at a public address, the redirect rules may lead them back here"
+            );
+            false
+        }
+    };
     info!(listen = %args.listen, %proxy, "relaying redirected connections through ProxyBox");
     loop {
         let (client, peer) = listener.accept().await.map_err(RelayError::Accept)?;
         let proxy = proxy.clone();
         tokio::spawn(async move {
-            if let Err(error) = serve(client, peer, &proxy).await {
+            if let Err(error) = serve(client, peer, &proxy, marks).await {
                 info!(%peer, "{error}");
             }
         });
     }
 }
 
-async fn serve(mut client: TcpStream, peer: SocketAddr, proxy: &str) -> Result<(), ConnectError> {
+async fn serve(
+    mut client: TcpStream,
+    peer: SocketAddr,
+    proxy: &str,
+    marks: bool,
+) -> Result<(), ConnectError> {
     let destination = original_destination(&client)?;
     if destination == client.local_addr()? {
         debug!(%peer, %destination, "not redirected; closing");
         return Ok(());
     }
-    let (mut upstream, early) = connect_through(proxy, destination)
+    let (mut upstream, early) = open(proxy, marks, destination)
         .await
         .inspect_err(|_| debug!(%peer, %destination, "closing"))?;
     debug!(%peer, %destination, "relaying");
@@ -107,15 +135,56 @@ async fn serve(mut client: TcpStream, peer: SocketAddr, proxy: &str) -> Result<(
     Ok(())
 }
 
-/// Opens a tunnel to `destination` through the proxy at `proxy`. Besides the tunnel, any
-/// bytes the proxy sent after its response head, which belong to the tunnel.
-async fn connect_through(
+/// Opens a connection to `destination`: through the proxy at `proxy`, or straight there when
+/// it is at an address of the proxy's host. `marks` says whether the relay can mark its own.
+/// Besides the connection, any bytes that came ahead on it.
+async fn open(
     proxy: &str,
+    marks: bool,
     destination: SocketAddr,
 ) -> Result<(TcpStream, Vec<u8>), ConnectError> {
-    let mut upstream = TcpStream::connect(proxy)
+    let proxies: Vec<SocketAddr> = tokio::net::lookup_host(proxy)
         .await
-        .map_err(ConnectError::Proxy)?;
+        .map_err(ConnectError::Proxy)?
+        .collect();
+    if proxies.iter().any(|at| at.ip() == destination.ip()) {
+        // One of the relay's own, perhaps, led back: made again, it would be again.
+        if !marks {
+            return Err(ConnectError::LedBack(destination));
+        }
+        return Ok((dial(&[destination], marks).await?, Vec::new()));
+    }
+    connect_through(&proxies, marks, destination).await
+}
+
+/// Connects to the first of `addresses` that answers, with the relay's mark where it can set
+/// one (`marks`).
+async fn dial(addresses: &[SocketAddr], marks: bool) -> io::Result<TcpStream> {
+    let mut failed = io::Error::new(io::ErrorKind::NotFound, "no address");
+    for address in addresses {
+        let socket = match address {
+            SocketAddr::V4(_) => TcpSocket::new_v4(),
+            SocketAddr::V6(_) => TcpSocket::new_v6(),
+        }?;
+        if marks {
+            mark(&socket)?;
+        }
+        match socket.connect(*address).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => failed = error,
+        }
+    }
+    Err(failed)
+}
+
+/// Opens a tunnel to `destination` through the proxy at `proxies`, its addresses. Besides the
+/// tunnel, any bytes the proxy sent after its response head, which belong to the tunnel.
+async fn connect_through(
+    proxies: &[SocketAddr],
+    marks: bool,
+    destination: SocketAddr,
+) -> Result<(TcpStream, Vec<u8>), ConnectError> {
+    let mut upstream = dial(proxies, marks).await.map_err(ConnectError::Proxy)?;
     upstream
         .write_all(
             format!("CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\n\r\n").as_bytes(),
@@ -188,6 +257,36 @@ fn parse_status(head: &str) -> Result<(u16, String), ConnectError> {
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| ConnectError::Malformed(line.to_owned()))?;
     Ok((status, parts.next().unwrap_or_default().trim().to_owned()))
+}
+
+/// Marks `socket` as the relay's own.
+#[cfg(target_os = "linux")]
+fn mark(socket: &TcpSocket) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let mark = MARK;
+    // SAFETY: the option is an unsigned integer, of the length passed, which the kernel reads.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            (&raw const mark).cast(),
+            std::mem::size_of_val(&mark) as libc::socklen_t,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mark(_socket: &TcpSocket) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "the relay serves redirected connections on Linux only",
+    ))
 }
 
 /// The address and port the client connected to before netfilter redirected it here.
@@ -271,9 +370,7 @@ mod tests {
     async fn a_tunnel_is_asked_for_the_original_destination() {
         let (proxy, head) = fake_proxy("HTTP/1.1 200 Connection established\r\n\r\n").await;
         let destination: SocketAddr = "198.18.0.5:5432".parse().unwrap();
-        let (mut upstream, early) = connect_through(&proxy.to_string(), destination)
-            .await
-            .unwrap();
+        let (mut upstream, early) = open(&proxy.to_string(), false, destination).await.unwrap();
         assert!(early.is_empty());
         let head = head.await.unwrap();
         assert!(
@@ -293,13 +390,40 @@ mod tests {
         )
         .await;
         let destination: SocketAddr = "198.18.0.5:22".parse().unwrap();
-        let error = connect_through(&proxy.to_string(), destination)
+        let error = open(&proxy.to_string(), false, destination)
             .await
             .unwrap_err();
         assert_eq!(
             error.to_string(),
             "refused by the proxy: 403 Forbidden: port 22 is not granted"
         );
+    }
+
+    /// What is bound for ProxyBox itself is not asked of it; and where the relay cannot mark
+    /// its connections, such a one may be its own, led back, and is not made again.
+    #[tokio::test]
+    async fn a_connection_to_proxybox_itself_is_not_asked_of_it() {
+        let proxybox = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let api = proxybox.local_addr().unwrap();
+        // The port differs, the host is the same, by whichever name.
+        let proxy = format!("localhost:{DEFAULT_PROXY_PORT}");
+        let error = open(&proxy, false, api).await.unwrap_err();
+        assert!(matches!(error, ConnectError::LedBack(to) if to == api));
+
+        match TcpSocket::new_v4().and_then(|socket| mark(&socket)) {
+            // Straight there, and nothing is said ahead of the client's bytes.
+            Ok(()) => {
+                let (mut stream, early) = open(&proxy, true, api).await.unwrap();
+                assert!(early.is_empty());
+                let (mut accepted, _) = proxybox.accept().await.unwrap();
+                stream.write_all(b"GET").await.unwrap();
+                let mut buf = [0u8; 3];
+                accepted.read_exact(&mut buf).await.unwrap();
+                assert_eq!(&buf, b"GET");
+            }
+            // Never without the mark, for want of the privilege.
+            Err(_) => assert!(open(&proxy, true, api).await.is_err()),
+        }
     }
 
     #[test]

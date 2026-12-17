@@ -2,9 +2,15 @@
 //! through as they are. Raw TCP carries no name and no request to check, so the port is part
 //! of what is granted. HTTP(S) on 80 and 443 keeps its own rules, which take precedence
 //! wherever a `domain` or `http` grant covers the host.
+//!
+//! A host is named, or is an IPv4 address for a server that has no name. The two never stand
+//! for one another: a rule for names covers no connection to an address, however wide it is
+//! written, and a rule for an address covers that address alone, and no name.
 
 use std::fmt;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::ops::RangeInclusive;
+use std::str::FromStr;
 
 use crate::{DomainMatcher, DomainMatcherError, DomainName};
 
@@ -13,6 +19,8 @@ use crate::{DomainMatcher, DomainMatcherError, DomainName};
 pub enum TcpError {
     #[error("domain: {0}")]
     Domain(#[from] DomainMatcherError),
+    #[error("an IPv6 address cannot be granted, only an IPv4 one")]
+    Ipv6,
     #[error("port {0:?} is not a port or a range such as \"6000-6010\"")]
     Port(String),
     #[error("port 0 cannot be granted")]
@@ -93,41 +101,95 @@ impl fmt::Display for Ports {
     }
 }
 
-/// Raw TCP to the hosts `domain` matches, on `ports`.
+/// The hosts a raw TCP access is for.
+///
+/// Written as a [`DomainMatcher`] is, or as an IPv4 address (`203.0.113.5`), which is always
+/// taken for the address and never for a name that looks like one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TcpHost {
+    /// The hosts of these names.
+    Domain(DomainMatcher),
+    /// The host at this address, connected to by the address.
+    Address(Ipv4Addr),
+}
+
+impl FromStr for TcpHost {
+    type Err = TcpError;
+
+    fn from_str(written: &str) -> Result<Self, TcpError> {
+        // A name may end in a dot, and one that is an address but for it would be written
+        // back without: it is the address from the start.
+        if let Ok(address) = written.strip_suffix('.').unwrap_or(written).parse() {
+            return Ok(Self::Address(address));
+        }
+        if written.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_ok() {
+            return Err(TcpError::Ipv6);
+        }
+        Ok(Self::Domain(written.parse()?))
+    }
+}
+
+impl fmt::Display for TcpHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Domain(domain) => write!(f, "{domain}"),
+            Self::Address(address) => write!(f, "{address}"),
+        }
+    }
+}
+
+/// Raw TCP to `host`, on `ports`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TcpAccess {
-    pub domain: DomainMatcher,
+    pub host: TcpHost,
     pub ports: Ports,
 }
 
 impl TcpAccess {
-    /// From the parts as written: the domain matcher and the ports.
-    pub fn from_parts(domain: &str, ports: &[String]) -> Result<Self, TcpError> {
+    /// From the parts as written: the domain matcher, or the address, and the ports.
+    pub fn from_parts(host: &str, ports: &[String]) -> Result<Self, TcpError> {
         Ok(Self {
-            domain: domain.parse()?,
+            host: host.parse()?,
             ports: Ports::parse(ports)?,
         })
     }
 
-    /// The parts as written: the domain matcher and the ports.
+    /// The parts as written: the domain matcher, or the address, and the ports.
     pub fn parts(&self) -> (String, Vec<String>) {
-        (self.domain.to_string(), self.ports.parts())
+        (self.host.to_string(), self.ports.parts())
     }
 
-    /// Whether `name` is one of the hosts.
+    /// The address the access is for, when it is for one.
+    pub fn address(&self) -> Option<Ipv4Addr> {
+        match self.host {
+            TcpHost::Address(address) => Some(address),
+            TcpHost::Domain(_) => None,
+        }
+    }
+
+    /// Whether `name` is one of the hosts. Never, when the access is for an address.
     pub fn covers_host(&self, name: &DomainName) -> bool {
-        self.domain.matches(name)
+        match &self.host {
+            TcpHost::Domain(domain) => domain.matches(name),
+            TcpHost::Address(_) => false,
+        }
     }
 
     /// Whether a connection to `name` on `port` is allowed.
     pub fn allows(&self, name: &DomainName, port: u16) -> bool {
         self.covers_host(name) && self.ports.contains(port)
     }
+
+    /// Whether a connection to `address` on `port` is allowed. Never, when the access is for
+    /// names, whichever address they resolve to.
+    pub fn allows_address(&self, address: Ipv4Addr, port: u16) -> bool {
+        self.address() == Some(address) && self.ports.contains(port)
+    }
 }
 
 impl fmt::Display for TcpAccess {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "tcp {}:{}", self.domain, self.ports)
+        write!(f, "tcp {}:{}", self.host, self.ports)
     }
 }
 
@@ -190,5 +252,63 @@ mod tests {
             TcpAccess::from_parts("not a domain", &strings(&["22"])),
             Err(TcpError::Domain(_))
         ));
+    }
+    #[test]
+    fn an_access_to_an_address_covers_the_address_and_no_name() {
+        let address = Ipv4Addr::new(203, 0, 113, 5);
+        let access =
+            TcpAccess::from_parts("203.0.113.5", &strings(&["1337", "9000-9001"])).unwrap();
+        assert_eq!(access.host, TcpHost::Address(address));
+        assert_eq!(access.address(), Some(address));
+        assert_eq!(access.to_string(), "tcp 203.0.113.5:1337,9000-9001");
+        let (host, ports) = access.parts();
+        assert_eq!(TcpAccess::from_parts(&host, &ports).unwrap(), access);
+        assert!(access.allows_address(address, 1337));
+        assert!(access.allows_address(address, 9001));
+        assert!(!access.allows_address(address, 1338));
+        assert!(!access.allows_address(Ipv4Addr::new(203, 0, 113, 6), 1337));
+        // Digits and dots are a well-formed name too, which is not what is granted.
+        assert!(!access.covers_host(&name("203.0.113.5")));
+        assert!(!access.allows(&name("203.0.113.5"), 1337));
+        // With the dot a name may end in, it is the address all the same.
+        assert_eq!(
+            TcpAccess::from_parts("203.0.113.5.", &strings(&["1337"]))
+                .unwrap()
+                .address(),
+            Some(address)
+        );
+    }
+
+    #[test]
+    fn an_access_to_names_covers_no_address() {
+        for host in ["regex:.*", r"regex:[0-9.]+", "*.5", "db.example.net"] {
+            let access = TcpAccess::from_parts(host, &strings(&["1-65535"])).unwrap();
+            assert_eq!(access.address(), None, "{host}");
+            assert!(
+                !access.allows_address(Ipv4Addr::new(203, 0, 113, 5), 1337),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_whole_ipv4_address_is_an_address() {
+        for host in ["2001:db8::1", "[2001:db8::1]"] {
+            assert_eq!(
+                TcpAccess::from_parts(host, &strings(&["1337"])),
+                Err(TcpError::Ipv6),
+                "{host}"
+            );
+        }
+        assert!(matches!(
+            TcpAccess::from_parts("203.0.113.0/24", &strings(&["1337"])),
+            Err(TcpError::Domain(_))
+        ));
+        assert_eq!(
+            TcpAccess::from_parts("203.0.113", &strings(&["1337"]))
+                .unwrap()
+                .address(),
+            None
+        );
     }
 }
