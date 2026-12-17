@@ -465,6 +465,9 @@ pub enum SecretSource {
     /// Stored by its owner through ProxyBox, encrypted with ProxyBox's key: the nonce and
     /// the sealed value. Never in a definitions file.
     Stored { nonce: Vec<u8>, sealed: Vec<u8> },
+    /// Whoever runs ProxyBox supplies it over the admin API when ProxyBox wants it for a
+    /// request. It is kept in memory, for as long as they say, and nowhere else.
+    Supplied,
 }
 
 /// A secret as an administrator defines it.

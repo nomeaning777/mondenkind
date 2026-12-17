@@ -194,6 +194,7 @@ fn source_version(source: &SecretSource) -> String {
     match source {
         SecretSource::File(path) => format!("file:{}", path.display()),
         SecretSource::Issued => "issued".to_owned(),
+        SecretSource::Supplied => "supplied".to_owned(),
         SecretSource::Stored { nonce, .. } => format!(
             "stored:{}",
             nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()

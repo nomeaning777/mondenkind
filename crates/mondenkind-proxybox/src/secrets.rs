@@ -13,6 +13,7 @@ use tracing::{info, warn};
 
 use crate::github::{MintError, Minter};
 use crate::state::PersistentPolicy;
+use crate::supplies::Supplies;
 
 /// A secret's value. Never printed.
 #[derive(Clone, PartialEq, Eq)]
@@ -100,6 +101,33 @@ pub fn spec<'a>(
             secret: secret.clone(),
             reason: "neither the definitions nor its owner hold it; its owner stores one with `mondenkind user secret put`".to_owned(),
         })
+}
+
+/// The value to put into a request or to hand out: read from its source, or, of a secret
+/// that is supplied, the value held or asked for now ([`crate::supplies`]). With the time
+/// until which a supplied one is good.
+pub async fn obtain(
+    secret: &SecretRef,
+    spec: &SecretSpec,
+    supplies: &Supplies,
+) -> Result<Value, SecretError> {
+    if spec.source != SecretSource::Supplied {
+        return Ok(Value {
+            secret: read_value(secret, spec)?,
+            expires_at: None,
+        });
+    }
+    let supplied = supplies
+        .value(secret, crate::supplies::WAIT)
+        .await
+        .map_err(|error| SecretError::Unavailable {
+            secret: secret.clone(),
+            reason: error.to_string(),
+        })?;
+    Ok(Value {
+        secret: supplied.value,
+        expires_at: Some(supplied.until),
+    })
 }
 
 /// Reads the value from its source. Blocking, but sources are local and small.
@@ -231,12 +259,19 @@ pub(crate) fn test_vault() -> &'static Vault {
 }
 
 /// Reads a value from `source`: a file, or what its owner stored, opened with the vault.
-/// A secret ProxyBox issues has no value of its own to read.
+/// A secret ProxyBox issues has no value of its own to read, and one that is supplied has none
+/// here ([`obtain`]).
 pub fn read_source(secret: &SecretRef, source: &SecretSource) -> Result<Secret, SecretError> {
     match source {
         SecretSource::Issued => Err(SecretError::Unavailable {
             secret: secret.clone(),
             reason: "it has no value of its own: ProxyBox makes each one".to_owned(),
+        }),
+        // [`obtain`] asks for it; what comes here cannot wait for an answer.
+        SecretSource::Supplied => Err(SecretError::Unavailable {
+            secret: secret.clone(),
+            reason: "its value is supplied when a request wants it, which is not done here"
+                .to_owned(),
         }),
         SecretSource::Stored { nonce, sealed } => {
             let unavailable = |reason: &str| SecretError::Unavailable {
@@ -273,27 +308,26 @@ pub fn read_source(secret: &SecretRef, source: &SecretSource) -> Result<Secret, 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Value {
     pub secret: Secret,
-    /// For tokens minted on demand, when GitHub stops taking them.
+    /// For tokens minted on demand, when GitHub stops taking them; for a secret that is
+    /// supplied, when it is asked for again.
     pub expires_at: Option<Timestamp>,
 }
 
 /// The value of `secret` to hand out, as `spec` and the grant's `scope` say: read from its
-/// file, or minted through `minter` for a GitHub App. Only a readable secret has one to
-/// hand out. Holds no lock while it waits on GitHub.
+/// file, asked of whoever supplies it, or minted through `minter` for a GitHub App. Only a
+/// readable secret has one to hand out. Holds no lock while it waits.
 pub async fn resolve(
     secret: &SecretRef,
     spec: &SecretSpec,
     scope: &Scope,
     minter: &Minter,
+    supplies: &Supplies,
 ) -> Result<Value, SecretError> {
     if !spec.readable || !spec.kind.may_be_readable() {
         return Err(SecretError::NotReadable(secret.clone()));
     }
     match &spec.kind {
-        SecretKind::Opaque | SecretKind::GithubToken => Ok(Value {
-            secret: read_value(secret, spec)?,
-            expires_at: None,
-        }),
+        SecretKind::Opaque | SecretKind::GithubToken => obtain(secret, spec, supplies).await,
         SecretKind::GithubApp(app) => {
             let issued = minter
                 .token_for(secret, app, &spec.source, scope)

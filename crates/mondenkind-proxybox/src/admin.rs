@@ -233,6 +233,41 @@ pub fn guarded(router: axum::Router, tokens: AdminTokens) -> axum::Router {
     ))
 }
 
+/// `router` answering no environment: their addresses get 403, whatever token they bring. An
+/// admin API that listens beyond loopback, as behind a port Docker publishes, may be within
+/// their reach, and no environment is to decide its own requests.
+pub fn not_for_environments(
+    router: axum::Router,
+    policy: crate::state::SharedPolicy,
+) -> axum::Router {
+    use axum::extract::ConnectInfo;
+    use axum::response::IntoResponse;
+
+    router.layer(axum::middleware::from_fn(
+        move |ConnectInfo(peer): ConnectInfo<SocketAddr>,
+              request: axum::extract::Request,
+              next: axum::middleware::Next| {
+            let environment = crate::state::read(&policy)
+                .identify(peer.ip())
+                .map(|environment| environment.id.clone());
+            async move {
+                let Some(environment) = environment else {
+                    return next.run(request).await;
+                };
+                tracing::warn!(%environment, %peer, "refused: an environment called the admin API");
+                (
+                    http::StatusCode::FORBIDDEN,
+                    axum::Json(api::Error {
+                        code: api::ErrorCode::Unauthorized,
+                        message: "the admin API is not for environments".to_owned(),
+                    }),
+                )
+                    .into_response()
+            }
+        },
+    ))
+}
+
 /// Whether `a` and `b` are equal, in a time that does not tell where they differ.
 fn same(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -448,6 +483,39 @@ mod tests {
         }
         assert!(same(b"abc", b"abc"));
         assert!(!same(b"abc", b"abd") && !same(b"abc", b"ab"));
+    }
+
+    #[tokio::test]
+    async fn the_admin_api_answers_no_environment() {
+        let definitions = crate::definitions::DefinitionsFile::parse(
+            "[users.local]\n[environments.dev]\nowner = \"user:local\"\naddresses = [\"10.213.0.0/28\"]\n",
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let router = not_for_environments(
+            guarded(
+                axum::Router::new().route("/v1/requests", axum::routing::get(|| async { "all" })),
+                AdminTokens::operator("s3cret-token".to_owned()),
+            ),
+            policy,
+        );
+        for (peer, status) in [
+            ("172.30.0.1:40000", http::StatusCode::OK),
+            ("10.213.0.3:40000", http::StatusCode::FORBIDDEN),
+        ] {
+            let mut request = http::Request::get("/v1/requests")
+                .header(http::header::AUTHORIZATION, "Bearer s3cret-token")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                peer.parse::<SocketAddr>().unwrap(),
+            ));
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), status, "{peer}");
+        }
     }
 
     #[test]
