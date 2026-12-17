@@ -17,8 +17,8 @@ use mondenkind_proxybox::admin;
 use mondenkind_proxybox::api;
 use mondenkind_proxybox::approval::PolicyDecisionHandler;
 use mondenkind_proxybox::config::{
-    ApiConfig, Config, ConfigError, DnsConfig, FORMER_ISSUER_KEY_FILE, HttpConfig, IssuerSettings,
-    TailscaleConfig, TcpConfig,
+    ApiConfig, Config, ConfigError, DnsConfig, FORMER_ISSUER_KEY_FILE, ForwardConfig, HttpConfig,
+    IssuerSettings, TailscaleConfig, TcpConfig,
 };
 use mondenkind_proxybox::definitions::{DefinitionsError, DefinitionsFile};
 use mondenkind_proxybox::dns::PolicyQueryHandler;
@@ -261,6 +261,8 @@ struct Servers {
     environment_names: mondenkind_proxybox::environment_names::EnvironmentNames,
     http: HttpConfig,
     tcp: TcpConfig,
+    /// The ports that lead into environments.
+    forwards: Vec<ForwardConfig>,
     ntp: mondenkind_proxybox::config::NtpConfig,
     secrets_key: Option<PathBuf>,
     api: ApiConfig,
@@ -458,6 +460,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
     config.check_tailscale().map_err(config_error)?;
     config.check_tcp().map_err(config_error)?;
     config.check_upstreams().map_err(config_error)?;
+    config.check_forwards().map_err(config_error)?;
     config.check_approvals().map_err(config_error)?;
     let warpgate_checked = config.check_warpgate().map_err(config_error)?;
     let environment_names = config.environment_names().map_err(config_error)?;
@@ -546,6 +549,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
         environment_names,
         http: config.http,
         tcp: config.tcp,
+        forwards: config.forward,
         ntp: config.ntp,
         secrets_key: config.secrets.key_file,
         api: config.api,
@@ -1044,6 +1048,14 @@ async fn run(
         let transparent = transparent.clone();
         proxy_tasks.spawn(async move { transparent.serve_http(listener).await });
     }
+    for ForwardConfig { listen, to } in servers.forwards {
+        let listener = bind(&listen, "connections to lead into an environment").await?;
+        proxy_tasks.spawn(mondenkind_proxybox::forward::serve(
+            listener,
+            to,
+            policy.clone(),
+        ));
+    }
     let serve_http = async {
         if proxy_tasks.is_empty() {
             std::future::pending::<()>().await;
@@ -1267,7 +1279,10 @@ async fn run(
         ),
         (
             &servers.api.admin_listen,
-            admin::guarded(api::admin_router(api_state), admin_tokens.clone()),
+            admin::not_for_environments(
+                admin::guarded(api::admin_router(api_state), admin_tokens.clone()),
+                policy.clone(),
+            ),
             "admin API",
         ),
     ] {

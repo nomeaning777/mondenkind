@@ -898,6 +898,42 @@ fn default_secret_kind() -> String {
     "opaque".to_owned()
 }
 
+/// The secrets ProxyBox wants the values of now, from `GET /v1/supplies` on the admin API:
+/// secrets the definitions say are supplied, which a request is waiting for. With
+/// `Prefer: wait=<seconds>` the answer is held until there is one, or the time has passed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Supplies {
+    /// Each `user:<name>/<secret>` or `group:<name>/<secret>`.
+    pub wanted: Vec<String>,
+}
+
+/// Body of `PUT /v1/supplies/{owner}/{name}` on the admin API: the answer to one of the
+/// [`Supplies`] wanted.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Supply {
+    /// The value, kept in memory alone.
+    Value {
+        value: String,
+        /// How long ProxyBox uses it before it asks again.
+        good_for: Span,
+    },
+    /// There is none, and why: told to whoever made the request.
+    Failed { failed: String },
+}
+
+impl std::fmt::Debug for Supply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Value { good_for, .. } => f
+                .debug_struct("Value")
+                .field("good_for", good_for)
+                .finish_non_exhaustive(),
+            Self::Failed { failed } => f.debug_struct("Failed").field("failed", failed).finish(),
+        }
+    }
+}
+
 /// A secret its owner stored, as the user API lists it: never its value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedSecret {

@@ -1014,9 +1014,15 @@ pub(crate) mod tests {
         // Not even one that somehow says it is readable.
         for readable in [false, true] {
             spec.readable = readable;
-            let error = crate::secrets::resolve(&github(), &spec, &whole("acme"), &minter)
-                .await
-                .unwrap_err();
+            let error = crate::secrets::resolve(
+                &github(),
+                &spec,
+                &whole("acme"),
+                &minter,
+                &Default::default(),
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(error, crate::secrets::SecretError::NotReadable(_)),
                 "{error}"

@@ -1990,7 +1990,7 @@ struct PagerdutySent(Vec<(SecretRef, u64)>);
 /// policy lock, carried out after it.
 #[derive(Clone, Debug)]
 enum Plan {
-    /// Read the file.
+    /// Read the file, or ask whoever supplies it.
     File(SecretSpec),
     /// Mint an installation token for the installation the scope's repositories are in, else
     /// for the account the request is about.
@@ -2443,7 +2443,7 @@ impl PolicyRequestHandler {
     /// writes it. A token made for the request is none the pinning knows, which knows only
     /// those made from the environment's own tokens: refused. A stored value may be one: it
     /// is read now, judged as it will be sent, and kept for [`put`](Self::put) to put in.
-    fn prejudge(
+    async fn prejudge(
         &self,
         peer: SocketAddr,
         access: &Access,
@@ -2471,16 +2471,20 @@ impl PolicyRequestHandler {
                 let (injected, plan, _) = &mut planned.secrets[index];
                 let value = match plan {
                     Plan::File(spec) => {
-                        secrets::read_value(&injected.secret, spec).map_err(|e| {
-                            self.unavailable(
-                                peer,
-                                environment,
-                                name,
-                                &injected.secret,
-                                e.to_string(),
-                                "secret is unavailable",
-                            )
-                        })?
+                        let supplies = read(&self.policy).supplies().clone();
+                        secrets::obtain(&injected.secret, spec, &supplies)
+                            .await
+                            .map_err(|e| {
+                                self.unavailable(
+                                    peer,
+                                    environment,
+                                    name,
+                                    &injected.secret,
+                                    e.to_string(),
+                                    "secret is unavailable",
+                                )
+                            })?
+                            .secret
                     }
                     Plan::Ready(value) => value.clone(),
                     _ => unreachable!("a stored value"),
@@ -2528,7 +2532,10 @@ impl PolicyRequestHandler {
     ) -> Rejection {
         warn!(%environment, %peer, %name, %secret, %error, "rejected: an injected secret is unavailable");
         self.secret_failed(environment, secret, reason);
-        bad_gateway(format!("secret {secret} is unavailable: {error}"))
+        // Most errors say so themselves.
+        let says = format!("secret {secret} is unavailable: ");
+        let why = error.strip_prefix(&says).unwrap_or(&error);
+        bad_gateway(format!("{says}{why}"))
     }
 
     /// The value of the header `injected` fills, with `value` put in.
@@ -3018,8 +3025,13 @@ impl PolicyRequestHandler {
             };
             let value = match plan {
                 Plan::Ready(value) => value,
-                Plan::File(spec) => secrets::read_value(&injected.secret, &spec)
-                    .map_err(|e| unavailable(e.to_string(), "secret is unavailable"))?,
+                Plan::File(spec) => {
+                    let supplies = read(&self.policy).supplies().clone();
+                    secrets::obtain(&injected.secret, &spec, &supplies)
+                        .await
+                        .map_err(|e| unavailable(e.to_string(), "secret is unavailable"))?
+                        .secret
+                }
                 Plan::App { spec, installation } => {
                     let SecretKind::GithubApp(app) = &spec.kind else {
                         unreachable!("planned as an App");
@@ -3513,7 +3525,7 @@ impl RequestHandler for PolicyRequestHandler {
                 // Any other request to a pinned host is judged before any token is made for
                 // it, as far as what was decided tells...
                 if held {
-                    self.prejudge(peer, &access, request, &mut planned)?;
+                    self.prejudge(peer, &access, request, &mut planned).await?;
                 }
                 let written_by_proxybox = planned
                     .writer(http::header::AUTHORIZATION.as_str())
@@ -5864,6 +5876,79 @@ additional_groups = ["docs"]
             Ok(ConnectionMode::Intercept(_))
         ));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_supplied_secret_is_put_into_the_request_that_wanted_it() {
+        let definitions = crate::definitions::DefinitionsFile::parse(&format!(
+            "[users.local]\npermission_sets = [\"builtin:github\"]\n\
+             [users.local.secrets.github]\nkind = \"github-token\"\nsupplied = true\n\
+             [environments.dev]\nowner = \"user:local\"\naddresses = [\"{DEV_IP}/32\"]\n"
+        ))
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let handler = PolicyRequestHandler::new(policy.clone(), minter());
+        let peer = SocketAddr::from((DEV_IP, 40000));
+        let supplies = read(&policy).supplies().clone();
+        let asking = || {
+            let mut request = parts("GET", "/user");
+            request.headers.insert(
+                "authorization",
+                "Bearer mondenkind-injected".parse().unwrap(),
+            );
+            request
+        };
+
+        let mut request = asking();
+        let github: SecretRef = "user:local/github".parse().unwrap();
+        let (outcome, ()) = tokio::join!(
+            handler.inspect(peer, "api.github.com", &mut request),
+            async {
+                let wanted = supplies.wanted(std::time::Duration::from_secs(5)).await;
+                assert_eq!(wanted, vec![github.clone()]);
+                supplies.supply(
+                    &github,
+                    crate::secrets::Secret::new("gho_host".to_owned()),
+                    Timestamp::now() + jiff::SignedDuration::from_mins(5),
+                );
+            }
+        );
+        outcome.unwrap();
+        let authorization = request.headers.get("authorization").unwrap();
+        assert_eq!(authorization, "Bearer gho_host");
+        assert!(authorization.is_sensitive());
+
+        // Held, for git's requests too, which do not ask by the placeholder.
+        let mut request = parts("GET", "/nomeaning777/private.git/info/refs");
+        handler
+            .inspect(peer, "github.com", &mut request)
+            .await
+            .unwrap();
+        let basic = base64::engine::general_purpose::STANDARD.encode("x-access-token:gho_host");
+        assert_eq!(
+            request.headers.get("authorization").unwrap(),
+            &format!("Basic {basic}")
+        );
+
+        // Nobody has it: the request fails and says why, and the placeholder goes nowhere.
+        supplies.forget();
+        let mut request = asking();
+        let (outcome, ()) = tokio::join!(
+            handler.inspect(peer, "api.github.com", &mut request),
+            async {
+                supplies.wanted(std::time::Duration::from_secs(5)).await;
+                supplies.fail(&github, "`gh auth token` failed on the host".to_owned());
+            }
+        );
+        let rejection = outcome.unwrap_err();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            rejection.reason,
+            "secret user:local/github is unavailable: `gh auth token` failed on the host"
+        );
     }
 
     /// alice's App (installed for nomeaning777/* and acme/tot, `default` as given) injected

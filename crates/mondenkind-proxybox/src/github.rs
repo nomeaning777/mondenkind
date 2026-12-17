@@ -81,6 +81,7 @@ fn key_version(key: &mondenkind_store::SecretSource) -> String {
     match key {
         mondenkind_store::SecretSource::File(path) => format!("file:{}", path.display()),
         mondenkind_store::SecretSource::Issued => "issued".to_owned(),
+        mondenkind_store::SecretSource::Supplied => "supplied".to_owned(),
         mondenkind_store::SecretSource::Stored { nonce, .. } => format!(
             "stored:{}",
             nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
@@ -562,7 +563,8 @@ pub(crate) mod tests {
         match source {
             mondenkind_store::SecretSource::File(path) => path,
             mondenkind_store::SecretSource::Stored { .. }
-            | mondenkind_store::SecretSource::Issued => {
+            | mondenkind_store::SecretSource::Issued
+            | mondenkind_store::SecretSource::Supplied => {
                 unreachable!("a file in the tests")
             }
         }
