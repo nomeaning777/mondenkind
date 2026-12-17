@@ -1,8 +1,8 @@
 # Built-in permission sets
 
 ProxyBox brings permission sets of its own for what every deployment needs alike:
-toolchains, package registries, distributions' mirrors, GitHub, PagerDuty and Google
-Workspace. They live in [`sets/builtin.toml`](../sets/builtin.toml), compiled into ProxyBox,
+toolchains, package registries, distributions' mirrors, GitHub, VSCode, Claude Code, Codex,
+PagerDuty and Google Workspace. They live in [`sets/builtin.toml`](../sets/builtin.toml), compiled into ProxyBox,
 and definitions name them with the prefix `builtin:`. `mondenkind-proxybox builtin` prints
 them as this ProxyBox has them.
 
@@ -30,6 +30,9 @@ them as this ProxyBox has them.
 | `builtin:github-ssh`         | SSH to GitHub                                                          |
 | `builtin:github`             | GitHub with the owner's token, put into the requests by ProxyBox       |
 | `builtin:github-enterprise`  | a GitHub Enterprise Server with the owner's token (needs `host`)       |
+| `builtin:vscode`             | VSCode's server and extensions, for an environment it connects to      |
+| `builtin:claude-code`        | Claude Code logged in to inside: Anthropic's API, login and updates    |
+| `builtin:codex`              | Codex logged in to inside: OpenAI's API and login                      |
 | `builtin:pagerduty`          | PagerDuty's REST API with the owner's token, put in by ProxyBox        |
 | `builtin:google-apis`        | Workspace's REST APIs, as the person signed in to Google               |
 | `builtin:google-gmail`       | Gmail through Google's MCP server, as the person signed in             |
