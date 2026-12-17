@@ -1,7 +1,7 @@
 # Releases (docs/release.md). On every push to main, release-please opens or updates the
 # release pull request; the push that merges it makes the tag vX.Y.Z and the GitHub Release
 # instead. Then, and only then, the jobs after it build the image once, push it to GHCR and
-# attach to the release the CLI taken out of the image pushed.
+# attach to the release the CLI taken out of the image pushed, and the CLI built for macOS.
 #
 # A release can be built again by hand (Actions, "Run workflow", with its tag): every job
 # after release-please does the same for the same tag, so running it twice leaves what one
@@ -40,6 +40,10 @@ env:
   # The build cache, kept apart from the image because the image is public and the cache is
   # not to be: its layers hold the source the build copies in.
   CACHE: ghcr.io/nomeaning777/mondenkind-buildcache
+  # As in ci.yml. Renovate updates it by the comment below, which has to be the line right
+  # above.
+  # renovate: datasource=github-releases depName=jdx/mise extractVersion=^v(?<version>.+)$
+  MISE_VERSION: 2026.12.4
 
 jobs:
   # The token is a fine-grained PAT, not GITHUB_TOKEN, so that CI runs on the release pull
@@ -122,8 +126,8 @@ jobs:
           } | tee -a "$GITHUB_OUTPUT"
 
   # One job per architecture, each on a runner of its own architecture. The image is pushed by
-  # digest only; the image job puts the tags on all of them at once. Another architecture is
-  # one more entry: { platform: linux/arm64, arch: aarch64, runner: ubuntu-24.04-arm }.
+  # digest only; the image job puts the tags on all of them at once. arm64 is for Docker on an
+  # Apple silicon Mac, whose containers are arm64 and take the CLI from the image.
   build:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' }}
@@ -133,6 +137,9 @@ jobs:
           - platform: linux/amd64
             arch: x86_64
             runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: aarch64
+            runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     permissions:
@@ -195,6 +202,47 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # The CLI for macOS, where people run it (`mondenkind local`, `mondenkind user`). One runner
+  # builds both architectures, its SDK having both. Nothing is cached: a cache could bring
+  # into a release what another run put there.
+  darwin:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read # the checkout
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.plan.outputs.tag }}
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: ${{ env.MISE_VERSION }}
+          install_args: rust
+          cache: false
+      - name: Build the CLI
+        env:
+          OUT: ${{ runner.temp }}/out
+        run: |
+          set -eu
+          mkdir -p "$OUT"
+          for arch in aarch64 x86_64; do
+            rustup target add "$arch-apple-darwin"
+            cargo build --release --locked --target "$arch-apple-darwin" -p mondenkind-cli
+            cp "target/$arch-apple-darwin/release/mondenkind" "$OUT/mondenkind-darwin-$arch"
+          done
+          # The runner is an arm64 one: of the two, this is the one that runs on it.
+          "$OUT/mondenkind-darwin-aarch64" --version
+          shasum -a 256 "$OUT"/mondenkind-darwin-*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-darwin
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+          retention-days: 1
+
   # The tags, on one index of every architecture's image.
   image:
     needs: [plan, build]
@@ -234,11 +282,12 @@ jobs:
             "$@"
           docker buildx imagetools inspect "$IMAGE:$VERSION"
 
-  # The CLI of every architecture and their SHA256SUMS, on the release. An asset of the same
-  # name is replaced.
+  # The CLI of every system and architecture and their SHA256SUMS, on the release. An asset of
+  # the same name is replaced.
   assets:
-    needs: [plan, build]
-    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    needs: [plan, build, darwin]
+    if: >-
+      ${{ !cancelled() && needs.build.result == 'success' && needs.darwin.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -256,6 +305,6 @@ jobs:
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -eu
-          sha256sum mondenkind-linux-* > SHA256SUMS
+          sha256sum mondenkind-* > SHA256SUMS
           cat SHA256SUMS
-          gh release upload "$TAG" mondenkind-linux-* SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+          gh release upload "$TAG" mondenkind-* SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"

@@ -6,12 +6,16 @@ Release, made by [release-please](https://github.com/googleapis/release-please) 
 titles of the pull requests merged since the last release. Each release brings:
 
 - `CHANGELOG.md`, with a section for the release; the GitHub Release has the same text.
-- The ProxyBox image (the `runtime` target, `linux/amd64`) at `ghcr.io/nomeaning777/mondenkind`,
-  tagged `X.Y.Z`, `X.Y` and `latest`.
-- The CLI as a static musl binary, `mondenkind-linux-x86_64`, attached to the GitHub Release
-  with `SHA256SUMS`. It is taken out of the image after the image is pushed, from where
-  ProxyBox hands it to environments, so it is the same file, and `mondenkind setup` does not
-  replace one with the other.
+- The ProxyBox image (the `runtime` target, `linux/amd64` and `linux/arm64`) at
+  `ghcr.io/nomeaning777/mondenkind`, tagged `X.Y.Z`, `X.Y` and `latest`.
+- The CLI for Linux as a static musl binary, `mondenkind-linux-x86_64` and
+  `mondenkind-linux-aarch64`, attached to the GitHub Release with `SHA256SUMS`. It is taken out
+  of the image after the image is pushed, from where ProxyBox hands it to environments, so it
+  is the same file, and `mondenkind setup` does not replace one with the other.
+- The CLI for macOS, `mondenkind-darwin-aarch64` (Apple silicon) and `mondenkind-darwin-x86_64`
+  (Intel), attached in the same way. It is for the machine of a person, who runs
+  [`mondenkind local`](local.md) or `mondenkind user` there. It is built on a runner of its
+  own, and it is not signed with a developer's certificate.
 
 `.github/workflows/release.yml` does all of it; `release-please-config.json` and
 `.release-please-manifest.json` are release-please's settings and the version last released.
@@ -97,9 +101,12 @@ updates and when. It updates:
   (`uses: actions/checkout@<hash> # v7.0.1`): Renovate changes the hash and the comment
   together. The runners (`runs-on: ubuntu-24.04`) too.
 - The tools of `mise.toml`, together with `mise.lock`, and mise itself (`MISE_VERSION` in
-  `ci.yml` and `vulnerabilities.yml`).
+  `ci.yml`, `vulnerabilities.yml` and `release.yml`).
 - The base images of the `Dockerfile`, their tags and digests together, and cargo-chef
   (`CARGO_CHEF_VERSION`).
+- The base images of what `mondenkind local` builds on the user's machine
+  (`crates/mondenkind-cli/src/local/images/`), in the same way, and the devcontainer CLI
+  (`DEVCONTAINERS_CLI_VERSION`).
 - The dprint plugins of `dprint.json`, with the checksum that the `exec` plugin is named with.
 
 What is under `examples/` is left out, as Renovate leaves out every `examples` directory by
@@ -358,8 +365,8 @@ so building an old release again does not move them back to it.
 ## Verifying the CLI
 
 ```sh
-gh release download v0.1.0 --repo nomeaning777/mondenkind --pattern 'mondenkind-linux-*' --pattern SHA256SUMS
-sha256sum -c SHA256SUMS
+gh release download v0.1.0 --repo nomeaning777/mondenkind --pattern 'mondenkind-*' --pattern SHA256SUMS
+sha256sum -c SHA256SUMS # on macOS: shasum -a 256 -c SHA256SUMS
 ```
 
 ## Setting it up

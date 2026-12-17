@@ -47,6 +47,7 @@ run = [
   { task = "fmt-check" },
   { task = "dockerfile-versions" },
   { task = "rust-check" },
+  { task = "darwin-check" },
   { task = "go-check" },
 ]
 
@@ -102,6 +103,15 @@ run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
 [tasks.rust-check]
 description = "Lint and test the Rust workspace"
 run = [{ task = "clippy" }, "cargo test --workspace --locked"]
+
+# The CLI is released for macOS too (.github/workflows/release.yml), from a runner CI does not
+# use. Checking needs nothing of macOS but Rust's own part of it, which rustup fetches once.
+[tasks.darwin-check]
+description = "Lint the CLI for macOS"
+run = [
+  "rustup target add aarch64-apple-darwin",
+  "cargo clippy --locked -p mondenkind-cli --target aarch64-apple-darwin -- -D warnings",
+]
 
 [tasks.go-vet]
 description = "Vet the Go daemon"
