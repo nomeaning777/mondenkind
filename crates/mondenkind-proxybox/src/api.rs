@@ -1362,6 +1362,7 @@ fn log_view(
             What::Gcp => api::LogWhat::Gcp,
             What::Jwt => api::LogWhat::Jwt,
             What::Ssh => api::LogWhat::Ssh,
+            What::Upgrade => api::LogWhat::Upgrade,
         },
         target: entry.target.clone(),
         reason: entry.reason.clone(),

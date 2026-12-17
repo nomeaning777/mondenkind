@@ -16,9 +16,9 @@ use mondenkind_core::{
 };
 use mondenkind_dns::Resolver;
 use mondenkind_http::{
-    ConnectHandler, Connection, DialFuture, Inspection, Interception, OriginDialer, Rejection,
-    RequestHandler, Route, StatusCode, Target, TargetKind, UpstreamFailure, UpstreamStream,
-    upstream_stream,
+    ConnectHandler, Connection, DialFuture, Inspection, Interception, OriginDialer, OriginTls,
+    Rejection, RequestHandler, Route, StatusCode, Target, TargetKind, UpstreamFailure,
+    UpstreamStream, upstream_stream,
 };
 use mondenkind_store::github::Installation;
 use mondenkind_store::{SecretKind, SecretSpec};
@@ -44,8 +44,10 @@ use crate::pagerduty::Pagerduty;
 use crate::private_names::PrivateNames;
 use crate::resolve::{ResolveError, resolve_public};
 use crate::secrets;
+use crate::service_accounts::ServiceAccounts;
 use crate::state::read;
 use crate::tailnet::{self, Nodes};
+use crate::upstreams::{Upstream, Upstreams};
 
 /// The only port a `CONNECT` may target: the proxy carries HTTPS, not arbitrary TCP.
 pub const HTTPS_PORT: u16 = 443;
@@ -121,6 +123,9 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     /// Makes the tokens of PagerDuty Apps and sign-ins that are injected; none in tests that
     /// inject none.
     pagerduty: Option<Arc<Pagerduty>>,
+    /// Makes the tokens of the cluster's service accounts that are injected; none in tests
+    /// that inject none.
+    service_accounts: Option<Arc<ServiceAccounts>>,
     /// The names environments have for one another: a connection to one is a connection
     /// into that environment, decided for it and led to where its definition says.
     environment_names: EnvironmentNames,
@@ -132,6 +137,9 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     egresses: Option<Arc<Egresses>>,
     /// What checks the requests of connections looked into, as made with `with_tls`.
     requests: Option<Arc<PolicyRequestHandler>>,
+    /// The hosts declared under names of ProxyBox's own: connections to them are looked
+    /// into, and go to the addresses the configuration says, verified their own way.
+    upstreams: Arc<Upstreams>,
 }
 
 /// How origins are reached by name: the safeguarded resolver and the host's network for
@@ -355,6 +363,8 @@ enum Road {
         other: EnvironmentId,
         to: SocketAddr,
     },
+    /// To a declared upstream, at the address the configuration says, never resolved.
+    Upstream(Arc<Upstream>),
 }
 
 /// Whether an environment can reach the tailnet now.
@@ -428,11 +438,19 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             environment_names: EnvironmentNames::default(),
             nodes: None,
             egresses: None,
             requests: None,
+            upstreams: Arc::new(Upstreams::none()),
         }
+    }
+
+    /// Has the environments reach `upstreams` under their names, where their grants say so.
+    pub fn with_upstreams(mut self, upstreams: Arc<Upstreams>) -> Self {
+        self.upstreams = upstreams;
+        self
     }
 
     /// Names environments under `names` rather than under the default domain; the origins
@@ -506,6 +524,13 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         self
     }
 
+    /// Has `accounts` make the tokens of the cluster's service accounts that are injected.
+    /// Before [`with_tls`](Self::with_tls).
+    pub fn with_service_accounts(mut self, accounts: Arc<ServiceAccounts>) -> Self {
+        self.service_accounts = Some(accounts);
+        self
+    }
+
     /// Notes `event` for the environment at `peer`, if the address is one's.
     fn note(&self, peer: IpAddr, event: Event) {
         if let Some(environment) = read(&self.policy).identify(peer) {
@@ -563,6 +588,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             jwt: self.jwt.clone(),
             google: self.google.clone(),
             pagerduty: self.pagerduty.clone(),
+            service_accounts: self.service_accounts.clone(),
         });
         self.requests = Some(requests.clone());
         self.interception = Some(Interception {
@@ -571,6 +597,8 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             // The host's network; a connection to a name on the tailnet gets its
             // environment's node's route when it is allowed.
             route: Route::default(),
+            // Only an upstream that says so has upgrades relayed.
+            upgrade: false,
         });
         self
     }
@@ -590,6 +618,10 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                     return self.authorize_environment(target, name, Some(other));
                 }
                 Named::Nothing => return self.authorize_environment(target, name, None),
+            }
+            // A declared upstream is decided as a host, and reached its own way alone.
+            if let Some(upstream) = self.upstreams.get(&name) {
+                return self.authorize_upstream(target, by_address, upstream.clone());
             }
         }
         let subject = |port| {
@@ -699,6 +731,91 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         }
     }
 
+    /// A connection to a declared upstream: over HTTPS on port 443 alone, allowed as a
+    /// connection to any host is, and always looked into, whatever the grant, so that the
+    /// environment sees ProxyBox's certificates and never the host's. No `tcp` grant reaches
+    /// it, and nothing goes to it as a tunnel.
+    fn authorize_upstream(
+        &self,
+        target: &Target,
+        by_address: bool,
+        upstream: Arc<Upstream>,
+    ) -> Result<Authorized, Rejection> {
+        let peer = target.peer;
+        let name = &upstream.name;
+        if target.kind != TargetKind::Tunnel || target.port != HTTPS_PORT {
+            let what = match target.kind {
+                TargetKind::Http => What::Http,
+                TargetKind::Tunnel => What::Connect,
+            };
+            info!(%peer, %name, port = target.port, "rejected: an upstream is reached over HTTPS on port {HTTPS_PORT} alone");
+            self.note(
+                peer.ip(),
+                Event::refused(
+                    what,
+                    Subject::host(name.clone(), Some(target.port)),
+                    "reached over HTTPS on port 443 alone",
+                )
+                .advice(format!("use https://{name}/")),
+            );
+            return Err(refused(format!(
+                "{name} is reached over HTTPS on port {HTTPS_PORT} alone"
+            )));
+        }
+        let access = match authorize_connection(&self.policy, peer.ip(), name.as_str()) {
+            Ok(ConnectionMode::Tunnel(access) | ConnectionMode::Intercept(access)) => access,
+            Err(denied @ AccessDenied::UnknownEnvironment) => {
+                warn!(%peer, %name, "rejected: {denied}");
+                return Err(forbidden(denied.to_string()));
+            }
+            Err(denied) => {
+                info!(%peer, %name, "rejected: {denied}");
+                self.note(
+                    peer.ip(),
+                    Event::refused(What::Http, Subject::host(name.clone(), None), "not granted"),
+                );
+                return Err(refused(denied));
+            }
+        };
+        let subject = Subject::host(name.clone(), Some(target.port));
+        if by_address {
+            info!(environment = %access.environment, %peer, %name, address = %target.host, "rejected: an upstream is looked into, which takes the name");
+            self.env_log.record(
+                &access.environment,
+                Event::refused(
+                    What::Connect,
+                    subject,
+                    "limited access is looked into, which takes the name",
+                )
+                .advice(format!("connect to {name} by name, not by address")),
+            );
+            return Err(refused(format!(
+                "access to {name} is looked into; connect to it by name"
+            )));
+        }
+        let Some(interception) = &self.interception else {
+            info!(environment = %access.environment, %peer, %name, "rejected: an upstream is looked into, and interception is not configured");
+            self.env_log.record(
+                &access.environment,
+                Event::refused(
+                    What::Connect,
+                    subject,
+                    "an upstream is looked into, and interception is not configured",
+                )
+                .advice("ProxyBox is not set up to look into this host's requests; tell the user"),
+            );
+            return Err(refused(
+                "this host is looked into and interception is not configured",
+            ));
+        };
+        debug!(environment = %access.environment, %peer, %name, upstream = %upstream.key, address = %upstream.address, "allowed: an upstream; intercepting");
+        Ok(Authorized {
+            access,
+            interception: Some(interception.clone()),
+            road: Road::Upstream(upstream),
+        })
+    }
+
     /// A raw TCP tunnel: allowed when a `tcp` grant covers the host and the port, and never
     /// intercepted, since there is nothing inside to look at.
     fn authorize_tcp(&self, target: &Target, host: &str) -> Result<Authorized, Rejection> {
@@ -766,6 +883,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             Road::Egress { egress, node } => self.origins.dial_out(egress, node, name, port).await,
             Road::Tailnet(node) => dial_from_node(node, name, port).await,
             Road::Environment { to, .. } => self.origins.dial_environment(name, *to).await,
+            Road::Upstream(upstream) => self.origins.dial_upstream(upstream).await,
         }
     }
 
@@ -1123,6 +1241,22 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
         }
     }
 
+    /// A connection on an environment's behalf to a declared upstream: to the address the
+    /// configuration says, over the host's network. Nothing is resolved.
+    pub async fn dial_upstream(&self, upstream: &Upstream) -> Result<UpstreamStream, DialError> {
+        let (name, address) = (&upstream.name, upstream.address);
+        match self.dial.dial(address).await {
+            Ok(stream) => {
+                debug!(%name, %address, upstream = %upstream.key, "connected to the upstream");
+                Ok(upstream_stream(stream))
+            }
+            Err(error) => {
+                warn!(%name, %address, upstream = %upstream.key, %error, "rejected: could not connect to the upstream");
+                Err(DialError::Unreachable)
+            }
+        }
+    }
+
     /// ProxyBox's own connection to `name` (the GitHub token minter's): a name that lives on
     /// the tailnet from ProxyBox's node, which resolves it there; any other through the
     /// safeguarded resolver, to the first address that answers. Never for an environment,
@@ -1284,7 +1418,7 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
         let chosen = chosen_egress(&target)?;
         let road = self.out_through_egress(road, &access, target.port, chosen)?;
         let subject = match &road {
-            Road::Host | Road::Egress { .. } | Road::Tailnet(_) => {
+            Road::Host | Road::Egress { .. } | Road::Tailnet(_) | Road::Upstream(_) => {
                 Subject::host(access.name.clone(), Some(target.port))
             }
             Road::Environment { other, .. } => {
@@ -1297,6 +1431,11 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             Some(mut interception) => {
                 match &road {
                     Road::Tailnet(_) => interception.route = tailnet_route(&access.environment),
+                    // To the address the configuration says, verified the upstream's way.
+                    Road::Upstream(upstream) => {
+                        interception.route = upstream.route();
+                        interception.upgrade = upstream.upgrade;
+                    }
                     Road::Egress { egress, .. } => {
                         interception.route = egress_route(egress);
                         // Every request of the connection goes out through the egress, and
@@ -1354,6 +1493,14 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             warn!(%host, %error, "rejected: malformed name");
             bad_gateway("malformed name")
         })?;
+        // A declared upstream, looked into: to its address, whatever the name.
+        if let Some(upstream) = self.upstreams.of_route(route) {
+            return self
+                .origins
+                .dial_upstream(upstream)
+                .await
+                .map_err(|error| error.rejection());
+        }
         let dialed = match (environment_of(route), egress_of(route)) {
             // A name on the tailnet, looked into: from the environment's node, while it is up.
             (Some(environment), _) => match self
@@ -1390,6 +1537,14 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             (None, None) => self.origins.dial_public(&name, port).await,
         };
         dialed.map_err(|error| error.rejection())
+    }
+
+    /// A declared upstream's certificates, and the name they are for; the proxy's own way
+    /// for every other route.
+    fn origin_tls(&self, route: &Route) -> Option<OriginTls> {
+        self.upstreams
+            .of_route(route)
+            .map(|upstream| upstream.tls.clone())
     }
 }
 
@@ -1543,6 +1698,16 @@ impl RequestHandler for ThroughEgress {
     async fn failed(&self, peer: SocketAddr, host: &str, port: u16, failure: &UpstreamFailure) {
         self.inner.failed(peer, host, port, failure).await;
     }
+
+    async fn upgraded(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        protocol: &str,
+    ) {
+        self.inner.upgraded(peer, host, request, protocol).await;
+    }
 }
 
 /// Checks each request of an intercepted connection against the policy, and puts the secrets
@@ -1568,6 +1733,8 @@ pub struct PolicyRequestHandler {
     google: Option<Arc<Google>>,
     /// Makes the tokens of PagerDuty Apps and sign-ins that are injected.
     pagerduty: Option<Arc<Pagerduty>>,
+    /// Makes the tokens of the cluster's service accounts that are injected.
+    service_accounts: Option<Arc<ServiceAccounts>>,
 }
 
 /// The PagerDuty tokens put into a request, by secret: kept on the request, so that the
@@ -1603,6 +1770,10 @@ enum Plan {
     /// An access token acting as the person signed in to PagerDuty.
     PagerdutyUser {
         user: mondenkind_store::pagerduty::PagerdutyUser,
+    },
+    /// A token of a service account of the cluster ProxyBox runs in.
+    ServiceAccount {
+        account: mondenkind_store::KubernetesServiceAccount,
     },
     /// A stored value read already, for the pinning to judge it: put in as it is.
     Ready(crate::secrets::Secret),
@@ -1669,7 +1840,8 @@ impl Planned {
                 | Plan::User { .. }
                 | Plan::Google { .. }
                 | Plan::PagerdutyApp { .. }
-                | Plan::PagerdutyUser { .. } => Writer::Minted,
+                | Plan::PagerdutyUser { .. }
+                | Plan::ServiceAccount { .. } => Writer::Minted,
             });
         }
         self.tokens
@@ -1725,6 +1897,7 @@ impl PolicyRequestHandler {
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
         }
     }
 
@@ -1764,6 +1937,12 @@ impl PolicyRequestHandler {
     /// Has `pagerduty` make the tokens of PagerDuty Apps and sign-ins that are injected.
     pub fn with_pagerduty(mut self, pagerduty: Arc<Pagerduty>) -> Self {
         self.pagerduty = Some(pagerduty);
+        self
+    }
+
+    /// Has `accounts` make the tokens of the cluster's service accounts that are injected.
+    pub fn with_service_accounts(mut self, accounts: Arc<ServiceAccounts>) -> Self {
+        self.service_accounts = Some(accounts);
         self
     }
 
@@ -2378,6 +2557,11 @@ impl PolicyRequestHandler {
                     // what the person allowed, narrowed by the set's `http`.
                     SecretKind::GoogleUser(user) => Plan::Google { user: user.clone() },
                     SecretKind::PagerdutyUser(user) => Plan::PagerdutyUser { user: user.clone() },
+                    // The account's token, for every request: what it may do is what the
+                    // cluster's RBAC lets the account, narrowed by the set's `http`.
+                    SecretKind::KubernetesServiceAccount(account) => Plan::ServiceAccount {
+                        account: account.clone(),
+                    },
                     SecretKind::PagerdutyApp(app) => {
                         // Not asked for: the scope is not looked at.
                         if !asked_here {
@@ -2648,6 +2832,19 @@ impl PolicyRequestHandler {
                         .map_err(|e| unavailable(e.to_string(), "token could not be made"))?;
                     pagerduty_sent.push((injected.secret.clone(), made.serial));
                     made.token
+                }
+                Plan::ServiceAccount { account } => {
+                    let accounts = self.service_accounts.as_ref().ok_or_else(|| {
+                        unavailable(
+                            "this ProxyBox makes no service account tokens".to_owned(),
+                            "token could not be made",
+                        )
+                    })?;
+                    accounts
+                        .token(&account)
+                        .await
+                        .map_err(|e| unavailable(e.to_string(), "token could not be made"))?
+                        .token
                 }
             };
             let header = HeaderName::from_bytes(injected.injection.header().as_bytes())
@@ -3275,6 +3472,36 @@ impl RequestHandler for PolicyRequestHandler {
             ),
         );
     }
+
+    /// Noted in the environment's log, and counted on the audit trail, as an attempt of its
+    /// own: from now on what goes over the connection is not seen, request by request.
+    async fn upgraded(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        protocol: &str,
+    ) {
+        let Some(environment) = read(&self.policy).identify(peer.ip()).map(|e| e.id.clone()) else {
+            return;
+        };
+        let Ok(name) = DomainName::parse(host) else {
+            return;
+        };
+        info!(
+            %environment,
+            %peer,
+            %name,
+            method = %request.method,
+            path = request.uri.path(),
+            protocol,
+            "switched protocols; relayed unseen from now on"
+        );
+        self.env_log.record(
+            &environment,
+            Event::allowed(What::Upgrade, Subject::host(name, None)),
+        );
+    }
 }
 
 fn forbidden(reason: impl Into<String>) -> Rejection {
@@ -3750,6 +3977,7 @@ mod tests {
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
@@ -4809,6 +5037,7 @@ addresses = ["{DEV_IP}/32"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let graphql = |credential: &str| {
@@ -5175,6 +5404,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
@@ -5413,6 +5643,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
@@ -5607,6 +5838,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         (handler, fake)
@@ -5723,6 +5955,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: Some(Arc::new(crate::google::tests::test_google(base))),
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         (handler, fake)
@@ -5996,6 +6229,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let mut bare = exchange(None);
@@ -6963,6 +7197,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
@@ -7041,6 +7276,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
@@ -7091,6 +7327,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            service_accounts: None,
             connection_of: None,
         };
         let peer = SocketAddr::from((DEV_IP, 40000));

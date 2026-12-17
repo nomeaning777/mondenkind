@@ -17,8 +17,8 @@ mod server;
 mod transparent;
 
 pub use intercept::{
-    DialFuture, OriginClient, OriginConnection, OriginConnector, OriginDialer, origin_client,
-    upstream_tls_config,
+    DialFuture, OriginClient, OriginConnection, OriginConnector, OriginDialer, TrustError,
+    origin_client, tls_config_trusting, upstream_tls_config,
 };
 pub use server::{EGRESS_USER_PREFIX, HttpProxy};
 pub use transparent::{TransparentProxy, original_destination};
@@ -181,6 +181,20 @@ pub trait RequestHandler: Send + Sync + 'static {
     async fn failed(&self, peer: SocketAddr, host: &str, port: u16, failure: &UpstreamFailure) {
         let _ = (peer, host, port, failure);
     }
+
+    /// Told when the origin agreed to switch a request [`inspect`](Self::inspect) let through
+    /// to `protocol` (`websocket`, `SPDY/3.1`), on a connection whose interception relays
+    /// upgrades: from now on the bytes go both ways as they are, unseen. Nothing, unless the
+    /// handler says otherwise.
+    async fn upgraded(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        protocol: &str,
+    ) {
+        let _ = (peer, host, request, protocol);
+    }
 }
 
 /// What it takes to look inside a connection: the certificates to present, who checks the
@@ -192,6 +206,11 @@ pub struct Interception {
     /// The way the proxy's connections to the host go for this connection's requests, as
     /// the handler named it when it allowed the connection.
     pub route: Route,
+    /// Whether a request to switch protocols (`Upgrade: websocket` or `SPDY/3.1`) is relayed:
+    /// decided and written to as any request, sent on a connection of its own, and once the
+    /// origin agrees, the two connections joined. Otherwise the `Upgrade` header goes as the
+    /// hop-by-hop header it is, and the request goes on as an ordinary one.
+    pub upgrade: bool,
 }
 
 /// A way to origins, named by the [`ConnectHandler`]; [`Route::default`] is its ordinary
@@ -303,4 +322,35 @@ pub trait ConnectHandler: Send + Sync + 'static {
         host: &str,
         port: u16,
     ) -> impl Future<Output = Result<UpstreamStream, Rejection>> + Send;
+
+    /// How the proxy's TLS to origins is verified on `route`, when the route has a way of
+    /// its own; none, the default, for the proxy's usual one: the configuration it was made
+    /// with, and the host's name. Asked once per route, when its clients are made.
+    fn origin_tls(&self, route: &Route) -> Option<OriginTls> {
+        let _ = route;
+        None
+    }
+}
+
+/// TLS to the origins of one route, verified otherwise than the proxy's usual way: with
+/// certificates of the route's own, which verify no other route's origins, and for a name
+/// that may not be the host's. Such an origin is a private authority's, whose certificates
+/// name what the client is not to learn (addresses and names inside its network): why TLS
+/// with it failed is in the proxy's log alone, and the client hears only that it did.
+#[derive(Clone)]
+pub struct OriginTls {
+    /// What the origin's certificate is verified with: the root certificates, among the
+    /// rest. HTTP/2 offered where it is meant to be spoken, as in the proxy's own
+    /// ([`upstream_tls_config`]).
+    pub config: Arc<rustls::ClientConfig>,
+    /// The name sent in SNI and that the certificate must be for, in place of the host's.
+    pub server_name: rustls_pki_types::ServerName<'static>,
+}
+
+impl std::fmt::Debug for OriginTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OriginTls")
+            .field("server_name", &self.server_name)
+            .finish_non_exhaustive()
+    }
 }

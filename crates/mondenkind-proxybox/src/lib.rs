@@ -38,6 +38,7 @@ pub mod pagerduty_login;
 pub mod private_names;
 pub mod resolve;
 pub mod secrets;
+pub mod service_accounts;
 pub mod skills;
 pub mod ssh;
 pub mod state;
@@ -46,6 +47,9 @@ pub mod tailnet;
 mod temporary_tests;
 #[cfg(test)]
 mod test_log;
+#[cfg(test)]
+mod upstream_tests;
+pub mod upstreams;
 pub mod user_api;
 pub mod warpgate;
 pub mod warpgate_login;

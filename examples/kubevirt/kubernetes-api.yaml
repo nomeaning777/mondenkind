@@ -1,0 +1,117 @@
+# The cluster's API for alice's VMs (docs/upstreams.md): they act as the service account
+# `alice` of the namespace `agents`, through ProxyBox, which asks the API server for the
+# account's tokens and puts them into the requests. With `[upstreams.kubernetes]` in
+# proxybox.toml and the `kubernetes` set and the `kube` secret in definitions.toml.
+#
+#   kubectl apply -f examples/kubevirt/kubernetes-api.yaml
+#
+# What the objects here are to keep (docs/upstreams.md, "Whose job is what"): ProxyBox mints
+# tokens of the accounts listed in resourceNames and of no other; alice's account is given
+# nothing in mondenkind nor in dev-env, where the VMs are; and the pods made in agents may
+# not use the host's network or files, and have their traffic closed where the cluster's
+# network plugin enforces NetworkPolicies. A pod made here may still run as any account of
+# the namespace, which is why alice's is the only one this file adds; `default`, which every
+# namespace has, is given nothing.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agents
+  labels:
+    # Pod Security Admission: no pod here on the host's network, ports or processes, with
+    # the host's files, or privileged. A NetworkPolicy is not to be counted on for a pod on
+    # the host's network: most network plugins take its traffic for the node's.
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/enforce-version: latest
+---
+# The account alice's VMs act as. Its token is not put into pods unless they ask: a pod that
+# says automountServiceAccountToken: true gets it all the same, so whoever may make pods here
+# may act as it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: alice
+  namespace: agents
+automountServiceAccountToken: false
+---
+# ProxyBox may make tokens of `alice`, and of no other account. Without resourceNames it could
+# act as every account of the namespace, `default` included; add a name for each account
+# definitions.toml declares here, and a Role like this one in each other namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mondenkind-token-issuer
+  namespace: agents
+rules:
+  - apiGroups: [""]
+    resources: ["serviceaccounts/token"]
+    resourceNames: ["alice"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mondenkind-token-issuer
+  namespace: agents
+subjects:
+  - kind: ServiceAccount
+    name: proxybox
+    namespace: mondenkind
+roleRef:
+  kind: Role
+  name: mondenkind-token-issuer
+  apiGroup: rbac.authorization.k8s.io
+---
+# What alice's VMs may do: run and look at workloads in agents, and nothing elsewhere. Never
+# VirtualMachines or VirtualMachineInstances in a namespace a principal claims (dev-env): a VM
+# labelled there becomes an environment of the principal, with its secrets.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent
+  namespace: agents
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps", "persistentvolumeclaims", "events"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "replicasets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # kubectl logs -f, exec, attach and port-forward. Over WebSocket these are GETs, which newer
+  # API servers also check for create; both are given.
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["pods/exec", "pods/attach", "pods/portforward"]
+    verbs: ["get", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-alice
+  namespace: agents
+subjects:
+  - kind: ServiceAccount
+    name: alice
+    namespace: agents
+roleRef:
+  kind: Role
+  name: agent
+  apiGroup: rbac.authorization.k8s.io
+---
+# The pods alice's VMs make here are on the pod network, where ProxyBox is not in the way:
+# without this they would reach whatever the cluster's network does. Closed both ways, as the
+# VMs are, where the network plugin enforces NetworkPolicies; open what they need knowingly.
+# The namespace's Pod Security label keeps pods off the host's network, which this may not
+# reach.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agents-closed
+  namespace: agents
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress", "Egress"]

@@ -267,7 +267,7 @@ async fn tunnel<H: ConnectHandler>(
                 );
             }
             Connection::Intercept { interception } => {
-                intercept_tls(upgraded, target, interception, upstream).await;
+                intercept_tls(upgraded, target, interception, upstream, grace).await;
             }
         }
     });

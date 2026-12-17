@@ -239,6 +239,12 @@ enum Error {
     Mcp(#[from] mondenkind_proxybox::mcp::RelayError),
     #[error("cannot set up the Warpgate client: {0}")]
     Warpgate(#[source] mondenkind_warpgate::ApiError),
+    #[error("{path}: {source}")]
+    Upstream {
+        path: PathBuf,
+        #[source]
+        source: Box<mondenkind_proxybox::upstreams::UpstreamError>,
+    },
     /// What a file of the `[warpgate]` section holds is not what the client can be made of.
     #[error("{path}: {source}")]
     WarpgateFile {
@@ -263,6 +269,8 @@ struct Servers {
     tailscale: Option<Tailscale>,
     issuer: Option<IssuerSettings>,
     warpgate: Option<Warpgate>,
+    /// The hosts declared under names of ProxyBox's own (`[upstreams]`).
+    upstreams: mondenkind_proxybox::upstreams::Upstreams,
     state: PathBuf,
     admin_token_file: PathBuf,
     ca_dir: PathBuf,
@@ -449,6 +457,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
     let config = Config::parse(&text).map_err(config_error)?;
     config.check_tailscale().map_err(config_error)?;
     config.check_tcp().map_err(config_error)?;
+    config.check_upstreams().map_err(config_error)?;
     config.check_approvals().map_err(config_error)?;
     let warpgate_checked = config.check_warpgate().map_err(config_error)?;
     let environment_names = config.environment_names().map_err(config_error)?;
@@ -521,6 +530,16 @@ fn load(path: &Path) -> Result<Servers, Error> {
             })
         })
         .transpose()?;
+    // Their certificates are read, and the pod's variables, now: what is wrong with them is
+    // said before anything is served, and by `check`.
+    let upstreams =
+        mondenkind_proxybox::upstreams::Upstreams::load(&config.upstreams, |variable| {
+            std::env::var(variable).ok()
+        })
+        .map_err(|source| Error::Upstream {
+            path: path.to_owned(),
+            source: Box::new(source),
+        })?;
     let admin_token_file = config.admin_token_file();
     Ok(Servers {
         dns: config.dns,
@@ -535,6 +554,7 @@ fn load(path: &Path) -> Result<Servers, Error> {
         tailscale,
         issuer,
         warpgate,
+        upstreams,
         admin_token_file,
         state: config.state.path,
         ca_dir: config.tls.ca_dir,
@@ -900,7 +920,17 @@ async fn run(
         domain = %environment_names.domain(),
         "environments reach one another as <environment>.<domain>, where their sets and what they open say so"
     );
+    let upstreams = Arc::new(servers.upstreams);
+    for upstream in upstreams.iter() {
+        info!(
+            name = %upstream.name,
+            address = %upstream.address,
+            server_name = ?upstream.tls.server_name,
+            "upstream: environments granted the name reach this address, looked into, its certificate verified with its own CA alone"
+        );
+    }
     let mut query_handler = PolicyQueryHandler::new(policy.clone(), resolver.clone())
+        .with_upstreams(upstreams.clone())
         .with_tcp_addresses(tcp_addresses.clone())
         .with_environment_names(environment_names.clone())
         .with_env_log(env_log.clone());
@@ -934,11 +964,15 @@ async fn run(
     let pagerduty = Arc::new(mondenkind_proxybox::pagerduty::Pagerduty::new(
         origins.clone(),
     )?);
+    // Asks the cluster ProxyBox runs in for the first token it wants, and not before.
+    let service_accounts =
+        Arc::new(mondenkind_proxybox::service_accounts::ServiceAccounts::in_cluster());
     let environment_nodes = tailscale.as_ref().map(|up| up.nodes.clone());
     let egresses = tailscale.as_ref().map(|up| up.egresses.clone());
     let connect_handler = |tls| {
         let mut handler = PolicyConnectHandler::with_origins(policy.clone(), origins.clone())
             .with_environment_names(environment_names.clone())
+            .with_upstreams(upstreams.clone())
             .with_env_log(env_log.clone());
         if let Some(nodes) = &environment_nodes {
             handler = handler.with_environment_nodes(nodes.clone());
@@ -955,6 +989,7 @@ async fn run(
         handler
             .with_google(google.clone())
             .with_pagerduty(pagerduty.clone())
+            .with_service_accounts(service_accounts.clone())
             .with_tls(tls, github.clone())
             .with_tcp_addresses(tcp_addresses.clone())
     };
@@ -1103,7 +1138,8 @@ async fn run(
             )
             .with_env_log(env_log.clone())
             .with_google(google.clone())
-            .with_pagerduty(pagerduty.clone());
+            .with_pagerduty(pagerduty.clone())
+            .with_service_accounts(service_accounts.clone());
             match &jwt {
                 Some(jwt) => injector.with_jwt(jwt.clone()),
                 None => injector,

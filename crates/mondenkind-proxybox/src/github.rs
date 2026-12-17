@@ -80,6 +80,7 @@ struct Wanted {
 fn key_version(key: &mondenkind_store::SecretSource) -> String {
     match key {
         mondenkind_store::SecretSource::File(path) => format!("file:{}", path.display()),
+        mondenkind_store::SecretSource::Issued => "issued".to_owned(),
         mondenkind_store::SecretSource::Stored { nonce, .. } => format!(
             "stored:{}",
             nonce.iter().map(|b| format!("{b:02x}")).collect::<String>()
@@ -560,7 +561,10 @@ pub(crate) mod tests {
     fn path_of(source: &mondenkind_store::SecretSource) -> &std::path::Path {
         match source {
             mondenkind_store::SecretSource::File(path) => path,
-            mondenkind_store::SecretSource::Stored { .. } => unreachable!("a file in the tests"),
+            mondenkind_store::SecretSource::Stored { .. }
+            | mondenkind_store::SecretSource::Issued => {
+                unreachable!("a file in the tests")
+            }
         }
     }
 

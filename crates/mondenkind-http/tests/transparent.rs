@@ -437,6 +437,7 @@ async fn an_intercepted_http_request_keeps_what_the_handler_wrote() {
                 tls: authority.server_config().unwrap(),
                 requests: Arc::new(Authorizing),
                 route: Route::default(),
+                upgrade: false,
             },
         },
         no_upstream_tls(),

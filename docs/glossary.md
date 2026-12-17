@@ -159,6 +159,11 @@ answers there, to environments whose sets reach the one named, and a connection 
 is led into that environment, to an address its definition says. A name under the domain is
 never a host: no grant for hosts covers one.
 
+**Upstream** (`[upstreams.<name>]`) — A host on a private network that the operator declares
+under a name of ProxyBox's own: at a fixed address that is never resolved, verified with
+certificates of its own alone, and always looked into. The cluster's own Kubernetes API
+server is the case it is made for (`docs/upstreams.md`).
+
 **Private names** — Names under the tailnet's split-DNS suffixes. They resolve to private
 addresses, which environments never get: ProxyBox connects to them on an environment's
 behalf from the environment's own tailnet node, and an environment without one does not
