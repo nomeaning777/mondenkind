@@ -3,7 +3,7 @@
 
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -384,6 +384,15 @@ enum Road {
         egress: EgressName,
         node: Arc<dyn Node>,
     },
+    /// To an address a `tcp` grant names, over the host's network; never resolved.
+    Address(SocketAddr),
+    /// To an address a `tcp` grant names, through an egress: from its node, by way of the
+    /// tailnet's exit node, and in no other way.
+    AddressEgress {
+        to: SocketAddr,
+        egress: EgressName,
+        node: Arc<dyn Node>,
+    },
 }
 
 /// What a connection to a Cloud SQL instance is called where a name is wanted, in ProxyBox's
@@ -573,7 +582,8 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     }
 
     /// The name `host` stands for when it is an address from the book; `host` itself when
-    /// it is a name; nothing for any other address, which no grant can cover.
+    /// it is a name; nothing for any other address, which is no name, and which a grant for
+    /// it ([`authorize_address`](Self::authorize_address)) did not let through.
     fn host_name(&self, target: &Target) -> Result<String, Rejection> {
         let (peer, host) = (target.peer, &target.host);
         let Ok(address) = host.trim_matches(['[', ']']).parse::<IpAddr>() else {
@@ -600,7 +610,17 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 ));
             }
         }
-        info!(%peer, %host, "rejected: IP literal");
+        info!(%peer, %host, port = target.port, "rejected: address is not granted");
+        // Only a public IPv4 address can be granted; for any other there is nothing to ask.
+        if !address.is_ipv4() || !crate::is_public_address(address) {
+            self.note(
+                peer.ip(),
+                Event::refused(What::Connect, subject, "connected by address").advice(
+                    "connect by name, not by address; only a public IPv4 address is ever granted",
+                ),
+            );
+            return Err(refused("connect by name, not by address"));
+        }
         // An instance's connector connects by address, which is known once ProxyBox saw the
         // Admin API give it.
         if crate::cloudsql::is_server_port(target.port) {
@@ -608,21 +628,30 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 peer.ip(),
                 Event::refused(What::Connect, subject, "connected by address")
                     .advice(format!(
-                        "connect by name; or, to a Cloud SQL instance through its connector, have the connector ask {} for the instance with this environment's GCP credentials (`mondenkind gcp adc`), where {} is granted with `gcp_hosts`, then connect again; after ProxyBox restarts, the tokens the connector got before are refused too, so start it again for new ones",
+                        "connect by name; or, to a Cloud SQL instance through its connector, have the connector ask {} for the instance with this environment's GCP credentials (`mondenkind gcp adc`), where {} is granted with `gcp_hosts`, then connect again; after ProxyBox restarts, the tokens the connector got before are refused too, so start it again for new ones; or, to any other server at this address, ask for it: mondenkind request --tcp {address}:{}",
                         crate::cloudsql::ADMIN_HOST,
-                        crate::cloudsql::ADMIN_HOST
+                        crate::cloudsql::ADMIN_HOST,
+                        target.port
                     )),
             );
             return Err(refused(
                 "connect by name, not by address; a Cloud SQL instance's address is known once its connector has asked the Admin API for it through ProxyBox",
             ));
         }
+        // What to ask for is the log's to say: the address may be granted by now, or a set
+        // that grants it may be asked for.
         self.note(
             peer.ip(),
-            Event::refused(What::Connect, subject, "connected by address")
-                .advice("connect by name, not by address"),
+            Event::refused(
+                What::Connect,
+                subject,
+                "connected by address, which is not granted",
+            ),
         );
-        Err(refused("connect by name, not by address"))
+        Err(refused(format!(
+            "port {} of {address} is not granted; connect by name, or, where there is no name, raw TCP takes a tcp grant for the address and port",
+            target.port
+        )))
     }
 
     /// Intercepts connections to hosts with limited access, presenting certificates from `tls`
@@ -655,6 +684,9 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     }
 
     fn authorize(&self, target: &Target) -> Result<Authorized, Rejection> {
+        if let Some(allowed) = self.authorize_address(target) {
+            return Ok(allowed);
+        }
         if let Some(decided) = self.authorize_cloudsql(target) {
             return decided;
         }
@@ -870,6 +902,46 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         })
     }
 
+    /// A connection to an address, on a port, that a `tcp` grant of the environment's names:
+    /// allowed as raw TCP is, whatever else is known of the address; `None` when no such
+    /// grant covers it, for the other rules to decide. A plain HTTP request that the proxy
+    /// forwards goes too: it is some of what the grant lets through, and no grant for
+    /// HTTP(S) can name an address.
+    ///
+    /// A private address is not reached, even where a grant names it: only what is on the
+    /// internet is, as for the addresses names resolve to.
+    fn authorize_address(&self, target: &Target) -> Option<Authorized> {
+        let address: Ipv4Addr = target.host.parse().ok()?;
+        if !crate::is_public_address(address.into()) {
+            return None;
+        }
+        // ProxyBox's own addresses stand for names, whichever range they are from.
+        if let Some(book) = &self.tcp_addresses
+            && addresses::lock(book).is_in_range(address)
+        {
+            return None;
+        }
+        let (peer, port) = (target.peer, target.port);
+        let policy = read(&self.policy);
+        let environment = policy.identify(peer.ip())?.id.clone();
+        let mondenkind_core::Decision::Allow(grant) =
+            policy.tcp_address_decision(&environment, address, port, Timestamp::now())
+        else {
+            return None;
+        };
+        debug!(%environment, %peer, %address, port, provenance = ?grant.provenance, "allowed: raw tcp to an address");
+        Some(Authorized {
+            access: Access {
+                environment,
+                // For ProxyBox's own log; the road has the address, and nothing is resolved.
+                name: DomainName::parse(&address.to_string()).expect("digits and dots"),
+                grant,
+            },
+            interception: None,
+            road: Road::Address(SocketAddr::from((address, port))),
+        })
+    }
+
     /// A connection to an address the Admin API gave for a Cloud SQL instance: allowed to
     /// the server side proxy's port when the environment is granted the instance, refused
     /// otherwise; `None` when the address stands for no instance, for the other rules to
@@ -1040,13 +1112,27 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             Road::Tailnet(node) => dial_from_node(node, name, port).await,
             Road::Environment { to, .. } => self.origins.dial_environment(name, *to).await,
             Road::Upstream(upstream) => self.origins.dial_upstream(upstream).await,
-            Road::CloudSql { instance, to, .. } => self.origins.dial_cloudsql(instance, *to).await,
+            Road::CloudSql { instance, to, .. } => {
+                let subject = Subject::CloudSql(instance.clone());
+                self.origins.dial_address(&subject, *to).await
+            }
             Road::CloudSqlEgress {
                 instance,
                 to,
                 egress,
                 node,
-            } => dial_cloudsql_out(instance, *to, egress, node).await,
+            } => {
+                let subject = Subject::CloudSql(instance.clone());
+                dial_address_out(&subject, *to, egress, node).await
+            }
+            Road::Address(to) => {
+                let subject = Subject::address(to.ip(), Some(to.port()));
+                self.origins.dial_address(&subject, *to).await
+            }
+            Road::AddressEgress { to, egress, node } => {
+                let subject = Subject::address(to.ip(), Some(to.port()));
+                dial_address_out(&subject, *to, egress, node).await
+            }
         }
     }
 
@@ -1089,9 +1175,9 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         }
     }
 
-    /// Where the policy sent a connection to a host off the tailnet, or to a Cloud SQL
-    /// instance's public address (one the Admin API said is `PRIMARY`, in a public range),
-    /// when it is to go out through an egress: the one the connection chose (`chosen`), or
+    /// Where the policy sent a connection to a host off the tailnet, to an address a `tcp`
+    /// grant names, or to a Cloud SQL instance's public address (one the Admin API said is
+    /// `PRIMARY`, in a public range), when it is to go out through an egress: the one the connection chose (`chosen`), or
     /// else the one the environment's definition names. Through it, while a set of the
     /// environment's gives it and its node is on the tailnet; refused when no set gives it,
     /// failed when it is not there. Never directly instead. A name on the tailnet, another
@@ -1112,6 +1198,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 to,
                 kind: crate::cloudsql::Kind::Primary,
             } if crate::is_public_address(to.ip()) => Subject::CloudSql(instance.clone()),
+            Road::Address(to) => Subject::address(to.ip(), Some(to.port())),
             _ => return Ok(road),
         };
         let environment = &access.environment;
@@ -1153,6 +1240,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                         egress,
                         node,
                     },
+                    Road::Address(to) => Road::AddressEgress { to, egress, node },
                     _ => Road::Egress { egress, node },
                 });
             }
@@ -1172,7 +1260,10 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     /// environment's, which counts it on the audit trail too (`egress:<name>`): the exit
     /// node sees the egress node alone, and this is where it says which environment it was.
     fn note_egress(&self, road: &Road, access: &Access, port: u16) {
-        let (Road::Egress { egress, .. } | Road::CloudSqlEgress { egress, .. }) = road else {
+        let (Road::Egress { egress, .. }
+        | Road::CloudSqlEgress { egress, .. }
+        | Road::AddressEgress { egress, .. }) = road
+        else {
             return;
         };
         info!(environment = %access.environment, name = %access.name, port, %egress, "out through the egress");
@@ -1437,21 +1528,22 @@ impl<R: Resolver, D: Dial> Origins<R, D> {
         }
     }
 
-    /// Connects to the server side proxy of the Cloud SQL instance `instance`, at `to`: the
-    /// address the Admin API gave for it, which the policy let the environment reach. Over
-    /// the host's network, which must reach a private address when that is the one used.
-    pub async fn dial_cloudsql(
+    /// Connects to `to`, the address `subject` is at, which the policy let the environment
+    /// reach: the one the Admin API gave for a Cloud SQL instance, or the one a `tcp` grant
+    /// names. Over the host's network, which must reach an instance's private address when
+    /// that is the one used. Nothing is resolved.
+    async fn dial_address(
         &self,
-        instance: &mondenkind_core::CloudSqlInstance,
+        subject: &Subject,
         to: SocketAddr,
     ) -> Result<UpstreamStream, DialError> {
         match self.dial.dial(to).await {
             Ok(stream) => {
-                debug!(%instance, %to, "connected to the cloud sql instance");
+                debug!(%subject, %to, "connected to the address");
                 Ok(upstream_stream(stream))
             }
             Err(error) => {
-                warn!(%instance, %to, %error, "rejected: could not connect to the cloud sql instance");
+                warn!(%subject, %to, %error, "rejected: could not connect to the address");
                 Err(DialError::Unreachable)
             }
         }
@@ -1607,12 +1699,12 @@ pub async fn dial_from_node(
     }
 }
 
-/// Connects to the server side proxy of the Cloud SQL instance `instance` at `to`, a public
-/// address the Admin API gave for it, through `egress`, whose node is `node`: reached from the
-/// node, through the exit node. There is no name to resolve, and nothing is dialed over the
-/// host's network; while the exit node is not up, it fails.
-async fn dial_cloudsql_out(
-    instance: &mondenkind_core::CloudSqlInstance,
+/// Connects to `to`, the public address `subject` is at (a Cloud SQL instance's, or the one a
+/// `tcp` grant names), through `egress`, whose node is `node`: reached from the node, through
+/// the exit node. There is no name to resolve, and nothing is dialed over the host's network;
+/// while the exit node is not up, it fails.
+async fn dial_address_out(
+    subject: &Subject,
     to: SocketAddr,
     egress: &EgressName,
     node: &Arc<dyn Node>,
@@ -1622,22 +1714,22 @@ async fn dial_cloudsql_out(
     let node = node.hostname();
     match tokio::time::timeout(DEFAULT_DIAL_TIMEOUT, attempt).await {
         Ok(Ok(stream)) => {
-            debug!(%instance, %to, %egress, node, "connected to the cloud sql instance through the egress");
+            debug!(%subject, %to, %egress, node, "connected to the address through the egress");
             Ok(upstream_stream(stream))
         }
         Ok(Err(TailnetError::ExitNodeNotUp(reason))) => {
-            warn!(%instance, %to, %egress, %reason, "rejected: the egress is not up");
+            warn!(%subject, %to, %egress, %reason, "rejected: the egress is not up");
             Err(DialError::EgressNotUp {
                 egress: egress.clone(),
                 reason,
             })
         }
         Ok(Err(error)) => {
-            warn!(%instance, %to, %egress, %error, "rejected: could not connect to the cloud sql instance through the egress");
+            warn!(%subject, %to, %egress, %error, "rejected: could not connect to the address through the egress");
             Err(DialError::Unreachable)
         }
         Err(_elapsed) => {
-            warn!(%instance, %to, %egress, "rejected: connection to the cloud sql instance through the egress timed out");
+            warn!(%subject, %to, %egress, "rejected: connection to the address through the egress timed out");
             Err(DialError::Unreachable)
         }
     }
@@ -1662,6 +1754,9 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             }
             Road::CloudSql { instance, .. } | Road::CloudSqlEgress { instance, .. } => {
                 Subject::CloudSql(instance.clone())
+            }
+            Road::Address(to) | Road::AddressEgress { to, .. } => {
+                Subject::address(to.ip(), Some(to.port()))
             }
         };
         match interception {
@@ -1701,7 +1796,9 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
                     Road::Host
                     | Road::Environment { .. }
                     | Road::CloudSql { .. }
-                    | Road::CloudSqlEgress { .. } => {}
+                    | Road::CloudSqlEgress { .. }
+                    | Road::Address(_)
+                    | Road::AddressEgress { .. } => {}
                 }
                 self.env_log
                     .record(&access.environment, Event::allowed(What::Connect, subject));
@@ -7954,7 +8051,10 @@ members = ["alice"]
                     What::Connect,
                     "203.0.113.5:443".to_owned(),
                     "connected by address".to_owned(),
-                    Some("connect by name, not by address".to_owned()),
+                    Some(
+                        "connect by name, not by address; only a public IPv4 address is ever granted"
+                            .to_owned()
+                    ),
                 ),
                 (
                     Outcome::Refused,
@@ -9895,6 +9995,236 @@ members = ["alice"]
             logged(&log, "other"),
             [(Outcome::Refused, instance, "not granted".to_owned())]
         );
+    }
+
+    /// `dev`, alice's, which holds raw TCP to [`PUBLIC`] on 1337, 8080 and 80, and to every
+    /// name there is on any port; and, however they got there, to addresses that are not
+    /// public. It goes out through the egress `jp`, which alice holds, when `egress` says so.
+    fn by_address(egress: bool) -> SharedPolicy {
+        use mondenkind_core::{Permission, TcpAccess};
+
+        let mut definitions = crate::definitions::DefinitionsFile::parse(&format!(
+            r#"
+[permission_sets.ctf]
+tcp = [
+  {{ domain = "{PUBLIC}", ports = [1337, 8080, 80] }},
+  {{ domain = "regex:.*", ports = ["1-65535"] }},
+]
+egress = ["jp"]
+
+[users.alice]
+permission_sets = ["ctf"]
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["{DEV_IP}/32"]
+{}
+"#,
+            if egress { "egress = \"jp\"" } else { "" }
+        ))
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        for private in ["10.20.0.3", "127.0.0.1", "169.254.169.254", "198.18.0.1"] {
+            definitions.permission_sets[0]
+                .permissions
+                .push(Permission::Tcp(
+                    TcpAccess::from_parts(private, &["1337".to_owned()]).unwrap(),
+                ));
+        }
+        crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions)
+    }
+
+    /// A server granted by its address is reached there, on the ports granted, and nothing
+    /// is resolved for it; no other address is, whatever is granted by name.
+    #[tokio::test]
+    async fn an_address_is_reached_where_a_grant_names_it_and_the_port() {
+        let f = fixture_on(by_address(false), Ok(answer(vec![])), vec![], vec![]).await;
+        let connection = f
+            .handler
+            .connect(target(DEV_IP, &PUBLIC.to_string(), 1337))
+            .await
+            .unwrap();
+        let mut stream = connection.tunnel().unwrap();
+        let (mut accepted, _) = f.listener.accept().await.unwrap();
+        // A server that speaks first, as many do.
+        accepted.write_all(b"hi").await.unwrap();
+        let mut buf = [0; 2];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+        // Plain HTTP that the proxy forwards, on port 80 and on another.
+        for port in [80, 8080] {
+            let http = Target {
+                kind: TargetKind::Http,
+                ..target(DEV_IP, &PUBLIC.to_string(), port)
+            };
+            let connection = f.handler.connect(http).await.unwrap();
+            assert!(
+                matches!(connection, Connection::Tunnel(_)),
+                "{connection:?}"
+            );
+        }
+        let reached = [1337, 80, 8080].map(|port| SocketAddr::from((PUBLIC, port)));
+        assert_eq!(*f.dialed.lock().unwrap(), reached);
+
+        // Another port, another address, another environment; and private addresses, granted
+        // or not.
+        for (peer, host, port, why) in [
+            (
+                DEV_IP,
+                PUBLIC.to_string(),
+                1338,
+                "port 1338 of 93.184.216.34",
+            ),
+            (DEV_IP, PUBLIC.to_string(), 443, "port 443 of 93.184.216.34"),
+            (DEV_IP, PUBLIC_2.to_string(), 1337, "is not granted"),
+            (STRANGER_IP, PUBLIC.to_string(), 1337, "is not granted"),
+            (DEV_IP, "10.20.0.3".to_owned(), 1337, "connect by name"),
+            (DEV_IP, "127.0.0.1".to_owned(), 1337, "connect by name"),
+            (
+                DEV_IP,
+                "169.254.169.254".to_owned(),
+                1337,
+                "connect by name",
+            ),
+            (DEV_IP, "198.18.0.1".to_owned(), 1337, "connect by name"),
+            (
+                DEV_IP,
+                "[::ffff:93.184.216.34]".to_owned(),
+                1337,
+                "connect by name",
+            ),
+        ] {
+            let rejection = f
+                .handler
+                .connect(target(peer, &host, port))
+                .await
+                .unwrap_err();
+            assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{host}:{port}");
+            assert!(
+                rejection.reason.contains(why),
+                "{host}:{port}: {}",
+                rejection.reason
+            );
+        }
+        assert_eq!(f.dialed.lock().unwrap().len(), 3);
+        assert!(f.handler.origins.resolver.seen.lock().unwrap().is_empty());
+
+        let log = logged(&f.log, "dev");
+        for port in [80, 1337, 8080] {
+            assert!(
+                log.contains(&(Outcome::Allowed, format!("{PUBLIC}:{port}"), String::new())),
+                "{log:?}"
+            );
+        }
+        // What to ask for is told from the address: the log gives no advice of its own.
+        let refused = f.log.entries(&EnvironmentId::new("dev").unwrap(), None);
+        let refused = refused
+            .iter()
+            .find(|entry| entry.target == format!("{PUBLIC_2}:1337"))
+            .unwrap();
+        assert_eq!(refused.reason, "connected by address, which is not granted");
+        assert_eq!(refused.advice, None);
+    }
+
+    /// An address ProxyBox hands out stands for its name, even where it is from a public
+    /// range and granted as an address.
+    #[tokio::test]
+    async fn an_address_from_the_book_is_never_one_granted_by_address() {
+        let book = crate::addresses::AddressBook::in_memory("93.184.216.0/24".parse().unwrap());
+        let f = fixture_on(by_address(false), Ok(answer(vec![])), vec![], vec![]).await;
+        let handler = f.handler.with_tcp_addresses(Arc::new(Mutex::new(book)));
+        let rejection = handler
+            .connect(target(DEV_IP, &PUBLIC.to_string(), 1337))
+            .await
+            .unwrap_err();
+        assert!(
+            rejection.reason.contains("stands for no name"),
+            "{}",
+            rejection.reason
+        );
+        assert!(f.dialed.lock().unwrap().is_empty());
+    }
+
+    /// The grant for an address decides whatever was learnt of it: that it is a Cloud SQL
+    /// instance's, which the environment is not granted, takes nothing away.
+    #[tokio::test]
+    async fn a_granted_address_is_reached_even_where_an_instance_was_learnt() {
+        let addresses = Arc::new(crate::cloudsql::Addresses::new());
+        addresses.learn(
+            &"proj:asia-northeast1:main".parse().unwrap(),
+            &[(PUBLIC.into(), crate::cloudsql::Kind::Primary)],
+            Timestamp::now(),
+        );
+        let f = fixture_on(by_address(false), Ok(answer(vec![])), vec![], vec![]).await;
+        let handler = f.handler.with_cloudsql(addresses);
+        handler
+            .connect(target(DEV_IP, &PUBLIC.to_string(), 1337))
+            .await
+            .unwrap();
+        let rejection = handler
+            .connect(target(DEV_IP, &PUBLIC.to_string(), 3307))
+            .await
+            .unwrap_err();
+        assert!(
+            rejection.reason.contains("takes a cloudsql grant"),
+            "{}",
+            rejection.reason
+        );
+        assert_eq!(
+            *f.dialed.lock().unwrap(),
+            [SocketAddr::from((PUBLIC, 1337))]
+        );
+    }
+
+    /// An environment that goes out through an egress reaches a granted address from the
+    /// egress node too, and in no other way.
+    #[tokio::test]
+    async fn a_granted_address_is_reached_through_the_egress_or_not_at_all() {
+        let to = SocketAddr::from((PUBLIC, 1337));
+        let out = going_out(Ok(())).await;
+        out.tailnet
+            .add_internet(to, out.internet.local_addr().unwrap());
+        let f = fixture_on(by_address(true), Ok(answer(vec![])), vec![], vec![]).await;
+        let handler = f.handler.with_egresses(out.egresses.clone());
+        let connection = handler
+            .connect(target(DEV_IP, &PUBLIC.to_string(), 1337))
+            .await
+            .unwrap();
+        let mut stream = connection.tunnel().unwrap();
+        let (mut accepted, _) = out.internet.accept().await.unwrap();
+        stream.write_all(b"hi").await.unwrap();
+        let mut buf = [0; 2];
+        accepted.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+        assert_eq!(
+            out.tailnet.dialed(),
+            [(JP_NODE.to_owned(), PUBLIC.to_string(), 1337)]
+        );
+        assert!(out.tailnet.looked_up().is_empty());
+        assert!(f.dialed.lock().unwrap().is_empty());
+        let targets: Vec<String> = dev_entries(&f.log, Outcome::Allowed)
+            .into_iter()
+            .map(|entry| entry.target)
+            .collect();
+        assert_eq!(targets.len(), 2, "{targets:?}");
+        assert!(targets.contains(&"egress:jp".to_owned()), "{targets:?}");
+        assert!(targets.contains(&to.to_string()), "{targets:?}");
+
+        // The exit node offline: it fails, and is not made directly instead.
+        let out = going_out(Err("jp-exit is offline")).await;
+        let f = fixture_on(by_address(true), Ok(answer(vec![])), vec![], vec![]).await;
+        let handler = f.handler.with_egresses(out.egresses.clone());
+        let rejection = handler
+            .connect(target(DEV_IP, &PUBLIC.to_string(), 1337))
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert!(f.dialed.lock().unwrap().is_empty());
+        let failed = dev_entries(&f.log, Outcome::Failed);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert_eq!(failed[0].target, "egress:jp");
+        assert_eq!(failed[0].example, Some(to.to_string()));
     }
 
     /// Where `main` was learnt to be: its public address (`PRIMARY`), and two private ones

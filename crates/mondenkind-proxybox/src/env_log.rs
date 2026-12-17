@@ -96,7 +96,8 @@ impl std::fmt::Display for What {
 pub enum Subject {
     /// A host, with the port when the attempt had one (a DNS lookup has none).
     Host { name: DomainName, port: Option<u16> },
-    /// A literal address, which no grant covers.
+    /// A literal address: covered by a `tcp` grant for that address, and by nothing that
+    /// grants names.
     Address { address: IpAddr, port: Option<u16> },
     /// Another environment, under the name it was asked for by, with the port when the
     /// attempt had one. Not a host: nothing that grants a host reaches it, and it is not
@@ -577,9 +578,13 @@ pub fn judge(
             "--tcp {name}:{}",
             port.expect("a port that is not an HTTP port is some port")
         )),
-        Subject::Address { .. } => {
-            Now::Advice("connect by name; addresses are never granted".to_owned())
-        }
+        Subject::Address {
+            address: IpAddr::V4(address),
+            port: Some(port),
+        } => Now::Ask(format!("--tcp {address}:{port}")),
+        Subject::Address { .. } => Now::Advice(
+            "connect by name; only a public IPv4 address is ever granted, with a port".to_owned(),
+        ),
         // Reached through sets alone, so that there is nothing to ask for when no set that
         // may be asked for reaches it.
         Subject::Environment { port, .. } => Now::Advice(format!(
@@ -673,6 +678,12 @@ fn granted_now(
                 }),
             }
         }
+        Subject::Address {
+            address: IpAddr::V4(address),
+            port: Some(port),
+        } => policy
+            .tcp_address_decision(&environment.id, *address, *port, now)
+            .is_allowed(),
         Subject::Address { .. } => false,
         Subject::Environment {
             environment: other,
@@ -767,6 +778,12 @@ fn covers(
             // A way out reaches no host.
             Permission::Egress(_) => false,
         },
+        Subject::Address {
+            address: IpAddr::V4(address),
+            port: Some(port),
+        } => permission
+            .tcp()
+            .is_some_and(|access| access.allows_address(*address, *port)),
         Subject::Address { .. } => false,
         Subject::Environment {
             environment: other,
@@ -1204,6 +1221,85 @@ mod tests {
         }
 
         #[test]
+        fn an_address_is_asked_for_by_itself_or_through_the_set_that_grants_it() {
+            let tcp = |host: &str| {
+                Permission::Tcp(TcpAccess::from_parts(host, &["1337".to_owned()]).unwrap())
+            };
+            let alice = Principal::User(UserId::new("alice").unwrap());
+            let dev = IsolatedEnvironment::new(env("dev"), alice.clone());
+            let mut policy = Policy::new(
+                vec![
+                    set("held", vec![tcp("93.184.216.1")]),
+                    set("ctf", vec![tcp("93.184.216.2")]),
+                    // Grants names, whichever: nothing to ask for to reach an address.
+                    set("names", vec![tcp("regex:.*")]),
+                ],
+                BTreeMap::from([(
+                    alice,
+                    Attachment {
+                        granted: ids(&["held"]),
+                        requestable: ids(&["ctf", "names"]),
+                        selectable: Vec::new(),
+                    },
+                )]),
+                vec![dev.clone()],
+            )
+            .unwrap();
+            policy
+                .restore_request(
+                    PermissionRequest::new(
+                        RequestId::new("req-1").unwrap(),
+                        env("dev"),
+                        vec![RequestedItem::Permission(tcp("93.184.216.3"))],
+                        "pwn 100",
+                        None,
+                        at(0),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let judged = |address: &str, port| {
+                let log = EnvLog::new();
+                log.record_at(
+                    &dev.id,
+                    Event::refused(
+                        What::Connect,
+                        Subject::address(address.parse().unwrap(), port),
+                        "connected by address, which is not granted",
+                    ),
+                    at(0),
+                );
+                judge(
+                    &policy,
+                    &dev,
+                    &log.entries_at(&dev.id, None, at(1))[0],
+                    at(1),
+                )
+            };
+            assert_eq!(judged("93.184.216.1", Some(1337)), Now::Granted);
+            assert_eq!(
+                judged("93.184.216.1", Some(1338)),
+                Now::Ask("--tcp 93.184.216.1:1338".to_owned())
+            );
+            assert_eq!(
+                judged("93.184.216.2", Some(1337)),
+                Now::Requestable(ids(&["ctf"]))
+            );
+            assert_eq!(
+                judged("93.184.216.3", Some(1337)),
+                Now::Pending(RequestId::new("req-1").unwrap())
+            );
+            assert_eq!(
+                judged("93.184.216.4", Some(80)),
+                Now::Ask("--tcp 93.184.216.4:80".to_owned())
+            );
+            assert!(matches!(
+                judged("2606:4700::1111", Some(1337)),
+                Now::Advice(_)
+            ));
+        }
+
+        #[test]
         fn a_refusal_the_policy_now_allows_is_granted() {
             // GET on api.github.com is allowed; a tunnel to it too (limited, intercepted).
             assert_eq!(
@@ -1425,10 +1521,13 @@ mod tests {
             assert_eq!(
                 judged(Event::refused(
                     What::Connect,
-                    Subject::address("203.0.113.5".parse().unwrap(), Some(443)),
+                    Subject::address("2606:4700::1111".parse().unwrap(), Some(443)),
                     "address"
                 )),
-                Now::Advice("connect by name; addresses are never granted".to_owned())
+                Now::Advice(
+                    "connect by name; only a public IPv4 address is ever granted, with a port"
+                        .to_owned()
+                )
             );
             assert_eq!(
                 judged(

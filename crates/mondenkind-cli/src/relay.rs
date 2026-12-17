@@ -1,9 +1,10 @@
 //! `mondenkind relay`: raw TCP out of an environment that cannot route through ProxyBox.
 //!
 //! Names granted over raw TCP resolve to addresses of ProxyBox's own, which the environment's
-//! netfilter rules redirect to this relay. Each connection's original destination is read from
-//! the socket and asked of ProxyBox's forward proxy with `CONNECT address:port`; ProxyBox knows
-//! the name the address stands for and applies the policy. Allowed, the bytes flow both ways;
+//! netfilter rules redirect to this relay, as they do connections to any address on the
+//! internet. Each connection's original destination is read from the socket and asked of
+//! ProxyBox's forward proxy with `CONNECT address:port`; ProxyBox knows the name the address
+//! stands for, or takes it as the address it is, and applies the policy. Allowed, the bytes flow both ways;
 //! refused, the connection is closed, and the reason is logged here, since raw TCP has no way
 //! to carry it to the client.
 

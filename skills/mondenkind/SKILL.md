@@ -11,7 +11,8 @@ the hosts your environment has been granted are reachable. Everything else fails
 - DNS: the name does not resolve (`SERVFAIL`, `REFUSED`, `ENOTFOUND`, `Could not resolve host`).
 - HTTPS through the proxy: `CONNECT tunnel failed, response 403`, or a `403 Forbidden`
   from a request that never reached the site (npm reports `E403`).
-- Connecting to an IP address directly: never works. Always use host names.
+- Connecting to an IP address directly: the connection opens and closes at once, unless that
+  address and port were granted. Use host names wherever there is one.
 
 When that happens, do not retry blindly and do not look for a way around the proxy. Ask for
 access with the `mondenkind` command:
@@ -53,7 +54,11 @@ access with the `mondenkind` command:
    upload, a push) or the tool cannot trust ProxyBox's CA; say which in the reason. If you
    hold `--read` and a write is refused, `env-log` says to ask for `--domain`. For
    something other than HTTP(S), such as SSH or a database, ask for the host and port:
-   `--tcp db.example.com:5432` (`--tcp host:22,6000-6010` for several). Several `--set`,
+   `--tcp db.example.com:5432` (`--tcp host:22,6000-6010` for several). A server you were
+   given only as an address and a port (a CTF challenge, `nc 203.0.113.5 1337`) is asked for
+   the same way, `--tcp 203.0.113.5:1337`; say in the reason where the address comes from,
+   since it tells the owner nothing by itself. When `env-log` shows an address but it was a
+   name you connected to, ask for the name and the port instead. Several `--set`,
    `--read`, `--domain` and `--tcp` may be combined in one request.
    Pick a duration (`--for`) that covers the task; the owner may shorten it.
 
@@ -225,8 +230,10 @@ Raw TCP (a `tcp` grant, for SSH, databases and the like) usually just works: con
 name, and the environment's network carries the connection to ProxyBox, which checks the
 host and the port. Where it does not, go through the proxy's `CONNECT`:
 `ALL_PROXY=http://<proxybox>:3128` for tools that speak it, or
-`ssh -o ProxyCommand='nc -X connect -x <proxybox>:3128 %h %p' <host>`. Connect by name; an
-address is refused, and a port the grant does not name is refused with a message saying so.
+`ssh -o ProxyCommand='nc -X connect -x <proxybox>:3128 %h %p' <host>`. Connect as the grant
+has it: by name, or by address where it is the address that was granted. A port the grant does
+not name is refused with a message saying so. Of a granted address, port 80 carries plain HTTP
+alone and port 443 works only through `CONNECT`.
 
 Other environments, another agent's say, are reached by name as well. `mondenkind status`
 lists them under `reaches`, each with the ports open to you there

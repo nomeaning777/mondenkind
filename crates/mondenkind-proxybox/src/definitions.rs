@@ -49,6 +49,7 @@
 //!   { secret = "github-token", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}", when = "always" },
 //! ]
 //! # raw TCP to a host on given ports, nothing inside checked; a port or a "first-last" range
+//! # (a server that has no name is written by its public IPv4 address: domain = "198.51.100.7")
 //! tcp = [{ domain = "db.example.com", ports = [5432, "6000-6010"] }]
 //! gcp = ["deploy"] # roles towards GCP, for the tokens of workload identity federation
 //! gcp_hosts = ["*.googleapis.com", "*.pkg.dev"] # Google's hosts, credentials pinned to those tokens
@@ -203,6 +204,12 @@ pub enum DefinitionsError {
         domain: String,
         #[source]
         source: mondenkind_core::TcpError,
+    },
+    #[error("permission set {set}: tcp: {source}")]
+    TcpAddress {
+        set: String,
+        #[source]
+        source: crate::NotPublic,
     },
     #[error("permission set {set}: environments: {source}")]
     EnvironmentRule {
@@ -651,7 +658,8 @@ pub struct PermissionSetConfig {
     /// Relayed MCP servers, each limited to tools (omitted: every tool).
     #[serde(default)]
     pub mcp: Vec<McpRuleConfig>,
-    /// Hosts reachable over raw TCP on the given ports; nothing inside is checked.
+    /// Hosts, or addresses, reachable over raw TCP on the given ports; nothing inside is
+    /// checked.
     #[serde(default)]
     pub tcp: Vec<TcpRuleConfig>,
     /// Other environments, reachable over raw TCP on those of the given ports that they
@@ -735,6 +743,7 @@ pub struct McpRuleConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TcpRuleConfig {
+    /// As elsewhere, or a public IPv4 address, for a server that has no name.
     pub domain: String,
     /// Each a port (`5432`) or a range (`"6000-6010"`).
     pub ports: Vec<PortSpec>,
@@ -1955,6 +1964,10 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
                     source,
                 }
             })?;
+        crate::check_tcp_address(&access).map_err(|source| DefinitionsError::TcpAddress {
+            set: name.to_owned(),
+            source,
+        })?;
         permissions.push(Permission::Tcp(access));
     }
     for rule in &set.environments {
@@ -4046,6 +4059,28 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
         assert!(
             matches!(error, DefinitionsError::JwtClaim { ref included, .. } if included.is_none()),
             "{error}"
+        );
+    }
+
+    #[test]
+    fn tcp_rules_name_a_server_without_a_name_by_its_public_address() {
+        let rule = |host: &str| {
+            definitions(&format!(
+                "[permission_sets.ctf]\ntcp = [{{ domain = \"{host}\", ports = [1337] }}]\n"
+            ))
+        };
+        let parsed = rule("93.184.216.34").unwrap();
+        assert_eq!(
+            parsed.permission_sets[0].permissions[0].to_string(),
+            "tcp 93.184.216.34:1337"
+        );
+        assert_eq!(
+            rule("169.254.169.254").unwrap_err().to_string(),
+            "permission set ctf: tcp: 169.254.169.254 is not a public address, and only those are reached"
+        );
+        assert_eq!(
+            rule("2606:4700::1111").unwrap_err().to_string(),
+            "permission set ctf: tcp \"2606:4700::1111\": an IPv6 address cannot be granted, only an IPv4 one"
         );
     }
 

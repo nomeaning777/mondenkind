@@ -250,7 +250,10 @@ and idempotently:
   same table redirects to port 3940 of the VM, where `mondenkind relay` (the
   `mondenkind-relay` service) reads each connection's original destination and asks ProxyBox's
   forward proxy for it; ProxyBox knows the name the address stands for and decides on it and
-  the port. `docs/tcp.md` has the whole picture.
+  the port. Connections to any public address go the same way, on every port but 80 and 443,
+  so that a server granted by its address (`tcp` again) is reached, and any other is refused
+  by ProxyBox, which notes it for `mondenkind env-log`. Private addresses are left alone.
+  `docs/tcp.md` has the whole picture.
 - **git** has what the permission sets declare (`gitconfig`, such as SSH remotes rewritten
   to HTTPS, since HTTPS is what passes through ProxyBox and gets the tokens): the user's
   `~/.gitconfig` includes `~/.config/mondenkind/gitconfig`, written now and kept current by

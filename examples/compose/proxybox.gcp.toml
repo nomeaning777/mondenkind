@@ -11,7 +11,8 @@ transparent_http_listen = ["0.0.0.0:3080"] # port 80, likewise
 
 [tcp]
 # Hosts granted over raw TCP resolve to addresses in here (the default range); the netfilter
-# service redirects the sandbox's connections to them into transparent_listen.
+# service redirects the sandbox's connections to them, and to any other address on ports other
+# than 80 and 443, into transparent_listen.
 addresses = "198.18.0.0/16"
 transparent_listen = ["0.0.0.0:3940"]
 

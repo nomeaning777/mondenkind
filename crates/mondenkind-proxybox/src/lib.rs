@@ -59,5 +59,5 @@ pub mod warpgate_plan;
 pub mod warpgate_round;
 pub mod warpgate_sync;
 
-pub use net::is_public_address;
+pub use net::{NotPublic, check_tcp_address, is_public_address};
 pub use state::SharedPolicy;

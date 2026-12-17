@@ -16,9 +16,9 @@
 //!   the variables `mondenkind watch` keeps when a shell starts and at each prompt when they
 //!   changed, without asking ProxyBox. A login shell asks it, as `mondenkind env`, only where
 //!   nothing keeps them.
-//! - `redirect`: nft rules leading ports 80 and 443, and the raw TCP range, to ProxyBox, as a
+//! - `redirect`: nft rules leading ports 80 and 443, and raw TCP, to ProxyBox, as a
 //!   systemd unit; skipped where there is no `nft`.
-//! - `relay`: `mondenkind relay` as a systemd unit, for the raw TCP range.
+//! - `relay`: `mondenkind relay` as a systemd unit, for raw TCP.
 //! - `time`: systemd-timesyncd asks ProxyBox for the time, where ProxyBox serves NTP on port
 //!   123 (`[ntp]`); the Internet's servers are out of reach, and the attempts were noise.
 //! - `git`: the git configuration the permission sets declare, into
@@ -677,9 +677,9 @@ fn redirect(setup: &api::Setup, root: &Path) -> Result<(String, bool), SetupErro
             }
             Ok((
                 if web {
-                    "ports 80 and 443 and the raw TCP range lead to ProxyBox"
+                    "ports 80 and 443 and raw TCP lead to ProxyBox"
                 } else {
-                    "the raw TCP range leads to ProxyBox; ports 80 and 443 do not (no transparent listeners)"
+                    "raw TCP leads to ProxyBox; ports 80 and 443 do not (no transparent listeners)"
                 }
                 .to_owned(),
                 web,
@@ -1016,6 +1016,12 @@ fn resolve(host: &str) -> Result<String, SetupError> {
         })
 }
 
+/// The addresses that are not the internet's: private networks, this host, link-local,
+/// carrier-grade NAT, benchmarking, multicast and reserved ones. ProxyBox grants no such
+/// address, and what is at them may be near: containers in this machine, on networks of
+/// their own, say.
+const NOT_THE_INTERNET: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3";
+
 /// The nft rules leading the redirected ports to ProxyBox at `address`, or none when
 /// ProxyBox has no transparent listeners.
 pub fn redirect_rules(setup: &api::Setup, address: &str) -> Option<String> {
@@ -1046,6 +1052,19 @@ pub fn redirect_rules(setup: &api::Setup, address: &str) -> Option<String> {
     if let Some(port) = setup.cloudsql_port {
         rules.push(format!("tcp dport {port} {raw_tcp}"));
     }
+    // A server granted by its address is connected to there, whichever it is, on any port:
+    // the relay asks ProxyBox, which knows what is granted. Not what is bound for ProxyBox
+    // itself, the relay's own connections among it. Where ProxyBox is the gateway, such
+    // connections get to it by the route, with the address they are for, and its own
+    // network leads them on.
+    if setup.tcp_transparent_port.is_none() {
+        if address.parse::<std::net::Ipv4Addr>().is_ok() {
+            rules.push(format!("ip daddr {address} return"));
+        }
+        rules.push(format!(
+            "ip daddr != {{ {NOT_THE_INTERNET} }} meta l4proto tcp {raw_tcp}"
+        ));
+    }
     if rules.is_empty() {
         return None;
     }
@@ -1060,7 +1079,7 @@ pub fn redirect_rules(setup: &api::Setup, address: &str) -> Option<String> {
         )
     };
     Some(format!(
-        "# Written by `mondenkind setup`: ports 80 and 443, and raw TCP to granted hosts, lead to\n# ProxyBox, from this machine and from containers in it. Local destinations are left alone.\n# Loading it again replaces what an earlier load left.\ntable ip mondenkind\ndelete table ip mondenkind\ntable ip mondenkind {{\n{}{}}}\n",
+        "# Written by `mondenkind setup`: ports 80 and 443, and raw TCP, lead to\n# ProxyBox, from this machine and from containers in it. Local destinations are left alone.\n# Loading it again replaces what an earlier load left.\ntable ip mondenkind\ndelete table ip mondenkind\ntable ip mondenkind {{\n{}{}}}\n",
         chain("output"),
         chain("prerouting")
     ))
@@ -1488,6 +1507,30 @@ mod tests {
             redirect_rules(&gateway, "10.43.0.53")
                 .unwrap()
                 .contains("tcp dport 3307 dnat to 10.43.0.53:3940")
+        );
+        // Anything else bound for the internet leads to the relay, which asks ProxyBox about
+        // the address: last, and not what is bound for ProxyBox or stays on private networks.
+        let rules = redirect_rules(&setup(), "10.43.0.53").unwrap();
+        let lines: Vec<&str> = rules.lines().map(str::trim).collect();
+        let at = |start: &str| {
+            lines
+                .iter()
+                .position(|line| line.starts_with(start))
+                .unwrap_or_else(|| panic!("{start}: {rules}"))
+        };
+        let internet = at("ip daddr != { 0.0.0.0/8, 10.0.0.0/8, ");
+        assert!(
+            lines[internet].ends_with("} meta l4proto tcp redirect to :3940"),
+            "{rules}"
+        );
+        assert_eq!(at("ip daddr 10.43.0.53 return") + 1, internet);
+        assert!(at("tcp dport 80 dnat") < internet);
+        assert_eq!(lines[internet + 1], "}");
+        // A gateway gets them by the route, and a rule here would lose the address.
+        assert!(
+            !redirect_rules(&gateway, "10.43.0.53")
+                .unwrap()
+                .contains("ip daddr !="),
         );
         // No transparent listeners: nothing to redirect.
         let mut none = setup();

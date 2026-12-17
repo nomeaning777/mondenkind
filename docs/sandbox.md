@@ -3,8 +3,8 @@
 `examples/compose` runs ProxyBox next to one isolated environment, the sandbox, on a
 Docker network with no way out. ProxyBox is the sandbox's default gateway and its only
 name server; connections to ports 80 and 443 are redirected into ProxyBox's transparent
-proxy, which lets through only what the policy allows, connections to hosts granted over
-raw TCP into its raw TCP listener (`docs/tcp.md`), and nothing else is forwarded.
+proxy, which lets through only what the policy allows, every other TCP connection into its
+raw TCP listener (`docs/tcp.md`), which does the same, and nothing is forwarded past them.
 
 ```
 host ──(admin sidecar, loopback)──┐
@@ -14,7 +14,7 @@ sandbox 10.90.0.10 ─────────────►│ proxybox │─
   default route, dns, API        └─────────┘
                          tcp/443 ─► :3443 (TLS, by server name)
                          tcp/80  ─► :3080 (HTTP, by Host)
-                         198.18.0.0/16 ─► :3940 (raw TCP, by address)
+                         other tcp ─► :3940 (raw TCP, by address)
 ```
 
 Two one-shot services set this up with `NET_ADMIN` so that the images that keep running
@@ -67,12 +67,12 @@ curl -sI --resolve example.org:443:93.184.216.34 https://example.org
 curl -sI --resolve example.org:80:93.184.216.34 http://example.org
                                   # HTTP/1.1 403 Forbidden
 curl -sI https://93.184.216.34    # alert unrecognized name: no server name, no access
-curl -s https://www.example.com:8443/  # times out: only ports 80 and 443 are redirected
+curl -s https://www.example.com:8443/  # closed at once: raw TCP, which takes a tcp grant
 ```
 
 The sandbox cannot bypass ProxyBox: everything it sends leaves through ProxyBox, which
-forwards nothing and only answers the redirected ports, and ProxyBox is the only name server
-it knows.
+forwards nothing and only answers what is redirected to it, and ProxyBox is the only name
+server it knows.
 
 ### Hosts allowed in part
 
@@ -146,6 +146,14 @@ git ls-remote git://github.com/octocat/Hello-World.git
 ```
 
 Port 443 of the same name is HTTP(S) still, decided by the `github` set rather than this one.
+
+A server that has no name, as a CTF's challenges often have none, is asked for and connected
+to by its address ([tcp.md](tcp.md#a-server-without-a-name)):
+
+```sh
+mondenkind request --tcp 203.0.113.5:1337 --reason "the CTF's pwn 100" --for 2h --wait
+nc 203.0.113.5 1337
+```
 
 ## Ask for more
 
