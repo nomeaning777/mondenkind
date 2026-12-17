@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.5.0](https://github.com/nomeaning777/mondenkind/compare/v0.4.0...v0.5.0) (2026-12-17)
+
+
+### Features
+
+* a change of `definitions.toml` reaches ProxyBox and the VMs at once ([#73](https://github.com/nomeaning777/mondenkind/issues/73)) ([b8f877a](https://github.com/nomeaning777/mondenkind/commit/b8f877ad59b0a729b5e4985e3c37dc3c64d0158a))
+* an environment gives back any approval in force with `mondenkind requests release` ([#69](https://github.com/nomeaning777/mondenkind/issues/69)) ([f4a11f1](https://github.com/nomeaning777/mondenkind/commit/f4a11f121044ac1992148d41a5389dec60974a1a))
+* approvers revoke approvals with `mondenkind user request revoke` ([#68](https://github.com/nomeaning777/mondenkind/issues/68)) ([6391e01](https://github.com/nomeaning777/mondenkind/commit/6391e014cd269df8a35523e992ebf85ae82ac984))
+* Cloud SQL instances are reached through their connectors, at the addresses the Admin API gives ([#50](https://github.com/nomeaning777/mondenkind/issues/50)) ([61b9902](https://github.com/nomeaning777/mondenkind/commit/61b99020e905cf72325af7ef44559b977b132154))
+* environments reach the Kubernetes API of ProxyBox's own cluster as their owner's service account ([#74](https://github.com/nomeaning777/mondenkind/issues/74)) ([02da90d](https://github.com/nomeaning777/mondenkind/commit/02da90d8c204440cdb5fa75bfec2c15d2ed7e62d))
+
+
+### Bug Fixes
+
+* a request whose environment is gone is warned of once, not on every rebuild ([#67](https://github.com/nomeaning777/mondenkind/issues/67)) ([b4794d1](https://github.com/nomeaning777/mondenkind/commit/b4794d11219498d82a9d699f89c8a91c197eca8b))
+* **deps:** move off yanked pin-project-lite 0.2.18 and serde 1.0.229 ([#70](https://github.com/nomeaning777/mondenkind/issues/70)) ([d4be5c7](https://github.com/nomeaning777/mondenkind/commit/d4be5c77af6875cf7c709d38798464bab9535bfe))
+* the kubernetes sidecar applies a VM's change within half a second, and loses none ([#72](https://github.com/nomeaning777/mondenkind/issues/72)) ([5c73a67](https://github.com/nomeaning777/mondenkind/commit/5c73a67deae9e8a34d3bf1795e825488dbed25a1))
+
 ## [0.4.0](https://github.com/nomeaning777/mondenkind/compare/v0.3.0...v0.4.0) (2026-12-14)
 
 
