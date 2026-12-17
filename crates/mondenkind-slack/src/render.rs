@@ -491,6 +491,12 @@ fn item(item: &RequestedItem) -> String {
         RequestedItem::Permission(Permission::Egress { name }) => {
             format!("• egress {}", code(name))
         }
+        RequestedItem::Permission(Permission::Cloudsql { instance }) => {
+            format!(
+                "• cloudsql {} (connections through its connectors)",
+                code(instance)
+            )
+        }
         // Where the value goes is what the approver is to look at: the environment chose it.
         RequestedItem::TemporarySecret {
             name,

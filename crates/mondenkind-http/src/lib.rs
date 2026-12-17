@@ -86,6 +86,12 @@ impl UpstreamFailure {
     }
 }
 
+/// In the extensions of a request that came over TLS, which the proxy ended, and goes on to
+/// the origin over TLS whose certificate was checked: the answer to it is the origin's. A
+/// request over plain HTTP does not have it, and its answer could be anybody's on the way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverTls;
+
 /// What the handler wants to see of a request beyond its head: the bodies, up to a size.
 /// Bodies are read whole before they go on, so the sizes are for the small ones a handler has
 /// business with (tokens, forms); a body over the size fails the request.

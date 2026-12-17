@@ -380,7 +380,8 @@ async fn http_requests_are_forwarded_to_the_host_header() {
     );
 }
 
-/// Writes `Authorization` into every request it is shown.
+/// Writes `Authorization` into every request it is shown, saying whether the request was
+/// marked [`OverTls`](mondenkind_http::OverTls).
 struct Authorizing;
 
 #[async_trait::async_trait]
@@ -391,9 +392,18 @@ impl RequestHandler for Authorizing {
         _host: &str,
         request: &mut http::request::Parts,
     ) -> Result<Inspection, Rejection> {
+        let value = if request
+            .extensions
+            .get::<mondenkind_http::OverTls>()
+            .is_some()
+        {
+            "Bearer injected over tls"
+        } else {
+            "Bearer injected"
+        };
         request
             .headers
-            .insert("authorization", "Bearer injected".parse().unwrap());
+            .insert("authorization", value.parse().unwrap());
         Ok(Inspection::none())
     }
 }
@@ -455,6 +465,11 @@ async fn an_intercepted_http_request_keeps_what_the_handler_wrote() {
         response
             .to_ascii_lowercase()
             .contains("x-auth: bearer injected"),
+        "{response}"
+    );
+    // Plain HTTP is not marked as over TLS: its answer could be anybody's on the way.
+    assert!(
+        !response.to_ascii_lowercase().contains("over tls"),
         "{response}"
     );
 }

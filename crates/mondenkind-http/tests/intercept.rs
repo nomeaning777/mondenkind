@@ -10,8 +10,8 @@ use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use mondenkind_http::{
-    ConnectHandler, Connection, HttpProxy, Inspection, Interception, Rejection, RequestHandler,
-    Route, StatusCode, Target, TransparentProxy, UpstreamStream, upstream_stream,
+    ConnectHandler, Connection, HttpProxy, Inspection, Interception, OverTls, Rejection,
+    RequestHandler, Route, StatusCode, Target, TransparentProxy, UpstreamStream, upstream_stream,
 };
 use mondenkind_tls::Authority;
 use rustls::pki_types::pem::PemObject;
@@ -38,6 +38,8 @@ struct Checker {
     unread: Mutex<Vec<String>>,
     /// The status of every answer, by the path of its request.
     answered: Mutex<Vec<(String, u16)>>,
+    /// Whether each response shown to it was to a request marked [`OverTls`].
+    over_tls: Mutex<Vec<bool>>,
 }
 
 #[async_trait::async_trait]
@@ -100,10 +102,14 @@ impl RequestHandler for Checker {
         &self,
         _peer: SocketAddr,
         _host: &str,
-        _request: &http::request::Parts,
+        request: &http::request::Parts,
         status: StatusCode,
         body: &[u8],
     ) {
+        self.over_tls
+            .lock()
+            .unwrap()
+            .push(request.extensions.get::<OverTls>().is_some());
         self.responses
             .lock()
             .unwrap()
@@ -352,6 +358,7 @@ async fn setup() -> Setup {
         responses: Mutex::new(Vec::new()),
         unread: Mutex::new(Vec::new()),
         answered: Mutex::new(Vec::new()),
+        over_tls: Mutex::new(Vec::new()),
     });
     let interception = Interception {
         tls: proxy_ca.server_config().unwrap(),
@@ -748,6 +755,8 @@ async fn bodies_are_shown_to_the_handler_when_it_asks() {
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert_eq!(seen[0].0, 200);
     assert!(seen[0].1.contains("body=hello"), "{}", seen[0].1);
+    // Over TLS both ways, and marked so: the answer is the origin's.
+    assert_eq!(*setup.checker.over_tls.lock().unwrap(), [true]);
     let unread = setup.checker.unread.lock().unwrap();
     assert_eq!(unread.len(), 1, "{unread:?}");
     assert!(unread[0].contains("gzip"), "{}", unread[0]);

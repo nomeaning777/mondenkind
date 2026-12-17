@@ -616,6 +616,8 @@ impl<H: ConnectHandler> Session<H> {
         // Before the handler looks: a header `Connection` names would otherwise go after it
         // has written it or decided by it.
         strip_hop_by_hop(&mut parts.headers);
+        // It goes on over TLS (below), and the handler may trust the answer to be the origin's.
+        parts.extensions.insert(crate::OverTls);
         let inspection = self
             .interception
             .requests

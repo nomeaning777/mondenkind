@@ -3,6 +3,7 @@
 //! Domain model and policy evaluation shared by every component of mondenkind.
 //! This crate performs no IO.
 
+mod cloudsql;
 mod domain;
 mod environment;
 mod environment_access;
@@ -22,6 +23,7 @@ mod ssh;
 mod tcp;
 mod warpgate;
 
+pub use cloudsql::{CLOUDSQL_SERVER_PORT, CloudSqlInstance, CloudSqlInstanceError};
 pub use domain::{
     DomainError, DomainMatcher, DomainMatcherError, DomainName, DomainRegex, MAX_DOMAIN_LEN,
     MAX_LABEL_LEN, REGEX_PREFIX, SUFFIX_PREFIX,
@@ -31,7 +33,7 @@ pub use environment_access::{EnvironmentAccess, EnvironmentAccessError};
 pub use grant::{Grant, Provenance};
 pub use http::{
     HttpAccess, HttpAccessError, HttpError, HttpMethod, Methods, PathPattern, Paths,
-    has_dot_segment,
+    has_dot_segment, percent_decoded,
 };
 pub use id::{
     BUILTIN_PREFIX, EgressName, EnvironmentId, GcpRole, GroupId, IdError, MAX_ID_LEN, McpServerId,

@@ -9,6 +9,7 @@ pub mod api;
 pub mod approval;
 pub mod audit;
 pub mod builtin;
+pub mod cloudsql;
 pub mod config;
 pub mod definitions;
 pub mod dist;
