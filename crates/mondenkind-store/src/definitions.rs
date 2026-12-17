@@ -1238,6 +1238,9 @@ mod tests {
             )
             .unwrap(),
         ));
+        web.permissions.push(mondenkind_core::Permission::Tcp(
+            mondenkind_core::TcpAccess::from_parts("93.184.216.34", &["1337".into()]).unwrap(),
+        ));
         web.permissions.push(mondenkind_core::Permission::Gcp(
             mondenkind_core::GcpRole::new("deploy").unwrap(),
         ));

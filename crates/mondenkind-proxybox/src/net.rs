@@ -17,6 +17,20 @@ pub fn is_public_address(address: IpAddr) -> bool {
     }
 }
 
+/// A `tcp` access that names an address which is not public, and so is not reached: to be
+/// refused where it is written, in definitions and in requests, rather than do nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0} is not a public address, and only those are reached")]
+pub struct NotPublic(pub Ipv4Addr);
+
+/// Checks that the address `access` names, if it names one, is public.
+pub fn check_tcp_address(access: &mondenkind_core::TcpAccess) -> Result<(), NotPublic> {
+    match access.address() {
+        Some(address) if !is_public_v4(address) => Err(NotPublic(address)),
+        _ => Ok(()),
+    }
+}
+
 fn is_public_v4(address: Ipv4Addr) -> bool {
     let [a, b, _, _] = address.octets();
     !(address.is_private()
@@ -110,5 +124,23 @@ mod tests {
             assert!(!is_public_address(ip(value)), "{value}");
         }
         assert!(is_public_address(ip("::ffff:1.1.1.1")));
+    }
+    #[test]
+    fn a_tcp_access_names_no_private_address() {
+        let check = |host: &str| {
+            check_tcp_address(
+                &mondenkind_core::TcpAccess::from_parts(host, &["1337".to_owned()]).unwrap(),
+            )
+        };
+        assert_eq!(check("93.184.216.34"), Ok(()));
+        // What a name resolves to is looked at when it is.
+        assert_eq!(check("db.example.net"), Ok(()));
+        for address in ["10.0.0.5", "127.0.0.1", "169.254.169.254", "198.18.0.1"] {
+            assert_eq!(
+                check(address),
+                Err(NotPublic(address.parse().unwrap())),
+                "{address}"
+            );
+        }
     }
 }

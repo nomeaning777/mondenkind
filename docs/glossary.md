@@ -33,10 +33,11 @@ draw on (`docs/secrets.md`).
 
 **Permission** — One thing an environment may do: resolve and reach a host (`domains`), make
 some requests to a host (`http`: methods and path patterns, intercepted and checked), reach
-a host on raw TCP ports (`tcp`), call tools of a relayed MCP server (`mcp`), hold a GCP role
-(`gcp`), use Google's hosts with pinned credentials (`gcp_hosts`), be named in tokens for
-an audience (`jwt`), reach the ports other environments open (`environments`: every
-environment of an owner, or one of them; carried by sets alone, never asked for by itself),
+a host, by name or by its address, on raw TCP ports (`tcp`), call tools of a relayed MCP
+server (`mcp`), hold a GCP role (`gcp`), use Google's hosts with pinned credentials
+(`gcp_hosts`), be named in tokens for an audience (`jwt`), reach the ports other environments
+open (`environments`: every environment of an owner, or one of them; carried by sets alone,
+never asked for by itself),
 hold a role at a Warpgate bastion (`warpgate`, carried by sets alone too), go out through an
 egress (`egress`, carried by sets alone too), connect to a Cloud SQL instance through its
 connectors (`cloudsql`, `docs/cloudsql.md`), or use a principal's secret (`secrets`).

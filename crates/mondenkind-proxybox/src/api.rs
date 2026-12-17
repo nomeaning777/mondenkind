@@ -2395,6 +2395,8 @@ fn requested_item(
         api::RequestedItem::Permission(api::Permission::Tcp { domain, ports }) => {
             let access = mondenkind_core::TcpAccess::from_parts(domain, ports)
                 .map_err(|e| ApiError::invalid(format!("tcp {domain:?}: {e}")))?;
+            crate::check_tcp_address(&access)
+                .map_err(|e| ApiError::invalid(format!("tcp: {e}")))?;
             RequestedItem::Permission(Permission::Tcp(access))
         }
         api::RequestedItem::Permission(api::Permission::Gcp { role }) => {
@@ -8434,6 +8436,68 @@ func main() {
             )
             .is_allowed();
         assert!(!allowed);
+    }
+
+    #[tokio::test]
+    async fn an_address_and_port_is_asked_for_and_approved_for_a_while() {
+        let policy = policy();
+        let item = |host: &str| json!({"permission": {"tcp": {"domain": host, "ports": ["1337"]}}});
+        let allowed = || {
+            read(&policy)
+                .tcp_address_decision(
+                    &EnvironmentId::new("dev").unwrap(),
+                    Ipv4Addr::new(93, 184, 216, 34),
+                    1337,
+                    Timestamp::now(),
+                )
+                .is_allowed()
+        };
+        let id = submit(
+            &policy,
+            json!({"items": [item("93.184.216.34")], "reason": "pwn 100", "requested_for": "PT20M"}),
+        )
+        .await;
+        assert!(!allowed());
+        // The approver, and whoever asked, see the address as it was written.
+        let (_, json) = env(&policy, DEV_IP, "GET", &format!("/v1/requests/{id}"), None).await;
+        assert_eq!(json["items"], json!([item("93.184.216.34")]), "{json}");
+        let (status, json) = admin(
+            &policy,
+            "POST",
+            &format!("/v1/requests/{id}/approve"),
+            Some(json!({"by": "alice", "expires_in": "20m"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(allowed());
+        let (status, json) = env(
+            &policy,
+            DEV_IP,
+            "POST",
+            &format!("/v1/requests/{id}/release"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(!allowed());
+
+        // What could never be reached is not put to the approver.
+        for (host, why) in [
+            ("10.0.0.7", "10.0.0.7 is not a public address"),
+            ("127.0.0.1", "127.0.0.1 is not a public address"),
+            ("2606:4700::1111", "an IPv6 address cannot be granted"),
+        ] {
+            let (status, json) = env(
+                &policy,
+                DEV_IP,
+                "POST",
+                "/v1/requests",
+                Some(json!({"items": [item(host)], "reason": "pwn 100"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{host}: {json}");
+            assert!(json.to_string().contains(why), "{host}: {json}");
+        }
     }
 
     #[tokio::test]

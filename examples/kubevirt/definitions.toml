@@ -152,10 +152,14 @@ env = { SLACK_BOT_TOKEN = "mondenkind-injected", SLACK_APP_TOKEN = "mondenkind-i
 
 # Raw TCP, for what is not HTTP(S): the host and the ports, nothing inside checked. Such hosts
 # resolve to addresses in 198.18.0.0/16, which the VM's nftables rules lead to the relay the
-# VM runs (environment.yaml), and on to ProxyBox; see docs/tcp.md.
+# VM runs (environment.yaml), and on to ProxyBox; see docs/tcp.md. A server that has no name is
+# written by its public IPv4 address.
 # [permission_sets.database]
 # description = "the staging database"
 # tcp = [{ domain = "db.example.net", ports = [5432] }]
+# [permission_sets.ctf]
+# description = "this weekend's challenges"
+# tcp = [{ domain = "203.0.113.5", ports = [1337, "9000-9010"] }]
 
 # The cluster's API, as the VM's owner's service account (docs/upstreams.md): with
 # `[upstreams.kubernetes]` in proxybox.toml, the `kube` secret below and the RBAC of
