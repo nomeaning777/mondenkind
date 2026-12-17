@@ -16,9 +16,10 @@
 //!   the variables `mondenkind watch` keeps when a shell starts and at each prompt when they
 //!   changed, without asking ProxyBox. A login shell asks it, as `mondenkind env`, only where
 //!   nothing keeps them.
-//! - `redirect`: nft rules leading ports 80 and 443, and the raw TCP range, to ProxyBox, as a
+//! - `redirect`: nft rules leading ports 80 and 443, and raw TCP, to ProxyBox, as a
 //!   systemd unit; skipped where there is no `nft`.
-//! - `relay`: `mondenkind relay` as a systemd unit, for the raw TCP range.
+//! - `relay`: `mondenkind relay` as a systemd unit, for raw TCP; before the rules that lead
+//!   to it.
 //! - `time`: systemd-timesyncd asks ProxyBox for the time, where ProxyBox serves NTP on port
 //!   123 (`[ntp]`); the Internet's servers are out of reach, and the attempts were noise.
 //! - `git`: the git configuration the permission sets declare, into
@@ -182,8 +183,23 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
     } else {
         ca::locate()
     };
-    // The redirect first: whether ports 80 and 443 lead to ProxyBox decides whether the
-    // environment file needs the proxy variables, and only a redirect seen in place counts.
+    // Before the redirect, whose rules count on the relay to mark its own connections; one
+    // that an earlier version started does not.
+    if wanted(Step::Relay) {
+        let changed = replace_or_remove(
+            &root.join("etc/systemd/system/mondenkind-relay.service"),
+            Some(relay_unit(&api)),
+        )?;
+        enable(root, "mondenkind-relay.service")?;
+        if changed && root_is_system(root) {
+            // Running already, it would keep the binary and the unit it started with. Only
+            // then: the connections it carries end with it.
+            run_command("systemctl", &["restart", "mondenkind-relay.service"])?;
+        }
+        report.note(Step::Relay, "mondenkind relay as a service");
+    }
+    // The redirect before the environment file: whether ports 80 and 443 lead to ProxyBox
+    // decides whether it needs the proxy variables, and only a redirect seen in place counts.
     // A failure here still lets the file get them before setup reports it.
     let mut redirect_failure = None;
     let mut redirected = false;
@@ -274,15 +290,6 @@ pub async fn run(client: &Client, args: &SetupArgs) -> Result<Report, SetupError
             Step::UserServices,
             user_services(args.user.as_deref(), root)?,
         );
-    }
-    if wanted(Step::Relay) {
-        write(
-            &root.join("etc/systemd/system/mondenkind-relay.service"),
-            &relay_unit(&api),
-            0o644,
-        )?;
-        enable(root, "mondenkind-relay.service")?;
-        report.note(Step::Relay, "mondenkind relay as a service");
     }
     if wanted(Step::Time) {
         report.note(Step::Time, time(&setup, root)?);
@@ -677,9 +684,9 @@ fn redirect(setup: &api::Setup, root: &Path) -> Result<(String, bool), SetupErro
             }
             Ok((
                 if web {
-                    "ports 80 and 443 and the raw TCP range lead to ProxyBox"
+                    "ports 80 and 443 and raw TCP lead to ProxyBox"
                 } else {
-                    "the raw TCP range leads to ProxyBox; ports 80 and 443 do not (no transparent listeners)"
+                    "raw TCP leads to ProxyBox; ports 80 and 443 do not (no transparent listeners)"
                 }
                 .to_owned(),
                 web,
@@ -1016,6 +1023,12 @@ fn resolve(host: &str) -> Result<String, SetupError> {
         })
 }
 
+/// The addresses that are not the internet's: private networks, this host, link-local,
+/// carrier-grade NAT, benchmarking, multicast and reserved ones. ProxyBox grants no such
+/// address, and what is at them may be near: containers in this machine, on networks of
+/// their own, say.
+const NOT_THE_INTERNET: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3";
+
 /// The nft rules leading the redirected ports to ProxyBox at `address`, or none when
 /// ProxyBox has no transparent listeners.
 pub fn redirect_rules(setup: &api::Setup, address: &str) -> Option<String> {
@@ -1046,23 +1059,41 @@ pub fn redirect_rules(setup: &api::Setup, address: &str) -> Option<String> {
     if let Some(port) = setup.cloudsql_port {
         rules.push(format!("tcp dport {port} {raw_tcp}"));
     }
+    // A server granted by its address is connected to there, whichever it is, on any port:
+    // the relay asks ProxyBox, which knows what is granted. Not what is bound for ProxyBox
+    // itself, at the address its name resolved to just now; at another, the relay passes it
+    // on. Where ProxyBox is the gateway, such connections get to it by the route, with the
+    // address they are for, and its own network leads them on.
+    if setup.tcp_transparent_port.is_none() {
+        if address.parse::<std::net::Ipv4Addr>().is_ok() {
+            rules.push(format!("ip daddr {address} return"));
+        }
+        rules.push(format!(
+            "ip daddr != {{ {NOT_THE_INTERNET} }} meta l4proto tcp {raw_tcp}"
+        ));
+    }
     if rules.is_empty() {
         return None;
     }
-    let chain = |hook: &str| {
+    // The relay's own connections are left alone, whichever address ProxyBox's name resolves
+    // to for it: led back to the relay, each would make it open another, without end. They
+    // are made on this machine, so that only its own output has any.
+    let relays = format!("meta mark {:#x} return", crate::relay::MARK);
+    let chain = |hook: &str, first: &[String]| {
         format!(
             "  chain {hook} {{\n    type nat hook {hook} priority dstnat; policy accept;\n    fib daddr type local return\n{}\n  }}\n",
-            rules
+            first
                 .iter()
+                .chain(&rules)
                 .map(|r| format!("    {r}"))
                 .collect::<Vec<_>>()
                 .join("\n")
         )
     };
     Some(format!(
-        "# Written by `mondenkind setup`: ports 80 and 443, and raw TCP to granted hosts, lead to\n# ProxyBox, from this machine and from containers in it. Local destinations are left alone.\n# Loading it again replaces what an earlier load left.\ntable ip mondenkind\ndelete table ip mondenkind\ntable ip mondenkind {{\n{}{}}}\n",
-        chain("output"),
-        chain("prerouting")
+        "# Written by `mondenkind setup`: ports 80 and 443, and raw TCP, lead to\n# ProxyBox, from this machine and from containers in it. Local destinations are left alone.\n# Loading it again replaces what an earlier load left.\ntable ip mondenkind\ndelete table ip mondenkind\ntable ip mondenkind {{\n{}{}}}\n",
+        chain("output", &[relays]),
+        chain("prerouting", &[])
     ))
 }
 
@@ -1079,6 +1110,8 @@ ExecStop=/usr/sbin/nft delete table ip mondenkind\n\
 [Install]\n\
 WantedBy=multi-user.target\n";
 
+/// The relay's service: as a user of its own, with nothing but what marking its connections
+/// takes ([`crate::relay::MARK`]).
 fn relay_unit(api: &str) -> String {
     format!(
         "[Unit]\n\
@@ -1091,6 +1124,8 @@ StartLimitIntervalSec=0\n\
 Environment={api_env}={api}\n\
 ExecStart=/usr/local/bin/mondenkind relay\n\
 DynamicUser=yes\n\
+AmbientCapabilities=CAP_NET_ADMIN\n\
+CapabilityBoundingSet=CAP_NET_ADMIN\n\
 Restart=always\n\
 RestartSec=2\n\
 \n\
@@ -1488,6 +1523,62 @@ mod tests {
             redirect_rules(&gateway, "10.43.0.53")
                 .unwrap()
                 .contains("tcp dport 3307 dnat to 10.43.0.53:3940")
+        );
+        // Anything else bound for the internet leads to the relay, which asks ProxyBox about
+        // the address: last, and not what is bound for ProxyBox or stays on private networks.
+        let rules = redirect_rules(&setup(), "10.43.0.53").unwrap();
+        let lines: Vec<&str> = rules.lines().map(str::trim).collect();
+        let at = |start: &str| {
+            lines
+                .iter()
+                .position(|line| line.starts_with(start))
+                .unwrap_or_else(|| panic!("{start}: {rules}"))
+        };
+        let internet = at("ip daddr != { 0.0.0.0/8, 10.0.0.0/8, ");
+        assert!(
+            lines[internet].ends_with("} meta l4proto tcp redirect to :3940"),
+            "{rules}"
+        );
+        assert_eq!(at("ip daddr 10.43.0.53 return") + 1, internet);
+        assert!(at("tcp dport 80 dnat") < internet);
+        assert_eq!(lines[internet + 1], "}");
+        // The relay's own connections leave before any rule leads them, whatever ProxyBox's
+        // name resolves to: to the address the rules know, to another, or, when these rules
+        // were made, to none of IPv4. Its service may mark them.
+        for address in ["10.43.0.53", "203.0.113.7", "2001:db8::7"] {
+            let rules = redirect_rules(&setup(), address).unwrap();
+            let (output, prerouting) = rules.split_once("chain prerouting").unwrap();
+            let lines: Vec<&str> = output.lines().map(str::trim).collect();
+            let marked = lines
+                .iter()
+                .position(|line| *line == format!("meta mark {:#x} return", crate::relay::MARK))
+                .unwrap_or_else(|| panic!("{rules}"));
+            let leads = |line: &&str| line.contains("redirect to") || line.contains("dnat to");
+            assert!(!lines[..marked].iter().any(leads), "{rules}");
+            assert!(
+                lines[marked..]
+                    .iter()
+                    .any(|line| line.starts_with("ip daddr != {") && leads(line)),
+                "{rules}"
+            );
+            // What comes in from containers is none of the relay's, whatever it is marked.
+            assert!(!prerouting.contains("meta mark"), "{rules}");
+            assert_eq!(
+                rules.contains(&format!("ip daddr {address} return")),
+                !address.contains(':'),
+                "{rules}"
+            );
+        }
+        let unit = relay_unit("http://10.43.0.53:8080");
+        assert!(
+            unit.contains("\nAmbientCapabilities=CAP_NET_ADMIN\n"),
+            "{unit}"
+        );
+        // A gateway gets them by the route, and a rule here would lose the address.
+        assert!(
+            !redirect_rules(&gateway, "10.43.0.53")
+                .unwrap()
+                .contains("ip daddr !="),
         );
         // No transparent listeners: nothing to redirect.
         let mut none = setup();

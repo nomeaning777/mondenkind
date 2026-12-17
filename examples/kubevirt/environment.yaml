@@ -68,7 +68,7 @@ roleRef:
 ---
 # The VM's cloud-init: the SSH keys, and one line that fetches `mondenkind` from ProxyBox and
 # runs `mondenkind setup`, which does the rest (the CA into the system store, the variables
-# every process needs, the redirects of ports 80 and 443 and of the raw TCP range to ProxyBox
+# every process needs, the redirects of ports 80 and 443 and of raw TCP to ProxyBox
 # as a service, `mondenkind relay` as a service, git's SSH remotes rewritten to HTTPS, the
 # skills for the user, and a service that keeps it all current at every boot). Everything
 # the machine needs to know, ProxyBox tells it (`GET /v1/setup`). A Secret rather than inline
