@@ -47,7 +47,9 @@ pub enum CaError {
         #[source]
         source: std::io::Error,
     },
-    #[error("no system certificate store found (looked for {0})")]
+    #[error(
+        "no system certificate store found (looked for {0}); install the ca-certificates package, or put it into the environment's image"
+    )]
     NoSystemStore(String),
     #[error("{command} failed: {detail}")]
     SystemStore { command: String, detail: String },
