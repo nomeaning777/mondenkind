@@ -611,12 +611,16 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             }
         }
         info!(%peer, %host, port = target.port, "rejected: address is not granted");
-        // Only a public IPv4 address can be granted; for any other there is nothing to ask.
-        if !address.is_ipv4() || !crate::is_public_address(address) {
+        // Only a public IPv4 address can be granted, and no environment's: for any other
+        // there is nothing to ask.
+        if !address.is_ipv4()
+            || !crate::is_public_address(address)
+            || read(&self.policy).identify(address).is_some()
+        {
             self.note(
                 peer.ip(),
                 Event::refused(What::Connect, subject, "connected by address").advice(
-                    "connect by name, not by address; only a public IPv4 address is ever granted",
+                    "connect by name, not by address; only a public IPv4 address that is no environment's is ever granted",
                 ),
             );
             return Err(refused("connect by name, not by address"));
@@ -903,29 +907,45 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     }
 
     /// A connection to an address, on a port, that a `tcp` grant of the environment's names:
-    /// allowed as raw TCP is, whatever else is known of the address; `None` when no such
-    /// grant covers it, for the other rules to decide. A plain HTTP request that the proxy
-    /// forwards goes too: it is some of what the grant lets through, and no grant for
-    /// HTTP(S) can name an address.
+    /// allowed as raw TCP is; `None` when no such grant covers it, for the other rules to
+    /// decide. A plain HTTP request that the proxy forwards goes too: it is some of what the
+    /// grant lets through, and no grant for HTTP(S) can name an address.
     ///
-    /// A private address is not reached, even where a grant names it: only what is on the
-    /// internet is, as for the addresses names resolve to.
+    /// Only what is on the internet is reached, as for the addresses names resolve to. The
+    /// other rules also decide, whatever the grant names, on a private address, and on one
+    /// in a public range that is known not to be the internet's: an address that stands for
+    /// a name, an environment's, and a Cloud SQL instance's in its VPC (`PRIVATE`).
     fn authorize_address(&self, target: &Target) -> Option<Authorized> {
         let address: Ipv4Addr = target.host.parse().ok()?;
         if !crate::is_public_address(address.into()) {
             return None;
         }
-        // ProxyBox's own addresses stand for names, whichever range they are from.
-        if let Some(book) = &self.tcp_addresses
-            && addresses::lock(book).is_in_range(address)
-        {
+        // ProxyBox's own addresses stand for names, whichever range they are from: the one
+        // configured, or an earlier one whose addresses are still answered for.
+        if let Some(book) = &self.tcp_addresses {
+            let book = addresses::lock(book);
+            if book.is_in_range(address) || book.name_of(address).is_some() {
+                return None;
+            }
+        }
+        let now = Timestamp::now();
+        let in_a_vpc = self
+            .cloudsql
+            .instances_at(address.into(), now)
+            .iter()
+            .any(|(_, kind)| *kind == crate::cloudsql::Kind::Private);
+        if in_a_vpc {
             return None;
         }
         let (peer, port) = (target.peer, target.port);
         let policy = read(&self.policy);
+        // Another environment is reached by its name, where both sides say so.
+        if policy.identify(address.into()).is_some() {
+            return None;
+        }
         let environment = policy.identify(peer.ip())?.id.clone();
         let mondenkind_core::Decision::Allow(grant) =
-            policy.tcp_address_decision(&environment, address, port, Timestamp::now())
+            policy.tcp_address_decision(&environment, address, port, now)
         else {
             return None;
         };
@@ -8052,7 +8072,7 @@ members = ["alice"]
                     "203.0.113.5:443".to_owned(),
                     "connected by address".to_owned(),
                     Some(
-                        "connect by name, not by address; only a public IPv4 address is ever granted"
+                        "connect by name, not by address; only a public IPv4 address that is no environment's is ever granted"
                             .to_owned()
                     ),
                 ),
@@ -10146,8 +10166,8 @@ addresses = ["{DEV_IP}/32"]
         assert!(f.dialed.lock().unwrap().is_empty());
     }
 
-    /// The grant for an address decides whatever was learnt of it: that it is a Cloud SQL
-    /// instance's, which the environment is not granted, takes nothing away.
+    /// The grant for an address decides even where it was learnt to be a Cloud SQL instance's
+    /// on the internet (`PRIMARY`): that the instance is not granted takes nothing away.
     #[tokio::test]
     async fn a_granted_address_is_reached_even_where_an_instance_was_learnt() {
         let addresses = Arc::new(crate::cloudsql::Addresses::new());
@@ -10175,6 +10195,193 @@ addresses = ["{DEV_IP}/32"]
             *f.dialed.lock().unwrap(),
             [SocketAddr::from((PUBLIC, 1337))]
         );
+    }
+
+    /// `dev`, alice's, which holds raw TCP to the address `host` on 1337 and 3307; and
+    /// whatever `extra` defines.
+    fn granted_address(host: Ipv4Addr, extra: &str) -> SharedPolicy {
+        let definitions = crate::definitions::DefinitionsFile::parse(&format!(
+            r#"
+[permission_sets.ctf]
+tcp = [{{ domain = "{host}", ports = [1337, 3307] }}]
+
+[users.alice]
+permission_sets = ["ctf"]
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["{DEV_IP}/32"]
+
+{extra}
+"#
+        ))
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions)
+    }
+
+    /// An environment is not reached by its address, whatever grants the address: neither by
+    /// another, which takes its name and the port it opens, nor by itself. There is nothing
+    /// to ask for, and the log says so.
+    #[tokio::test]
+    async fn an_environments_address_is_never_one_granted_by_address() {
+        let policy = granted_address(
+            PUBLIC,
+            &format!(
+                r#"
+[users.bob]
+
+[environments.closed]
+owner = "user:bob"
+addresses = ["{PUBLIC}/32"]
+"#
+            ),
+        );
+        let f = fixture_on(policy, Ok(answer(vec![])), vec![], vec![]).await;
+        for (kind, port) in [
+            (TargetKind::Tunnel, 1337),
+            (TargetKind::Tunnel, 3307),
+            (TargetKind::Http, 1337),
+        ] {
+            let rejection = f
+                .handler
+                .connect(Target {
+                    kind,
+                    ..target(DEV_IP, &PUBLIC.to_string(), port)
+                })
+                .await
+                .unwrap_err();
+            assert!(
+                rejection
+                    .reason
+                    .starts_with("connect by name, not by address ("),
+                "{}",
+                rejection.reason
+            );
+        }
+        assert!(
+            f.dialed.lock().unwrap().is_empty(),
+            "{:?}",
+            f.dialed.lock().unwrap()
+        );
+        let refused = f.log.entries(&EnvironmentId::new("dev").unwrap(), None);
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        for entry in refused {
+            let advice = entry.advice.unwrap();
+            assert!(advice.contains("no environment's"), "{advice}");
+        }
+    }
+
+    /// An address from an earlier range of the book's goes on standing for its name, even
+    /// where it is granted as an address.
+    #[tokio::test]
+    async fn an_address_from_an_earlier_range_of_the_book_still_stands_for_its_name() {
+        let store = Arc::new(mondenkind_store::Store::open_in_memory().unwrap());
+        let name = DomainName::parse("db.example.net").unwrap();
+        store.record_tcp_address(PUBLIC, &name).unwrap();
+        let book =
+            crate::addresses::AddressBook::load(store, "198.18.0.0/16".parse().unwrap()).unwrap();
+        assert_eq!(book.name_of(PUBLIC), Some(&name));
+        let f = fixture_on(
+            granted_address(PUBLIC, ""),
+            Ok(answer(vec![])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let handler = f.handler.with_tcp_addresses(Arc::new(Mutex::new(book)));
+        let rejection = handler
+            .connect(target(DEV_IP, &PUBLIC.to_string(), 1337))
+            .await
+            .unwrap_err();
+        assert!(
+            rejection.reason.contains("port 1337 of db.example.net"),
+            "{}",
+            rejection.reason
+        );
+        assert!(
+            f.dialed.lock().unwrap().is_empty(),
+            "{:?}",
+            f.dialed.lock().unwrap()
+        );
+    }
+
+    /// The address of a Cloud SQL instance in its VPC (`PRIVATE`) is no server's on the
+    /// internet, whatever its range: it takes a `cloudsql` grant, and no other will do.
+    #[tokio::test]
+    async fn an_instances_private_address_is_never_one_granted_by_address() {
+        let address = CLOUDSQL_PRIVATE_IN_A_PUBLIC_RANGE;
+        let addresses = Arc::new(crate::cloudsql::Addresses::new());
+        addresses.learn(
+            &"proj:asia-northeast1:main".parse().unwrap(),
+            &[(address.into(), crate::cloudsql::Kind::Private)],
+            Timestamp::now(),
+        );
+        let f = fixture_on(
+            granted_address(address, ""),
+            Ok(answer(vec![])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let handler = f.handler.with_cloudsql(addresses);
+        for port in [1337, 3307] {
+            let rejection = handler
+                .connect(target(DEV_IP, &address.to_string(), port))
+                .await
+                .unwrap_err();
+            assert!(
+                rejection.reason.contains("takes a cloudsql grant"),
+                "{}",
+                rejection.reason
+            );
+        }
+        assert!(
+            f.dialed.lock().unwrap().is_empty(),
+            "{:?}",
+            f.dialed.lock().unwrap()
+        );
+    }
+
+    /// Where the environment holds both the instance and its private address, the connection
+    /// stays on the instance's way: over ProxyBox's network, and not through the egress.
+    #[tokio::test]
+    async fn a_grant_for_an_instances_private_address_does_not_send_it_to_the_egress() {
+        let address = CLOUDSQL_PRIVATE_IN_A_PUBLIC_RANGE;
+        let to = SocketAddr::from((address, 3307));
+        let (policy, addresses) = cloudsql_going_out(Some("jp"), &["jp"]);
+        let mut definitions = read(&policy).definitions().clone();
+        definitions
+            .permission_sets
+            .iter_mut()
+            .find(|set| set.id.as_str() == "db")
+            .unwrap()
+            .permissions
+            .push(mondenkind_core::Permission::Tcp(
+                mondenkind_core::TcpAccess::from_parts(&address.to_string(), &["3307".to_owned()])
+                    .unwrap(),
+            ));
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let out = going_out(Ok(())).await;
+        out.tailnet
+            .add_internet(to, out.internet.local_addr().unwrap());
+        let f = fixture_on(policy, Ok(answer(vec![])), vec![], vec![]).await;
+        let handler = f
+            .handler
+            .with_cloudsql(addresses)
+            .with_egresses(out.egresses.clone());
+        handler
+            .connect(target(DEV_IP, &address.to_string(), 3307))
+            .await
+            .unwrap();
+        assert!(
+            out.tailnet.dialed().is_empty(),
+            "{:?}",
+            out.tailnet.dialed()
+        );
+        assert_eq!(*f.dialed.lock().unwrap(), [to]);
     }
 
     /// An environment that goes out through an egress reaches a granted address from the
