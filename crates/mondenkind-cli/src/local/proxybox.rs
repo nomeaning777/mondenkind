@@ -459,9 +459,11 @@ pub fn start(config: &Config, environments: &[Environment]) -> Result<(), LocalE
     if label.ok().as_deref() != Some(&started_with) || !docker::is_running(CONTAINER) {
         create(config, &image, &text, &started_with)?;
     }
-    // Set again however ProxyBox came to run: a container started again has none of them, and
-    // without them an environment reaches nothing. The rules are first, as they are what keeps
-    // an environment that is connected to what ProxyBox serves environments.
+    // Set again however ProxyBox came to run: a container started again has none of them.
+    // Without them nothing is redirected, and an environment reaches only what ProxyBox serves
+    // at its address on the network: the resolver, and the proxy for whoever names it, which
+    // decide as ever. The rules are first, as they are what keeps an environment that is
+    // connected to what ProxyBox serves environments.
     let connected = || {
         set_rules(config, environments)?;
         for environment in environments {

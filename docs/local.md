@@ -253,11 +253,16 @@ flowchart LR
   destinations are redirected to ProxyBox's transparent listeners, so that nothing has to be told
   of a proxy.
 - The default route is a link between the environment and ProxyBox alone (`mondenkind0` inside),
-  beside the network. Over the network's bridge, connections would time out on a machine with
-  `net.bridge.bridge-nf-call-iptables` set to 1, where Docker's own rules for `internal` networks
-  drop what is addressed to the outside. No setting of your machine's is changed for it.
-- ProxyBox's admin API is published on a port of `127.0.0.1`. Its token is in ProxyBox's volume,
-  and its rules close the port to the environments.
+  beside the network. What an environment sends to the outside goes over it and not over the
+  network's bridge, where your machine's firewall may see it: with
+  `net.bridge.bridge-nf-call-iptables` at 1, as in WSL, Docker's rules for `internal` networks
+  drop there what is not addressed to the network itself.
+- The link, the route and ProxyBox's rules are set by `up`, and a container started again without
+  it has lost them. Until the next `up`, nothing is led to ProxyBox by itself. What names ProxyBox
+  as its proxy, at its address on the network, still gets what is allowed and nothing else.
+- ProxyBox's admin API is published on a port of `127.0.0.1`. Its token is in ProxyBox's volume.
+  ProxyBox's rules close the port to the environments, and ProxyBox answers none of them there,
+  whatever token they bring.
 - The resident process asks ProxyBox for pending requests and for the secrets it needs. Nothing
   listens on your machine for it. It ends with the last environment.
 - SSH arrives at a port of ProxyBox's that leads to the environment (`[[forward]]` in
@@ -285,7 +290,7 @@ The containers, networks and volumes are named `mondenkind-local-*` and carry th
 | What you see                                            | What to do                                                                                                   |
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `is not running`, after a reboot                        | `mondenkind local up`                                                                                        |
-| nothing can be reached, not even what is allowed        | `mondenkind local up`: ProxyBox's container or the environment's was started again without it                |
+| connections fail, also to what is allowed               | `mondenkind local up`: ProxyBox's container or the environment's was started again without it                |
 | `ProxyBox, started from the image …, has ended`         | its last words follow; an `unknown field` is an image older than the CLI: see `proxybox_image`               |
 | GitHub answers with a 502                               | `gh auth token` fails on your machine, or the resident process is gone: `mondenkind local status` says which |
 | `the definitions changed while its value was asked for` | try again: an `up` or a `down` came in between                                                               |
