@@ -129,10 +129,17 @@ and the `ca-certificates` package, and `openssh-server` for SSH), `proxybox_imag
 (the first of 16 ports, 2200) and `subnet` (a /24 that nothing else on your machine uses,
 10.213.0.0/24).
 
-The sets, the secrets, `proxybox_image` and `ssh_port` apply with the next `mondenkind local up`;
-`image`, `[mounts]` and `[devcontainer_features]` when the environment is made anew (`down`, then
-`up`); `subnet` when all are (`down --all`). The file is yours alone: a repository cannot bring
-one, since an agent that may write to the repository would then decide what it is allowed.
+A change applies with a later `mondenkind local up`:
+
+- the sets, the secrets, `proxybox_image` and `ssh_port` with the next one. Until then a secret is
+  still what the earlier command prints, and goes where the earlier sets say; this holds for a
+  corrected command too.
+- `image`, `[mounts]` and `[devcontainer_features]` when the environment is made anew (`down`
+  first).
+- `subnet` when all of them are (`down --all` first).
+
+The file is yours alone: a repository cannot bring one, since an agent that may write to the
+repository would then decide what it is allowed.
 
 ### Secrets
 
@@ -154,10 +161,15 @@ kind = "github-token"
 ### Claude Code and Codex
 
 The agents log in inside: run `claude` and follow `/login`, or `codex login --device-auth`, since
-Codex's other login waits for your browser on a port of the environment's. Their directories (`~/.claude`,
-`~/.codex`) are Docker volumes that all local environments share, so one login is enough, and it
-survives `down`. With `[mounts]` they are directories of your machine instead, which the agent may
-write to; on macOS, Claude Code keeps its login in the Keychain, so log in inside once
+Codex's other login waits for your browser on a port of the environment's. Their directories
+(`~/.claude`, `~/.codex`) are in Docker volumes that the local environments share, so one login is
+enough, and it survives `down`. Environments share it when their users have the same id, as the
+default image and, on Linux, most `devcontainer.json`s do with yours. One whose user has another
+id, root for instance, has directories of its own in the volumes: log in there once more.
+
+With `[mounts]` they are directories of your machine instead, which the agent may write to. What an
+environment run as root writes there is root's, and your own Claude Code or Codex may then fail to
+write it. On macOS, Claude Code keeps its login in the Keychain, so log in inside once
 nevertheless. Unlike GitHub's, these logins can be read inside.
 
 ## devcontainer.json
@@ -169,6 +181,12 @@ Features, Compose files and `remoteEnv` work as they do there. What differs:
 - **The network** is ProxyBox's. Network options of `runArgs` and published ports are left out, with
   a warning. All services of a Compose file are on the one network, and go out through ProxyBox
   with the same permissions.
+- **The Compose project** is the environment's own, `mondenkind-local-<name>`, whatever `name:` the
+  file has. Containers and volumes you started from the same file yourself are another project's,
+  and are neither used nor removed.
+- **Your GitHub token** is not handed on: `${localEnv:GH_TOKEN}`, `GITHUB_TOKEN` and their
+  `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` are empty, in the configuration and in Compose
+  files. For private features and images, log in with `docker login ghcr.io`.
 - **The image is built**, and features are installed, on your machine's own network. What runs in
   the container from `onCreateCommand` on, `postCreateCommand` for instance, goes through ProxyBox.
   Where that is refused something it needs, `up` says so; allow it, and run `up` again.
@@ -181,9 +199,10 @@ The repository itself is not changed. `--devcontainer <file>` chooses among seve
 `--no-devcontainer` uses the default image.
 
 `up` warns of what gives an environment more than it should have: a mounted `docker.sock`,
-`~/.ssh`, `~/.config/gh` or the like, `privileged`, and an `initializeCommand`, which runs on your
-machine. It does not refuse them: the file is yours to trust. Remove the mounts you do not need;
-for GitHub none is needed.
+`~/.ssh`, `~/.config/gh` or the like, `privileged`, an `initializeCommand`, which runs on your
+machine, and other variables of yours that the file hands on (`${localEnv:NPM_TOKEN}`), whose
+values can be read inside. It does not refuse them: the file is yours to trust. Remove what you do
+not need; for GitHub nothing is needed.
 
 ## SSH and VSCode
 
@@ -206,7 +225,8 @@ ssh mondenkind-app
 VSCode's server and the extensions of its marketplace are let through. VSCode on Windows uses the
 keys of Windows: put their public half into `~/.ssh` in WSL, then run `up` again.
 
-`mondenkind local ssh` works without a key of your own, with one it makes.
+`mondenkind local ssh` works without a key of your own, with one it makes. With `up --no-ssh`,
+also for an environment that had SSH, nobody gets in this way until the next `up` without it.
 
 ## How it works
 
@@ -232,7 +252,8 @@ flowchart LR
 - The resident process asks ProxyBox for pending requests and for the secrets it needs. Nothing
   listens on your machine for it. It ends with the last environment.
 - SSH arrives at a port of ProxyBox's that leads to the environment (`[[forward]]` in
-  `proxybox.toml`). Environments cannot use these ports.
+  `proxybox.toml`). Environments cannot use these ports, and ProxyBox's rules let it through to
+  those alone that are to answer SSH.
 
 The containers, networks and volumes are named `mondenkind-local-*` and carry the label
 `dev.mondenkind.local`. What the CLI keeps is in `~/.local/state/mondenkind/local/`.
@@ -252,12 +273,13 @@ The containers, networks and volumes are named `mondenkind-local-*` and carry th
 
 ## Troubleshooting
 
-| What you see                                     | What to do                                                                                                   |
-| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
-| `is not running`, after a reboot                 | `mondenkind local up`                                                                                        |
-| GitHub answers with a 502                        | `gh auth token` fails on your machine, or the resident process is gone: `mondenkind local status` says which |
-| no notification                                  | `mondenkind local requests`; on Linux, `notify-send hello` has to show something                             |
-| `something here uses 10.213.0.0/24 already`      | set `subnet`                                                                                                 |
-| `one of the ports 2200 to 2215 is taken`         | set `ssh_port`                                                                                               |
-| `no system certificate store found`              | install `ca-certificates` in the image                                                                       |
-| volumes of a Compose file are there after `down` | they are kept, as the project's data: `docker volume ls`, then `docker volume rm`                            |
+| What you see                                            | What to do                                                                                                   |
+| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `is not running`, after a reboot                        | `mondenkind local up`                                                                                        |
+| GitHub answers with a 502                               | `gh auth token` fails on your machine, or the resident process is gone: `mondenkind local status` says which |
+| `the definitions changed while its value was asked for` | try again: an `up` or a `down` came in between                                                               |
+| no notification                                         | `mondenkind local requests`; on Linux, `notify-send hello` has to show something                             |
+| `something here uses 10.213.0.0/24 already`             | set `subnet`                                                                                                 |
+| `one of the ports 2200 to 2215 is taken`                | set `ssh_port`                                                                                               |
+| `no system certificate store found`                     | install `ca-certificates` in the image                                                                       |
+| volumes of a Compose file are there after `down`        | they are kept, as the project's data: `docker volume ls`, then `docker volume rm`                            |

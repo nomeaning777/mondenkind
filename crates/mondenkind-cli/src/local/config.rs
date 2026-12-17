@@ -36,10 +36,11 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
-use jiff::Span;
+use jiff::{SignedDuration, Span, SpanRelativeTo};
 use serde::Deserialize;
 
 use super::LocalError;
+use super::state::Paths;
 
 /// How many environments there can be at a time: each has a network and an SSH port of its
 /// own, both set aside when ProxyBox starts.
@@ -128,6 +129,21 @@ pub struct SecretCommand {
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(transparent)]
 pub struct Cache(pub Span);
+
+impl Cache {
+    /// Whether ProxyBox takes it: one it refused would be supplied over and over.
+    fn check(self) -> Result<(), &'static str> {
+        /// The longest ProxyBox takes: a thousand years.
+        const LONGEST: SignedDuration = SignedDuration::from_hours(1000 * 8766);
+
+        match self.0.to_duration(SpanRelativeTo::days_are_24_hours()) {
+            Err(_) => Err("may be of weeks, days, hours and less, and not of months or years"),
+            Ok(duration) if !duration.is_positive() => Err("must be longer than nothing"),
+            Ok(duration) if duration > LONGEST => Err("is longer than 1000 years"),
+            Ok(_) => Ok(()),
+        }
+    }
+}
 
 impl PartialEq for Cache {
     fn eq(&self, other: &Self) -> bool {
@@ -224,19 +240,38 @@ impl Slot {
 }
 
 impl Config {
-    /// The configuration at `path`, or the defaults when there is no file.
-    pub fn load(path: &Path) -> Result<Self, LocalError> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text).map_err(|detail| LocalError::Config {
-                path: path.to_owned(),
-                detail,
-            }),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(source) => Err(LocalError::Read {
-                path: path.to_owned(),
-                source,
-            }),
-        }
+    /// The configuration at `path`, or the defaults when there is no file, and the text it
+    /// was read from.
+    pub fn read(path: &Path) -> Result<(Self, String), LocalError> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(source) => {
+                return Err(LocalError::Read {
+                    path: path.to_owned(),
+                    source,
+                });
+            }
+        };
+        let config = Self::parse(&text).map_err(|detail| LocalError::Config {
+            path: path.to_owned(),
+            detail,
+        })?;
+        Ok((config, text))
+    }
+
+    /// The configuration the last `up` applied, whatever the user's file says since: what is
+    /// in force, and what everything but `up` goes by. Where a secret goes and the command it
+    /// comes from belong together, and only `up` changes both. Before any `up` got so far, the
+    /// user's file.
+    pub fn applied(paths: &Paths) -> Result<Self, LocalError> {
+        let applied = paths.applied();
+        let path = if applied.exists() {
+            &applied
+        } else {
+            &paths.config
+        };
+        Self::read(path).map(|(config, _)| config)
     }
 
     fn parse(text: &str) -> Result<Self, String> {
@@ -248,6 +283,10 @@ impl Config {
             if secret.command.is_empty() {
                 return Err(format!("[secrets.{name}] command is empty"));
             }
+            secret
+                .cache
+                .check()
+                .map_err(|wrong| format!("[secrets.{name}] cache {wrong}"))?;
         }
         Ok(config)
     }
@@ -324,10 +363,54 @@ mod tests {
     }
 
     #[test]
+    fn what_up_applied_holds_whatever_the_users_file_says_since() {
+        let dir = std::env::temp_dir().join(format!("mondenkind-conf-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = Paths {
+            home: dir.clone(),
+            state: dir.clone(),
+            config: dir.join("local.toml"),
+        };
+        let says = |command: &str| format!("[secrets.x]\ncommand = [\"{command}\"]\n");
+        let applied = || {
+            Config::applied(&paths).unwrap().secrets["x"]
+                .command
+                .clone()
+        };
+
+        std::fs::write(&paths.config, says("first")).unwrap();
+        assert_eq!(applied(), ["first"], "nothing was applied yet");
+        let (_, text) = Config::read(&paths.config).unwrap();
+        std::fs::write(paths.applied(), text).unwrap();
+        std::fs::write(&paths.config, says("second")).unwrap();
+        assert_eq!(applied(), ["first"]);
+        // Not even when it cannot be read.
+        std::fs::write(&paths.config, "grants = []").unwrap();
+        assert_eq!(applied(), ["first"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn what_cannot_work_is_refused() {
         for (text, problem) in [
             ("grants = []", "unknown field"),
             ("[secrets.x]\ncommand = []", "[secrets.x] command is empty"),
+            (
+                "[secrets.x]\ncommand = [\"x\"]\ncache = \"0s\"",
+                "[secrets.x] cache must be longer than nothing",
+            ),
+            (
+                "[secrets.x]\ncommand = [\"x\"]\ncache = \"-5m\"",
+                "must be longer than nothing",
+            ),
+            (
+                "[secrets.x]\ncommand = [\"x\"]\ncache = \"1mo\"",
+                "not of months",
+            ),
+            (
+                "[secrets.x]\ncommand = [\"x\"]\ncache = \"9000000h\"",
+                "longer than 1000 years",
+            ),
             ("subnet = \"10.0.0.0/16\"", "is not a /24"),
             ("subnet = \"10.0.0.7/24\"", "is not a /24"),
             ("ssh_port = 65530", "has no room"),

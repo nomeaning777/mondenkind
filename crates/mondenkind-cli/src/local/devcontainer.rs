@@ -10,6 +10,7 @@
 //! building the repository outside is. `postCreateCommand` and the like run once the container
 //! is behind ProxyBox.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -39,6 +40,21 @@ const NETWORK_OPTIONS: [&str; 12] = [
     "-p",
 ];
 
+/// The variables `gh` and its like take a GitHub token from. The host's values are for nobody
+/// inside: a configuration may hand any variable on (`${localEnv:GH_TOKEN}`, or a Compose
+/// file's `${GH_TOKEN}`), so the CLI is run without these.
+const GITHUB_TOKENS: [&str; 4] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+];
+/// Variables that say who and where the user is, which most configurations ask for and nobody
+/// needs a warning of. What is mounted from the home directory is looked at by itself.
+const WHO_AND_WHERE: [&str; 5] = ["HOME", "USER", "USERNAME", "USERPROFILE", "PWD"];
+/// Names the project Compose and the CLI make the services in.
+const PROJECT_ENV: &str = "COMPOSE_PROJECT_NAME";
+
 /// The configuration the repository at `workspace` brings, where the specification says
 /// tools look for it.
 pub fn find(workspace: &Path) -> Result<Option<PathBuf>, LocalError> {
@@ -67,15 +83,22 @@ pub fn find(workspace: &Path) -> Result<Option<PathBuf>, LocalError> {
 #[derive(Debug)]
 enum Cli {
     /// On this machine.
-    Installed,
-    /// In an image built here, run as this user with the machine's Docker socket.
+    Installed {
+        /// The Compose project its services are to be of.
+        project: String,
+    },
+    /// In an image built here, run as this user with the machine's Docker socket. Of this
+    /// machine's variables it has none but those in `options`.
     Image { image: String, options: Vec<String> },
 }
 
 impl Cli {
-    fn find(paths: &Paths, workspace: &Path) -> Result<Self, LocalError> {
+    fn find(paths: &Paths, workspace: &Path, environment: &str) -> Result<Self, LocalError> {
+        // A project of the environment's own, whatever name the files give theirs: in one that
+        // is there already, Compose would take the user's other containers for its own.
+        let project = format!("mondenkind-local-{environment}");
         if crate::setup::which("devcontainer").is_some() {
-            return Ok(Self::Installed);
+            return Ok(Self::Installed { project });
         }
         // SAFETY: these cannot fail and touch no memory.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -92,6 +115,8 @@ impl Cli {
             format!("HOME={}", paths.home.display()),
             "--env".to_owned(),
             format!("DOCKER_CONFIG={}", registries(paths)?.display()),
+            "--env".to_owned(),
+            format!("{PROJECT_ENV}={project}"),
             "--mount".to_owned(),
             inside::mount("bind", &socket, "/var/run/docker.sock"),
             // A home of its own, for what the CLI keeps there.
@@ -113,9 +138,12 @@ impl Cli {
     /// `program` (`devcontainer`, or `docker` as that one has it) with `args`.
     fn command(&self, program: &str, args: &[String]) -> Command {
         match self {
-            Self::Installed => {
+            Self::Installed { project } => {
                 let mut command = Command::new(program);
-                command.args(args);
+                command.args(args).env(PROJECT_ENV, project);
+                for name in GITHUB_TOKENS {
+                    command.env_remove(name);
+                }
                 command
             }
             Self::Image { image, options } => {
@@ -286,7 +314,7 @@ pub fn up(plan: &Plan<'_>, environment: &mut Environment) -> Result<Made, LocalE
         file,
         ..
     } = *plan;
-    let cli = Cli::find(paths, workspace)?;
+    let cli = Cli::find(paths, workspace, &environment.name)?;
     let mut options = vec![
         "--workspace-folder".to_owned(),
         workspace.display().to_string(),
@@ -303,17 +331,26 @@ pub fn up(plan: &Plan<'_>, environment: &mut Environment) -> Result<Made, LocalE
             file.display()
         );
     }
+    if matches!(cli, Cli::Installed { .. }) {
+        let text = std::fs::read_to_string(file).map_err(|source| LocalError::Read {
+            path: file.to_owned(),
+            source,
+        })?;
+        for warning in handed_on(&text, |name| std::env::var_os(name).is_some()) {
+            eprintln!("mondenkind: warning: {}: {warning}", file.display());
+        }
+    }
     let slot = config.slot(environment.slot);
     let mut variables = inside::variables(slot);
     for dir in plan.dirs {
-        variables.push((dir.variable.to_owned(), dir.target(None)));
+        variables.push((dir.variable.to_owned(), dir.target()));
     }
     let composed = configuration.contains_key("dockerComposeFile");
     let mut mounts: Vec<String> = plan
         .dirs
         .iter()
         .map(|dir| {
-            let mut mount = dir.mount(None);
+            let mut mount = dir.mount();
             // Shared by the environments: not one of the Compose project's own.
             if composed && dir.is_volume() {
                 mount.push_str(",external=true");
@@ -384,7 +421,6 @@ pub fn up(plan: &Plan<'_>, environment: &mut Environment) -> Result<Made, LocalE
     })?;
     let text = |key: &str| made.get(key).and_then(Value::as_str).map(str::to_owned);
     environment.container = text("containerId");
-    environment.compose_project = text("composeProjectName");
     environment.user = text("remoteUser").unwrap_or_else(|| "root".to_owned());
     environment.folder =
         text("remoteWorkspaceFolder").unwrap_or_else(|| workspace.display().to_string());
@@ -458,7 +494,7 @@ fn own_network(
             format!("--network={}", proxybox::network(environment.slot)),
             format!("--ip={}", slot.environment()),
             format!("--dns={}", slot.proxybox()),
-            format!("--label={LABEL}"),
+            format!("--label={}", proxybox::label_of(&environment.name)),
         ]);
         configuration.insert("runArgs".to_owned(), json!(kept));
         // Ports published on this machine: there is no way in but ProxyBox's.
@@ -482,6 +518,81 @@ fn own_network(
         theirs.extend(mounts.iter().map(|mount| json!(mount)));
     }
     dropped
+}
+
+/// What to say of the variables of this machine's that the configuration `text` asks for, of
+/// those that are `set`.
+fn handed_on(text: &str, set: impl Fn(&str) -> bool) -> Vec<String> {
+    let (tokens, others): (Vec<String>, Vec<String>) = variables_asked_for(text)
+        .into_iter()
+        .filter(|name| set(name) && !WHO_AND_WHERE.contains(&name.as_str()))
+        .partition(|name| GITHUB_TOKENS.contains(&name.as_str()));
+    let mut said = Vec::new();
+    if !tokens.is_empty() {
+        said.push(format!(
+            "left empty, as GitHub's token stays outside and ProxyBox puts it into requests: {}",
+            tokens.join(", ")
+        ));
+    }
+    if !others.is_empty() {
+        said.push(format!(
+            "it takes these variables of this machine's, whose values can be read inside then: {}",
+            others.join(", ")
+        ));
+    }
+    said
+}
+
+/// The variables of this machine's that a `devcontainer.json` asks for, as
+/// `${localEnv:NAME}`, `${localEnv:NAME:default}` or `${env:NAME}`, outside its comments.
+fn variables_asked_for(text: &str) -> BTreeSet<String> {
+    let text = without_comments(text);
+    text.split("${")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('}'))
+        .filter_map(|(inside, _)| {
+            let mut parts = inside.split(':');
+            matches!(parts.next(), Some("localEnv" | "env"))
+                .then(|| parts.next())
+                .flatten()
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// JSON with comments, without them.
+fn without_comments(text: &str) -> String {
+    let mut kept = String::new();
+    let mut rest = text.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = rest.next() {
+        match (c, rest.peek()) {
+            ('\\', Some(_)) if quoted => {
+                kept.push(c);
+                kept.extend(rest.next());
+                continue;
+            }
+            ('"', _) => quoted = !quoted,
+            ('/', Some('/')) if !quoted => {
+                while rest.next_if(|c| *c != '\n').is_some() {}
+                continue;
+            }
+            ('/', Some('*')) if !quoted => {
+                rest.next();
+                let mut last = ' ';
+                for c in rest.by_ref() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        kept.push(c);
+    }
+    kept
 }
 
 /// Whether the repository's value of a variable stays: not where ProxyBox is, nor which CA is
@@ -558,9 +669,10 @@ fn compose(
         compose_file(
             services.lines(),
             &service,
-            &proxybox::network(environment.slot),
+            &environment.name,
             slot,
             variables,
+            &proxybox::network(environment.slot),
         )
         .as_bytes(),
     )?;
@@ -576,13 +688,14 @@ fn compose(
 fn compose_file<'a>(
     services: impl Iterator<Item = &'a str>,
     main: &str,
-    network: &str,
+    environment: &str,
     slot: Slot,
     variables: &[(String, String)],
+    network: &str,
 ) -> String {
     let mut text = String::from("# Written by `mondenkind local`.\nservices:\n");
     for service in services.filter(|service| !service.is_empty()) {
-        let (address, environment) = if service == main {
+        let (address, given) = if service == main {
             let variables: Map<String, Value> = variables
                 .iter()
                 .filter(|(name, _)| !is_theirs_to_say(name))
@@ -596,11 +709,11 @@ fn compose_file<'a>(
             (json!({}), json!({}))
         };
         text.push_str(&format!(
-            "  {}:\n    network_mode: !reset null\n    networks: !override {}\n    dns: !override {}\n    ports: !reset []\n    labels: {}\n    environment: {environment}\n",
+            "  {}:\n    network_mode: !reset null\n    networks: !override {}\n    dns: !override {}\n    ports: !reset []\n    labels: {}\n    environment: {given}\n",
             json!(service),
             json!({ "mondenkind": address }),
             json!([slot.proxybox().to_string()]),
-            json!({ LABEL: "" }),
+            json!({ LABEL: environment }),
         ));
     }
     text.push_str(&format!(
@@ -663,7 +776,7 @@ mod tests {
                 "--network=mondenkind-local-1",
                 "--ip=10.213.0.19",
                 "--dns=10.213.0.18",
-                "--label=dev.mondenkind.local"
+                "--label=dev.mondenkind.local=app"
             ])
         );
         assert_eq!(
@@ -680,9 +793,10 @@ mod tests {
         let text = compose_file(
             "app\ndb\n".lines(),
             "app",
-            "mondenkind-local-1",
+            "site",
             slot(),
             &variables,
+            "mondenkind-local-1",
         );
         assert!(
             text.contains(
@@ -698,6 +812,50 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("\"external\":true"), "{text}");
+        // Every one of them is known for the environment's, and goes with it.
+        let label = "labels: {\"dev.mondenkind.local\":\"site\"}\n";
+        assert_eq!(text.matches(label).count(), 2, "{text}");
+    }
+
+    #[test]
+    fn the_hosts_variables_a_configuration_hands_on_are_named() {
+        let text = r#"{
+            // "remoteEnv": {"OLD": "${localEnv:COMMENTED_OUT}"},
+            /* and "${localEnv:NEITHER}" */
+            "image": "https://example.com/x", // not a comment from "//" on
+            "containerEnv": {"GH_TOKEN": "${localEnv:GH_TOKEN}", "A": "\"${localEnv:NPM_TOKEN:none}"},
+            "remoteEnv": {"B": "${env:OTHER}", "C": "${containerEnv:PATH}", "D": "${localEnv:UNSET}"},
+            "mounts": ["source=${localEnv:HOME}${localEnv:USERPROFILE}/.aws,target=/a,type=bind"],
+        }"#;
+        assert_eq!(
+            variables_asked_for(text).into_iter().collect::<Vec<_>>(),
+            [
+                "GH_TOKEN",
+                "HOME",
+                "NPM_TOKEN",
+                "OTHER",
+                "UNSET",
+                "USERPROFILE"
+            ]
+        );
+        let said = handed_on(text, |name| name != "UNSET");
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].starts_with("left empty") && said[0].ends_with(": GH_TOKEN"));
+        assert!(said[1].ends_with(": NPM_TOKEN, OTHER"), "{said:?}");
+        assert!(handed_on(text, |_| false).is_empty());
+    }
+
+    #[test]
+    fn the_cli_has_no_github_token_and_a_project_of_the_environments_own() {
+        let cli = Cli::Installed {
+            project: "mondenkind-local-app".to_owned(),
+        };
+        let command = cli.command("devcontainer", &["up".to_owned()]);
+        let given: Vec<_> = command.get_envs().collect();
+        for name in GITHUB_TOKENS {
+            assert!(given.contains(&(name.as_ref(), None)), "{given:?}");
+        }
+        assert!(given.contains(&(PROJECT_ENV.as_ref(), Some("mondenkind-local-app".as_ref()))));
     }
 
     #[test]

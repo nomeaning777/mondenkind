@@ -162,13 +162,19 @@ pub fn is_running(container: &str) -> bool {
     .is_ok_and(|running| running == "true")
 }
 
-/// The ids or names `docker <kind> ls` lists for `filter`.
-pub fn list(kind: &str, filter: &str, format: &str) -> Result<Vec<String>, LocalError> {
-    let mut args = vec![kind, "ls", "--filter", filter, "--format", format];
-    if kind == "container" {
-        args.push("--all");
-    }
-    Ok(output(args)?.lines().map(str::to_owned).collect())
+/// The ids of the containers `filter` matches, those that do not run included.
+pub fn containers(filter: &str) -> Result<Vec<String>, LocalError> {
+    let ids = output([
+        "container",
+        "ls",
+        "--all",
+        "--no-trunc",
+        "--filter",
+        filter,
+        "--format",
+        "{{.ID}}",
+    ])?;
+    Ok(ids.lines().map(str::to_owned).collect())
 }
 
 /// Writes `text` to `path` in the container, which need not run.

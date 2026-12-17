@@ -14,10 +14,13 @@ use crate::ca;
 /// Where the environment has the CLI, and where its trust in ProxyBox's CA is.
 const CLI: &str = "/usr/local/bin/mondenkind";
 const CA_DIR: &str = "/etc/mondenkind";
-/// Where the agents' directories are mounted when the user's home is not known beforehand.
+/// Where the agents' directories are, whoever the user is and wherever their home.
 const AGENTS: &str = "/var/lib/mondenkind-agents";
 
-/// An agent's directory, kept outside the container.
+/// An agent's directory, kept outside the container: a directory of this machine's, or one in
+/// a volume that the local environments share. Agents keep their logins readable to their own
+/// user alone, so in a volume every user id has a directory of its own: environments whose
+/// users have the same id, as most do, share a login, and no environment takes another's away.
 #[derive(Clone, Debug)]
 pub struct AgentDir {
     /// Its name in the user's home, such as `.claude`.
@@ -67,12 +70,14 @@ impl AgentDir {
     /// The names of the volumes there may be.
     pub const VOLUMES: [&str; 2] = ["mondenkind-local-claude", "mondenkind-local-codex"];
 
-    /// Where it is in the container: in `home`, or aside when that is not known yet.
-    pub fn target(&self, home: Option<&str>) -> String {
-        match home {
-            Some(home) => format!("{home}/{}", self.name),
-            None => format!("{AGENTS}/{}", self.name.trim_start_matches('.')),
-        }
+    /// Where it is in the container.
+    pub fn target(&self) -> String {
+        format!("{AGENTS}/{}", self.name.trim_start_matches('.'))
+    }
+
+    /// Where its volume is in the container.
+    fn volume(&self) -> String {
+        format!("{AGENTS}/volumes/{}", self.name.trim_start_matches('.'))
     }
 
     /// Makes the volume, unless it is there. Docker would by itself, but Compose takes only
@@ -87,10 +92,10 @@ impl AgentDir {
     }
 
     /// As Docker's `--mount` takes it.
-    pub fn mount(&self, home: Option<&str>) -> String {
+    pub fn mount(&self) -> String {
         match &self.source {
-            Ok(host) => mount("bind", &host.to_string_lossy(), &self.target(home)),
-            Err(volume) => mount("volume", volume, &self.target(home)),
+            Ok(host) => mount("bind", &host.to_string_lossy(), &self.target()),
+            Err(volume) => mount("volume", volume, &self.volume()),
         }
     }
 
@@ -264,14 +269,14 @@ pub fn settle(
     config: &Config,
     paths: &Paths,
     environment: &Environment,
-    home: Option<&str>,
     dirs: &[AgentDir],
 ) -> Result<(), LocalError> {
     let container = container(environment)?;
     for dir in dirs {
-        let target = dir.target(home);
+        let target = dir.target();
         if dir.is_volume() {
-            sh(container, "0", OWN, &[&target, &environment.user])?;
+            let args = [&dir.volume(), &target, &environment.user];
+            sh(container, "0", OWN, &args.map(String::as_str))?;
         }
         sh(container, &environment.user, LINK, &[&target, dir.name])?;
     }
@@ -313,11 +318,14 @@ pub fn settle(
     Ok(())
 }
 
-/// Gives the volume at `$1` to the user `$2`: it is root's when it is new, and another's when
-/// another environment's user has another id.
+/// `$2` leads to the directory the user `$3` has in the volume at `$1`, by their id. Those of
+/// other ids are left as they are.
 const OWN: &str = r#"
-uid=$(id -u "$2")
-[ "$(stat -c %u "$1")" = "$uid" ] || chown -R "$uid:$(id -g "$2")" "$1"
+uid=$(id -u "$3")
+mkdir -p "$1/$uid"
+chown "$uid:$(id -g "$3")" "$1/$uid"
+chmod 700 "$1/$uid"
+ln -sfn "$1/$uid" "$2"
 "#;
 
 /// `~/$2` leads to `$1`, unless there is one already.
@@ -587,10 +595,10 @@ mod tests {
         let mut config = Config::default();
         let dirs = AgentDir::all(&config, &paths).unwrap();
         assert_eq!(
-            dirs[0].mount(Some("/home/dev")),
-            "type=volume,source=mondenkind-local-claude,target=/home/dev/.claude"
+            dirs[0].mount(),
+            "type=volume,source=mondenkind-local-claude,target=/var/lib/mondenkind-agents/volumes/claude"
         );
-        assert_eq!(dirs[1].target(None), "/var/lib/mondenkind-agents/codex");
+        assert_eq!(dirs[1].target(), "/var/lib/mondenkind-agents/codex");
         config.mounts.claude = Some("~/nowhere-of-mondenkinds".into());
         assert!(matches!(
             AgentDir::all(&config, &paths),
@@ -598,6 +606,11 @@ mod tests {
         ));
         config.mounts.claude = Some("~".into());
         let dirs = AgentDir::all(&config, &paths).unwrap();
-        assert!(dirs[0].mount(None).starts_with("type=bind,source=/"));
+        let mount = dirs[0].mount();
+        assert!(mount.starts_with("type=bind,source=/"), "{mount}");
+        assert!(
+            mount.ends_with(",target=/var/lib/mondenkind-agents/claude"),
+            "{mount}"
+        );
     }
 }

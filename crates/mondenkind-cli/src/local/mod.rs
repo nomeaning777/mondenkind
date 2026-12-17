@@ -37,12 +37,10 @@ mod state;
 
 use config::Config;
 use inside::AgentDir;
-use proxybox::LABEL;
 use state::{Environment, Paths};
 
 /// The user of the image built here.
 const USER: &str = "dev";
-const HOME: &str = "/home/dev";
 /// Lets `local` run inside an environment, for working on `local` itself.
 const NESTED_ENV: &str = "MONDENKIND_LOCAL_ALLOW_NESTED";
 
@@ -283,7 +281,7 @@ pub async fn run(args: LocalArgs, json: bool) -> Result<ExitCode, LocalError> {
             return Err(run_in(choose(&environments, &which)?, &command));
         }
         LocalCommand::Ssh { which, command } => {
-            let config = Config::load(&paths.config)?;
+            let config = Config::applied(&paths)?;
             let environments = paths.load()?;
             return Err(ssh(
                 &config,
@@ -293,7 +291,7 @@ pub async fn run(args: LocalArgs, json: bool) -> Result<ExitCode, LocalError> {
             ));
         }
         LocalCommand::SshConfig => {
-            let config = Config::load(&paths.config)?;
+            let config = Config::applied(&paths)?;
             known_hosts(&paths)?;
             for environment in paths.load()?.iter().filter(|e| e.ssh) {
                 print!("{}", ssh_config(&config, &paths, environment));
@@ -401,9 +399,10 @@ fn choose<'a>(
 }
 
 async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
-    let config = Config::load(&paths.config)?;
     let workspace = workspace(args.workspace.as_deref(), &paths.home)?;
     docker::check()?;
+    let _lock = paths.lock()?;
+    let (config, text) = Config::read(&paths.config)?;
     let dirs = AgentDir::all(&config, paths)?;
     let file = match &args.devcontainer {
         Some(file) => Some(file.canonicalize().map_err(|source| LocalError::Read {
@@ -414,7 +413,6 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
         None => devcontainer::find(&workspace)?,
     };
 
-    let _lock = paths.lock()?;
     let mut environments = paths.load()?;
     let known = environments
         .iter()
@@ -423,18 +421,47 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
         Some(index) => environments.remove(index),
         None => state::allocate(&environments, &workspace, args.name.as_deref())?,
     };
+    if args.no_ssh {
+        environment.ssh = false;
+    }
     // Written down before anything is made, so that `down` finds it whatever fails.
     environments.push(environment.clone());
     environments.sort_by_key(|environment| environment.slot);
     paths.save(&environments)?;
 
+    let save = |environment: &Environment, environments: &mut [Environment]| {
+        for known in environments.iter_mut() {
+            if known.slot == environment.slot {
+                *known = environment.clone();
+            }
+        }
+        paths.save(environments)
+    };
+
     proxybox::start(&config, &environments)?;
     let client = proxybox::ready().await?;
-    client
+    // Nobody supplies a secret while where it goes changes: the earlier process has the
+    // earlier commands, for the earlier destinations, and the next one those of `config`.
+    resident::stop(paths)?;
+    if let Err(error) = client
         .apply_definitions(proxybox::definitions(&config, &environments))
         .await
-        .map_err(LocalError::Definitions)?;
+    {
+        // Refused, the earlier definitions hold still, and with them the earlier commands. After
+        // any other error it is not known which hold, and nobody supplies until an `up` knows.
+        if matches!(error, ClientError::Api { .. }) && paths.applied().exists() {
+            resident::start(paths)?;
+        }
+        return Err(LocalError::Definitions(error));
+    }
+    state::write(&paths.applied(), text.as_bytes())?;
     resident::start(paths)?;
+
+    if !environment.clean {
+        requests::end_all(&client, &environment.name).await?;
+        environment.clean = true;
+        save(&environment, &mut environments)?;
+    }
 
     for dir in &dirs {
         dir.make()?;
@@ -458,14 +485,6 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
             None
         }
     };
-    let save = |environment: &Environment, environments: &mut [Environment]| {
-        for known in environments.iter_mut() {
-            if known.slot == environment.slot {
-                *known = environment.clone();
-            }
-        }
-        paths.save(environments)
-    };
     save(&environment, &mut environments)?;
 
     for container in containers(&environment)? {
@@ -485,12 +504,8 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
             inside::route(&config, &environment, &container)?;
         }
     }
-    let home = match &made {
-        None if config.image.is_none() => Some(HOME),
-        _ => None,
-    };
     inside::join(&config, paths, &environment)?;
-    inside::settle(&config, paths, &environment, home, &dirs)?;
+    inside::settle(&config, paths, &environment, &dirs)?;
     if let Some(made) = &made {
         made.read_variables(&mut environment)?;
         if let Err(error) = made.run_commands() {
@@ -499,6 +514,7 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
             );
         }
     }
+    let answered = environment.ssh;
     environment.ssh = !args.no_ssh
         && inside::serve_ssh(
             &environment,
@@ -506,6 +522,9 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
             &inside::authorized_keys(paths)?,
         )?;
     save(&environment, &mut environments)?;
+    if environment.ssh != answered {
+        proxybox::set_rules(&config, &environments)?;
+    }
     advise(&config, paths, &environment, args);
     Ok(())
 }
@@ -518,7 +537,7 @@ fn start_default(
     also: &[PathBuf],
 ) -> Result<(), LocalError> {
     let name = format!("mondenkind-local-env-{}", environment.name);
-    let (image, home) = match &config.image {
+    let (image, user) = match &config.image {
         Some(image) => (image.clone(), None),
         None => {
             // SAFETY: these cannot fail and touch no memory.
@@ -530,7 +549,7 @@ fn start_default(
                 include_str!("images/environment.Dockerfile"),
                 &[("UID", of(uid)), ("GID", of(gid))],
             )?;
-            (image, Some(HOME))
+            (image, Some(USER))
         }
     };
     let slot = config.slot(environment.slot);
@@ -545,7 +564,7 @@ fn start_default(
             "--hostname",
             &environment.name,
             "--label",
-            LABEL,
+            &proxybox::label_of(&environment.name),
             "--network",
             &proxybox::network(environment.slot),
             "--ip",
@@ -562,10 +581,10 @@ fn start_default(
             command.extend(["--mount".to_owned(), inside::mount("bind", &dir, &dir)]);
         }
         for dir in dirs {
-            command.extend(["--mount".to_owned(), dir.mount(home)]);
+            command.extend(["--mount".to_owned(), dir.mount()]);
             command.extend([
                 "--env".to_owned(),
-                format!("{}={}", dir.variable, dir.target(home)),
+                format!("{}={}", dir.variable, dir.target()),
             ]);
         }
         for (name, value) in inside::variables(slot) {
@@ -584,8 +603,8 @@ fn start_default(
         "{{.Id}}",
         &name,
     ])?);
-    environment.user = match home {
-        Some(_) => USER.to_owned(),
+    environment.user = match user {
+        Some(user) => user.to_owned(),
         None => {
             let user = docker::output(["container", "exec", &name, "id", "-un"])?;
             if user.is_empty() {
@@ -599,21 +618,13 @@ fn start_default(
     Ok(())
 }
 
-/// Every container of `environment`'s: its own, and the other services' of its Compose file.
+/// Every container made for `environment`: its own, and the other services' of its Compose
+/// file. Told by the label they were made with, whatever else is in a project or on a network.
 fn containers(environment: &Environment) -> Result<Vec<String>, LocalError> {
-    let mut containers: Vec<String> = environment.container.iter().cloned().collect();
-    if let Some(project) = &environment.compose_project {
-        let filter = format!("label=com.docker.compose.project={project}");
-        for container in docker::list("container", &filter, "{{.ID}}")? {
-            // Listed by the start of the id.
-            if !containers.iter().any(|known| known.starts_with(&container)) {
-                containers.push(container);
-            }
-        }
-    }
-    Ok(containers)
+    docker::containers(&format!("label={}", proxybox::label_of(&environment.name)))
 }
 
+/// Removes them, with their anonymous volumes.
 fn remove_containers(environment: &Environment) -> Result<(), LocalError> {
     for container in containers(environment)? {
         docker::output(["container", "rm", "--force", "--volumes", &container])?;
@@ -811,7 +822,7 @@ fn ssh_config(config: &Config, paths: &Paths, environment: &Environment) -> Stri
 }
 
 fn status(paths: &Paths, json: bool) -> Result<(), LocalError> {
-    let config = Config::load(&paths.config)?;
+    let config = Config::applied(paths)?;
     let environments = paths.load()?;
     let running = |environment: &Environment| {
         environment
@@ -933,7 +944,7 @@ async fn down(paths: &Paths, which: &Which, all: bool, volumes: bool) -> Result<
             requests::end_all(client, &environment.name).await?;
         }
         remove_containers(environment)?;
-        remove_leftovers(environment)?;
+        remove_network(environment)?;
         devcontainer::forget(paths, &environment.name);
         environments.retain(|other| other.slot != environment.slot);
         paths.save(&environments)?;
@@ -949,7 +960,7 @@ async fn down(paths: &Paths, which: &Which, all: bool, volumes: bool) -> Result<
         }
         println!("removed ProxyBox");
     } else if let Some(client) = &client {
-        let config = Config::load(&paths.config)?;
+        let config = Config::applied(paths)?;
         client
             .apply_definitions(proxybox::definitions(&config, &environments))
             .await
@@ -958,22 +969,13 @@ async fn down(paths: &Paths, which: &Which, all: bool, volumes: bool) -> Result<
     Ok(())
 }
 
-/// The containers an `up` that failed left on the environment's network, and the network.
-fn remove_leftovers(environment: &Environment) -> Result<(), LocalError> {
+/// Removes the environment's network. Who is on it still, ProxyBox first of all, leaves it.
+fn remove_network(environment: &Environment) -> Result<(), LocalError> {
     let network = proxybox::network(environment.slot);
-    for container in docker::list("container", &format!("network={network}"), "{{.Names}}")? {
-        if container != proxybox::CONTAINER {
-            docker::output(["container", "rm", "--force", "--volumes", &container])?;
-        }
-    }
     if docker::succeeds(["network", "inspect", &network]) {
-        let _ = docker::output([
-            "network",
-            "disconnect",
-            "--force",
-            &network,
-            proxybox::CONTAINER,
-        ]);
+        for container in docker::containers(&format!("network={network}"))? {
+            let _ = docker::output(["network", "disconnect", "--force", &network, &container]);
+        }
         docker::output(["network", "rm", &network])?;
     }
     Ok(())

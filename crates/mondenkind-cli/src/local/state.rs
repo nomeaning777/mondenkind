@@ -25,9 +25,11 @@ pub struct Environment {
     /// Its container's id; none while it is being made.
     #[serde(default)]
     pub container: Option<String>,
-    /// The Compose project the container is of, when its `devcontainer.json` names one.
+    /// Whether what was approved for an earlier environment of the same name is taken back.
+    /// `down` does so when ProxyBox answers; when not, its records still have it, and the
+    /// environment is not to run before they do not.
     #[serde(default)]
-    pub compose_project: Option<String>,
+    pub clean: bool,
     /// Who commands run as in it.
     #[serde(default)]
     pub user: String,
@@ -49,7 +51,7 @@ impl Environment {
             slot,
             workspace,
             container: None,
-            compose_project: None,
+            clean: false,
             user: String::new(),
             folder: String::new(),
             variables: BTreeMap::new(),
@@ -88,6 +90,11 @@ impl Paths {
 
     fn environments(&self) -> PathBuf {
         self.state.join("environments.json")
+    }
+
+    /// The text of the configuration the last `up` applied.
+    pub fn applied(&self) -> PathBuf {
+        self.state.join("applied.toml")
     }
 
     /// Every environment there is, by slot.

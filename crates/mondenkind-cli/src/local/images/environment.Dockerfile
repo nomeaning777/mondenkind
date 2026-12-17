@@ -23,7 +23,7 @@ RUN userdel --remove node \
 
 USER dev
 ENV LANG=C.UTF-8 PATH=/home/dev/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-RUN mkdir -p ~/.claude ~/.codex ~/.local \
+RUN mkdir -p ~/.local \
   && npm config set prefix ~/.local --location=user \
   && npm install --global --allow-scripts=@anthropic-ai/claude-code \
     @anthropic-ai/claude-code @openai/codex \

@@ -134,13 +134,16 @@ pub async fn run(paths: &Paths) -> Result<(), LocalError> {
         lock.rewind().map_err(written)?;
         write!(lock, "{}", std::process::id()).map_err(written)?;
     }
+    // Once, and what `up` applied: where the secrets go is of the same configuration. A
+    // command the user changes is run from the next `up` on, which replaces this process.
+    let secrets = Config::applied(paths)?.all_secrets();
     let notifier = Notifier::find();
     info!(?notifier, "answering for the local environments");
     let told = Told::default();
     while docker::is_running(proxybox::CONTAINER) {
         let error = match proxybox::ready().await {
             Ok(client) => tokio::select! {
-                error = supply(&client, paths) => error,
+                error = supply(&client, &secrets) => error,
                 error = put_before_the_user(&client, notifier, &told) => error,
             },
             Err(error) => error,
@@ -153,25 +156,19 @@ pub async fn run(paths: &Paths) -> Result<(), LocalError> {
 }
 
 /// Answers for the secrets ProxyBox wants, until it cannot be asked.
-async fn supply(client: &Client, paths: &Paths) -> LocalError {
+async fn supply(client: &Client, secrets: &BTreeMap<String, SecretCommand>) -> LocalError {
     let asked: Arc<Mutex<HashSet<String>>> = Arc::default();
     loop {
         let wanted = match client.wanted_supplies(SUPPLY_WAIT).await {
             Ok(supplies) => supplies.wanted,
             Err(error) => return error.into(),
         };
-        // Read each time: a secret just written into the configuration is there at the next
-        // `up`, which applies it, and its command may be corrected without one.
-        let secrets = Config::load(&paths.config)
-            .map(|config| config.all_secrets())
-            .inspect_err(|error| warn!("{error}"))
-            .unwrap_or_default();
         for secret in wanted {
             if !asked.lock().expect("no panic").insert(secret.clone()) {
                 continue;
             }
             let (client, asked) = (client.clone(), asked.clone());
-            let command = command_of(&secrets, &secret).cloned();
+            let command = command_of(secrets, &secret).cloned();
             tokio::spawn(async move {
                 let answer = match command {
                     Some(command) => answer(&command).await,
@@ -182,6 +179,13 @@ async fn supply(client: &Client, paths: &Paths) -> LocalError {
                 info!(%secret, ?answer, "answering for a secret");
                 if let Err(error) = client.supply(&secret, &answer).await {
                     warn!(%secret, "{error}");
+                    // Still wanted, it would be asked for again at once, and its command run
+                    // over and over.
+                    let refused = api::Supply::Failed {
+                        failed: "ProxyBox did not take the value; the host's log says why"
+                            .to_owned(),
+                    };
+                    let _ = client.supply(&secret, &refused).await;
                 }
                 asked.lock().expect("no panic").remove(&secret);
             });

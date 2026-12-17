@@ -19,7 +19,8 @@ use super::state::Environment;
 use super::{LocalError, docker};
 use crate::client::Client;
 
-/// The label every container, network and volume of `local`'s carries.
+/// The label every container, network and volume of `local`'s carries. An environment's
+/// containers have its name as the value ([`label_of`]).
 pub const LABEL: &str = "dev.mondenkind.local";
 /// The label of ProxyBox's container that says what it was started with.
 const CONFIG_LABEL: &str = "dev.mondenkind.local.config";
@@ -35,6 +36,12 @@ const IMAGE_ENV: &str = "MONDENKIND_LOCAL_IMAGE";
 const ADMIN_PORT: u16 = 9090;
 /// How long ProxyBox has to answer once started.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The label of every container made for the environment `name`, by which they are known from
+/// others': no container without it is ever removed.
+pub fn label_of(name: &str) -> String {
+    format!("{LABEL}={name}")
+}
 
 /// The image the rules and routes are set from, as the tag it is built under.
 fn netfilter_image() -> Result<String, LocalError> {
@@ -222,8 +229,20 @@ pub fn definitions(config: &Config, environments: &[Environment]) -> String {
 /// The rules in ProxyBox's network namespace, the same however often they are set. For
 /// connections from the environments' range: ports 80 and 443, the raw TCP range and Cloud
 /// SQL's port are led to the transparent listeners; what ProxyBox serves environments is
-/// open, and nothing else of it; nothing is forwarded, for anyone.
-fn rules(config: &Config) -> String {
+/// open, and nothing else of it; nothing is forwarded, for anyone. The ports that lead to the
+/// environments' SSH listen for every slot, so that ProxyBox need not start anew with each
+/// environment: past them, ProxyBox gets to the SSH of those alone that are to answer it.
+fn rules(config: &Config, environments: &[Environment]) -> String {
+    let answering: String = environments
+        .iter()
+        .filter(|environment| environment.ssh)
+        .map(|environment| {
+            format!(
+                "-A MONDENKIND-SSH -d {} -j RETURN\n",
+                config.slot(environment.slot).environment()
+            )
+        })
+        .collect();
     format!(
         "iptables-restore --noflush <<'RULES'\n\
          *nat\n\
@@ -236,19 +255,29 @@ fn rules(config: &Config) -> String {
          *filter\n\
          :FORWARD DROP [0:0]\n\
          :MONDENKIND - [0:0]\n\
+         :MONDENKIND-SSH - [0:0]\n\
          -A MONDENKIND -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n\
          -A MONDENKIND -p udp --dport 53 -j ACCEPT\n\
          -A MONDENKIND -p tcp -m multiport --dports 53,3080,3128,3443,3940,8080 -j ACCEPT\n\
          -A MONDENKIND -p icmp --icmp-type echo-request -j ACCEPT\n\
          -A MONDENKIND -j DROP\n\
+         {answering}\
+         -A MONDENKIND-SSH -p tcp -j REJECT --reject-with tcp-reset\n\
          COMMIT\n\
          RULES\n\
          iptables -t nat -C PREROUTING -s {subnet} -j MONDENKIND 2>/dev/null \
          || iptables -t nat -A PREROUTING -s {subnet} -j MONDENKIND\n\
          iptables -C INPUT -s {subnet} -j MONDENKIND 2>/dev/null \
-         || iptables -I INPUT -s {subnet} -j MONDENKIND\n",
+         || iptables -I INPUT -s {subnet} -j MONDENKIND\n\
+         iptables -C OUTPUT -d {subnet} -p tcp --dport 22 -j MONDENKIND-SSH 2>/dev/null \
+         || iptables -I OUTPUT -d {subnet} -p tcp --dport 22 -j MONDENKIND-SSH\n",
         subnet = config.subnet
     )
+}
+
+/// Sets ProxyBox's rules, for the environments as they are now.
+pub fn set_rules(config: &Config, environments: &[Environment]) -> Result<(), LocalError> {
+    in_network_of(CONTAINER, &rules(config, environments))
 }
 
 /// The network of an environment's.
@@ -342,7 +371,7 @@ pub fn start(config: &Config, environments: &[Environment]) -> Result<(), LocalE
     }
     // Set again however ProxyBox came to run: a container started again has none of them, and
     // without them an environment reaches nothing.
-    in_network_of(CONTAINER, &rules(config))?;
+    set_rules(config, environments)?;
     for environment in environments {
         connect(config, environment.slot)?;
     }
@@ -525,8 +554,27 @@ mod tests {
     #[test]
     fn the_rules_name_the_environments_range() {
         let config: Config = toml::from_str("subnet = \"10.9.8.0/24\"").unwrap();
-        let rules = rules(&config);
+        let rules = rules(&config, &[]);
         assert!(rules.contains("-A PREROUTING -s 10.9.8.0/24 -j MONDENKIND"));
         assert!(rules.contains("-I INPUT -s 10.9.8.0/24 -j MONDENKIND"));
+    }
+
+    #[test]
+    fn proxybox_gets_to_the_ssh_of_those_alone_that_answer_it() {
+        let mut environments = [
+            Environment::new("app", 0, "/src/app".into()),
+            Environment::new("web", 1, "/src/web".into()),
+        ];
+        environments[1].ssh = true;
+        let rules = rules(&Config::default(), &environments);
+        assert!(
+            rules.contains(
+                "-A MONDENKIND -j DROP\n\
+                 -A MONDENKIND-SSH -d 10.213.0.19 -j RETURN\n\
+                 -A MONDENKIND-SSH -p tcp -j REJECT --reject-with tcp-reset\n"
+            ),
+            "{rules}"
+        );
+        assert!(!rules.contains("10.213.0.3 "), "{rules}");
     }
 }
