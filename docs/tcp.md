@@ -14,7 +14,8 @@ description = "the staging database"
 tcp = [{ domain = "db.example.net", ports = [5432, "6000-6010"] }]
 ```
 
-- `domain` takes the same forms as elsewhere: exact, `*.suffix`, `regex:...`.
+- `domain` takes the same forms as elsewhere: exact, `*.suffix`, `regex:...`; or an IPv4
+  address, for a server that has no name ([below](#a-server-without-a-name)).
 - `ports` are numbers or `"first-last"` ranges; 0 is refused. The CLI writes them as
   `--tcp db.example.net:5432` or `--tcp host:22,6000-6010`, which may be requested like any
   other permission and shows up as `tcp db.example.net:5432,6000-6010`.
@@ -26,6 +27,66 @@ connection to 443 is decided by the `domains`/`http` grants wherever one covers 
 takes an HTTP grant.
 
 A `tcp` grant also lets the DNS answer the name: a connection cannot be made without that.
+
+### A server without a name
+
+Some servers are given as an address and a port and nothing else: the challenges of a CTF,
+say, which are announced as `nc 203.0.113.5 1337`. The address is written where the name
+would be, in a set and in a request alike:
+
+```toml
+[permission_sets.ctf]
+description = "this weekend's challenges"
+tcp = [{ domain = "203.0.113.5", ports = [1337, "9000-9010"] }]
+```
+
+```sh
+mondenkind request --tcp 203.0.113.5:1337 --reason "the CTF's pwn 100" --for 6h --wait
+nc 203.0.113.5 1337
+```
+
+`203.0.113.5` stands for the server's own address, here and in the examples: write the one
+you were given. It is from a range kept for documentation, which is not on the internet, so
+that definitions and requests that name it unchanged are refused.
+
+Such a request is approved, runs out, is revoked and given back as any other.
+
+- The grant is for that one address, on those ports. Addresses and names do not stand for
+  one another: a grant for names covers no address, not even `regex:.*`, and one for an
+  address covers no name that resolves to it.
+- Only public IPv4 addresses are taken. A private address, loopback, a link-local one (a
+  cloud's metadata service among them) or any other that is not on the internet is refused
+  in the definitions and in requests, as it is when a name resolves to one. There are no
+  ranges of addresses: each is named.
+- Some addresses are in a public range and still not the internet's, where a network uses
+  such a range as its own. A grant for one changes nothing: an environment's address (in
+  its `addresses`) is not reached by address at all, a Cloud SQL instance's in its VPC, once
+  ProxyBox has learnt it ([cloudsql.md](cloudsql.md)), takes a `cloudsql` grant, and one
+  that ProxyBox handed out for a name stands for that name.
+- Prefer the name where there is one. An address says little to whoever approves, and
+  ProxyBox does not follow the server when it moves.
+- Ports 443 and 80 of an address are led to the transparent HTTP(S) proxy, like those of any
+  other. On 80 plain HTTP works (`curl http://203.0.113.5/`), and nothing else does. On 443
+  nothing does, since TLS to an address carries no name to tell the server by. The forward
+  proxy takes both ports as raw TCP: `curl -p -x http://proxybox:3128 ...`,
+  `nc -X connect -x proxybox:3128 203.0.113.5 443`.
+
+### Upgrading a ProxyBox from before addresses
+
+Up to 0.5.0 an address in a `tcp` rule was taken and did nothing. Look through the definitions
+for such rules before upgrading:
+
+- One with an address that is not public is now an error. The definitions are refused when they
+  are next applied, and a ProxyBox that applies them as it starts (`run --apply`, as in
+  `examples/compose`) does not start until the rule is taken out.
+- One with a public address takes effect at once, without being applied again: a set in the
+  store grants the address from the first start on, and so does a request for one that was
+  approved and has not run out.
+
+The environment's network has to lead such connections to ProxyBox too
+([below](#reaching-the-host)).
+
+### Other environments
 
 Another environment is no host and takes no `tcp` grant. It is reached under a name of
 ProxyBox's own, by the same ways as below, where its own definition and the other's sets say
@@ -40,7 +101,8 @@ option) to ProxyBox's port 3128 and ask for `host:port`; SSH takes
 `-o ProxyCommand='nc -X connect -x proxybox:3128 %h %p'`. ProxyBox allows the tunnel when a
 `tcp` grant covers the host and the port, and refuses otherwise with a 403 whose body says
 `port 22 of db.example.net is not granted; raw TCP takes a tcp grant for the host and port`.
-Connections must be asked for by name; an address is refused.
+Connections are asked for by name, or by an address that a grant names; any other address
+is refused.
 
 **Transparently.** Most tools do not know about proxies, so the name has to travel in the
 address. ProxyBox's DNS answers a name granted over raw TCP not with its real address, which
@@ -66,7 +128,30 @@ How the connections get back depends on the network:
   bytes flow; refused, the relay closes the connection and logs ProxyBox's reason
   (`journalctl -u mondenkind-relay`).
 
-Either way the environment just connects, by name, with no proxy settings:
+A server granted by its address is connected to at that address, so there is nothing for the
+DNS to answer, and the network has to lead connections to other addresses than the range's to
+ProxyBox as well:
+
+- When ProxyBox is the gateway, the netfilter rule redirects every TCP connection that is not
+  for the isolated network itself, after the rules for ports 80 and 443. A rule written for
+  the range alone (`-d 198.18.0.0/16`) is to be widened as `examples/compose` has it.
+- When it is not, `mondenkind setup` writes a rule that leads connections to every public
+  address to the relay, and leaves private networks (containers' in the environment, say)
+  alone. A machine set up by an earlier version gets it when it next boots, or from
+  `mondenkind setup`; the relay is restarted then, once, and the connections it carries end
+  with it. ProxyBox may be at a public address itself, and its name may come to resolve to
+  another: the rules leave the relay's own connections alone by the mark they carry (`SO_MARK`
+  `0x3940`, for which the service has `CAP_NET_ADMIN`), and the relay passes other connections
+  to ProxyBox's address straight on. Other rules of the machine's are to leave that mark as it
+  is: a connection of the relay's that loses it, to an address of ProxyBox's that the rules
+  were not written with, is led back to the relay, and each opens another until the relay runs
+  out of files.
+
+A connection to an address that no grant names thus reaches ProxyBox and is refused there: the
+client sees it open and close at once, and `mondenkind env-log` has the address and the port
+to ask for.
+
+Either way the environment just connects, with no proxy settings:
 
 ```sh
 dig +short db.example.net        # 198.18.0.1
@@ -82,14 +167,14 @@ name from the connection, so nothing changes for HTTP(S).
 
 - The redirect and the relay are a convenience, not the boundary: a root who removes them
   reaches nothing, since the network lets the environment reach only ProxyBox.
-- UDP is not carried. Neither is anything to an address rather than a name, or to a port a
-  grant does not name: there is no way to tell what it is. The one exception, for now, is
-  Cloud SQL's server side proxy, at an address the Admin API was seen giving for an instance
+- UDP is not carried. Neither is anything to an address or a port that no grant names:
+  there is no way to tell what it is. The one exception, for now, is Cloud SQL's server side
+  proxy, at an address the Admin API was seen giving for an instance
   ([cloudsql.md](cloudsql.md)).
 - Nothing inside a raw TCP connection is checked or logged; the grant is for the host and the
   port. Secrets are not injected, since there is no request to put them into.
-- IPv4 only: the addresses handed out are IPv4, and so is what the transparent listener and
-  the relay read off their sockets.
+- IPv4 only: the addresses handed out and those granted are IPv4, and so is what the
+  transparent listener and the relay read off their sockets.
 - The addresses are ProxyBox-wide: every environment resolving a name gets the same address.
   An address says _what_, never _who_; the policy is checked for the connecting environment on
   every connection.
