@@ -501,7 +501,7 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
         }
         // The other services of a Compose file go out through ProxyBox as well.
         if environment.container.as_deref() != Some(&container) {
-            inside::route(&config, &environment, &container)?;
+            proxybox::link(&config, environment.slot, &container)?;
         }
     }
     inside::join(&config, paths, &environment)?;

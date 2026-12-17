@@ -1,15 +1,23 @@
 //! The one ProxyBox behind the local environments: its container, its configuration, and the
-//! networks between it and them.
+//! networks and links between it and them.
 //!
 //! Every environment has a network of its own that leads nowhere but to ProxyBox: `internal`,
 //! so that Docker gives it no way out, and with its gateway `isolated`, so that the bridge has
 //! no address on this machine through which an environment would reach what listens here.
-//! ProxyBox joins each, and a network of its own with a way out. What environments send to
-//! ports 80 and 443 and to the raw TCP range is redirected to its transparent listeners, by
-//! rules set from a container that then exits; its ports for this machine (the admin API, and
-//! the ones leading to the environments' SSH) are published on the loopback alone, and closed
-//! to the environments' networks.
+//! ProxyBox joins each, and a network of its own with a way out.
+//!
+//! What an environment sends to the world does not take that network: on a machine that
+//! filters its bridges (`net.bridge.bridge-nf-call-iptables`), Docker's rules for an `internal`
+//! network drop every packet to an address outside it, on its way to ProxyBox too. So each
+//! container has a link of its own to ProxyBox ([`link`]), a pair of interfaces with nothing
+//! of this machine's in between, and its default route is there.
+//!
+//! What environments send to ports 80 and 443 and to the raw TCP range is redirected to
+//! ProxyBox's transparent listeners. Links and rules are set from containers that then exit.
+//! ProxyBox's ports for this machine (the admin API, and the ones leading to the environments'
+//! SSH) are published on the loopback alone, and closed to the environments.
 
+use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use sha2::Digest;
@@ -34,6 +42,8 @@ pub const USER: &str = "local";
 /// Names an image of ProxyBox's to use instead of the release, for trying a build.
 const IMAGE_ENV: &str = "MONDENKIND_LOCAL_IMAGE";
 const ADMIN_PORT: u16 = 9090;
+/// The interface of a container's that leads to ProxyBox.
+const LINK: &str = "mondenkind0";
 /// How long ProxyBox has to answer once started.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -43,7 +53,7 @@ pub fn label_of(name: &str) -> String {
     format!("{LABEL}={name}")
 }
 
-/// The image the rules and routes are set from, as the tag it is built under.
+/// The image the rules and links are set from, as the tag it is built under.
 fn netfilter_image() -> Result<String, LocalError> {
     const DOCKERFILE: &str = include_str!("images/netfilter.Dockerfile");
     build("netfilter", DOCKERFILE, &[])
@@ -88,29 +98,26 @@ fn digest(text: &str) -> String {
 }
 
 /// Runs `script` as a shell in the network namespace of `container`, allowed to change it,
-/// and is gone.
-pub fn in_network_of(container: &str, script: &str) -> Result<(), LocalError> {
+/// and is gone. `options` are further ones of `docker run`'s. Returns what it printed.
+fn in_network_of(container: &str, options: &[&str], script: &str) -> Result<String, LocalError> {
     let image = netfilter_image()?;
-    docker::output_with(
-        [
-            "run",
-            "--rm",
-            "--interactive",
-            "--label",
-            LABEL,
-            "--network",
-            &format!("container:{container}"),
-            "--cap-drop",
-            "ALL",
-            "--cap-add",
-            "NET_ADMIN",
-            &image,
-            "sh",
-            "-eu",
-        ],
-        script.as_bytes(),
-    )
-    .map(|_| ())
+    let network = format!("container:{container}");
+    let mut command = vec![
+        "run",
+        "--rm",
+        "--interactive",
+        "--label",
+        LABEL,
+        "--network",
+        &network,
+        "--cap-drop",
+        "ALL",
+        "--cap-add",
+        "NET_ADMIN",
+    ];
+    command.extend(options);
+    command.extend([&image, "sh", "-eu"]);
+    docker::output_with(command, script.as_bytes())
 }
 
 /// A new SSH key pair, private and public half.
@@ -277,7 +284,99 @@ fn rules(config: &Config, environments: &[Environment]) -> String {
 
 /// Sets ProxyBox's rules, for the environments as they are now.
 pub fn set_rules(config: &Config, environments: &[Environment]) -> Result<(), LocalError> {
-    in_network_of(CONTAINER, &rules(config, environments))
+    in_network_of(CONTAINER, &[], &rules(config, environments)).map(|_| ())
+}
+
+/// Links `container`, one of the environment's in slot `index`, to ProxyBox, and makes that its
+/// way out. An earlier link of its is replaced; connections survive that. A container that
+/// does not run has no address, and nothing to link.
+pub fn link(config: &Config, index: u8, container: &str) -> Result<(), LocalError> {
+    let Some(address) = docker::address(container, &network(index))? else {
+        return Ok(());
+    };
+    let (theirs, ours) = link_scripts(container, address, config.slot(index).proxybox());
+    // ProxyBox is process 1 of its container, which is how its namespace is named. Where the
+    // engine gives every container a user namespace of its own (`userns-remap`), what works on
+    // two containers' networks can be in neither's. Elsewhere, `host` is where it is anyway.
+    in_network_of(
+        container,
+        &[
+            "--pid",
+            &format!("container:{CONTAINER}"),
+            "--userns",
+            "host",
+        ],
+        &theirs,
+    )?;
+    in_network_of(CONTAINER, &[], &ours).map(|_| ())
+}
+
+/// What links the container at `address`: first in its network namespace, with ProxyBox's
+/// processes in sight, then in ProxyBox's.
+///
+/// Both ends have the address their side has on the environment's network already, and a route
+/// to the other's, so that the two talk over the link alone, whatever the direction: answers
+/// over the bridge would be dropped there as well. The route is not left to a peer address:
+/// with `arp_ignore` set, which containers take over from the machine, an interface that has
+/// one does not answer for its own.
+///
+/// ProxyBox's end gets its name there, and not before: the one an earlier container had may
+/// still be there, since the kernel takes a namespace down some time after its container.
+fn link_scripts(container: &str, address: Ipv4Addr, proxybox: Ipv4Addr) -> (String, String) {
+    let unnamed = format!("new-{}", &digest(container)[..8]);
+    let end = end_of(address);
+    // iproute2 looks a process's namespace up in /proc, which takes a capability more than
+    // the kernel asks for; BusyBox's `ip` leaves it to the kernel.
+    let theirs = format!(
+        "ip link delete {LINK} 2>/dev/null || :\n\
+         ip link add {LINK} type veth peer name {unnamed}\n\
+         busybox ip link set {unnamed} netns 1\n\
+         ip link set {LINK} addrgenmode none\n\
+         ip address add {address}/32 dev {LINK}\n\
+         ip link set {LINK} up\n\
+         ip route add {proxybox} dev {LINK} src {address}\n\
+         ip route replace default via {proxybox} dev {LINK}\n"
+    );
+    let ours = format!(
+        "ip link delete {end} 2>/dev/null || :\n\
+         ip link set {unnamed} name {end}\n\
+         ip link set {end} addrgenmode none\n\
+         ip address add {proxybox}/32 dev {end}\n\
+         ip link set {end} up\n\
+         ip route add {address} dev {end} src {proxybox}\n"
+    );
+    (theirs, ours)
+}
+
+/// The name of ProxyBox's end of the link to the container at `address`. The range is a /24,
+/// in which the last number tells the addresses apart.
+fn end_of(address: Ipv4Addr) -> String {
+    format!("env-{}", address.octets()[3])
+}
+
+/// Links the containers of `environments` that run and are not linked: every one of them when
+/// ProxyBox was started anew, whose links went with the earlier one.
+fn link_again(config: &Config, environments: &[Environment]) -> Result<(), LocalError> {
+    let links = in_network_of(CONTAINER, &[], "ip -oneline link show up type veth\n")?;
+    for environment in environments {
+        for container in super::containers(environment)? {
+            let address = docker::address(&container, &network(environment.slot))?;
+            if address.is_some_and(|address| !has_link(&links, address)) {
+                link(config, environment.slot, &container)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `links`, as `ip -oneline link` lists them, has the one to the container at `address`.
+fn has_link(links: &str, address: Ipv4Addr) -> bool {
+    let end = end_of(address);
+    links
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .filter_map(|name| name.split('@').next())
+        .any(|name| name == end)
 }
 
 /// The network of an environment's.
@@ -292,16 +391,7 @@ pub fn connect(config: &Config, index: u8) -> Result<(), LocalError> {
     if !docker::succeeds(["network", "inspect", &name]) {
         create_network(&name, slot)?;
     }
-    let joined = docker::output([
-        "container",
-        "inspect",
-        "--format",
-        &format!(
-            "{{{{with index .NetworkSettings.Networks {name:?}}}}}{{{{.IPAddress}}}}{{{{end}}}}"
-        ),
-        CONTAINER,
-    ])?;
-    if joined.is_empty() {
+    if docker::address(CONTAINER, &name)?.is_none() {
         docker::output([
             "network",
             "connect",
@@ -350,7 +440,7 @@ fn create_network(name: &str, slot: Slot) -> Result<(), LocalError> {
 
 /// Starts ProxyBox unless it runs with this configuration already, and sets its rules. An
 /// earlier one with another configuration is replaced; its state is kept, and the
-/// environments there are stay connected.
+/// environments there are get connected to the new one.
 pub fn start(config: &Config, environments: &[Environment]) -> Result<(), LocalError> {
     let image = image(config);
     if !docker::has_image(&image) {
@@ -370,12 +460,13 @@ pub fn start(config: &Config, environments: &[Environment]) -> Result<(), LocalE
         create(config, &image, &text, &started_with)?;
     }
     // Set again however ProxyBox came to run: a container started again has none of them, and
-    // without them an environment reaches nothing.
+    // without them an environment reaches nothing. The rules are first, as they are what keeps
+    // an environment that is connected to what ProxyBox serves environments.
     set_rules(config, environments)?;
     for environment in environments {
         connect(config, environment.slot)?;
     }
-    Ok(())
+    link_again(config, environments)
 }
 
 fn create(
@@ -557,6 +648,40 @@ mod tests {
         let rules = rules(&config, &[]);
         assert!(rules.contains("-A PREROUTING -s 10.9.8.0/24 -j MONDENKIND"));
         assert!(rules.contains("-I INPUT -s 10.9.8.0/24 -j MONDENKIND"));
+    }
+
+    #[test]
+    fn both_ends_of_a_link_lead_to_the_other_side_alone() {
+        let slot = Config::default().slot(1);
+        let (theirs, ours) = link_scripts("0123abcd", slot.environment(), slot.proxybox());
+        assert!(
+            theirs.contains("ip route add 10.213.0.18 dev mondenkind0 src 10.213.0.19\n")
+                && theirs.ends_with("ip route replace default via 10.213.0.18 dev mondenkind0\n"),
+            "{theirs}"
+        );
+        assert!(
+            ours.ends_with("ip route add 10.213.0.19 dev env-19 src 10.213.0.18\n"),
+            "{ours}"
+        );
+        // The end that is moved has a name no other container's has, and that fits the kernel.
+        let (others, _) = link_scripts("4567abcd", slot.environment(), slot.proxybox());
+        let moved = |script: &str| {
+            let (_, rest) = script.split_once("peer name ").unwrap();
+            rest.lines().next().unwrap().to_owned()
+        };
+        assert_ne!(moved(&theirs), moved(&others));
+        assert!(moved(&theirs).len() <= 15);
+        assert!(ours.contains(&format!("ip link set {} name env-19\n", moved(&theirs))));
+    }
+
+    #[test]
+    fn a_link_is_known_by_its_whole_name() {
+        let links = "2: eth0@if5: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1280 qdisc noqueue\n\
+                     9: env-19@if7: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue\n";
+        let config = Config::default();
+        assert!(has_link(links, config.slot(1).environment()));
+        assert!(!has_link(links, config.slot(0).environment()));
+        assert!(!has_link(links, Ipv4Addr::new(10, 213, 0, 1)));
     }
 
     #[test]

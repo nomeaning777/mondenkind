@@ -2,6 +2,7 @@
 //! so that contexts, rootless engines and Docker Desktop are as they set them up.
 
 use std::io::Write;
+use std::net::Ipv4Addr;
 use std::process::{Command, Stdio};
 
 use super::LocalError;
@@ -160,6 +161,21 @@ pub fn is_running(container: &str) -> bool {
         container,
     ])
     .is_ok_and(|running| running == "true")
+}
+
+/// The address `container` has on `network`. One that does not run has none.
+pub fn address(container: &str, network: &str) -> Result<Option<Ipv4Addr>, LocalError> {
+    let address = output([
+        "container",
+        "inspect",
+        "--format",
+        &format!(
+            "{{{{with index .NetworkSettings.Networks {network:?}}}}}{{{{.IPAddress}}}}{{{{end}}}}"
+        ),
+        container,
+    ])?;
+    // Docker has "invalid IP" for none in some versions, and nothing in others.
+    Ok(address.parse().ok())
 }
 
 /// The ids of the containers `filter` matches, those that do not run included.

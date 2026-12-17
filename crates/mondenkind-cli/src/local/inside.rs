@@ -1,5 +1,5 @@
 //! What `mondenkind local` does in an environment's container once it runs, whoever made the
-//! container: its default route and ProxyBox's CA, the variables and git configuration of its
+//! container: its way out and ProxyBox's CA, the variables and git configuration of its
 //! permission sets, the skills, and an SSH server of its own. All of it can be done again.
 
 use std::collections::BTreeMap;
@@ -180,23 +180,10 @@ fn sh(container: &str, user: &str, script: &str, args: &[&str]) -> Result<String
     docker::output_with(command, script.as_bytes())
 }
 
-/// Makes ProxyBox the way out of `container`, one of `environment`'s.
-pub fn route(
-    config: &Config,
-    environment: &Environment,
-    container: &str,
-) -> Result<(), LocalError> {
-    let proxybox = config.slot(environment.slot).proxybox();
-    proxybox::in_network_of(
-        container,
-        &format!("ip route replace default via {proxybox}\n"),
-    )
-}
-
 /// Makes ProxyBox the way out of the container and has the container trust it.
 pub fn join(config: &Config, paths: &Paths, environment: &Environment) -> Result<(), LocalError> {
     let container = container(environment)?;
-    route(config, environment, container)?;
+    proxybox::link(config, environment.slot, container)?;
     install_cli(paths, container)?;
     sh(container, "0", JOIN, &[CLI, &environment.user])?;
     // The variables and the git configuration are kept by a process of the user's, and those

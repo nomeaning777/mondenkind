@@ -56,8 +56,8 @@ Inside an environment `mondenkind local` refuses to run: it is for the machine a
 | `mondenkind local down --all --volumes` | also the agents' logins, and ProxyBox's CA and its records                     |
 
 `up` can be run again at any time. It has to be after a reboot, and after a container was started
-again in another way (`docker restart`): it sets the routes and ProxyBox's rules, which a container
-started again does not have. The repository is mounted at the same path as outside (a
+again in another way (`docker restart`): it sets the links to ProxyBox and ProxyBox's rules, which a
+container started again does not have. The repository is mounted at the same path as outside (a
 `devcontainer.json` decides for itself), so that what you and the agent say about files is the
 same. A git worktree works too: the repository it belongs to is mounted with it. There can be 16
 environments at a time.
@@ -252,6 +252,10 @@ flowchart LR
   default route and its resolver are ProxyBox's. Ports 80 and 443 and the [raw TCP](tcp.md)
   destinations are redirected to ProxyBox's transparent listeners, so that nothing has to be told
   of a proxy.
+- The default route is a link between the environment and ProxyBox alone (`mondenkind0` inside),
+  beside the network. Over the network's bridge, connections would time out on a machine with
+  `net.bridge.bridge-nf-call-iptables` set to 1, where Docker's own rules for `internal` networks
+  drop what is addressed to the outside. No setting of your machine's is changed for it.
 - ProxyBox's admin API is published on a port of `127.0.0.1`. Its token is in ProxyBox's volume,
   and its rules close the port to the environments.
 - The resident process asks ProxyBox for pending requests and for the secrets it needs. Nothing
@@ -281,6 +285,7 @@ The containers, networks and volumes are named `mondenkind-local-*` and carry th
 | What you see                                            | What to do                                                                                                   |
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `is not running`, after a reboot                        | `mondenkind local up`                                                                                        |
+| nothing can be reached, not even what is allowed        | `mondenkind local up`: ProxyBox's container or the environment's was started again without it                |
 | GitHub answers with a 502                               | `gh auth token` fails on your machine, or the resident process is gone: `mondenkind local status` says which |
 | `the definitions changed while its value was asked for` | try again: an `up` or a `down` came in between                                                               |
 | no notification                                         | `mondenkind local requests`; on Linux, `notify-send hello` has to show something                             |
