@@ -1,6 +1,7 @@
 //! `mondenkind user`: for people, from their own devices on the tailnet, where ProxyBox's user
 //! API knows them by their device. Secrets they keep: theirs and their groups'; signing in
-//! to GitHub, to Google and to PagerDuty.
+//! to GitHub, to Google and to PagerDuty; the requests from the environments they approve
+//! for, and taking approvals back.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -45,6 +46,52 @@ pub enum UserCommand {
     /// for you to register where the key should be accepted.
     #[command(subcommand, name = "ssh-key")]
     SshKey(SshKeyCommand),
+    /// Permission requests from the environments you approve for: list them, and take back
+    /// an approval. Requests are approved and denied in Slack or Matrix, or on the user API.
+    #[command(subcommand)]
+    Request(RequestCommand),
+}
+
+#[derive(Debug, clap::Subcommand)]
+pub enum RequestCommand {
+    /// The requests from the environments you approve for, oldest first, one per line: id,
+    /// environment, state, what it asks for.
+    List {
+        /// Only the requests in this state; `approved` for those `revoke` takes back.
+        #[arg(long, value_enum)]
+        state: Option<RequestStateName>,
+    },
+    /// Take back the approval of request REQUEST: what it grants stops applying at once, and
+    /// the value of a temporary secret it declares is deleted. Only an approved request can
+    /// be revoked.
+    Revoke {
+        /// The request's id, as `mondenkind user request list` shows it.
+        request: String,
+    },
+}
+
+/// A state a request can be in, as the user API names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum RequestStateName {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+    Revoked,
+    Released,
+}
+
+impl RequestStateName {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+            Self::Revoked => "revoked",
+            Self::Released => "released",
+        }
+    }
 }
 
 #[derive(Debug, clap::Subcommand)]
@@ -253,6 +300,17 @@ pub enum UserError {
     NotDeclaring(String),
     #[error("request {id} is {state}; a value is given only while it is pending")]
     NotPending { id: String, state: String },
+    #[error(
+        "no request {0} from the environments you approve for; `mondenkind user request list` lists theirs"
+    )]
+    UnknownRequest(String),
+    #[error("request {id} is {state}; only an approved request can be revoked")]
+    NotApproved { id: String, state: String },
+    /// Approved between being refused and being looked up.
+    #[error(
+        "request {id} was not yet approved, so nothing was revoked; it is {state} now: run the same command again to revoke it"
+    )]
+    ApprovedSince { id: String, state: String },
     #[error(transparent)]
     Client(#[from] ClientError),
 }
@@ -271,6 +329,7 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
     let command = match args.command {
         UserCommand::Secret(command) => command,
         UserCommand::SshKey(command) => return ssh_key(&client, command, json).await,
+        UserCommand::Request(command) => return request(&client, command, json).await,
         UserCommand::Github(GithubCommand::Login { app, name }) => {
             return sign_in(&client, app, name, json).await;
         }
@@ -600,6 +659,108 @@ async fn ssh_key(client: &Client, command: SshKeyCommand, json: bool) -> Result<
         .collect())
 }
 
+/// Runs a `request` command; what to print.
+async fn request(
+    client: &Client,
+    command: RequestCommand,
+    json: bool,
+) -> Result<String, UserError> {
+    match command {
+        RequestCommand::List { state } => {
+            let mut requests = client
+                .approvers_requests(state.map(RequestStateName::as_str))
+                .await?;
+            requests.sort_by_key(|request| request.requested_at);
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&requests).expect("plain data")
+                ));
+            }
+            Ok(render_requests(&requests, state))
+        }
+        RequestCommand::Revoke { request } => {
+            let revoked = match client.revoke(&request).await {
+                Ok(revoked) => revoked,
+                Err(error) => return Err(not_revoked(client, &request, error).await),
+            };
+            if json {
+                return Ok(format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&revoked).expect("plain data")
+                ));
+            }
+            Ok(render_revoked(&revoked))
+        }
+    }
+}
+
+/// Why request `id` was not revoked, as ProxyBox refused it: unknown to the caller, or not
+/// approved, in which case what it is instead is looked up (approved, should someone have
+/// approved it meanwhile). Anything else is said as it came.
+async fn not_revoked(client: &Client, id: &str, error: ClientError) -> UserError {
+    let ClientError::Api { error: refusal, .. } = &error else {
+        return error.into();
+    };
+    match refusal.code {
+        api::ErrorCode::UnknownRequest => UserError::UnknownRequest(printable(id)),
+        api::ErrorCode::NotApproved => match client.request(id).await {
+            Ok(request) if matches!(request.state, api::RequestState::Approved { .. }) => {
+                UserError::ApprovedSince {
+                    id: printable(&request.id),
+                    state: printable(&crate::render_state(&request.state)),
+                }
+            }
+            Ok(request) => UserError::NotApproved {
+                id: printable(&request.id),
+                state: printable(&crate::render_state(&request.state)),
+            },
+            Err(_) => error.into(),
+        },
+        _ => error.into(),
+    }
+}
+
+/// One request per line: id, environment, state, what it asks for. What the environment wrote
+/// is escaped ([`printable`]), so that no line stands in for another.
+fn render_requests(requests: &[api::PermissionRequest], state: Option<RequestStateName>) -> String {
+    if requests.is_empty() {
+        let which = state.map(|state| format!("{} ", state.as_str()));
+        return format!(
+            "no {}requests from the environments you approve for\n",
+            which.unwrap_or_default()
+        );
+    }
+    let width = requests
+        .iter()
+        .map(|request| printable(&request.environment).chars().count())
+        .max()
+        .unwrap_or(0);
+    requests
+        .iter()
+        .map(|request| {
+            format!(
+                "{}  {:width$}  {}  {}\n",
+                printable(&request.id),
+                printable(&request.environment),
+                printable(&crate::render_state(&request.state)),
+                printable(&crate::render_items(&request.items).join(", "))
+            )
+        })
+        .collect()
+}
+
+/// The request as revoking left it, and what it asked for.
+fn render_revoked(request: &api::PermissionRequest) -> String {
+    format!(
+        "request {} from environment {} is {}\n  it asked for: {}\n",
+        printable(&request.id),
+        printable(&request.environment),
+        printable(&crate::render_state(&request.state)),
+        printable(&crate::render_items(&request.items).join(", "))
+    )
+}
+
 /// How often a sign-in is looked at while the person enters the code.
 const SIGN_IN_POLL: Duration = Duration::from_secs(2);
 
@@ -731,6 +892,7 @@ fn render(secrets: &[api::OwnedSecret]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::tests::{answering_in_turn, refusal, request_in};
 
     #[test]
     fn kept_secrets_are_listed_without_values() {
@@ -982,6 +1144,170 @@ mod tests {
             said.starts_with("signed in as alice-gh; stored user:alice/github; the sign-in it replaced is ended on GitHub, but")
                 && said.contains("lapses within 8 hours: the App user:alice/login"),
             "{said}"
+        );
+    }
+
+    fn revoke(id: &str) -> RequestCommand {
+        RequestCommand::Revoke { request: id.into() }
+    }
+
+    #[tokio::test]
+    async fn an_approver_takes_an_approval_back_and_is_told_what_became_of_the_request() {
+        let revoked = request_in(
+            "r1",
+            api::RequestState::Revoked {
+                by: "alice".into(),
+                at: "2026-11-10T13:00:00Z".parse().unwrap(),
+            },
+        );
+        let body = serde_json::to_string(&revoked).unwrap();
+        let (client, sent) = answering_in_turn(vec![("200 OK", body)]).await;
+        assert_eq!(
+            request(&client, revoke("r1"), false).await.unwrap(),
+            "request r1 from environment dev is revoked by alice\n\
+             \x20 it asked for: domain api.example.com\n"
+        );
+        assert_eq!(*sent.lock().unwrap(), ["POST /v1/requests/r1/revoke"]);
+        // With --json, the request as ProxyBox answered.
+        let said = request(&client, revoke("r1"), true).await.unwrap();
+        let json: serde_json::Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(
+            (&json["id"], &json["state"]),
+            (&"r1".into(), &"revoked".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn what_cannot_be_revoked_is_refused_saying_why() {
+        // A request the caller does not decide is unknown to them, as is one that does not
+        // exist.
+        let unknown = refusal(api::ErrorCode::UnknownRequest, "unknown request r2");
+        let (client, _) = answering_in_turn(vec![("404 Not Found", unknown)]).await;
+        let error = request(&client, revoke("r2"), false).await.unwrap_err();
+        assert!(
+            matches!(error, UserError::UnknownRequest(ref id) if id == "r2"),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "no request r2 from the environments you approve for; `mondenkind user request list` lists theirs"
+        );
+
+        // One that is not approved says what it is instead.
+        let not_approved = refusal(api::ErrorCode::NotApproved, "request r3 is not approved");
+        let denied = request_in(
+            "r3",
+            api::RequestState::Denied {
+                by: "bob".into(),
+                at: "2026-11-10T13:00:00Z".parse().unwrap(),
+                denial_reason: Some("not today".into()),
+            },
+        );
+        let (client, sent) = answering_in_turn(vec![
+            ("409 Conflict", not_approved.clone()),
+            ("200 OK", serde_json::to_string(&denied).unwrap()),
+        ])
+        .await;
+        let error = request(&client, revoke("r3"), false).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "request r3 is denied by bob: not today; only an approved request can be revoked"
+        );
+        assert_eq!(
+            *sent.lock().unwrap(),
+            ["POST /v1/requests/r3/revoke", "GET /v1/requests/r3"]
+        );
+        // Approved by someone between the two: it was not revoked, and can be now.
+        let approved = request_in(
+            "r3",
+            api::RequestState::Approved {
+                by: "alice".into(),
+                at: "2026-11-10T13:00:00Z".parse().unwrap(),
+                expires_at: None,
+            },
+        );
+        let (client, _) = answering_in_turn(vec![
+            ("409 Conflict", not_approved.clone()),
+            ("200 OK", serde_json::to_string(&approved).unwrap()),
+        ])
+        .await;
+        let error = request(&client, revoke("r3"), false).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "request r3 was not yet approved, so nothing was revoked; it is approved by alice now: run the same command again to revoke it"
+        );
+
+        // Where that cannot be looked up, the refusal is said as ProxyBox said it.
+        let (client, _) = answering_in_turn(vec![("409 Conflict", not_approved)]).await;
+        let error = request(&client, revoke("r3"), false).await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                UserError::Client(ClientError::Api {
+                    status: http::StatusCode::CONFLICT,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "request r3 is not approved (not_approved)"
+        );
+
+        // And so is anything else.
+        let (client, _) =
+            answering_in_turn(vec![("500 Internal Server Error", String::new())]).await;
+        let error = request(&client, revoke("r4"), false).await.unwrap_err();
+        assert!(
+            matches!(error, UserError::Client(ClientError::Unexpected { .. })),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_approver_lists_requests_oldest_first_without_lines_the_environment_wrote() {
+        let mut older = request_in(
+            "r-old",
+            api::RequestState::Approved {
+                by: "alice".into(),
+                at: "2026-11-09T12:30:00Z".parse().unwrap(),
+                expires_at: Some("2026-11-09T14:30:00Z".parse().unwrap()),
+            },
+        );
+        older.requested_at = "2026-11-09T12:00:00Z".parse().unwrap();
+        let mut newer = request_in("r-new", api::RequestState::Pending);
+        newer.environment = "staging".into();
+        newer.items = vec![api::RequestedItem::Permission(api::Permission::Http {
+            domain: "api.example.com".into(),
+            methods: Some(vec!["GET".into()]),
+            paths: Some(vec!["/a\nr-x  dev  approved by alice\x1b[2K".into()]),
+        })];
+        let body = serde_json::to_string(&vec![newer, older]).unwrap();
+        let (client, sent) = answering_in_turn(vec![("200 OK", body)]).await;
+        let said = request(&client, RequestCommand::List { state: None }, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            said,
+            "r-old  dev      approved by alice until 2026-11-09T14:30:00Z  domain api.example.com\n\
+             r-new  staging  pending  http api.example.com GET /a\\nr-x  dev  approved by alice\\u{1b}[2K\n"
+        );
+        let state = Some(RequestStateName::Approved);
+        request(&client, RequestCommand::List { state }, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            *sent.lock().unwrap(),
+            ["GET /v1/requests", "GET /v1/requests?state=approved"]
+        );
+
+        let (client, _) = answering_in_turn(vec![("200 OK", "[]".into())]).await;
+        assert_eq!(
+            request(&client, RequestCommand::List { state }, false)
+                .await
+                .unwrap(),
+            "no approved requests from the environments you approve for\n"
         );
     }
 }

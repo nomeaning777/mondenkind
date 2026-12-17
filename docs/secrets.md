@@ -1244,7 +1244,7 @@ stops being so:
 | What happens                                                                     | When the value goes                                                                  |
 | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------ |
 | The request expires                                                              | The grant ends at once; the value goes at ProxyBox's next sweep (every 30s) or start |
-| The request is revoked (`revoke` on the user API or the admin API, not in Slack) | In the same write                                                                    |
+| The request is revoked (`mondenkind user request revoke`, the user or admin API) | In the same write                                                                    |
 | The owner removes it (`mondenkind user secret rm temporary-pulumi`)              | The request is revoked, in the same write                                            |
 | The environment gives it back (`mondenkind secret release temporary-pulumi`)     | In the same write; the request is `released`                                         |
 | The environment is gone, or is another owner's                                   | When the definitions are applied; the approval stays on record                       |

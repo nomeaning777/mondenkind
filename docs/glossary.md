@@ -140,7 +140,7 @@ the token ProxyBox keeps in its state (`admin.token`).
 `gitconfig`, `secret`, `mcp`, `gcp`, `jwt`, `ssh`, `skill`, `ca`, `relay`, `watch`, `setup`. `mondenkind setup`
 makes a machine an environment from one bootstrap line. People run `mondenkind user` from
 their own devices, on the user API: the secrets they keep, the values of temporary secrets
-they give, and signing in to GitHub, Google and PagerDuty.
+they give, signing in to GitHub, Google and PagerDuty, and revoking approvals.
 
 **Audit trail** — What ProxyBox keeps in its store of decisions (who, through what),
 definitions applied (what each set gained or lost), secrets read and put into requests, and
