@@ -292,8 +292,15 @@ enforces it. What that leaves open, and kubectl's configuration in the VM, are i
 
 `mondenkind-proxybox kubernetes`, the second container of the pod, reads `definitions.toml`,
 lists the labelled VMs of every claimed namespace, adds an environment for each and applies
-the whole over the admin API on the pod's loopback. Then it watches the VMs: a VM that starts,
-stops or moves changes the definitions within a moment. It watches the definitions too, in the
+the whole over the admin API on the pod's loopback. Then it watches the VMs' instances (VMIs).
+A VMI that gets an address, moves to another or is deleted, as when its VM starts, migrates or
+stops, changes the definitions half a second after the watch reports it, however much else the
+VMs report meanwhile. For these changes, the sidecar tries again two seconds later when
+ProxyBox does not answer or answers with an HTTP 5xx, with the VMs as they are by then, and
+sends definitions only when they differ from those ProxyBox last took or refused, so what the
+definitions do not use (a VMI's conditions, what the guest agent says) costs it nothing; what
+is left out, and why, is logged whenever it changes, whether ProxyBox is sent anything or not.
+The sidecar watches the definitions too, in the
 ConfigMap `proxybox-config` (`definitions_config_map` in `proxybox.toml`), and reads them
 again every `resync` (a minute by default) and whenever they change there. So changing
 permission sets or users is `kubectl apply -k examples/kubevirt`, and they apply within a
