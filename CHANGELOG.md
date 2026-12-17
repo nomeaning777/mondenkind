@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/nomeaning777/mondenkind/compare/v0.5.0...v0.6.0) (2026-12-17)
+
+
+### Features
+
+* a server without a name is granted and asked for by its address and port ([#75](https://github.com/nomeaning777/mondenkind/issues/75)) ([96322ab](https://github.com/nomeaning777/mondenkind/commit/96322ab25070318ae3e273cae92014c507624ff3))
+
 ## [0.5.0](https://github.com/nomeaning777/mondenkind/compare/v0.4.0...v0.5.0) (2026-12-17)
 
 
