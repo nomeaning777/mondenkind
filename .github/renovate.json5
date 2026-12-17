@@ -1,8 +1,9 @@
 // Renovate (docs/release.md, "Keeping the dependencies up to date"), run by Mend's Renovate
 // GitHub App, which reads this file from main. It opens the pull requests that update the
 // dependencies: Cargo's, the Go modules, the actions, the tools of mise.toml (and mise.lock),
-// the base images of the Dockerfile (their tags and digests both) and cargo-chef, the dprint
-// plugins, and mise itself (MISE_VERSION in ci.yml).
+// the base images of the Dockerfile (their tags and digests both) and cargo-chef, those of the
+// images `mondenkind local` builds and the devcontainer CLI, the dprint plugins, and mise
+// itself (MISE_VERSION in the workflows).
 //
 // Of packageRules, a later rule wins over an earlier one where both match: the order is
 // deliberate.
@@ -11,8 +12,10 @@
   extends: [
     // Pins actions and images by digest, the new ones too, and keeps them pinned.
     "config:best-practices",
-    // The `# renovate:` comment above MISE_VERSION (ci.yml, vulnerabilities.yml) and above ARG
-    // CARGO_CHEF_VERSION (Dockerfile). The comment has to be the line right above the variable.
+    // The `# renovate:` comment above MISE_VERSION (ci.yml, vulnerabilities.yml, release.yml),
+    // above ARG CARGO_CHEF_VERSION (Dockerfile) and above ARG DEVCONTAINERS_CLI_VERSION
+    // (crates/mondenkind-cli/src/local/images/devcontainer.Dockerfile). The comment has to be
+    // the line right above the variable.
     "customManagers:githubActionsVersions",
     "customManagers:dockerfileVersions",
   ],
@@ -112,7 +115,8 @@
     // The base images (a new version of alpine, for one) and cargo-chef go into the image
     // released: each is a pull request of its own, merged by hand.
     { matchManagers: ["dockerfile"], semanticCommitType: "build" },
-    { matchDepNames: ["cargo-chef"], semanticCommitType: "build" },
+    // So does the devcontainer CLI, whose version is in the CLI.
+    { matchDepNames: ["cargo-chef", "@devcontainers/cli"], semanticCommitType: "build" },
     // Their pull requests, those of Rust and Go too, are labelled ci:docker, for CI to build
     // the image (the docker job of ci.yml, which a pull request without the label skips).
     // The digests of the base images merge themselves (below), so it is CI that checks them.
