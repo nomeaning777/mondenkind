@@ -45,6 +45,10 @@ pub enum SupplyError {
         .0.as_secs()
     )]
     Unanswered(Duration),
+    /// The request was let through by definitions that no longer hold: the destination it
+    /// goes to may be one the secret is not for any more.
+    #[error("the definitions changed while its value was asked for; try again")]
+    Changed,
 }
 
 type Answer = Result<Supplied, SupplyError>;
@@ -90,8 +94,9 @@ impl Supplies {
         self.asked.notify_waiters();
         match tokio::time::timeout(within, answer).await {
             Ok(Ok(answer)) => answer,
-            // Nobody answered in time, or the definitions changed under the question.
-            Ok(Err(_)) | Err(_) => Err(SupplyError::Unanswered(within)),
+            // The question was dropped, which only `forget` does.
+            Ok(Err(_)) => Err(SupplyError::Changed),
+            Err(_) => Err(SupplyError::Unanswered(within)),
         }
     }
 
@@ -136,10 +141,13 @@ impl Supplies {
         }
     }
 
-    /// Forgets every value held: the definitions changed, and with them perhaps where a
-    /// secret's value comes from.
+    /// Forgets every value held, and has the requests that wait for one fail: the definitions
+    /// changed, and with them perhaps where a secret's value comes from and where it goes. A
+    /// request let through by the old ones is not to carry a value supplied for the new.
     pub fn forget(&self) {
-        self.state().held.clear();
+        let mut state = self.state();
+        state.held.clear();
+        state.wanted.clear();
     }
 }
 
@@ -214,6 +222,17 @@ mod tests {
             request.await.unwrap().unwrap_err(),
             SupplyError::Failed("`gh auth token` failed".to_owned())
         );
+
+        // One that waits while the definitions change gets no value supplied for the new ones.
+        let request = tokio::spawn({
+            let supplies = supplies.clone();
+            async move { supplies.value(&github(), WAIT).await }
+        });
+        assert_eq!(supplies.wanted(WAIT).await, vec![github()]);
+        supplies.forget();
+        supplies.supply(&github(), Secret::new("gho_new".into()), in_a_minute());
+        assert_eq!(request.await.unwrap().unwrap_err(), SupplyError::Changed);
+        supplies.forget();
 
         // Unanswered, the request gives up, and what it wanted is not asked for any more.
         let error = supplies.value(&github(), WAIT).await.unwrap_err();

@@ -77,7 +77,9 @@ until it is answered for, 20 seconds at most. The program asks with `GET /v1/sup
 `Prefer: wait=30`, the answer comes as soon as something is wanted) and answers with `PUT
 /v1/supplies/{owner}/{name}`: `{"value": "...", "good_for": "5m"}`, or `{"failed": "why"}`,
 which the request's 502 repeats. ProxyBox uses the value for as long as `good_for` says and
-never writes it down.
+never writes it down. Applying definitions has it forget every value, and fail the requests that
+wait for one, as the new definitions may send the secret elsewhere: a program whose values change
+with the definitions stops answering before it applies them, and starts again after.
 
 ## Secrets their owners store
 
