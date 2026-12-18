@@ -136,9 +136,9 @@ and the `ca-certificates` package, and `openssh-server` for SSH), `proxybox_imag
 
 A change applies with a later `mondenkind local up`:
 
-- the sets, the secrets, `github_enterprise`, `proxybox_image` and `ssh_port` with the next one. Until then a secret is
-  still what the earlier command prints, and goes where the earlier sets say; this holds for a
-  corrected command too.
+- the sets, the secrets, `github_enterprise`, `proxybox_image` and `ssh_port` with the next one.
+  Until then a secret is still what the earlier command prints, and goes where the earlier sets
+  say; this holds for a corrected command too.
 - `image`, `[mounts]` and `[devcontainer_features]` when the environment is made anew (`down`
   first).
 - `subnet` when all of them are (`down --all` first).
@@ -149,11 +149,12 @@ repository would then decide what it is allowed.
 ### Secrets
 
 GitHub's is the output of `gh auth token --hostname github.com`, run on your machine when a
-request needs it and kept in ProxyBox's memory for 5 minutes. A secret of `[secrets]` works the same way: a process that `up`
-leaves running on your machine runs the command when ProxyBox asks for it. ProxyBox writes none
-of them down. Inside, a secret can be used as its permission set says and cannot be read
-(`mondenkind secret get` is refused). When a command fails, the request gets a 502 that says which
-program failed, and what it printed is in `~/.local/state/mondenkind/local/resident.log`.
+request needs it and kept in ProxyBox's memory for 5 minutes. A secret of `[secrets]` works the
+same way: a process that `up` leaves running on your machine runs the command when ProxyBox asks
+for it. ProxyBox writes none of them down. Inside, a secret can be used as its permission set says
+and cannot be read (`mondenkind secret get` is refused). When a command fails, the request gets a
+502 that says which program failed, and what it printed is in
+`~/.local/state/mondenkind/local/resident.log`.
 
 To use another token for GitHub than your login, one with fewer permissions for instance:
 
@@ -184,17 +185,17 @@ GitHub's above; a `[secrets.github-enterprise]` of your own replaces it.
   `GH_HOST` is left empty, since `gh` would take every repository to the server with it. An
   environment keeps the server there when `github_enterprise` is changed or removed: delete its
   entry from `~/.config/gh/hosts.yml` inside.
-- ProxyBox reaches the server at the address it has on your machine when `up` runs (the lowest
-  IPv4 of them), on a private network too, and checks its certificate with the authorities your machine trusts (the system's
+- ProxyBox reaches the server at the address it has on your machine when `up` runs, on a private
+  network too: the lowest IPv4 where it has several. Where the address changes, with a VPN for
+  instance, run `up` again. An address ProxyBox does not reach, your machine's loopback or one in
+  `subnet`, is not taken: `up` warns, and the environments go without the server.
+- ProxyBox checks the server's certificate with the authorities your machine trusts (the system's
   bundle, `/etc/ssl/certs/ca-certificates.crt` and the like). A company's own authority has to be
   there (`update-ca-certificates`), or requests get a 502 and ProxyBox's log says `UnknownIssuer`.
-  Where the address changes, with a VPN for instance, run `up` again. An address ProxyBox does not
-  reach, this machine's loopback or one in `subnet`, is not taken: `up` warns, and the
-  environments go without the server.
 
 A set of your own that includes `builtin:github-enterprise` for the same host is refused, as its
 `GH_HOST` would take every repository's `gh` to the server: remove it, and its name from
-`granted`. A `[secrets.github-enterprise]` of your own may stay.
+`granted`.
 
 It is HTTPS on port 443 alone: no SSH to the server. Its subdomains (`media.`, `raw.`, with
 subdomain isolation) are reached only at public addresses. A `<name>.ghe.com` is not such a server:
@@ -284,8 +285,7 @@ the host `ssh-config` prints; where `~/.ssh/config` does not have it, it says so
 nothing. Other editors than VSCode install their server from their makers' hosts, which an
 environment does not reach unless allowed: `mondenkind local run -- mondenkind env-log` names
 them, and `mondenkind local run -- mondenkind request --read <host>` with `mondenkind local
-requests approve <id>` lets one through. Cursor's, as people report, is
-`cursor.blob.core.windows.net`.
+requests approve <id>` lets one through.
 
 `mondenkind local ssh` works without a key of your own, with one it makes. With `up --no-ssh`,
 also for an environment that had SSH, nobody gets in this way until the next `up` without it. A
@@ -329,9 +329,7 @@ Where it does not, VSCode in WSL (`code .` there) is the way in.
 In WSL, `mondenkind local editor` opens the editor of Windows, which finds the environment by the
 hosts of `ssh-config --windows` in `%USERPROFILE%\.ssh\config`. It goes through `cmd.exe`, which
 is handed letters, digits and `/ . _ - +` alone: a folder with any other character, a space
-among them, is refused, and is opened from the editor's Remote-SSH instead. `cmd.exe` runs in its
-own directory, not in the one you are in, where it would take a `cursor.cmd` of the repository's
-for the editor.
+among them, is refused, and is opened from the editor's Remote-SSH instead.
 
 ## How it works
 
@@ -387,17 +385,18 @@ The containers, networks and volumes are named `mondenkind-local-*` and carry th
 
 ## Troubleshooting
 
-| What you see                                            | What to do                                                                                                                                                                                 |
-| ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `is not running`, after a reboot                        | `mondenkind local up`                                                                                                                                                                      |
-| connections fail, also to what is allowed               | `mondenkind local up`: ProxyBox's container or the environment's was started again without it                                                                                              |
-| `Could not resolve host` for a GitHub Enterprise Server | set `github_enterprise`, and run `up` again                                                                                                                                                |
-| `REMOTE HOST IDENTIFICATION HAS CHANGED`, on Windows    | a new host key: `ssh-keygen -R mondenkind-local` in PowerShell; trust what `ssh-config --windows` prints                                                                                   |
-| `ProxyBox, started from the image …, has ended`         | its last words follow; an `unknown field` is an image older than the CLI: see `proxybox_image`                                                                                             |
-| GitHub answers with a 502                               | `gh auth token --hostname <host>` fails on your machine, or the resident process is gone: `mondenkind local status` says which; for a GitHub Enterprise Server, also its authority (above) |
-| `the definitions changed while its value was asked for` | try again: an `up` or a `down` came in between                                                                                                                                             |
-| no notification                                         | `mondenkind local requests`; on Linux, `notify-send hello` has to show something                                                                                                           |
-| `something here uses 10.213.0.0/24 already`             | set `subnet`                                                                                                                                                                               |
-| `one of the ports 2200 to 2215 is taken`                | set `ssh_port`                                                                                                                                                                             |
-| `no system certificate store found`                     | install `ca-certificates` in the image                                                                                                                                                     |
-| volumes of a Compose file are there after `down`        | they are kept, as the project's data: `docker volume ls`, then `docker volume rm`                                                                                                          |
+| What you see                                            | What to do                                                                                               |
+| ------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `is not running`, after a reboot                        | `mondenkind local up`                                                                                    |
+| connections fail, also to what is allowed               | `mondenkind local up`: ProxyBox's container or the environment's was started again without it            |
+| `Could not resolve host` for a GitHub Enterprise Server | set `github_enterprise`, and run `up` again                                                              |
+| `REMOTE HOST IDENTIFICATION HAS CHANGED`, on Windows    | a new host key: `ssh-keygen -R mondenkind-local` in PowerShell; trust what `ssh-config --windows` prints |
+| `ProxyBox, started from the image …, has ended`         | its last words follow; an `unknown field` is an image older than the CLI: see `proxybox_image`           |
+| GitHub answers with a 502                               | `gh auth token` fails for it, or the resident process is gone: `mondenkind local status` says which      |
+| a GitHub Enterprise Server answers with a 502           | as GitHub's, or your machine does not trust its authority: ProxyBox's log then says `UnknownIssuer`      |
+| `the definitions changed while its value was asked for` | try again: an `up` or a `down` came in between                                                           |
+| no notification                                         | `mondenkind local requests`; on Linux, `notify-send hello` has to show something                         |
+| `something here uses 10.213.0.0/24 already`             | set `subnet`                                                                                             |
+| `one of the ports 2200 to 2215 is taken`                | set `ssh_port`                                                                                           |
+| `no system certificate store found`                     | install `ca-certificates` in the image                                                                   |
+| volumes of a Compose file are there after `down`        | they are kept, as the project's data: `docker volume ls`, then `docker volume rm`                        |
