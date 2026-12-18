@@ -312,6 +312,10 @@ pub enum LocalError {
         host: String,
     },
     #[error(
+        "cmd.exe of Windows is in no directory of the PATH here: WSL's interop with Windows is off, or the PATH has none of Windows's (appendWindowsPath in /etc/wsl.conf)"
+    )]
+    NoCmd,
+    #[error(
         "the request asks for a temporary secret, whose value ProxyBox takes on its user API alone; a local ProxyBox has none. Deny it, or give the environment the secret through ~/.config/mondenkind/local.toml"
     )]
     TemporarySecret,

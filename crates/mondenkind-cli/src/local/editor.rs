@@ -5,6 +5,7 @@
 //! it as it is to be, the error says what to add.
 
 use std::io::ErrorKind;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use super::LocalError;
@@ -87,6 +88,18 @@ pub fn open(
             host,
         });
     }
+    // Run in a directory of Windows's own, not in the one this runs in: `cmd.exe` looks for the
+    // editor in its current directory before the PATH, and the repository's are the agents' to
+    // write, a `cursor.cmd` among them.
+    let cmd = if on_windows {
+        let cmd = std::env::var_os("PATH")
+            .and_then(|path| windows::cmd(&path))
+            .ok_or(LocalError::NoCmd)?;
+        let directory = cmd.parent().map(Path::to_owned).ok_or(LocalError::NoCmd)?;
+        Some((cmd, directory))
+    } else {
+        None
+    };
     let (configured, file, add) = if on_windows {
         (
             windows::ssh_destination(&host),
@@ -115,13 +128,16 @@ pub fn open(
             editor.title
         ),
     }
-    let mut command = if on_windows {
+    let mut command = match &cmd {
         // The editor's command of Windows: the one of WSL's PATH would open it in WSL.
-        let mut command = Command::new("cmd.exe");
-        command.args(["/d", "/c", editor.program]);
-        command
-    } else {
-        Command::new(editor.program)
+        Some((cmd, directory)) => {
+            let mut command = Command::new(cmd);
+            command
+                .current_dir(directory)
+                .args(["/d", "/c", editor.program]);
+            command
+        }
+        None => Command::new(editor.program),
     };
     command
         .args(["--remote", &remote, folder])

@@ -329,7 +329,9 @@ Where it does not, VSCode in WSL (`code .` there) is the way in.
 In WSL, `mondenkind local editor` opens the editor of Windows, which finds the environment by the
 hosts of `ssh-config --windows` in `%USERPROFILE%\.ssh\config`. It goes through `cmd.exe`, which
 is handed letters, digits and `/ . _ - +` alone: a folder with any other character, a space
-among them, is refused, and is opened from the editor's Remote-SSH instead.
+among them, is refused, and is opened from the editor's Remote-SSH instead. `cmd.exe` runs in its
+own directory, not in the one you are in, where it would take a `cursor.cmd` of the repository's
+for the editor.
 
 ## How it works
 

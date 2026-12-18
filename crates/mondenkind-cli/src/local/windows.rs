@@ -2,6 +2,7 @@
 //! keys, found through WSL's interop, and the configuration it reads. Nothing on Windows is
 //! written, and no private key leaves where it is.
 
+use std::ffi::OsStr;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -24,6 +25,16 @@ pub fn around() -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase()
         .contains("microsoft")
+}
+
+/// `cmd.exe` of Windows, as WSL reaches it: the first in a directory of `path` (the PATH) given
+/// whole. A relative one, the current directory among them, is passed over: that is the
+/// repository's, which the agents write.
+pub fn cmd(path: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join("cmd.exe"))
+        .find(|file| file.is_file())
 }
 
 /// The Windows user's home, as WSL reaches it. None where WSL's interop is off.
@@ -175,7 +186,31 @@ fn fingerprint(key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+
+    #[test]
+    fn cmd_is_found_in_a_whole_directory_of_the_path() {
+        let dir = std::env::temp_dir().join(format!("mondenkind-cmd-{}", uuid::Uuid::new_v4()));
+        let (system32, other) = (dir.join("System32"), dir.join("other"));
+        std::fs::create_dir_all(&system32).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(system32.join("cmd.exe"), "").unwrap();
+        let path =
+            std::env::join_paths([other.as_path(), Path::new("."), system32.as_path()]).unwrap();
+        assert_eq!(cmd(&path), Some(system32.join("cmd.exe")));
+        // Not one a relative directory has, the current one among them.
+        let up = std::env::current_dir().unwrap().components().count() - 1;
+        let relative: PathBuf = std::iter::repeat_n(Path::new(".."), up)
+            .chain([system32.strip_prefix("/").unwrap()])
+            .collect();
+        assert!(relative.join("cmd.exe").is_file());
+        let path = std::env::join_paths([relative.as_path(), other.as_path()]).unwrap();
+        assert_eq!(cmd(&path), None);
+        assert_eq!(cmd(OsStr::new("")), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_profile_is_what_cmd_echoed_unless_it_knew_no_such_variable() {
