@@ -228,6 +228,9 @@ mondenkind local ssh-config >> ~/.ssh/config
 ssh mondenkind-app
 ```
 
+OpenSSH takes the first value it finds for a setting: where the file has a `Host *` that sets
+`User` or `Port`, put these hosts before it.
+
 VSCode's server and the extensions of its marketplace are let through.
 
 `mondenkind local ssh` works without a key of your own, with one it makes. With `up --no-ssh`,
@@ -246,20 +249,28 @@ SSH agent of Windows. The environments, for `%USERPROFILE%\.ssh\config` on Windo
 mondenkind local ssh-config --windows
 ```
 
-It names no file. The first connection asks whether to trust the environments' host key, and
-shows its fingerprint, which the lines printed say too; they also have the line to add to
-`%USERPROFILE%\.ssh\known_hosts` instead. With no key on Windows, make one in PowerShell with
-`ssh-keygen`, then run `up` again. Windows is asked through WSL's interop; with it off, put the
-public half of a key of Windows's into `~/.ssh` in WSL instead.
+It names no file, and goes before a `Host *` as above. The first connection asks whether to trust
+the environments' host key, and shows its fingerprint, which the lines printed say too; they also
+have the line to add to `%USERPROFILE%\.ssh\known_hosts` instead. With no key on Windows, make one
+in PowerShell with `ssh-keygen`, then run `up` again. Windows is asked through WSL's interop; with
+it off, put the public half of a key of Windows's into `~/.ssh` in WSL instead. An answer that
+takes more than 10 seconds is not waited for: `up` warns, and goes on without those keys.
 
-Windows reaches the ports on `127.0.0.1` in WSL:
+Whether Windows reaches the ports on `127.0.0.1` in WSL is up to WSL and Docker. By what the two
+say of themselves, it does:
 
 - with WSL's networking as it is by default (NAT), unless `localhostForwarding=false` is in
   `%USERPROFILE%\.wslconfig`;
 - with `networkingMode=mirrored`, as long as Docker's userland proxy is on, as it is unless
   `"userland-proxy": false` is in `/etc/docker/daemon.json`.
 
-Otherwise only WSL reaches them, and VSCode in WSL (`code .` there) is the way in.
+PowerShell says whether it does, with the port that `ssh-config --windows` printed:
+
+```powershell
+Test-NetConnection 127.0.0.1 -Port 2200   # TcpTestSucceeded is True where it does
+```
+
+Where it does not, VSCode in WSL (`code .` there) is the way in.
 
 ## How it works
 
@@ -319,7 +330,7 @@ The containers, networks and volumes are named `mondenkind-local-*` and carry th
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `is not running`, after a reboot                        | `mondenkind local up`                                                                                        |
 | connections fail, also to what is allowed               | `mondenkind local up`: ProxyBox's container or the environment's was started again without it                |
-| `REMOTE HOST IDENTIFICATION HAS CHANGED`, on Windows    | the host key was made anew: `ssh-keygen -R mondenkind-local` in PowerShell, and connect again                |
+| `REMOTE HOST IDENTIFICATION HAS CHANGED`, on Windows    | a new host key: `ssh-keygen -R mondenkind-local` in PowerShell; trust what `ssh-config --windows` prints     |
 | `ProxyBox, started from the image …, has ended`         | its last words follow; an `unknown field` is an image older than the CLI: see `proxybox_image`               |
 | GitHub answers with a 502                               | `gh auth token` fails on your machine, or the resident process is gone: `mondenkind local status` says which |
 | `the definitions changed while its value was asked for` | try again: an `up` or a `down` came in between                                                               |
