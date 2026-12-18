@@ -237,6 +237,14 @@ pub enum LocalError {
     NoProxyBox,
     #[error("ProxyBox does not answer: {detail}\n{logs}")]
     NotReady { detail: String, logs: String },
+    #[error(
+        "the container {container} has {address} on {network}, the address of the environment's own, and is not one of the environment's: remove it, or take it off the network with `docker network disconnect {network} {container}`, and run `mondenkind local up` again"
+    )]
+    AddressTaken {
+        address: std::net::Ipv4Addr,
+        network: String,
+        container: String,
+    },
     #[error("ProxyBox, started from the image {image}, has ended. It said last:\n{logs}")]
     Ended { image: String, logs: String },
     #[error("ProxyBox has no CLI for {0}, the machine the environment is built for")]
@@ -468,6 +476,7 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
     for dir in &dirs {
         dir.make()?;
     }
+    make_way(&config, &environment, file.is_some())?;
     let also: Vec<PathBuf> = repository_elsewhere(&workspace).into_iter().collect();
     let made = match &file {
         Some(file) => {
@@ -531,6 +540,76 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
     Ok(())
 }
 
+/// The name of the container of an environment that has no `devcontainer.json`.
+fn default_container(environment: &Environment) -> String {
+    format!("mondenkind-local-env-{}", environment.name)
+}
+
+/// Frees the environment's address for the container about to start, which Docker starts with
+/// no other on it. Where the environment's container was made the other way before, from the
+/// default image or from a `devcontainer.json`, and the repository has or lacks one since, that
+/// one has the address still: it is stopped, and kept with what is in it. A container that is
+/// not the environment's is the user's to remove.
+fn make_way(
+    config: &Config,
+    environment: &Environment,
+    devcontainer: bool,
+) -> Result<(), LocalError> {
+    let address = config.slot(environment.slot).environment();
+    let network = proxybox::network(environment.slot);
+    let Some((id, name)) = docker::holder(&network, address)? else {
+        return Ok(());
+    };
+    let of = docker::output([
+        "container",
+        "inspect",
+        "--format",
+        &format!("{{{{index .Config.Labels {:?}}}}}", proxybox::LABEL),
+        &id,
+    ])?;
+    match in_the_way(environment, &name, &of, devcontainer) {
+        Way::Free => Ok(()),
+        Way::Earlier => {
+            let from = if devcontainer {
+                "the default image"
+            } else {
+                "a devcontainer.json"
+            };
+            eprintln!(
+                "mondenkind: warning: stopped {name}, the environment's container from {from}, which had its address; what is in it is kept until `docker rm {name}`"
+            );
+            docker::output(["container", "stop", &id]).map(|_| ())
+        }
+        Way::Other => Err(LocalError::AddressTaken {
+            address,
+            network,
+            container: name,
+        }),
+    }
+}
+
+/// What the container `name`, of the environment `of` says, is to the one about to start with
+/// the address it has.
+#[derive(Debug, PartialEq, Eq)]
+enum Way {
+    /// The one itself, or one of the same configuration's.
+    Free,
+    /// The environment's, made the other way.
+    Earlier,
+    /// Not the environment's.
+    Other,
+}
+
+fn in_the_way(environment: &Environment, name: &str, of: &str, devcontainer: bool) -> Way {
+    if of != environment.name {
+        Way::Other
+    } else if (name == default_container(environment)) == devcontainer {
+        Way::Earlier
+    } else {
+        Way::Free
+    }
+}
+
 /// The container of a repository that brings no configuration: made, or started again.
 fn start_default(
     config: &Config,
@@ -538,7 +617,7 @@ fn start_default(
     dirs: &[AgentDir],
     also: &[PathBuf],
 ) -> Result<(), LocalError> {
-    let name = format!("mondenkind-local-env-{}", environment.name);
+    let name = default_container(environment);
     let (image, user) = match &config.image {
         Some(image) => (image.clone(), None),
         None => {
@@ -986,6 +1065,21 @@ fn remove_network(environment: &Environment) -> Result<(), LocalError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_earlier_container_of_the_other_configuration_makes_way() {
+        let app = Environment::new("app", 0, "/src/app".into());
+        let way = |name, of, devcontainer| in_the_way(&app, name, of, devcontainer);
+        // A devcontainer.json added since: the default image's is in the way, and the reverse.
+        assert_eq!(way("mondenkind-local-env-app", "app", true), Way::Earlier);
+        assert_eq!(way("brave_turing", "app", false), Way::Earlier);
+        // The one to start, already running.
+        assert_eq!(way("mondenkind-local-env-app", "app", false), Way::Free);
+        assert_eq!(way("brave_turing", "app", true), Way::Free);
+        // Not this environment's, whatever its name.
+        assert_eq!(way("mondenkind-local-env-app", "web", true), Way::Other);
+        assert_eq!(way("brave_turing", "", true), Way::Other);
+    }
 
     fn environment() -> Environment {
         let mut environment = Environment::new("app", 2, "/src/app".into());

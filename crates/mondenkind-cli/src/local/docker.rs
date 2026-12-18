@@ -178,6 +178,28 @@ pub fn address(container: &str, network: &str) -> Result<Option<Ipv4Addr>, Local
     Ok(address.parse().ok())
 }
 
+/// The running container that has `address` on `network`, as its id and name.
+pub fn holder(network: &str, address: Ipv4Addr) -> Result<Option<(String, String)>, LocalError> {
+    let listing = output([
+        "network",
+        "inspect",
+        "--format",
+        "{{range $id, $container := .Containers}}{{$id}} {{$container.Name}} {{$container.IPv4Address}}\n{{end}}",
+        network,
+    ])?;
+    Ok(holder_in(&listing, address))
+}
+
+/// The container of `listing`, as [`holder`] has Docker list them, that has `address`.
+fn holder_in(listing: &str, address: Ipv4Addr) -> Option<(String, String)> {
+    listing.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let (id, name, with) = (fields.next()?, fields.next()?, fields.next()?);
+        let held = with.split('/').next()?.parse::<Ipv4Addr>().ok()?;
+        (held == address).then(|| (id.to_owned(), name.to_owned()))
+    })
+}
+
 /// The ids of the containers `filter` matches, those that do not run included.
 pub fn containers(filter: &str) -> Result<Vec<String>, LocalError> {
     let ids = output([
@@ -237,6 +259,17 @@ mod tests {
         assert_eq!(major("29.10.1"), Some(29));
         assert_eq!(major("27.5.1-rd"), Some(27));
         assert_eq!(major("dev"), None);
+    }
+
+    #[test]
+    fn the_holder_of_an_address_is_the_container_listed_with_it() {
+        let listing =
+            "1a2b proxybox 10.213.0.2/28\n3c4d app 10.213.0.3/28\n5e6f db 10.213.0.30/28\n";
+        let holder = |last| holder_in(listing, Ipv4Addr::new(10, 213, 0, last));
+        assert_eq!(holder(3), Some(("3c4d".to_owned(), "app".to_owned())));
+        assert_eq!(holder(30).map(|(_, name)| name), Some("db".to_owned()));
+        assert_eq!(holder(4), None);
+        assert_eq!(holder_in("", Ipv4Addr::new(10, 213, 0, 3)), None);
     }
 
     #[test]

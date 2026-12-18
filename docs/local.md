@@ -199,7 +199,9 @@ Features, Compose files and `remoteEnv` work as they do there. What differs:
   `[devcontainer_features]`.
 
 The repository itself is not changed. `--devcontainer <file>` chooses among several, and
-`--no-devcontainer` uses the default image.
+`--no-devcontainer` uses the default image. Where the environment's container was made the other
+way before, from the default image or from a `devcontainer.json`, `up` stops that one, which has the
+same address, and keeps it with what is in it: `docker rm` it, or `down` removes it with the rest.
 
 `up` warns of what gives an environment more than it should have: a mounted `docker.sock`,
 `~/.ssh`, `~/.config/gh` or the like, `privileged`, an `initializeCommand`, which runs on your
