@@ -49,6 +49,7 @@ Inside an environment `mondenkind local` refuses to run: it is for the machine a
 | `mondenkind local up`                   | makes the environment of the repository you are in, or has it run again        |
 | `mondenkind local run -- <command>`     | runs a command inside, in the same directory; a shell without one              |
 | `mondenkind local ssh`                  | logs in over SSH                                                               |
+| `mondenkind local editor cursor`        | opens the environment in Cursor, or `code`, `windsurf` and the like, over SSH  |
 | `mondenkind local ssh-config`           | prints the environments for `~/.ssh/config`; `--windows`, for Windows's        |
 | `mondenkind local status`               | lists the environments, with how to log in to each                             |
 | `mondenkind local requests`             | lists what was asked for; `approve <id>`, `deny <id>` and `revoke <id>` decide |
@@ -262,7 +263,21 @@ ssh mondenkind-app
 OpenSSH takes the first value it finds for a setting: where the file has a `Host *` that sets
 `User` or `Port`, put these hosts before it.
 
-VSCode's server and the extensions of its marketplace are let through.
+VSCode's server and the extensions of its marketplace are let through. To open the environment
+of the repository you are in:
+
+```sh
+mondenkind local editor          # VSCode
+mondenkind local editor cursor   # or code-insiders, windsurf, codium
+```
+
+It runs `cursor --remote ssh-remote+mondenkind-<name> <folder>`, in the folder you are in, with
+the host `ssh-config` prints; where `~/.ssh/config` does not have it, it says so and changes
+nothing. Other editors than VSCode install their server from their makers' hosts, which an
+environment does not reach unless allowed: `mondenkind local run -- mondenkind env-log` names
+them, and `mondenkind local run -- mondenkind request --read <host>` with `mondenkind local
+requests approve <id>` lets one through. Cursor's, as people report, is
+`cursor.blob.core.windows.net`.
 
 `mondenkind local ssh` works without a key of your own, with one it makes. With `up --no-ssh`,
 also for an environment that had SSH, nobody gets in this way until the next `up` without it. A
@@ -302,6 +317,9 @@ Test-NetConnection 127.0.0.1 -Port 2200   # TcpTestSucceeded is True where it do
 ```
 
 Where it does not, VSCode in WSL (`code .` there) is the way in.
+
+In WSL, `mondenkind local editor` opens the editor of Windows, which finds the environment by the
+hosts of `ssh-config --windows` in `%USERPROFILE%\.ssh\config`.
 
 ## How it works
 

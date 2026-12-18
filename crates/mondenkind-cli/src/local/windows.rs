@@ -60,6 +60,15 @@ pub fn keys() -> Vec<String> {
     keys
 }
 
+/// Where the OpenSSH of Windows takes `host`, by its configuration: the host name and the
+/// port. None where it could not be asked.
+pub fn ssh_destination(host: &str) -> Option<(String, u16)> {
+    match run(Command::new("ssh.exe").args(["-G", host]), PATIENCE) {
+        Ran::Said(said) => super::editor::parse_destination(&said),
+        Ran::Failed | Ran::Late => None,
+    }
+}
+
 /// What `program` printed, where it ran and succeeded in time. Windows's programs started
 /// from a directory of WSL's say on their standard error that they start elsewhere.
 fn output(program: &str, args: &[&str]) -> Option<String> {

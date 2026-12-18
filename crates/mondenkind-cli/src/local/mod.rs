@@ -28,6 +28,7 @@ mod check;
 mod config;
 mod devcontainer;
 mod docker;
+mod editor;
 mod inside;
 mod notify;
 mod proxybox;
@@ -75,6 +76,16 @@ pub enum LocalCommand {
         /// The command and its arguments, after `--`.
         #[arg(last = true, value_name = "COMMAND")]
         command: Vec<String>,
+    },
+    /// Open an environment in VSCode, or in an editor made from it, with its Remote-SSH: at
+    /// the host `ssh-config` names, which the SSH configuration is to have. In WSL, the editor
+    /// of Windows, with the hosts of `ssh-config --windows`.
+    Editor {
+        /// code, code-insiders, cursor, windsurf or codium.
+        #[arg(default_value = "code")]
+        editor: String,
+        #[command(flatten)]
+        which: Which,
     },
     /// Print the environments for `~/.ssh/config`, as hosts named `mondenkind-<name>`.
     SshConfig {
@@ -273,6 +284,25 @@ pub enum LocalError {
     Notify { program: String, detail: String },
     #[error("there is no request {0}; `mondenkind local requests` lists them")]
     NoRequest(String),
+    #[error("{0:?} is no editor known here: code, code-insiders, cursor, windsurf or codium")]
+    UnknownEditor(String),
+    #[error(
+        "{file} does not take {host} to port {port} of this machine, as the editor's Remote-SSH needs: add what `{add}` prints there (in place of an earlier {host}, where it has one), then run this again"
+    )]
+    NoSshHost {
+        host: String,
+        port: u16,
+        file: &'static str,
+        add: &'static str,
+    },
+    #[error("{program} cannot be run{where_}: install {title}, with `{program}` on the PATH")]
+    NoEditor {
+        title: &'static str,
+        program: &'static str,
+        where_: &'static str,
+    },
+    #[error("`{command}` failed: {detail}")]
+    EditorFailed { command: String, detail: String },
     #[error(
         "the request asks for a temporary secret, whose value ProxyBox takes on its user API alone; a local ProxyBox has none. Deny it, or give the environment the secret through ~/.config/mondenkind/local.toml"
     )]
@@ -305,6 +335,24 @@ pub async fn run(args: LocalArgs, json: bool) -> Result<ExitCode, LocalError> {
                 choose(&environments, &which)?,
                 &command,
             ));
+        }
+        LocalCommand::Editor { editor, which } => {
+            let editor = editor::find(&editor)?;
+            let config = Config::applied(&paths)?;
+            let environments = paths.load()?;
+            let environment = choose(&environments, &which)?;
+            if !environment
+                .container
+                .as_deref()
+                .is_some_and(docker::is_running)
+            {
+                return Err(LocalError::NotUp(environment.name.clone()));
+            }
+            if !windows::around() {
+                // What the hosts of `ssh-config` say to know the environments by.
+                known_hosts(&paths)?;
+            }
+            editor::open(&config, environment, editor, &folder_of(environment))?;
         }
         LocalCommand::SshConfig { windows } => {
             let config = Config::applied(&paths)?;
