@@ -188,6 +188,9 @@ GitHub's above; a `[secrets.github-enterprise]` of your own replaces it.
   there (`update-ca-certificates`), or requests get a 502 and ProxyBox's log says `UnknownIssuer`.
   Where the address changes, with a VPN for instance, run `up` again.
 
+A set of your own written for the server before, one that includes `builtin:github-enterprise`
+with its host, may stay: the empty `GH_HOST` is the one that applies.
+
 It is HTTPS on port 443 alone: no SSH to the server. Its subdomains (`media.`, `raw.`, with
 subdomain isolation) are reached only at public addresses. A `<name>.ghe.com` is not such a server:
 `gh` takes its API at `api.<name>.ghe.com`, with `GH_TOKEN`, and `github_enterprise` refuses it.

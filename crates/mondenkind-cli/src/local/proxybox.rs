@@ -751,7 +751,7 @@ mod tests {
         let user = &definitions["users"][USER];
         let granted = user["permission_sets"].as_array().unwrap();
         assert_eq!(
-            granted.last().and_then(|set| set.as_str()),
+            granted.first().and_then(|set| set.as_str()),
             Some("github-enterprise")
         );
         assert_eq!(

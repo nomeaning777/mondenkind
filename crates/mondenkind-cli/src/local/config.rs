@@ -356,12 +356,16 @@ impl Config {
         secrets
     }
 
-    /// The sets every environment holds: `granted`, and the one `github_enterprise` makes.
+    /// The sets every environment holds: the one `github_enterprise` makes, and `granted`.
+    /// That one comes first, as the first set to declare a variable gives its value: its
+    /// empty `GH_HOST` stands over that of a set of the user's own that includes
+    /// `builtin:github-enterprise` too.
     pub fn all_granted(&self) -> Vec<String> {
-        let mut granted = self.granted.clone();
+        let mut granted = Vec::new();
         if self.github_enterprise.is_some() {
             granted.push(GITHUB_ENTERPRISE.to_owned());
         }
+        granted.extend(self.granted.iter().cloned());
         granted
     }
 
@@ -488,8 +492,9 @@ mod tests {
             secrets["github"].command,
             ["gh", "auth", "token", "--hostname", "github.com"]
         );
+        // First, so that its variables stand over those of the user's sets.
         let granted = config.all_granted();
-        assert_eq!(granted.last().map(String::as_str), Some(GITHUB_ENTERPRISE));
+        assert_eq!(granted.first().map(String::as_str), Some(GITHUB_ENTERPRISE));
         assert!(granted.contains(&"builtin:github".to_owned()));
         let set = &config.all_permission_sets()[GITHUB_ENTERPRISE];
         assert_eq!(
