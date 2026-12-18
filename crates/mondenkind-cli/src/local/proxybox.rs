@@ -21,12 +21,12 @@
 //! the address it has on this machine, which is often on a private network that ProxyBox
 //! reaches no other way, and known by the certificates this machine trusts.
 
-use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use sha2::Digest;
 
-use super::config::{Config, SLOTS, Slot};
+use super::config::{Config, SLOTS, Slot, Subnet};
 use super::state::Environment;
 use super::{LocalError, docker};
 use crate::client::Client;
@@ -180,21 +180,25 @@ struct Upstream {
 }
 
 /// The GitHub Enterprise Server of the configuration, as this machine resolves it now. None
-/// where there is none, or it has no address here.
+/// where there is none, or it has no address here that ProxyBox can take.
 fn upstream(config: &Config) -> Option<Upstream> {
     let host = config.github_enterprise.as_ref()?;
     let addresses: Vec<SocketAddr> = match (host.as_str(), 443).to_socket_addrs() {
         Ok(addresses) => addresses.collect(),
         Err(_) => Vec::new(),
     };
-    let Some(address) = addresses
-        .iter()
-        .find(|address| address.is_ipv4())
-        .or(addresses.first())
-        .copied()
-    else {
+    let Some(address) = reachable(&addresses, config.subnet) else {
+        let at = if addresses.is_empty() {
+            "has no address here".to_owned()
+        } else {
+            let ips: Vec<String> = addresses.iter().map(|a| a.ip().to_string()).collect();
+            format!(
+                "is at {} here, which ProxyBox does not reach",
+                ips.join(", ")
+            )
+        };
         eprintln!(
-            "mondenkind: warning: {host}, the github_enterprise, has no address here: the environments reach it once `mondenkind local up` is run where it has one"
+            "mondenkind: warning: {host}, the github_enterprise, {at}: the environments reach it once `mondenkind local up` is run where it has another address"
         );
         return None;
     };
@@ -204,6 +208,29 @@ fn upstream(config: &Config) -> Option<Upstream> {
         address,
         ca,
     })
+}
+
+/// The address of `addresses` that ProxyBox is to reach the server at: the lowest IPv4, so that
+/// the order a resolver gives them in does not make ProxyBox anew at every `up`, or the lowest
+/// IPv6 where there is no IPv4. Not one ProxyBox refuses (unspecified) or does not reach from
+/// its network: this machine's loopback, which is ProxyBox's own there, a multicast or broadcast
+/// address, or one of the environments' subnet.
+fn reachable(addresses: &[SocketAddr], subnet: Subnet) -> Option<SocketAddr> {
+    let usable = addresses
+        .iter()
+        .copied()
+        .filter(|address| match address.ip() {
+            IpAddr::V4(ip) => {
+                !(ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_multicast()
+                    || ip.is_broadcast()
+                    || subnet.contains(ip))
+            }
+            IpAddr::V6(ip) => !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast()),
+        });
+    let (v4, v6): (Vec<SocketAddr>, Vec<SocketAddr>) = usable.partition(SocketAddr::is_ipv4);
+    v4.into_iter().min().or_else(|| v6.into_iter().min())
 }
 
 /// `proxybox.toml`. Names are resolved by Docker's resolver, which asks this machine's.
@@ -745,13 +772,56 @@ mod tests {
     }
 
     #[test]
+    fn the_server_is_at_the_lowest_address_proxybox_reaches() {
+        let subnet = Config::default().subnet;
+        let at = |addresses: &[&str]| {
+            let addresses: Vec<SocketAddr> = addresses.iter().map(|a| a.parse().unwrap()).collect();
+            reachable(&addresses, subnet).map(|a| a.to_string())
+        };
+        // The lowest IPv4, in whatever order they come.
+        let lowest = Some("10.0.0.5:443".to_owned());
+        assert_eq!(at(&["10.0.0.9:443", "10.0.0.5:443"]), lowest);
+        assert_eq!(at(&["10.0.0.5:443", "10.0.0.9:443"]), lowest);
+        assert_eq!(
+            at(&["[fd00::1]:443", "10.0.0.9:443"]).as_deref(),
+            Some("10.0.0.9:443")
+        );
+        assert_eq!(
+            at(&["[fd00::9]:443", "[fd00::1]:443"]).as_deref(),
+            Some("[fd00::1]:443")
+        );
+        // None that ProxyBox refuses or does not reach.
+        for nowhere in [
+            "0.0.0.0:443",
+            "127.0.0.1:443",
+            "127.8.9.1:443",
+            "224.0.0.1:443",
+            "255.255.255.255:443",
+            "10.213.0.3:443",
+            "10.213.0.200:443",
+            "[::]:443",
+            "[::1]:443",
+            "[ff02::1]:443",
+        ] {
+            assert_eq!(at(&[nowhere]), None, "{nowhere}");
+            assert_eq!(
+                at(&[nowhere, "10.0.0.9:443"]).as_deref(),
+                Some("10.0.0.9:443")
+            );
+        }
+        assert_eq!(at(&[]), None);
+        // Next to the environments' subnet is not in it.
+        assert_eq!(at(&["10.213.1.3:443"]).as_deref(), Some("10.213.1.3:443"));
+    }
+
+    #[test]
     fn the_definitions_grant_the_github_enterprise_server() {
         let config: Config = toml::from_str("github_enterprise = \"ghe.example.com\"\n").unwrap();
         let definitions: toml::Table = definitions(&config, &[]).parse().unwrap();
         let user = &definitions["users"][USER];
         let granted = user["permission_sets"].as_array().unwrap();
         assert_eq!(
-            granted.first().and_then(|set| set.as_str()),
+            granted.last().and_then(|set| set.as_str()),
             Some("github-enterprise")
         );
         assert_eq!(

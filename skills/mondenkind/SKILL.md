@@ -165,8 +165,9 @@ that only the user can provide: when its host does not resolve or is refused, do
 host with `--read` or `--domain`; tell the user. In an environment of `mondenkind local`, they
 add `github_enterprise = "<host>"` to `~/.config/mondenkind/local.toml` on their machine and run
 `mondenkind local up`; elsewhere, whoever runs ProxyBox grants `builtin:github-enterprise` for
-the host. Then `git` reaches it over HTTPS, and `gh` in its repositories; `gh api` outside a
-repository takes `--hostname` to choose between it and github.com.
+the host. Then `git` reaches it over HTTPS, and `gh` in its repositories. `gh api` may go to the
+server wherever it is run, in a repository of github.com's too: give it `--hostname github.com`
+or `--hostname <host>` to say which.
 
 PagerDuty's REST API (`builtin:pagerduty`): ProxyBox puts the owner's token into requests to
 `api.pagerduty.com` and `api.eu.pagerduty.com`, and `mondenkind env` sets

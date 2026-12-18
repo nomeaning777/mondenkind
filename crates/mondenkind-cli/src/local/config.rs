@@ -6,6 +6,9 @@
 //! granted = ["builtin:github", "builtin:claude-code", "builtin:node", "cloud"]
 //! # What an environment may ask for by name, besides single domains and the like.
 //! requestable = ["builtin:rust"]
+//! # A GitHub Enterprise Server every environment reaches, with the login `gh` has for it
+//! # here (`gh auth token --hostname`), and at the address it has here.
+//! github_enterprise = "ghe.example.com"
 //!
 //! # Permission sets of your own, written as in ProxyBox's definitions (docs/sandbox.md).
 //! [permission_sets.cloud]
@@ -27,10 +30,6 @@
 //! # Added to every image a devcontainer.json names.
 //! [devcontainer_features]
 //! "ghcr.io/anthropics/devcontainer-features/claude-code:1" = {}
-//!
-//! # A GitHub Enterprise Server every environment reaches, with the login `gh` has for it
-//! # here (`gh auth token --hostname`), and at the address it has here.
-//! github_enterprise = "ghe.example.com"
 //! ```
 //!
 //! The file is the user's alone. A repository cannot bring one: an agent that may write to
@@ -196,6 +195,13 @@ impl TryFrom<String> for Subnet {
     }
 }
 
+impl Subnet {
+    /// Whether `address` is in this /24.
+    pub fn contains(self, address: Ipv4Addr) -> bool {
+        address.octets()[..3] == self.0
+    }
+}
+
 impl std::fmt::Display for Subnet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let [a, b, c] = self.0;
@@ -314,6 +320,19 @@ impl Config {
                     "[permission_sets.{GITHUB_ENTERPRISE}] is the set github_enterprise makes: name yours otherwise"
                 ));
             }
+            // Its variables would stand over those of github_enterprise's set, as the first
+            // set to declare one gives its value: `GH_HOST` among them, which takes every
+            // repository's `gh` to the server.
+            if let Some(name) = config
+                .permission_sets
+                .iter()
+                .find(|(_, set)| includes_github_enterprise(set, host))
+                .map(|(name, _)| name)
+            {
+                return Err(format!(
+                    "[permission_sets.{name}] includes builtin:github-enterprise for {host}, which github_enterprise grants already: remove that set, and {name:?} from granted"
+                ));
+            }
         }
         Ok(config)
     }
@@ -356,16 +375,12 @@ impl Config {
         secrets
     }
 
-    /// The sets every environment holds: the one `github_enterprise` makes, and `granted`.
-    /// That one comes first, as the first set to declare a variable gives its value: its
-    /// empty `GH_HOST` stands over that of a set of the user's own that includes
-    /// `builtin:github-enterprise` too.
+    /// The sets every environment holds: `granted`, and the one `github_enterprise` makes.
     pub fn all_granted(&self) -> Vec<String> {
-        let mut granted = Vec::new();
+        let mut granted = self.granted.clone();
         if self.github_enterprise.is_some() {
             granted.push(GITHUB_ENTERPRISE.to_owned());
         }
-        granted.extend(self.granted.iter().cloned());
         granted
     }
 
@@ -386,6 +401,21 @@ impl Config {
         }
         sets
     }
+}
+
+/// Whether a permission set of the user's includes `builtin:github-enterprise` for `host`.
+fn includes_github_enterprise(set: &toml::Value, host: &str) -> bool {
+    let Some(includes) = set.get("includes").and_then(toml::Value::as_array) else {
+        return false;
+    };
+    includes.iter().any(|include| {
+        include.get("set").and_then(toml::Value::as_str) == Some("builtin:github-enterprise")
+            && include
+                .get("with")
+                .and_then(|with| with.get("host"))
+                .and_then(toml::Value::as_str)
+                .is_some_and(|theirs| theirs.eq_ignore_ascii_case(host))
+    })
 }
 
 /// Whether `text` is a host name as DNS has them: labels of letters, digits and hyphens,
@@ -492,9 +522,8 @@ mod tests {
             secrets["github"].command,
             ["gh", "auth", "token", "--hostname", "github.com"]
         );
-        // First, so that its variables stand over those of the user's sets.
         let granted = config.all_granted();
-        assert_eq!(granted.first().map(String::as_str), Some(GITHUB_ENTERPRISE));
+        assert_eq!(granted.last().map(String::as_str), Some(GITHUB_ENTERPRISE));
         assert!(granted.contains(&"builtin:github".to_owned()));
         let set = &config.all_permission_sets()[GITHUB_ENTERPRISE];
         assert_eq!(
@@ -569,9 +598,25 @@ mod tests {
                 "github_enterprise = \"ghe.example.com\"\n[permission_sets.github-enterprise]\ndomains = []",
                 "name yours otherwise",
             ),
+            (
+                "github_enterprise = \"ghe.example.com\"\ngranted = [\"ghe\"]\n\
+                 [permission_sets.ghe]\n\
+                 includes = [{ set = \"builtin:github-enterprise\", with = { host = \"GHE.example.com\" } }]\n",
+                "[permission_sets.ghe] includes builtin:github-enterprise for ghe.example.com",
+            ),
         ] {
             let error = Config::parse(text).unwrap_err();
             assert!(error.contains(problem), "{text}: {error}");
+        }
+        // Another server's, or without github_enterprise, a set of the user's stands.
+        for text in [
+            "github_enterprise = \"ghe.example.com\"\n\
+             [permission_sets.other]\n\
+             includes = [{ set = \"builtin:github-enterprise\", with = { host = \"git.example.org\" } }]\n",
+            "[permission_sets.ghe]\n\
+             includes = [{ set = \"builtin:github-enterprise\", with = { host = \"ghe.example.com\" } }]\n",
+        ] {
+            assert!(Config::parse(text).is_ok(), "{text}");
         }
     }
 

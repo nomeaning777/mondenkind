@@ -103,6 +103,8 @@ None is needed. `~/.config/mondenkind/local.toml` changes what every environment
 granted = ["builtin:github", "builtin:claude-code", "builtin:node", "cloud"]
 # What an environment may ask for by name. Single domains it can always ask for.
 requestable = ["builtin:rust"]
+# A GitHub Enterprise Server, with your login (below).
+github_enterprise = "ghe.example.com"
 
 # Permission sets of your own, written as in docs/sandbox.md.
 [permission_sets.cloud]
@@ -125,9 +127,6 @@ codex = "~/.codex"
 # Added to every image a devcontainer.json names.
 [devcontainer_features]
 "ghcr.io/anthropics/devcontainer-features/claude-code:1" = {}
-
-# A GitHub Enterprise Server, with your login (below).
-github_enterprise = "ghe.example.com"
 ```
 
 Further keys: `image` (the image of environments without a `devcontainer.json`; it needs a shell
@@ -178,18 +177,24 @@ and ProxyBox puts the output of `gh auth token --hostname ghe.example.com` into 
 GitHub's above; a `[secrets.github-enterprise]` of your own replaces it.
 
 - `git` reaches it over HTTPS, `git@ghe.example.com:` remotes too, which are made HTTPS.
-- `gh` goes to it for its repositories, and outside a repository (`gh api`), while github.com's
-  stay github.com's: `up` adds the server to `gh`'s configuration inside, with no token, where
-  `gh` is installed. `GH_HOST` is left empty, since `gh` would take every repository to the server
-  with it. `gh api --hostname github.com` is for github.com outside a repository.
-- ProxyBox reaches the server at the address it has on your machine when `up` runs, on a private
-  network too, and checks its certificate with the authorities your machine trusts (the system's
+- `gh` goes to it for its repositories, and to github.com for github.com's, in the commands about
+  a repository (`gh pr`, `gh repo view` and the like). `gh api` goes to the server wherever it is
+  run, in a repository of github.com's too: give it `--hostname github.com` for github.com. `up`
+  adds the server to `gh`'s configuration inside, with no token, where `gh` is installed.
+  `GH_HOST` is left empty, since `gh` would take every repository to the server with it. An
+  environment keeps the server there when `github_enterprise` is changed or removed: delete its
+  entry from `~/.config/gh/hosts.yml` inside.
+- ProxyBox reaches the server at the address it has on your machine when `up` runs (the lowest
+  IPv4 of them), on a private network too, and checks its certificate with the authorities your machine trusts (the system's
   bundle, `/etc/ssl/certs/ca-certificates.crt` and the like). A company's own authority has to be
   there (`update-ca-certificates`), or requests get a 502 and ProxyBox's log says `UnknownIssuer`.
-  Where the address changes, with a VPN for instance, run `up` again.
+  Where the address changes, with a VPN for instance, run `up` again. An address ProxyBox does not
+  reach, this machine's loopback or one in `subnet`, is not taken: `up` warns, and the
+  environments go without the server.
 
-A set of your own written for the server before, one that includes `builtin:github-enterprise`
-with its host, may stay: the empty `GH_HOST` is the one that applies.
+A set of your own that includes `builtin:github-enterprise` for the same host is refused, as its
+`GH_HOST` would take every repository's `gh` to the server: remove it, and its name from
+`granted`. A `[secrets.github-enterprise]` of your own may stay.
 
 It is HTTPS on port 443 alone: no SSH to the server. Its subdomains (`media.`, `raw.`, with
 subdomain isolation) are reached only at public addresses. A `<name>.ghe.com` is not such a server:
