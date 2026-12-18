@@ -780,16 +780,28 @@ fn advise(config: &Config, paths: &Paths, environment: &Environment, args: &UpAr
         );
     }
     let all = config.all_secrets();
-    if let Some(github) = all.get("github")
-        && github.command == ["gh", "auth", "token"]
-        && config.granted.iter().any(|set| set == "builtin:github")
-        && !std::process::Command::new("gh")
+    let logged_in = |args: &[&str]| {
+        std::process::Command::new("gh")
             .args(["auth", "token"])
+            .args(args)
             .output()
             .is_ok_and(|output| output.status.success())
+    };
+    if let Some(github) = all.get("github")
+        && github.command == ["gh", "auth", "token", "--hostname", "github.com"]
+        && config.granted.iter().any(|set| set == "builtin:github")
+        && !logged_in(&["--hostname", "github.com"])
     {
         eprintln!(
             "mondenkind: warning: GitHub is of no use inside until you log in here: gh auth login"
+        );
+    }
+    if let Some(host) = &config.github_enterprise
+        && all[config::GITHUB_ENTERPRISE].command == ["gh", "auth", "token", "--hostname", host]
+        && !logged_in(&["--hostname", host])
+    {
+        eprintln!(
+            "mondenkind: warning: {host} is of no use inside until you log in to it here: gh auth login --hostname {host}"
         );
     }
 }

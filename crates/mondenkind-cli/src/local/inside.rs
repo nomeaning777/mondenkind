@@ -302,8 +302,24 @@ pub fn settle(
         IDENTITY,
         &[&identity("user.name"), &identity("user.email")],
     )?;
+    if let Some(host) = &config.github_enterprise {
+        sh(container, &environment.user, GH_HOST, &[host])?;
+    }
     Ok(())
 }
+
+/// Has `gh` know the GitHub Enterprise Server `$1`, where it does not yet, by an entry of its
+/// own configuration with no token, which it takes from the variables: it then goes there for
+/// the server's repositories, and for `gh api` outside a repository, while github.com's stay
+/// github.com's. `GH_HOST` would take every repository there, and is left empty. Only `gh`
+/// writes its configuration, which an older one migrates; one installed later has it at the
+/// next `up`.
+const GH_HOST: &str = r#"
+command -v gh > /dev/null || exit 0
+dir=${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/gh}
+grep -qxF "$1:" "$dir/hosts.yml" 2> /dev/null ||
+  gh config set --host "$1" git_protocol https > /dev/null 2>&1 || :
+"#;
 
 /// `$2` leads to the directory the user `$3` has in the volume at `$1`, by their id. Those of
 /// other ids are left as they are.

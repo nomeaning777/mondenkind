@@ -27,6 +27,10 @@
 //! # Added to every image a devcontainer.json names.
 //! [devcontainer_features]
 //! "ghcr.io/anthropics/devcontainer-features/claude-code:1" = {}
+//!
+//! # A GitHub Enterprise Server every environment reaches, with the login `gh` has for it
+//! # here (`gh auth token --hostname`), and at the address it has here.
+//! github_enterprise = "ghe.example.com"
 //! ```
 //!
 //! The file is the user's alone. A repository cannot bring one: an agent that may write to
@@ -65,6 +69,8 @@ const GRANTED: [&str; 12] = [
 ];
 /// What an environment may ask for by name unless the configuration says otherwise.
 const REQUESTABLE: [&str; 2] = ["builtin:bazel", "builtin:github-ssh"];
+/// The name of the set `github_enterprise` makes, and of its secret.
+pub const GITHUB_ENTERPRISE: &str = "github-enterprise";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -91,6 +97,9 @@ pub struct Config {
     pub ssh_port: u16,
     /// The range the environments' networks are cut out of: a /24 nothing else here uses.
     pub subnet: Subnet,
+    /// The host name of a GitHub Enterprise Server that every environment reaches, with the
+    /// token `gh` has for it here.
+    pub github_enterprise: Option<String>,
 }
 
 impl Default for Config {
@@ -107,6 +116,7 @@ impl Default for Config {
             proxybox_image: None,
             ssh_port: 2200,
             subnet: Subnet([10, 213, 0]),
+            github_enterprise: None,
         }
     }
 }
@@ -288,6 +298,23 @@ impl Config {
                 .check()
                 .map_err(|wrong| format!("[secrets.{name}] cache {wrong}"))?;
         }
+        if let Some(host) = &config.github_enterprise {
+            if !is_host_name(host) {
+                return Err(format!(
+                    "github_enterprise {host:?} is not a host name, such as ghe.example.com"
+                ));
+            }
+            if host == "github.com" || host.ends_with(".ghe.com") {
+                return Err(format!(
+                    "github_enterprise {host:?} is not a GitHub Enterprise Server of its own"
+                ));
+            }
+            if config.permission_sets.contains_key(GITHUB_ENTERPRISE) {
+                return Err(format!(
+                    "[permission_sets.{GITHUB_ENTERPRISE}] is the set github_enterprise makes: name yours otherwise"
+                ));
+            }
+        }
         Ok(config)
     }
 
@@ -304,19 +331,74 @@ impl Config {
         self.ssh_port + u16::from(index)
     }
 
-    /// Every secret, the host's GitHub login (`gh auth token`) among them unless the
-    /// configuration has a `github` of its own.
+    /// Every secret, the host's GitHub login among them unless the configuration has a
+    /// `github` of its own, and so the login for `github_enterprise`. Each is asked for by its
+    /// host: alone, `gh auth token` answers for whatever host `gh` takes by default, which is
+    /// a GitHub Enterprise Server where that is all it is logged in to, or `GH_HOST` says so,
+    /// and its token is not to go to github.com.
     pub fn all_secrets(&self) -> BTreeMap<String, SecretCommand> {
         let mut secrets = self.secrets.clone();
+        let login = |host: &str| SecretCommand {
+            command: ["gh", "auth", "token", "--hostname", host]
+                .map(str::to_owned)
+                .into(),
+            kind: "github-token".to_owned(),
+            cache: cache(),
+        };
         secrets
             .entry("github".to_owned())
-            .or_insert_with(|| SecretCommand {
-                command: ["gh", "auth", "token"].map(str::to_owned).into(),
-                kind: "github-token".to_owned(),
-                cache: cache(),
-            });
+            .or_insert_with(|| login("github.com"));
+        if let Some(host) = &self.github_enterprise {
+            secrets
+                .entry(GITHUB_ENTERPRISE.to_owned())
+                .or_insert_with(|| login(host));
+        }
         secrets
     }
+
+    /// The sets every environment holds: `granted`, and the one `github_enterprise` makes.
+    pub fn all_granted(&self) -> Vec<String> {
+        let mut granted = self.granted.clone();
+        if self.github_enterprise.is_some() {
+            granted.push(GITHUB_ENTERPRISE.to_owned());
+        }
+        granted
+    }
+
+    /// The sets of the user's own, and the one `github_enterprise` makes: ProxyBox's
+    /// `builtin:github-enterprise` for the host, without its `GH_HOST`, with which `gh` would
+    /// take the server for every repository, github.com's too. `gh` knows the server from its
+    /// configuration instead ([`super::inside::settle`]).
+    pub fn all_permission_sets(&self) -> toml::Table {
+        let mut sets = self.permission_sets.clone();
+        if let Some(host) = &self.github_enterprise {
+            let set: toml::Table = toml::from_str(&format!(
+                "description = \"{host}, GitHub Enterprise Server, with your login\"\n\
+                 includes = [{{ set = \"builtin:github-enterprise\", with = {{ host = \"{host}\" }} }}]\n\
+                 env = {{ GH_HOST = \"\" }}\n"
+            ))
+            .expect("the set is TOML");
+            sets.insert(GITHUB_ENTERPRISE.to_owned(), toml::Value::Table(set));
+        }
+        sets
+    }
+}
+
+/// Whether `text` is a host name as DNS has them: labels of letters, digits and hyphens,
+/// lowercase, at least two.
+fn is_host_name(text: &str) -> bool {
+    let labels: Vec<&str> = text.split('.').collect();
+    labels.len() >= 2
+        && text.len() <= 253
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+        })
 }
 
 /// `path` with a leading `~/` as `home`.
@@ -337,7 +419,10 @@ mod tests {
         assert!(config.granted.contains(&"builtin:github".to_owned()));
         let secrets = config.all_secrets();
         assert_eq!(secrets.len(), 1);
-        assert_eq!(secrets["github"].command, ["gh", "auth", "token"]);
+        assert_eq!(
+            secrets["github"].command,
+            ["gh", "auth", "token", "--hostname", "github.com"]
+        );
         assert_eq!(secrets["github"].kind, "github-token");
     }
 
@@ -391,6 +476,50 @@ mod tests {
     }
 
     #[test]
+    fn a_github_enterprise_server_is_its_host_name_and_the_login_gh_has_for_it() {
+        let config = Config::parse("github_enterprise = \"ghe.example.com\"\n").unwrap();
+        let secrets = config.all_secrets();
+        assert_eq!(
+            secrets[GITHUB_ENTERPRISE].command,
+            ["gh", "auth", "token", "--hostname", "ghe.example.com"]
+        );
+        assert_eq!(secrets[GITHUB_ENTERPRISE].kind, "github-token");
+        assert_eq!(
+            secrets["github"].command,
+            ["gh", "auth", "token", "--hostname", "github.com"]
+        );
+        let granted = config.all_granted();
+        assert_eq!(granted.last().map(String::as_str), Some(GITHUB_ENTERPRISE));
+        assert!(granted.contains(&"builtin:github".to_owned()));
+        let set = &config.all_permission_sets()[GITHUB_ENTERPRISE];
+        assert_eq!(
+            set["includes"][0]["set"].as_str(),
+            Some("builtin:github-enterprise")
+        );
+        assert_eq!(
+            set["includes"][0]["with"]["host"].as_str(),
+            Some("ghe.example.com")
+        );
+        assert_eq!(set["env"]["GH_HOST"].as_str(), Some(""));
+
+        // A login of the user's own stands.
+        let config = Config::parse(
+            "github_enterprise = \"ghe.example.com\"\n\
+             [secrets.github-enterprise]\ncommand = [\"pass\", \"ghe\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.all_secrets()[GITHUB_ENTERPRISE].command,
+            ["pass", "ghe"]
+        );
+        // Without one, nothing of it.
+        let config = Config::parse("").unwrap();
+        assert!(!config.all_secrets().contains_key(GITHUB_ENTERPRISE));
+        assert!(!config.all_granted().contains(&GITHUB_ENTERPRISE.to_owned()));
+        assert!(config.all_permission_sets().is_empty());
+    }
+
+    #[test]
     fn what_cannot_work_is_refused() {
         for (text, problem) in [
             ("grants = []", "unknown field"),
@@ -414,6 +543,27 @@ mod tests {
             ("subnet = \"10.0.0.0/16\"", "is not a /24"),
             ("subnet = \"10.0.0.7/24\"", "is not a /24"),
             ("ssh_port = 65530", "has no room"),
+            (
+                "github_enterprise = \"https://ghe.example.com\"",
+                "is not a host name",
+            ),
+            (
+                "github_enterprise = \"GHE.example.com\"",
+                "is not a host name",
+            ),
+            ("github_enterprise = \"ghe\"", "is not a host name"),
+            (
+                "github_enterprise = \"github.com\"",
+                "not a GitHub Enterprise Server",
+            ),
+            (
+                "github_enterprise = \"acme.ghe.com\"",
+                "not a GitHub Enterprise Server",
+            ),
+            (
+                "github_enterprise = \"ghe.example.com\"\n[permission_sets.github-enterprise]\ndomains = []",
+                "name yours otherwise",
+            ),
         ] {
             let error = Config::parse(text).unwrap_err();
             assert!(error.contains(problem), "{text}: {error}");

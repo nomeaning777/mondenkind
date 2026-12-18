@@ -16,8 +16,12 @@
 //! ProxyBox's transparent listeners. Links and rules are set from containers that then exit.
 //! ProxyBox's ports for this machine (the admin API, and the ones leading to the environments'
 //! SSH) are published on the loopback alone, and closed to the environments.
+//!
+//! A GitHub Enterprise Server (`github_enterprise`) is one of ProxyBox's upstreams: reached at
+//! the address it has on this machine, which is often on a private network that ProxyBox
+//! reaches no other way, and known by the certificates this machine trusts.
 
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use sha2::Digest;
@@ -46,6 +50,10 @@ const ADMIN_PORT: u16 = 9090;
 const LINK: &str = "mondenkind0";
 /// How long ProxyBox has to answer once started.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// Where ProxyBox has the certificates the GitHub Enterprise Server's is verified with, this
+/// machine's; and its own, where this machine has no bundle of them.
+const UPSTREAM_CA: &str = "/etc/mondenkind/github-enterprise-ca.pem";
+const OWN_CA: &str = "/etc/ssl/certs/ca-certificates.crt";
 
 /// The label of every container made for the environment `name`, by which they are known from
 /// others': no container without it is ever removed.
@@ -160,8 +168,46 @@ fn image(config: &Config) -> String {
         })
 }
 
+/// The GitHub Enterprise Server as ProxyBox reaches it.
+#[derive(Debug, PartialEq, Eq)]
+struct Upstream {
+    /// Its host name, which the environments use.
+    name: String,
+    /// Its address on this machine, IPv4 where it has one.
+    address: SocketAddr,
+    /// The certificates this machine trusts, PEM; none where it has no bundle of them.
+    ca: Option<String>,
+}
+
+/// The GitHub Enterprise Server of the configuration, as this machine resolves it now. None
+/// where there is none, or it has no address here.
+fn upstream(config: &Config) -> Option<Upstream> {
+    let host = config.github_enterprise.as_ref()?;
+    let addresses: Vec<SocketAddr> = match (host.as_str(), 443).to_socket_addrs() {
+        Ok(addresses) => addresses.collect(),
+        Err(_) => Vec::new(),
+    };
+    let Some(address) = addresses
+        .iter()
+        .find(|address| address.is_ipv4())
+        .or(addresses.first())
+        .copied()
+    else {
+        eprintln!(
+            "mondenkind: warning: {host}, the github_enterprise, has no address here: the environments reach it once `mondenkind local up` is run where it has one"
+        );
+        return None;
+    };
+    let ca = crate::ca::system_bundle().and_then(|path| std::fs::read_to_string(path).ok());
+    Some(Upstream {
+        name: host.clone(),
+        address,
+        ca,
+    })
+}
+
 /// `proxybox.toml`. Names are resolved by Docker's resolver, which asks this machine's.
-fn configuration(config: &Config) -> String {
+fn configuration(config: &Config, upstream: Option<&Upstream>) -> String {
     let mut text = format!(
         "# Written by `mondenkind local`.\n\
          [dns]\nlisten = [\"0.0.0.0:53\"]\nupstream = [\"127.0.0.11:53\"]\n\n\
@@ -178,6 +224,17 @@ fn configuration(config: &Config) -> String {
             "\n[[forward]]\nlisten = \"0.0.0.0:{}\"\nto = \"{}:22\"\n",
             config.port(index),
             config.slot(index).environment()
+        ));
+    }
+    if let Some(upstream) = upstream {
+        let ca = if upstream.ca.is_some() {
+            UPSTREAM_CA
+        } else {
+            OWN_CA
+        };
+        text.push_str(&format!(
+            "\n[upstreams.github-enterprise]\nname = \"{}\"\naddress = \"{}\"\nca_file = \"{ca}\"\n",
+            upstream.name, upstream.address
         ));
     }
     text
@@ -201,7 +258,7 @@ pub fn definitions(config: &Config, environments: &[Environment]) -> String {
         })
         .collect();
     let user = Table::from_iter([
-        ("permission_sets".to_owned(), list(&config.granted)),
+        ("permission_sets".to_owned(), list(&config.all_granted())),
         (
             "requestable_permission_sets".to_owned(),
             list(&config.requestable),
@@ -222,7 +279,7 @@ pub fn definitions(config: &Config, environments: &[Environment]) -> String {
     Table::from_iter([
         (
             "permission_sets".to_owned(),
-            Value::from(config.permission_sets.clone()),
+            Value::from(config.all_permission_sets()),
         ),
         (
             "users".to_owned(),
@@ -447,8 +504,10 @@ pub fn start(config: &Config, environments: &[Environment]) -> Result<(), LocalE
         docker::visibly(["pull", &image], None)?;
     }
     let id = docker::output(["image", "inspect", "--format", "{{.Id}}", &image])?;
-    let text = configuration(config);
-    let started_with = digest(&format!("{id}\n{text}"));
+    let upstream = upstream(config);
+    let text = configuration(config, upstream.as_ref());
+    let ca = upstream.and_then(|upstream| upstream.ca);
+    let started_with = digest(&format!("{id}\n{text}\n{}", ca.as_deref().unwrap_or("")));
     let label = docker::output([
         "container",
         "inspect",
@@ -457,7 +516,7 @@ pub fn start(config: &Config, environments: &[Environment]) -> Result<(), LocalE
         CONTAINER,
     ]);
     if label.ok().as_deref() != Some(&started_with) || !docker::is_running(CONTAINER) {
-        create(config, &image, &text, &started_with)?;
+        create(config, &image, &text, ca.as_deref(), &started_with)?;
     }
     // Set again however ProxyBox came to run: a container started again has none of them.
     // Without them nothing is redirected, and an environment reaches only what ProxyBox serves
@@ -507,6 +566,7 @@ fn create(
     config: &Config,
     image: &str,
     configuration: &str,
+    ca: Option<&str>,
     started_with: &str,
 ) -> Result<(), LocalError> {
     if !docker::succeeds(["network", "inspect", EGRESS]) {
@@ -554,6 +614,9 @@ fn create(
         image,
     ])?;
     docker::write(CONTAINER, "/etc/mondenkind/proxybox.toml", configuration)?;
+    if let Some(ca) = ca {
+        docker::write(CONTAINER, UPSTREAM_CA, ca)?;
+    }
     docker::output(["container", "start", CONTAINER])
         .map(|_| ())
         .map_err(|error| match error {
@@ -643,12 +706,59 @@ mod tests {
 
     #[test]
     fn every_slot_has_a_port_that_leads_to_its_ssh() {
-        let text = configuration(&Config::default());
+        let text = configuration(&Config::default(), None);
         let parsed: toml::Table = text.parse().unwrap();
         let forwards = parsed["forward"].as_array().unwrap();
         assert_eq!(forwards.len(), usize::from(SLOTS));
         assert_eq!(forwards[1]["listen"].as_str(), Some("0.0.0.0:2201"));
         assert_eq!(forwards[1]["to"].as_str(), Some("10.213.0.19:22"));
+    }
+
+    #[test]
+    fn a_github_enterprise_server_is_an_upstream_at_its_address_here() {
+        let upstream = Upstream {
+            name: "ghe.example.com".to_owned(),
+            address: "10.1.2.3:443".parse().unwrap(),
+            ca: Some("PEM".to_owned()),
+        };
+        let parsed: toml::Table = configuration(&Config::default(), Some(&upstream))
+            .parse()
+            .unwrap();
+        let declared = &parsed["upstreams"]["github-enterprise"];
+        assert_eq!(declared["name"].as_str(), Some("ghe.example.com"));
+        assert_eq!(declared["address"].as_str(), Some("10.1.2.3:443"));
+        assert_eq!(declared["ca_file"].as_str(), Some(UPSTREAM_CA));
+        // With no bundle here, ProxyBox's own authorities.
+        let upstream = Upstream {
+            ca: None,
+            ..upstream
+        };
+        let parsed: toml::Table = configuration(&Config::default(), Some(&upstream))
+            .parse()
+            .unwrap();
+        assert_eq!(
+            parsed["upstreams"]["github-enterprise"]["ca_file"].as_str(),
+            Some(OWN_CA)
+        );
+        let parsed: toml::Table = configuration(&Config::default(), None).parse().unwrap();
+        assert!(!parsed.contains_key("upstreams"));
+    }
+
+    #[test]
+    fn the_definitions_grant_the_github_enterprise_server() {
+        let config: Config = toml::from_str("github_enterprise = \"ghe.example.com\"\n").unwrap();
+        let definitions: toml::Table = definitions(&config, &[]).parse().unwrap();
+        let user = &definitions["users"][USER];
+        let granted = user["permission_sets"].as_array().unwrap();
+        assert_eq!(
+            granted.last().and_then(|set| set.as_str()),
+            Some("github-enterprise")
+        );
+        assert_eq!(
+            user["secrets"]["github-enterprise"]["kind"].as_str(),
+            Some("github-token")
+        );
+        assert!(definitions["permission_sets"]["github-enterprise"]["includes"].is_array());
     }
 
     #[test]
