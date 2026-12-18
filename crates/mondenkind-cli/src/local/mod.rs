@@ -574,8 +574,9 @@ fn default_container(environment: &Environment) -> String {
 /// Frees the environment's address for the container about to start, which Docker starts with
 /// no other on it. Where the environment's container was made the other way before, from the
 /// default image or from a `devcontainer.json`, and the repository has or lacks one since, that
-/// one has the address still: it is stopped, and kept with what is in it. A container that is
-/// not the environment's is the user's to remove.
+/// one has the address still: it is stopped, and kept with what is in it, unless it was made to
+/// be removed when it stops (`--rm`). A container that is not the environment's is the user's
+/// to remove.
 fn make_way(
     config: &Config,
     environment: &Environment,
@@ -601,8 +602,20 @@ fn make_way(
             } else {
                 "a devcontainer.json"
             };
+            let removed = docker::output([
+                "container",
+                "inspect",
+                "--format",
+                "{{.HostConfig.AutoRemove}}",
+                &id,
+            ])?;
+            let after = if removed.trim() == "true" {
+                "made with --rm, it is removed with what is in it".to_owned()
+            } else {
+                format!("what is in it is kept until `docker rm {name}`")
+            };
             eprintln!(
-                "mondenkind: warning: stopped {name}, the environment's container from {from}, which had its address; what is in it is kept until `docker rm {name}`"
+                "mondenkind: warning: stopped {name}, the environment's container from {from}, which had its address; {after}"
             );
             docker::output(["container", "stop", &id]).map(|_| ())
         }

@@ -160,8 +160,10 @@ impl Cli {
         }
     }
 
-    /// Runs it with its progress shown, and returns what it printed as its result.
-    fn run(&self, program: &str, args: &[String]) -> Result<String, LocalError> {
+    /// Runs it with its progress shown, and returns what it printed as its result. With
+    /// `sshd_added`, mondenkind added the SSH server's feature, which `--no-ssh` does without
+    /// where the image does not take it.
+    fn run(&self, program: &str, args: &[String], sshd_added: bool) -> Result<String, LocalError> {
         let start = |source| LocalError::Start {
             program: program.to_owned(),
             source,
@@ -192,7 +194,7 @@ impl Cli {
         });
         let mut why =
             why.unwrap_or_else(|| format!("{program} {} failed", args.first().map_or("", |a| a)));
-        if sshd_failed {
+        if sshd_added && sshd_failed {
             why.push_str(&format!(
                 "\nThe image does not take {SSHD_FEATURE}, which is for Debian, Ubuntu and the like: do without SSH, with --no-ssh"
             ));
@@ -200,8 +202,8 @@ impl Cli {
         Err(LocalError::Devcontainer(why))
     }
 
-    fn json(&self, args: &[String]) -> Result<Value, LocalError> {
-        result(&self.run("devcontainer", args)?)
+    fn json(&self, args: &[String], sshd_added: bool) -> Result<Value, LocalError> {
+        result(&self.run("devcontainer", args, sshd_added)?)
     }
 }
 
@@ -358,7 +360,7 @@ pub fn up(plan: &Plan<'_>, environment: &mut Environment) -> Result<Made, LocalE
         "--config".to_owned(),
         file.display().to_string(),
     ];
-    let read = cli.json(&with("read-configuration", &options))?;
+    let read = cli.json(&with("read-configuration", &options), false)?;
     let Some(Value::Object(mut configuration)) = read.get("configuration").cloned() else {
         return Err(LocalError::Devcontainer("no configuration".to_owned()));
     };
@@ -450,7 +452,7 @@ pub fn up(plan: &Plan<'_>, environment: &mut Environment) -> Result<Made, LocalE
         .map(str::to_owned),
     );
     up.push(Value::Object(features).to_string());
-    let made = cli.json(&up)?;
+    let made = cli.json(&up, plan.ssh)?;
     let text = |key: &str| made.get(key).and_then(Value::as_str).map(str::to_owned);
     environment.container = text("containerId");
     environment.user = text("remoteUser").unwrap_or_else(|| "root".to_owned());
@@ -470,7 +472,7 @@ impl Made {
     pub fn read_variables(&self, environment: &mut Environment) -> Result<(), LocalError> {
         let mut args = with("read-configuration", &self.options);
         args.push("--include-merged-configuration".to_owned());
-        let read = self.cli.json(&args)?;
+        let read = self.cli.json(&args, false)?;
         environment.variables = read
             .pointer("/mergedConfiguration/remoteEnv")
             .and_then(Value::as_object)
@@ -485,7 +487,7 @@ impl Made {
     /// that are due, in the container.
     pub fn run_commands(&self) -> Result<(), LocalError> {
         self.cli
-            .json(&with("run-user-commands", &self.options))
+            .json(&with("run-user-commands", &self.options), false)
             .map(|_| ())
     }
 }
@@ -694,7 +696,7 @@ fn compose(
         ]);
     }
     args.extend(["--profile", "*", "config", "--services"].map(str::to_owned));
-    let services = cli.run("docker", &args)?;
+    let services = cli.run("docker", &args, false)?;
     let added = paths.state.join(compose_name(&environment.name));
     super::state::write(
         &added,

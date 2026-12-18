@@ -202,6 +202,7 @@ The repository itself is not changed. `--devcontainer <file>` chooses among seve
 `--no-devcontainer` uses the default image. Where the environment's container was made the other
 way before, from the default image or from a `devcontainer.json`, `up` stops that one, which has the
 same address, and keeps it with what is in it: `docker rm` it, or `down` removes it with the rest.
+One made with `--rm` (in `runArgs`) is removed as it stops, with what is in it.
 
 `up` warns of what gives an environment more than it should have: a mounted `docker.sock`,
 `~/.ssh`, `~/.config/gh` or the like, `privileged`, an `initializeCommand`, which runs on your
