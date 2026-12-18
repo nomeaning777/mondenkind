@@ -11,6 +11,7 @@
 //! is behind ProxyBox.
 
 use std::collections::BTreeSet;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -24,6 +25,8 @@ use super::{LocalError, docker};
 
 /// An SSH server for images that bring none.
 const SSHD_FEATURE: &str = "ghcr.io/devcontainers/features/sshd:1";
+/// What the CLI's log says when the image does not take it.
+const SSHD_FAILED: &[u8] = b"(ghcr.io/devcontainers/features/sshd) failed to install";
 /// Options of `docker run`'s that would give the container another network than its own.
 const NETWORK_OPTIONS: [&str; 12] = [
     "--network",
@@ -159,15 +162,25 @@ impl Cli {
 
     /// Runs it with its progress shown, and returns what it printed as its result.
     fn run(&self, program: &str, args: &[String]) -> Result<String, LocalError> {
-        let output = self
+        let start = |source| LocalError::Start {
+            program: program.to_owned(),
+            source,
+        };
+        let mut child = self
             .command(program, args)
             .stdin(Stdio::null())
-            .stderr(Stdio::inherit())
-            .output()
-            .map_err(|source| LocalError::Start {
-                program: program.to_owned(),
-                source,
-            })?;
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(start)?;
+        let log = child.stderr.take();
+        // The log is shown as it comes, and read for whether the SSH server failed.
+        let shown = std::thread::spawn(move || {
+            log.map(|log| show(log, &mut std::io::stderr(), SSHD_FAILED))
+                .unwrap_or(false)
+        });
+        let output = child.wait_with_output().map_err(start)?;
+        let sshd_failed = shown.join().unwrap_or(false);
         let said = String::from_utf8_lossy(&output.stdout).into_owned();
         if output.status.success() {
             return Ok(said);
@@ -177,13 +190,37 @@ impl Cli {
             let text = |key: &str| result.get(key)?.as_str().map(str::to_owned);
             text("message").or_else(|| text("description"))
         });
-        Err(LocalError::Devcontainer(why.unwrap_or_else(|| {
-            format!("{program} {} failed", args.first().map_or("", |a| a))
-        })))
+        let mut why =
+            why.unwrap_or_else(|| format!("{program} {} failed", args.first().map_or("", |a| a)));
+        if sshd_failed {
+            why.push_str(&format!(
+                "\nThe image does not take {SSHD_FEATURE}, which is for Debian, Ubuntu and the like: do without SSH, with --no-ssh"
+            ));
+        }
+        Err(LocalError::Devcontainer(why))
     }
 
     fn json(&self, args: &[String]) -> Result<Value, LocalError> {
         result(&self.run("devcontainer", args)?)
+    }
+}
+
+/// Copies `log` to `to` as it comes, and returns whether `sought` was in it.
+fn show(mut log: impl Read, to: &mut impl Write, sought: &[u8]) -> bool {
+    let mut found = false;
+    // The end of what came before, for what is cut in two between reads.
+    let mut before: Vec<u8> = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = match log.read(&mut buffer) {
+            Ok(0) | Err(_) => return found,
+            Ok(read) => read,
+        };
+        let _ = to.write_all(&buffer[..read]);
+        before.extend_from_slice(&buffer[..read]);
+        found |= before.windows(sought.len()).any(|window| window == sought);
+        let keep = sought.len().saturating_sub(1).min(before.len());
+        before.drain(..before.len() - keep);
     }
 }
 
@@ -413,12 +450,7 @@ pub fn up(plan: &Plan<'_>, environment: &mut Environment) -> Result<Made, LocalE
         .map(str::to_owned),
     );
     up.push(Value::Object(features).to_string());
-    let made = cli.json(&up).map_err(|error| match error {
-        LocalError::Devcontainer(why) if plan.ssh => LocalError::Devcontainer(format!(
-            "{why}\nWhere the log above says that installing {SSHD_FEATURE} failed, the image does not take it (it is for Debian, Ubuntu and the like): do without SSH, with --no-ssh"
-        )),
-        other => other,
-    })?;
+    let made = cli.json(&up)?;
     let text = |key: &str| made.get(key).and_then(Value::as_str).map(str::to_owned);
     environment.container = text("containerId");
     environment.user = text("remoteUser").unwrap_or_else(|| "root".to_owned());
@@ -726,6 +758,26 @@ fn compose_file<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_log_is_shown_whole_and_read_for_what_is_sought() {
+        let log = b"step 1\nERROR: Feature \"SSH server\" (ghcr.io/devcontainers/features/sshd) failed to install! Look\n";
+        // Read a few bytes at a time, so that what is sought is cut in two.
+        struct Slowly<'a>(&'a [u8]);
+        impl Read for Slowly<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                let read = self.0.len().min(buffer.len()).min(7);
+                buffer[..read].copy_from_slice(&self.0[..read]);
+                self.0 = &self.0[read..];
+                Ok(read)
+            }
+        }
+        let mut shown = Vec::new();
+        assert!(show(Slowly(log), &mut shown, SSHD_FAILED));
+        assert_eq!(shown, log);
+        let other = b"Error response from daemon: failed to set up container networking\n";
+        assert!(!show(Slowly(other), &mut Vec::new(), SSHD_FAILED));
+    }
 
     fn environment() -> Environment {
         Environment::new("app", 1, "/src/app".into())
