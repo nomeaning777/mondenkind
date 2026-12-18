@@ -2,14 +2,21 @@
 //! keys, found through WSL's interop, and the configuration it reads. Nothing on Windows is
 //! written, and no private key leaves where it is.
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use sha2::Digest;
 
 use super::config::Config;
 use super::state::Environment;
+
+/// How long a program reached through WSL's interop is waited for. One that does not answer
+/// is left out, not to hold `up`, which takes the user's keys of Windows on every run.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Whether this is WSL.
 pub fn around() -> bool {
@@ -20,10 +27,16 @@ pub fn around() -> bool {
 }
 
 /// The Windows user's home, as WSL reaches it. None where WSL's interop is off.
-pub fn home() -> Option<PathBuf> {
-    let said = output(Command::new("cmd.exe").args(["/d", "/c", "echo %USERPROFILE%"]))?;
-    let here = output(Command::new("wslpath").args(["-u", &profile(&said)?]))?;
-    Some(PathBuf::from(here.trim()))
+fn home() -> Option<PathBuf> {
+    let said = output("cmd.exe", &["/d", "/c", "echo %USERPROFILE%"])?;
+    place(&output("wslpath", &["-u", &profile(&said)?])?)
+}
+
+/// The directory `wslpath` printed. None unless it is a whole path: a relative one would be
+/// read from where `up` runs, the repository, which the agents write.
+fn place(said: &str) -> Option<PathBuf> {
+    let place = PathBuf::from(said.trim());
+    place.is_absolute().then_some(place)
 }
 
 /// The user's profile directory, from what `cmd.exe` echoed: none where the variable was not
@@ -39,7 +52,7 @@ pub fn keys() -> Vec<String> {
     let mut keys: Vec<String> = home()
         .map(|home| super::inside::public_keys_in(&home.join(".ssh")))
         .unwrap_or_default();
-    if let Some(agent) = output(Command::new("ssh-add.exe").arg("-L")) {
+    if let Some(agent) = output("ssh-add.exe", &["-L"]) {
         keys.extend(super::inside::public_keys(&agent));
     }
     keys.sort();
@@ -47,16 +60,70 @@ pub fn keys() -> Vec<String> {
     keys
 }
 
-/// What `command` printed, where it ran and succeeded. Windows's programs started from a
-/// directory of WSL's say on their standard error that they start elsewhere.
-fn output(command: &mut Command) -> Option<String> {
-    let output = command
+/// What `program` printed, where it ran and succeeded in time. Windows's programs started
+/// from a directory of WSL's say on their standard error that they start elsewhere.
+fn output(program: &str, args: &[&str]) -> Option<String> {
+    match run(Command::new(program).args(args), PATIENCE) {
+        Ran::Said(said) => Some(said),
+        Ran::Failed => None,
+        Ran::Late => {
+            eprintln!(
+                "mondenkind: warning: {program} did not answer in {} seconds: the keys of Windows it was asked for are left out",
+                PATIENCE.as_secs()
+            );
+            None
+        }
+    }
+}
+
+/// How a program run with a limit to its time ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Ran {
+    /// It succeeded, having printed this.
+    Said(String),
+    /// It could not start, or failed.
+    Failed,
+    /// It was still running when the time was up, and was killed.
+    Late,
+}
+
+/// Runs `command` for no longer than `patience`.
+fn run(command: &mut Command, patience: Duration) -> Ran {
+    let deadline = Instant::now() + patience;
+    let Ok(mut child) = command
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+        .spawn()
+    else {
+        return Ran::Failed;
+    };
+    // Read aside, as whatever holds the pipe may not let go of it.
+    let (sent, said) = mpsc::channel();
+    if let Some(mut stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut text = Vec::new();
+            let _ = stdout.read_to_end(&mut text);
+            let _ = sent.send(text);
+        });
+    }
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ran::Late;
+            }
+            Err(_) => return Ran::Failed,
+        }
+    };
+    match said.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(text) if status.success() => Ran::Said(String::from_utf8_lossy(&text).into_owned()),
+        Ok(_) => Ran::Failed,
+        Err(_) => Ran::Late,
+    }
 }
 
 /// The lines before the hosts: what the host key is, as `known_hosts` has it and by its
@@ -109,6 +176,41 @@ mod tests {
         );
         assert_eq!(profile("%USERPROFILE%\r\n"), None);
         assert_eq!(profile("\r\n"), None);
+    }
+
+    #[test]
+    fn the_home_is_taken_only_as_a_whole_path() {
+        assert_eq!(
+            place("/mnt/c/Users/me\n"),
+            Some(PathBuf::from("/mnt/c/Users/me"))
+        );
+        assert_eq!(place("\n"), None);
+        assert_eq!(place(""), None);
+        assert_eq!(place("Users/me\n"), None);
+    }
+
+    #[test]
+    fn a_program_is_waited_for_no_longer_than_the_patience() {
+        let shell = |script: &str| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            command
+        };
+        let patience = Duration::from_millis(300);
+        assert_eq!(
+            run(&mut shell("echo said"), patience),
+            Ran::Said("said\n".to_owned())
+        );
+        assert_eq!(run(&mut shell("echo said; exit 7"), patience), Ran::Failed);
+        assert_eq!(
+            run(&mut Command::new("/nonexistent/program"), patience),
+            Ran::Failed
+        );
+        let started = Instant::now();
+        assert_eq!(run(&mut shell("sleep 30"), patience), Ran::Late);
+        // What it left holding its output is not waited for either.
+        assert_eq!(run(&mut shell("sleep 3 & echo said"), patience), Ran::Late);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

@@ -315,16 +315,10 @@ pub async fn run(args: LocalArgs, json: bool) -> Result<ExitCode, LocalError> {
                 for environment in answering {
                     print!("{}", windows::ssh_config(&config, environment));
                 }
-                if windows::around() {
-                    if windows::home().is_none() {
-                        eprintln!(
-                            "mondenkind: warning: Windows could not be asked for its user's public keys, WSL's interop being off: put them into `~/.ssh` here, then run `mondenkind local up` again"
-                        );
-                    } else if windows::keys().is_empty() {
-                        eprintln!(
-                            "mondenkind: warning: Windows has no public key for these to take: make one with `ssh-keygen` in PowerShell, then run `mondenkind local up` again"
-                        );
-                    }
+                if windows::around() && windows::keys().is_empty() {
+                    eprintln!(
+                        "mondenkind: warning: no public key of Windows's was found for these to take: make one with `ssh-keygen` in PowerShell, then run `mondenkind local up` again. Where WSL's interop is off, Windows cannot be asked: put the public key into `~/.ssh` here instead"
+                    );
                 }
             } else {
                 known_hosts(&paths)?;
