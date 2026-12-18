@@ -49,7 +49,7 @@ Inside an environment `mondenkind local` refuses to run: it is for the machine a
 | `mondenkind local up`                   | makes the environment of the repository you are in, or has it run again        |
 | `mondenkind local run -- <command>`     | runs a command inside, in the same directory; a shell without one              |
 | `mondenkind local ssh`                  | logs in over SSH                                                               |
-| `mondenkind local ssh-config`           | prints the environments for `~/.ssh/config`                                    |
+| `mondenkind local ssh-config`           | prints the environments for `~/.ssh/config`; `--windows`, for Windows's        |
 | `mondenkind local status`               | lists the environments, with how to log in to each                             |
 | `mondenkind local requests`             | lists what was asked for; `approve <id>`, `deny <id>` and `revoke <id>` decide |
 | `mondenkind local down`                 | removes the environment and what was approved for it; `--all` removes all      |
@@ -227,13 +227,38 @@ mondenkind local ssh-config >> ~/.ssh/config
 ssh mondenkind-app
 ```
 
-VSCode's server and the extensions of its marketplace are let through. VSCode on Windows uses the
-keys of Windows: put their public half into `~/.ssh` in WSL, then run `up` again.
+VSCode's server and the extensions of its marketplace are let through.
 
 `mondenkind local ssh` works without a key of your own, with one it makes. With `up --no-ssh`,
 also for an environment that had SSH, nobody gets in this way until the next `up` without it. A
 rule of ProxyBox's keeps them out: if ProxyBox's container was started again without `up`, an
 environment that had SSH answers again until `up` is run.
+
+### From Windows, with WSL
+
+VSCode on Windows logs in with the OpenSSH of Windows, which reads no file of WSL's. In WSL, `up`
+also lets in the public keys of your Windows user: `%USERPROFILE%\.ssh\*.pub`, and those of the
+SSH agent of Windows. The environments, for `%USERPROFILE%\.ssh\config` on Windows (in VSCode,
+**Remote-SSH: Open SSH Configuration File**):
+
+```sh
+mondenkind local ssh-config --windows
+```
+
+It names no file. The first connection asks whether to trust the environments' host key, and
+shows its fingerprint, which the lines printed say too; they also have the line to add to
+`%USERPROFILE%\.ssh\known_hosts` instead. With no key on Windows, make one in PowerShell with
+`ssh-keygen`, then run `up` again. Windows is asked through WSL's interop; with it off, put the
+public half of a key of Windows's into `~/.ssh` in WSL instead.
+
+Windows reaches the ports on `127.0.0.1` in WSL:
+
+- with WSL's networking as it is by default (NAT), unless `localhostForwarding=false` is in
+  `%USERPROFILE%\.wslconfig`;
+- with `networkingMode=mirrored`, as long as Docker's userland proxy is on, as it is unless
+  `"userland-proxy": false` is in `/etc/docker/daemon.json`.
+
+Otherwise only WSL reaches them, and VSCode in WSL (`code .` there) is the way in.
 
 ## How it works
 
@@ -293,6 +318,7 @@ The containers, networks and volumes are named `mondenkind-local-*` and carry th
 | ------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
 | `is not running`, after a reboot                        | `mondenkind local up`                                                                                        |
 | connections fail, also to what is allowed               | `mondenkind local up`: ProxyBox's container or the environment's was started again without it                |
+| `REMOTE HOST IDENTIFICATION HAS CHANGED`, on Windows    | the host key was made anew: `ssh-keygen -R mondenkind-local` in PowerShell, and connect again                |
 | `ProxyBox, started from the image …, has ended`         | its last words follow; an `unknown field` is an image older than the CLI: see `proxybox_image`               |
 | GitHub answers with a 502                               | `gh auth token` fails on your machine, or the resident process is gone: `mondenkind local status` says which |
 | `the definitions changed while its value was asked for` | try again: an `up` or a `down` came in between                                                               |

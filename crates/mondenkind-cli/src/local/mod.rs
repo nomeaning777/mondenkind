@@ -34,6 +34,7 @@ mod proxybox;
 mod requests;
 mod resident;
 mod state;
+mod windows;
 
 use config::Config;
 use inside::AgentDir;
@@ -76,7 +77,12 @@ pub enum LocalCommand {
         command: Vec<String>,
     },
     /// Print the environments for `~/.ssh/config`, as hosts named `mondenkind-<name>`.
-    SshConfig,
+    SshConfig {
+        /// For the OpenSSH of the Windows around WSL, which VSCode there uses: for
+        /// `%USERPROFILE%\.ssh\config`, with no path of WSL's in it.
+        #[arg(long)]
+        windows: bool,
+    },
     /// List the environments.
     #[command(visible_alias = "ls")]
     Status,
@@ -300,11 +306,31 @@ pub async fn run(args: LocalArgs, json: bool) -> Result<ExitCode, LocalError> {
                 &command,
             ));
         }
-        LocalCommand::SshConfig => {
+        LocalCommand::SshConfig { windows } => {
             let config = Config::applied(&paths)?;
-            known_hosts(&paths)?;
-            for environment in paths.load()?.iter().filter(|e| e.ssh) {
-                print!("{}", ssh_config(&config, &paths, environment));
+            let environments = paths.load()?;
+            let answering = environments.iter().filter(|e| e.ssh);
+            if windows {
+                print!("{}", windows::preamble(&host_key(&paths)?));
+                for environment in answering {
+                    print!("{}", windows::ssh_config(&config, environment));
+                }
+                if windows::around() {
+                    if windows::home().is_none() {
+                        eprintln!(
+                            "mondenkind: warning: Windows could not be asked for its user's public keys, WSL's interop being off: put them into `~/.ssh` here, then run `mondenkind local up` again"
+                        );
+                    } else if windows::keys().is_empty() {
+                        eprintln!(
+                            "mondenkind: warning: Windows has no public key for these to take: make one with `ssh-keygen` in PowerShell, then run `mondenkind local up` again"
+                        );
+                    }
+                }
+            } else {
+                known_hosts(&paths)?;
+                for environment in answering {
+                    print!("{}", ssh_config(&config, &paths, environment));
+                }
             }
         }
         LocalCommand::Status => status(&paths, json)?,
@@ -875,14 +901,19 @@ fn ssh_options(paths: &Paths, known_hosts: &Path) -> Vec<String> {
     options
 }
 
-/// The file that says the environments' host key, written anew.
-fn known_hosts(paths: &Paths) -> Result<PathBuf, LocalError> {
+/// The public half of the environments' host key, made the first time.
+fn host_key(paths: &Paths) -> Result<String, LocalError> {
     inside::host_key(paths)?;
     let public = paths.state.join("ssh_host_key.pub");
-    let key = std::fs::read_to_string(&public).map_err(|source| LocalError::Read {
+    std::fs::read_to_string(&public).map_err(|source| LocalError::Read {
         path: public,
         source,
-    })?;
+    })
+}
+
+/// The file that says the environments' host key, written anew.
+fn known_hosts(paths: &Paths) -> Result<PathBuf, LocalError> {
+    let key = host_key(paths)?;
     let path = paths.state.join("known_hosts");
     state::write(&path, format!("mondenkind-local {key}").as_bytes())?;
     Ok(path)

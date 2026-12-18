@@ -24,10 +24,9 @@ impl Notifier {
     /// What this machine has. None on a machine without a desktop, say: the requests are then
     /// decided with `mondenkind local requests` alone.
     pub fn find() -> Option<Self> {
-        let version = std::fs::read_to_string("/proc/version").unwrap_or_default();
         Self::choose(
             cfg!(target_os = "macos"),
-            version.to_ascii_lowercase().contains("microsoft"),
+            super::windows::around(),
             |program| crate::setup::which(program).is_some(),
         )
     }

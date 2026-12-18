@@ -472,11 +472,14 @@ pub fn own_key(paths: &Paths) -> PathBuf {
 }
 
 /// The public keys that log in: the user's, and the one made for this, which is made when
-/// they have none.
+/// they have none. In WSL also those of the Windows user, for VSCode there.
 pub fn authorized_keys(paths: &Paths) -> Result<Vec<String>, LocalError> {
     let mut keys = users_keys(paths);
     if keys.is_empty() {
         key(paths, "ssh_key", "mondenkind local")?;
+    }
+    if super::windows::around() {
+        keys.extend(super::windows::keys());
     }
     if let Ok(own) = std::fs::read_to_string(own_key(paths).with_extension("pub")) {
         keys.extend(public_keys(&own));
@@ -486,14 +489,7 @@ pub fn authorized_keys(paths: &Paths) -> Result<Vec<String>, LocalError> {
 
 /// The user's own public keys: `~/.ssh/*.pub`, and those their agent holds.
 pub fn users_keys(paths: &Paths) -> Vec<String> {
-    let mut keys: Vec<String> = std::fs::read_dir(paths.home.join(".ssh"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|e| e == "pub"))
-        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-        .flat_map(|text| public_keys(&text))
-        .collect();
+    let mut keys = public_keys_in(&paths.home.join(".ssh"));
     let agent = std::process::Command::new("ssh-add").arg("-L").output();
     if let Ok(agent) = agent
         && agent.status.success()
@@ -505,9 +501,21 @@ pub fn users_keys(paths: &Paths) -> Vec<String> {
     keys
 }
 
+/// The public keys of the `*.pub` files in `dir`.
+pub fn public_keys_in(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "pub"))
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .flat_map(|text| public_keys(&text))
+        .collect()
+}
+
 /// The lines of `text` that are public keys a server takes. Certificates are none: what they
 /// let in is up to who signed them.
-fn public_keys(text: &str) -> Vec<String> {
+pub fn public_keys(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
         .filter(|line| {
