@@ -76,6 +76,17 @@ pub fn open(
     let port = config.port(environment.slot);
     let remote = format!("ssh-remote+{host}");
     let on_windows = windows::around();
+    if on_windows
+        && let Some(argument) = [editor.program, "--remote", &remote, folder]
+            .into_iter()
+            .find(|argument| !cmd_takes_as_is(argument))
+    {
+        return Err(LocalError::NotForCmd {
+            argument: argument.to_owned(),
+            title: editor.title,
+            host,
+        });
+    }
     let (configured, file, add) = if on_windows {
         (
             windows::ssh_destination(&host),
@@ -151,6 +162,18 @@ pub fn open(
     Ok(())
 }
 
+/// Whether `cmd.exe` takes `argument` as it is, as part of a command line: letters and digits,
+/// of any script, and `/ . _ - +`. Nothing is escaped for it. Its rules for quotes, carets and
+/// percent signs differ from those of the programs it runs; a folder of the environment, which
+/// an agent there may name, would otherwise run commands of Windows. A space is left out with
+/// the rest, as a space through WSL, `cmd.exe` and the editor's script has not been tried.
+fn cmd_takes_as_is(argument: &str) -> bool {
+    !argument.is_empty()
+        && argument
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'))
+}
+
 /// Where OpenSSH takes `host` to, by its configuration: the host name and the port of `ssh
 /// -G`'s answer. None where it could not be asked.
 pub fn destination(command: &mut Command) -> Option<(String, u16)> {
@@ -188,6 +211,39 @@ mod tests {
         assert_eq!(find("cursor").unwrap().program, "cursor");
         assert_eq!(find("vscode").unwrap(), find("code").unwrap());
         assert!(matches!(find("vim"), Err(LocalError::UnknownEditor(name)) if name == "vim"));
+    }
+
+    #[test]
+    fn cmd_is_handed_letters_digits_and_a_few_marks_alone() {
+        for fine in [
+            "cursor",
+            "--remote",
+            "ssh-remote+mondenkind-my_app.2",
+            "/workspaces/app/src/日本語のディレクトリ",
+            "/workspaces/Ünïcödé/c++",
+        ] {
+            assert!(cmd_takes_as_is(fine), "{fine}");
+        }
+        for not in [
+            "/workspaces/a&calc",
+            "/workspaces/a|calc",
+            "/workspaces/a^b",
+            "/workspaces/%PATH%",
+            "/workspaces/a\"b",
+            "/workspaces/a b",
+            "/workspaces/a<b",
+            "/workspaces/a>b",
+            "/workspaces/(a)",
+            "/workspaces/a!b",
+            "/workspaces/a,b;c=d",
+            "/workspaces/a\tb",
+            "/workspaces/a\nb",
+            "/workspaces/a\\b",
+            "/workspaces/a\u{FF06}b",
+            "",
+        ] {
+            assert!(!cmd_takes_as_is(not), "{not}");
+        }
     }
 
     #[test]

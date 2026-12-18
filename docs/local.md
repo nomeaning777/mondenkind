@@ -322,7 +322,9 @@ Test-NetConnection 127.0.0.1 -Port 2200   # TcpTestSucceeded is True where it do
 Where it does not, VSCode in WSL (`code .` there) is the way in.
 
 In WSL, `mondenkind local editor` opens the editor of Windows, which finds the environment by the
-hosts of `ssh-config --windows` in `%USERPROFILE%\.ssh\config`.
+hosts of `ssh-config --windows` in `%USERPROFILE%\.ssh\config`. It goes through `cmd.exe`, which
+is handed letters, digits and `/ . _ - +` alone: a folder with any other character, a space
+among them, is refused, and is opened from the editor's Remote-SSH instead.
 
 ## How it works
 
