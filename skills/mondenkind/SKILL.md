@@ -165,6 +165,15 @@ names (`user:<name>`, or the members of `group:<name>`) has not stored it, or ha
 tell the user which owner it is. If a GitHub request that names no repository (GraphQL) must
 go to a particular account, set `GH_TOKEN=mondenkind-injected:<account>` for that command.
 
+A GitHub Enterprise Server, a company's own GitHub at a host other than github.com, takes a token
+that only the user can provide: when its host does not resolve or is refused, do not ask for the
+host with `--read` or `--domain`; tell the user. In an environment of `mondenkind local`, they
+add `github_enterprise = "<host>"` to `~/.config/mondenkind/local.toml` on their machine and run
+`mondenkind local up`; elsewhere, whoever runs ProxyBox grants `builtin:github-enterprise` for
+the host. Then `git` reaches it over HTTPS, and `gh` in its repositories. `gh api` may go to the
+server wherever it is run, in a repository of github.com's too: give it `--hostname github.com`
+or `--hostname <host>` to say which.
+
 PagerDuty's REST API (`builtin:pagerduty`): ProxyBox puts the owner's token into requests to
 `api.pagerduty.com` and `api.eu.pagerduty.com`, and `mondenkind env` sets
 `PAGERDUTY_TOKEN=mondenkind-injected`. Use it as the API key: `Authorization: Token

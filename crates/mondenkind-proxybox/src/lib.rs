@@ -18,6 +18,7 @@ pub mod duration;
 pub mod egress;
 pub mod env_log;
 pub mod environment_names;
+pub mod forward;
 pub mod gcp;
 pub mod github;
 pub mod github_login;
@@ -43,6 +44,7 @@ pub mod service_accounts;
 pub mod skills;
 pub mod ssh;
 pub mod state;
+pub mod supplies;
 pub mod tailnet;
 #[cfg(test)]
 mod temporary_tests;

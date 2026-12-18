@@ -235,7 +235,9 @@ impl Definitions {
                             !spec.readable
                                 && matches!(
                                     spec.source,
-                                    SecretSource::File(_) | SecretSource::Issued
+                                    SecretSource::File(_)
+                                        | SecretSource::Issued
+                                        | SecretSource::Supplied
                                 )
                         });
                         if unreadable {
@@ -276,6 +278,7 @@ const KIND_EGRESS: &str = "egress";
 const KIND_CLOUDSQL: &str = "cloudsql";
 const SOURCE_FILE: &str = "file";
 const SOURCE_ISSUED: &str = "issued";
+const SOURCE_SUPPLIED: &str = "supplied";
 const MODE_GRANTED: &str = "granted";
 const MODE_REQUESTABLE: &str = "requestable";
 const MODE_SELECTABLE: &str = "selectable";
@@ -527,6 +530,7 @@ pub(crate) fn replace(
             let (source_kind, source) = match &spec.source {
                 SecretSource::File(path) => (SOURCE_FILE, path.to_string_lossy().into_owned()),
                 SecretSource::Issued => (SOURCE_ISSUED, String::new()),
+                SecretSource::Supplied => (SOURCE_SUPPLIED, String::new()),
                 // Owners' own secrets live in their own table, not among the definitions.
                 SecretSource::Stored { .. } => continue,
             };
@@ -869,6 +873,7 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
             let source = match source_kind.as_str() {
                 SOURCE_FILE => SecretSource::File(PathBuf::from(source)),
                 SOURCE_ISSUED => SecretSource::Issued,
+                SOURCE_SUPPLIED => SecretSource::Supplied,
                 other => {
                     return Err(corrupt("secrets", format!("unknown source kind {other:?}")));
                 }
@@ -1411,6 +1416,13 @@ mod tests {
                             source: SecretSource::Issued,
                             description: String::new(), readable: false, },
                     ),
+                    (
+                        SecretName::new("cloud-token").unwrap(),
+                        SecretSpec {
+                            kind: SecretKind::Opaque,
+                            source: SecretSource::Supplied,
+                            description: String::new(), readable: false, },
+                    ),
                 ]),
             )]),
         };
@@ -1487,7 +1499,7 @@ mod tests {
             policy
                 .declared_secrets(&Principal::Group(GroupId::new("infra").unwrap()))
                 .count(),
-            3
+            4
         );
         // `dev` names infra; alice, its owner, draws on infra and on shared.
         let dev = policy

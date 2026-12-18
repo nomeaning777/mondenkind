@@ -1,8 +1,8 @@
 //! A small client for the environment API: JSON in, JSON out, errors as the API reports them.
 
 use bytes::Bytes;
-use http::header::CONTENT_TYPE;
-use http::{Method, Request, StatusCode, Uri};
+use http::header::{AUTHORIZATION, CONTENT_TYPE};
+use http::{HeaderValue, Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::Client as HyperClient;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -107,6 +107,8 @@ fn path_segment(text: &str) -> String {
 pub struct Client {
     endpoint: Uri,
     http: HyperClient<HttpConnector, Full<Bytes>>,
+    /// `Bearer <token>`, for the admin API; marked sensitive, so that `Debug` hides it.
+    authorization: Option<HeaderValue>,
 }
 
 impl Client {
@@ -114,7 +116,17 @@ impl Client {
         Self {
             endpoint,
             http: HyperClient::builder(TokioExecutor::new()).build_http(),
+            authorization: None,
         }
+    }
+
+    /// The same, showing the admin API's `token` with every call.
+    pub fn with_token(mut self, token: &str) -> Result<Self, ClientError> {
+        let mut value = HeaderValue::try_from(format!("Bearer {token}"))
+            .map_err(|error| ClientError::Request(error.into()))?;
+        value.set_sensitive(true);
+        self.authorization = Some(value);
+        Ok(self)
     }
 
     pub async fn environment(&self) -> Result<api::Environment, ClientError> {
@@ -573,18 +585,71 @@ impl Client {
             .await
     }
 
+    /// Approves request `id` as `by`, on the admin API; for `expires_in`, or with no expiry.
+    pub async fn approve_as(
+        &self,
+        id: &str,
+        body: &api::ApproveRequest,
+    ) -> Result<api::PermissionRequest, ClientError> {
+        let path = format!("/requests/{}/approve", path_segment(id));
+        self.call(Method::POST, &path, Some(body)).await
+    }
+
+    /// Denies request `id`, on the admin API.
+    pub async fn deny_as(
+        &self,
+        id: &str,
+        body: &api::DenyRequest,
+    ) -> Result<api::PermissionRequest, ClientError> {
+        let path = format!("/requests/{}/deny", path_segment(id));
+        self.call(Method::POST, &path, Some(body)).await
+    }
+
+    /// Withdraws the approval of request `id`, on the admin API.
+    pub async fn revoke_as(
+        &self,
+        id: &str,
+        body: &api::RevokeRequest,
+    ) -> Result<api::PermissionRequest, ClientError> {
+        let path = format!("/requests/{}/revoke", path_segment(id));
+        self.call(Method::POST, &path, Some(body)).await
+    }
+
+    /// Replaces every definition with those of `toml`, a definitions file, on the admin API.
+    pub async fn apply_definitions(
+        &self,
+        toml: String,
+    ) -> Result<api::DefinitionsSummary, ClientError> {
+        let request = Request::builder()
+            .method(Method::PUT)
+            .header(CONTENT_TYPE, "application/toml");
+        self.send(request, "/definitions", toml.into()).await
+    }
+
+    /// The supplied secrets requests wait for now, on the admin API; held by ProxyBox for
+    /// `wait` at most while there is none.
+    pub async fn wanted_supplies(
+        &self,
+        wait: std::time::Duration,
+    ) -> Result<api::Supplies, ClientError> {
+        let request = Request::builder().header("prefer", format!("wait={}", wait.as_secs()));
+        self.send(request, "/supplies", Bytes::new()).await
+    }
+
+    /// Answers for a supplied secret (`user:alice/github`), on the admin API.
+    pub async fn supply(&self, secret: &str, body: &api::Supply) -> Result<(), ClientError> {
+        let path: Vec<String> = secret.split('/').map(path_segment).collect();
+        let path = format!("/supplies/{}", path.join("/"));
+        self.call(Method::PUT, &path, Some(body)).await
+    }
+
     async fn call<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,
         body: Option<&impl Serialize>,
     ) -> Result<T, ClientError> {
-        let uri = format!(
-            "{}{}{path}",
-            self.endpoint.to_string().trim_end_matches('/'),
-            api::VERSION_PREFIX
-        );
-        let mut request = Request::builder().method(method).uri(uri);
+        let mut request = Request::builder().method(method);
         let body = match body {
             Some(body) => {
                 request = request.header(CONTENT_TYPE, "application/json");
@@ -592,6 +657,24 @@ impl Client {
             }
             None => Bytes::new(),
         };
+        self.send(request, path, body).await
+    }
+
+    /// Sends `request` to `path` under the API prefix, and reads what it is answered with.
+    async fn send<T: DeserializeOwned>(
+        &self,
+        request: http::request::Builder,
+        path: &str,
+        body: Bytes,
+    ) -> Result<T, ClientError> {
+        let mut request = request.uri(format!(
+            "{}{}{path}",
+            self.endpoint.to_string().trim_end_matches('/'),
+            api::VERSION_PREFIX
+        ));
+        if let Some(authorization) = &self.authorization {
+            request = request.header(AUTHORIZATION, authorization);
+        }
         let request = request
             .body(Full::new(body))
             .map_err(ClientError::Request)?;
@@ -611,7 +694,9 @@ impl Client {
             .map_err(ClientError::Body)?
             .to_bytes();
         if status.is_success() {
-            serde_json::from_slice(&bytes).map_err(|_| ClientError::Unexpected { status })
+            // An answer with nothing to say (204) reads as `()`.
+            let bytes: &[u8] = if bytes.is_empty() { b"null" } else { &bytes };
+            serde_json::from_slice(bytes).map_err(|_| ClientError::Unexpected { status })
         } else {
             match serde_json::from_slice::<api::Error>(&bytes) {
                 Ok(error) => Err(ClientError::Api { status, error }),

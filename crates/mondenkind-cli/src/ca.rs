@@ -47,7 +47,9 @@ pub enum CaError {
         #[source]
         source: std::io::Error,
     },
-    #[error("no system certificate store found (looked for {0})")]
+    #[error(
+        "no system certificate store found (looked for {0}); install the ca-certificates package, or put it into the environment's image"
+    )]
     NoSystemStore(String),
     #[error("{command} failed: {detail}")]
     SystemStore { command: String, detail: String },
@@ -111,6 +113,11 @@ pub fn locate() -> Option<Installed> {
         .find(|files| files.ca.is_file() && files.bundle.is_file())
 }
 
+/// The system's bundle of the certificates it trusts, where it has one.
+pub fn system_bundle() -> Option<&'static Path> {
+    SYSTEM_BUNDLES.iter().map(Path::new).find(|p| p.is_file())
+}
+
 /// Writes the CA and the bundle into `dir`, and into the system store when `system` is set.
 pub fn install(pem: &str, dir: &Path, system: bool) -> Result<Installed, CaError> {
     let system = if system {
@@ -118,8 +125,7 @@ pub fn install(pem: &str, dir: &Path, system: bool) -> Result<Installed, CaError
     } else {
         None
     };
-    let base = SYSTEM_BUNDLES.iter().map(Path::new).find(|p| p.is_file());
-    let mut installed = install_in(pem, dir, base)?;
+    let mut installed = install_in(pem, dir, system_bundle())?;
     installed.system = system;
     installed.nss = install_in_nss(&installed.ca)?;
     Ok(installed)

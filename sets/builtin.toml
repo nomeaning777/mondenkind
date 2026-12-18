@@ -263,6 +263,35 @@ inject = [
 env = { GH_HOST = "${host}", GH_ENTERPRISE_TOKEN = "mondenkind-injected" }
 gitconfig = { "url.https://${host}/.insteadOf" = "git@${host}:" }
 
+# VSCode working in the environment: its server, which Remote-SSH and Dev Containers download
+# inside, and the marketplace's extensions. The one POST is the marketplace's search. What an
+# extension then reaches itself is not here.
+[permission_sets.vscode]
+description = "VSCode's server and extensions, fetched by an environment VSCode is connected to"
+max_request_duration = "8h"
+http = [
+  { domain = "update.code.visualstudio.com", methods = ["GET", "HEAD"] },
+  { domain = "vscode.download.prss.microsoft.com", methods = ["GET", "HEAD"] },
+  { domain = "main.vscode-cdn.net", methods = ["GET", "HEAD"] },
+  { domain = "marketplace.visualstudio.com", methods = ["GET", "HEAD"] },
+  { domain = "marketplace.visualstudio.com", methods = ["POST"], paths = ["/_apis/public/gallery/extensionquery"] },
+  { domain = "*.gallery.vsassets.io", methods = ["GET", "HEAD"] },
+  { domain = "*.gallerycdn.vsassets.io", methods = ["GET", "HEAD"] },
+]
+
+# Coding agents that were logged in to inside the environment, which keeps the login itself:
+# the hosts they log in at and talk to, whole. Where ProxyBox is to hold the credential
+# instead, docs/claude-code.md has the sets.
+[permission_sets.claude-code]
+description = "Claude Code, logged in to inside: Anthropic's API, its login and its updates"
+max_request_duration = "8h"
+domains = ["api.anthropic.com", "claude.ai", "platform.claude.com", "downloads.claude.ai"]
+
+[permission_sets.codex]
+description = "Codex, logged in to inside: OpenAI's API and its login"
+max_request_duration = "8h"
+domains = ["api.openai.com", "auth.openai.com", "chatgpt.com"]
+
 # PagerDuty's REST API with a token ProxyBox puts into the requests: of the owner's secret named
 # `pagerduty` (`token` names another), a person's sign-in (pagerduty-user) when a user keeps
 # it, the App's own token (pagerduty-app) when a group does. The environment has a

@@ -17,6 +17,7 @@ mod dotenv;
 mod endpoint;
 mod google_login;
 mod jks;
+mod local;
 mod loopback;
 mod mcp_setup;
 mod pagerduty_login;
@@ -149,6 +150,10 @@ enum Command {
     /// systemd services, the git configuration and the skills for the user, and a service
     /// that does it all again at boot. Idempotent.
     Setup(setup::SetupArgs),
+    /// For people, on their own machine with Docker: environments of containers, behind a
+    /// ProxyBox that runs beside them. `up` makes one for the repository this directory is
+    /// in, `run` runs a command in it, and what it asks for is approved here.
+    Local(local::LocalArgs),
     /// For people, from their own devices on the tailnet: the secrets you keep, yours and
     /// your groups', which environments holding a set that names them get, and the requests
     /// from the environments you approve for. Talks to ProxyBox's user API (--api, or
@@ -488,6 +493,8 @@ enum Error {
     SshAgent(#[from] ssh::AgentError),
     #[error(transparent)]
     User(#[from] user::UserError),
+    #[error(transparent)]
+    Local(#[from] local::LocalError),
     #[error("--timeout {0:#} is not a positive duration")]
     Timeout(Span),
     #[error(transparent)]
@@ -583,6 +590,10 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         print!("{}", user::run(args, cli.json).await?);
         return Ok(ExitCode::SUCCESS);
     }
+    // And `local` is for the machine around its environments, which makes their ProxyBox.
+    if let Command::Local(args) = cli.command {
+        return Ok(local::run(args, cli.json).await?);
+    }
     let endpoint = endpoint::discover(cli.api.as_deref())?;
     if let Command::Relay(args) = cli.command {
         tracing_subscriber::fmt()
@@ -606,7 +617,9 @@ async fn run(cli: Cli) -> Result<ExitCode, Error> {
         return Ok(ExitCode::SUCCESS);
     }
     match cli.command {
-        Command::Relay(_) | Command::Watch(_) | Command::User(_) => unreachable!("handled above"),
+        Command::Relay(_) | Command::Watch(_) | Command::User(_) | Command::Local(_) => {
+            unreachable!("handled above")
+        }
         Command::Env(args) => {
             let variables = env_variables(&client, &endpoint, &args).await?;
             if let Some(path) = &args.into {
