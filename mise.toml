@@ -3,7 +3,7 @@ actionlint = "1.7.12"
 # cargo-deny and govulncheck look for known vulnerabilities in the dependencies (rust-vuln and
 # go-vuln below); yq reads govulncheck's findings and govulncheck.toml for go-vuln.
 cargo-deny = "0.22.3"
-dprint = "0.66.1"
+dprint = "0.67.1"
 # The Dockerfile's Go image, which releases are built with, names the same version; change
 # both together (dockerfile-versions below fails while they differ).
 go = "1.27.5"
@@ -15,7 +15,7 @@ pre-commit = "4.7.0"
 # is, would otherwise get a toolchain without them. The Dockerfile's Rust image, which releases
 # are built with, names the same version; change both together.
 rust = { version = "1.100.1", components = "clippy,rustfmt" }
-yq = "4.54.3"
+yq = "4.55.1"
 zizmor = "1.33.1"
 
 [settings]
