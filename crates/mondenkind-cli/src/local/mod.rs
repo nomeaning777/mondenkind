@@ -29,6 +29,7 @@ mod config;
 mod devcontainer;
 mod docker;
 mod editor;
+mod herdr;
 mod inside;
 mod notify;
 mod proxybox;
@@ -86,6 +87,16 @@ pub enum LocalCommand {
         editor: String,
         #[command(flatten)]
         which: Which,
+    },
+    /// Open an environment in herdr, the terminal workspace for agents, as a remote machine:
+    /// `herdr --remote mondenkind-<name>`, at the host `ssh-config` names, which the SSH
+    /// configuration is to have. herdr puts its server into the environment over SSH.
+    Herdr {
+        #[command(flatten)]
+        which: Which,
+        /// herdr's own arguments, after `--`: `-- --session agents`.
+        #[arg(last = true, value_name = "ARGS")]
+        args: Vec<String>,
     },
     /// Print the environments for `~/.ssh/config`, as hosts named `mondenkind-<name>`.
     SshConfig {
@@ -287,14 +298,19 @@ pub enum LocalError {
     #[error("{0:?} is no editor known here: code, code-insiders, cursor, windsurf or codium")]
     UnknownEditor(String),
     #[error(
-        "{file} does not take {host} to port {port} of this machine, as the editor's Remote-SSH needs: add what `{add}` prints there (in place of an earlier {host}, where it has one), then run this again"
+        "{file} does not take {host} to port {port} of this machine, as {needs} needs: add what `{add}` prints there (in place of an earlier {host}, where it has one), then run this again"
     )]
     NoSshHost {
         host: String,
         port: u16,
         file: &'static str,
         add: &'static str,
+        needs: &'static str,
     },
+    #[error(
+        "herdr is not on the PATH here: install it (https://herdr.dev/tui/docs/install/), then run this again"
+    )]
+    NoHerdr,
     #[error("{program} cannot be run{where_}: install {title}, with `{program}` on the PATH")]
     NoEditor {
         title: &'static str,
@@ -365,6 +381,22 @@ pub async fn run(args: LocalArgs, json: bool) -> Result<ExitCode, LocalError> {
                 known_hosts(&paths)?;
             }
             editor::open(&config, environment, editor, &folder_of(environment))?;
+        }
+        LocalCommand::Herdr { which, args } => {
+            let config = Config::applied(&paths)?;
+            let environments = paths.load()?;
+            let environment = choose(&environments, &which)?;
+            if !environment
+                .container
+                .as_deref()
+                .is_some_and(docker::is_running)
+            {
+                return Err(LocalError::NotUp(environment.name.clone()));
+            }
+            // What the hosts of `ssh-config` say to know the environments by: herdr checks
+            // the host's key strictly.
+            known_hosts(&paths)?;
+            return Err(herdr::open(&config, environment, &args));
         }
         LocalCommand::SshConfig { windows } => {
             let config = Config::applied(&paths)?;

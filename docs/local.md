@@ -50,6 +50,7 @@ Inside an environment `mondenkind local` refuses to run: it is for the machine a
 | `mondenkind local run -- <command>`     | runs a command inside, in the same directory; a shell without one              |
 | `mondenkind local ssh`                  | logs in over SSH                                                               |
 | `mondenkind local editor cursor`        | opens the environment in Cursor, or `code`, `windsurf` and the like, over SSH  |
+| `mondenkind local herdr`                | opens the environment in herdr, as a remote machine of its, over SSH           |
 | `mondenkind local ssh-config`           | prints the environments for `~/.ssh/config`; `--windows`, for Windows's        |
 | `mondenkind local status`               | lists the environments, with how to log in to each                             |
 | `mondenkind local requests`             | lists what was asked for; `approve <id>`, `deny <id>` and `revoke <id>` decide |
@@ -330,6 +331,38 @@ In WSL, `mondenkind local editor` opens the editor of Windows, which finds the e
 hosts of `ssh-config --windows` in `%USERPROFILE%\.ssh\config`. It goes through `cmd.exe`, which
 is handed letters, digits and `/ . _ - +` alone: a folder with any other character, a space
 among them, is refused, and is opened from the editor's Remote-SSH instead.
+
+### herdr
+
+[herdr](https://herdr.dev) opens an environment as a remote machine of its, with the host
+`ssh-config` prints:
+
+```sh
+mondenkind local herdr                     # herdr --remote mondenkind-<name>
+mondenkind local herdr -- --session agents # with arguments of herdr's own
+```
+
+Where `~/.ssh/config` does not have the host, it says so and changes nothing. The first time, herdr
+asks to install its server in the environment, at `~/.local/bin/herdr`: it sends the herdr you run,
+or one it downloads on your machine, over SSH, so the environment fetches nothing for it. It is
+installed again after `down`. For herdr's sidebar, once it is installed there:
+
+```sh
+herdr machine add mondenkind-<name> --label <name>
+```
+
+In WSL, it is the herdr of WSL, in the terminal you run it in. By herdr's documentation, herdr on
+Windows takes the hosts of `ssh-config --windows` the same way, with `herdr machine add`.
+
+Inside, herdr asks `herdr.dev` for its updates and for the rules it knows agents by; an environment
+is refused it (`env-log` shows it), and goes on without them. A set of your own with
+`domains = ["herdr.dev"]` lets it through; `[update]` with `version_check = false` and
+`manifest_check = false` in `~/.config/herdr/config.toml` inside stops the asking.
+
+`mondenkind local run -- ~/.local/bin/herdr integration install claude` (and `codex`) adds herdr's
+hooks to the agents' settings, which the local environments share. With `[mounts]`, these are
+your machine's `~/.claude` and `~/.codex`, whose Claude Code and Codex then have a hook at a path of
+the environments', which is not there.
 
 ## How it works
 

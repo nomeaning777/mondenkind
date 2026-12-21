@@ -120,6 +120,7 @@ pub fn open(
                 port,
                 file,
                 add,
+                needs: "the editor's Remote-SSH",
             });
         }
         Some(_) => {}
@@ -214,7 +215,7 @@ pub fn parse_destination(said: &str) -> Option<(String, u16)> {
 
 /// Whether OpenSSH's destination is the environment's port on this machine's loopback, as
 /// `ssh-config` writes it. A host it has no entry for is its own name, at port 22.
-fn leads_to((hostname, port): &(String, u16), expected: u16) -> bool {
+pub fn leads_to((hostname, port): &(String, u16), expected: u16) -> bool {
     *port == expected && ["localhost", "127.0.0.1"].contains(&hostname.as_str())
 }
 
