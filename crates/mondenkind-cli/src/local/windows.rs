@@ -160,14 +160,18 @@ pub fn preamble(host_key: &str) -> String {
 
 /// An environment, for the OpenSSH of Windows: with no path of WSL's, which it cannot read.
 /// Windows reaches the ports of WSL's loopback on its own, and its OpenSSH tries its user's
-/// keys of itself.
+/// keys of itself. It is handed nothing of Windows's, as the hosts of WSL are not.
 pub fn ssh_config(config: &Config, environment: &Environment) -> String {
-    format!(
+    let mut text = format!(
         "Host mondenkind-{}\n  HostName 127.0.0.1\n  Port {}\n  User {}\n  HostKeyAlias mondenkind-local\n",
         environment.name,
         config.port(environment.slot),
         environment.user
-    )
+    );
+    for option in super::NOT_FORWARDED {
+        text.push_str(&format!("  {}\n", option.replacen('=', " ", 1)));
+    }
+    text
 }
 
 /// A public key's fingerprint as OpenSSH shows it: `SHA256:` and the digest of the key, in
@@ -280,7 +284,7 @@ mod tests {
         assert_eq!(
             text,
             "Host mondenkind-app\n  HostName 127.0.0.1\n  Port 2202\n  User dev\n  \
-             HostKeyAlias mondenkind-local\n"
+             HostKeyAlias mondenkind-local\n  ForwardAgent no\n  ForwardX11 no\n"
         );
         let preamble = preamble(
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJkaA1b2rh++y1Qivf5cy0FVaqkTDDtK7aXEBqMrqKT1 x\n",

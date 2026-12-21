@@ -270,8 +270,10 @@ mondenkind local ssh-config >> ~/.ssh/config
 ssh mondenkind-app
 ```
 
-OpenSSH takes the first value it finds for a setting: where the file has a `Host *` that sets
-`User` or `Port`, put these hosts before it.
+OpenSSH takes the first value it finds for a setting, so put these hosts before any `Host *` of
+the file. They hand an environment neither your SSH agent nor your X display (`ForwardAgent no`,
+`ForwardX11 no`), and a `Host *` before them that does wins, as it does with its `User` or `Port`.
+Where the file already has hosts that `ssh-config` printed, put what it prints now in their place.
 
 VSCode's server and the extensions of its marketplace are let through. To open the environment
 of the repository you are in:
@@ -282,8 +284,8 @@ mondenkind local editor cursor   # or code-insiders, windsurf, codium
 ```
 
 It runs `cursor --remote ssh-remote+mondenkind-<name> <folder>`, in the folder you are in, with
-the host `ssh-config` prints; where `~/.ssh/config` does not have it, it says so and changes
-nothing. Other editors than VSCode install their server from their makers' hosts, which an
+the host `ssh-config` prints; where `~/.ssh/config` does not have it, it says so, and does not
+add it there. Other editors than VSCode install their server from their makers' hosts, which an
 environment does not reach unless allowed: `mondenkind local run -- mondenkind env-log` names
 them, and `mondenkind local run -- mondenkind request --read <host>` with `mondenkind local
 requests approve <id>` lets one through.
@@ -304,12 +306,13 @@ SSH agent of Windows. The environments, for `%USERPROFILE%\.ssh\config` on Windo
 mondenkind local ssh-config --windows
 ```
 
-It names no file, and goes before a `Host *` as above. The first connection asks whether to trust
-the environments' host key, and shows its fingerprint, which the lines printed say too; they also
-have the line to add to `%USERPROFILE%\.ssh\known_hosts` instead. With no key on Windows, make one
-in PowerShell with `ssh-keygen`, then run `up` again. Windows is asked through WSL's interop; with
-it off, put the public half of a key of Windows's into `~/.ssh` in WSL instead. An answer that
-takes more than 10 seconds is not waited for: `up` warns, and goes on without those keys.
+It names no file, and goes before a `Host *` and in place of what it printed before, as above.
+The first connection asks whether to trust the environments' host key, and shows its fingerprint,
+which the lines printed say too; they also have the line to add to
+`%USERPROFILE%\.ssh\known_hosts` instead. With no key on Windows, make one in PowerShell with
+`ssh-keygen`, then run `up` again. Windows is asked through WSL's interop; with it off, put the
+public half of a key of Windows's into `~/.ssh` in WSL instead. An answer that takes more than 10
+seconds is not waited for: `up` warns, and goes on without those keys.
 
 Whether Windows reaches the ports on `127.0.0.1` in WSL is up to WSL and Docker. By what the two
 say of themselves, it does:
@@ -342,10 +345,10 @@ mondenkind local herdr                     # herdr --remote mondenkind-<name>
 mondenkind local herdr -- --session agents # with arguments of herdr's own
 ```
 
-Where `~/.ssh/config` does not have the host, it says so and changes nothing. The first time, herdr
-asks to install its server in the environment, at `~/.local/bin/herdr`: it sends the herdr you run,
-or one it downloads on your machine, over SSH, so the environment fetches nothing for it. It is
-installed again after `down`. For herdr's sidebar, once it is installed there:
+Where `~/.ssh/config` does not have the host, it says so, and does not add it there. The first
+time, herdr asks to install its server in the environment, at `~/.local/bin/herdr`: it sends the
+herdr you run, or one it downloads on your machine, over SSH, so the environment fetches nothing
+for it. It is installed again after `down`. For herdr's sidebar, once it is installed there:
 
 ```sh
 herdr machine add mondenkind-<name> --label <name>
@@ -359,10 +362,15 @@ is refused it (`env-log` shows it), and goes on without them. A set of your own 
 `domains = ["herdr.dev"]` lets it through; `[update]` with `version_check = false` and
 `manifest_check = false` in `~/.config/herdr/config.toml` inside stops the asking.
 
-`mondenkind local run -- ~/.local/bin/herdr integration install claude` (and `codex`) adds herdr's
-hooks to the agents' settings, which the local environments share. With `[mounts]`, these are
-your machine's `~/.claude` and `~/.codex`, whose Claude Code and Codex then have a hook at a path of
-the environments', which is not there.
+To add herdr's hooks to the agents' settings, which the local environments share:
+
+```sh
+mondenkind local run -- sh -c '"$HOME/.local/bin/herdr" integration install claude'
+mondenkind local run -- sh -c '"$HOME/.local/bin/herdr" integration install codex'
+```
+
+With `[mounts]`, these are your machine's `~/.claude` and `~/.codex`, whose Claude Code and Codex
+then have a hook at a path of the environments', which is not there.
 
 ## How it works
 
@@ -415,6 +423,13 @@ The containers, networks and volumes are named `mondenkind-local-*` and carry th
   machine. One that is privileged or has `docker.sock` need not break out.
 - **What leaves through what is allowed.** A destination that takes uploads, GitHub first of all,
   can be sent whatever the agent reads.
+- **Your machine, from the clients you open an environment in.** The server that herdr or VSCode
+  runs inside is a file there, which the agent can replace, and it does on your machine what its
+  client lets it. herdr's (as of v0.9.5) writes to your clipboard without asking, and raises
+  notifications and sounds: look at what you paste after using it. Of VSCode, the
+  [Remote-SSH extension's page](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-ssh)
+  says: "A compromised remote could use the VS Code Remote connection to execute code on your
+  local machine."
 
 ## Troubleshooting
 

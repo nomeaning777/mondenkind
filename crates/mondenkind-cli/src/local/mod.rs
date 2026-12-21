@@ -393,8 +393,9 @@ pub async fn run(args: LocalArgs, json: bool) -> Result<ExitCode, LocalError> {
             {
                 return Err(LocalError::NotUp(environment.name.clone()));
             }
-            // What the hosts of `ssh-config` say to know the environments by: herdr checks
-            // the host's key strictly.
+            // What the hosts of `ssh-config` say to know the environments by, for the ssh herdr
+            // runs with `~/.ssh/config`: without it, OpenSSH asks whether to trust the host key,
+            // and herdr's `machine` commands, which do not let it ask, fail.
             known_hosts(&paths)?;
             return Err(herdr::open(&config, environment, &args));
         }
@@ -998,13 +999,19 @@ fn ssh(
     }
 }
 
-/// The options that have a client know the environments by the one host key they share, and
-/// log in with the key made here where the user has none.
+/// Neither the user's SSH agent, with which an environment could log in elsewhere as them, nor
+/// their X display: said for every host, as a `Host *` of theirs may hand both. In
+/// `~/.ssh/config`, a `Host *` that comes before the host still wins.
+const NOT_FORWARDED: [&str; 2] = ["ForwardAgent=no", "ForwardX11=no"];
+
+/// The options that have a client know the environments by the one host key they share, hand
+/// them nothing of this machine's, and log in with the key made here where the user has none.
 fn ssh_options(paths: &Paths, known_hosts: &Path) -> Vec<String> {
     let mut options = vec![
         "HostKeyAlias=mondenkind-local".to_owned(),
         format!("UserKnownHostsFile=\"{}\"", known_hosts.display()),
     ];
+    options.extend(NOT_FORWARDED.map(str::to_owned));
     let own = inside::own_key(paths);
     if own.exists() {
         options.push(format!("IdentityFile=\"{}\"", own.display()));
@@ -1265,7 +1272,8 @@ mod tests {
             ssh_config(&Config::default(), &paths, &environment()),
             format!(
                 "Host mondenkind-app\n  HostName localhost\n  Port 2202\n  User dev\n  \
-                 HostKeyAlias mondenkind-local\n  UserKnownHostsFile \"{}/known_hosts\"\n",
+                 HostKeyAlias mondenkind-local\n  UserKnownHostsFile \"{}/known_hosts\"\n  \
+                 ForwardAgent no\n  ForwardX11 no\n",
                 dir.display()
             )
         );
