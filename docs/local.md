@@ -47,6 +47,7 @@ Inside an environment `mondenkind local` refuses to run: it is for the machine a
 | Command                                 | What it does                                                                   |
 | --------------------------------------- | ------------------------------------------------------------------------------ |
 | `mondenkind local up`                   | makes the environment of the repository you are in, or has it run again        |
+| `mondenkind local trust`                | shows what `.mondenkind/local.toml` asks for, and trusts it if you agree       |
 | `mondenkind local run -- <command>`     | runs a command inside, in the same directory; a shell without one              |
 | `mondenkind local ssh`                  | logs in over SSH                                                               |
 | `mondenkind local editor cursor`        | opens the environment in Cursor, or `code`, `windsurf` and the like, over SSH  |
@@ -72,7 +73,8 @@ and Ubuntu, which are fetched from only. They are [built-in sets](builtin-sets.m
 `builtin:github`, and your login can do inside what it can do outside: its permissions are not
 narrowed.
 
-For anything else, the agent is refused and told to ask:
+A repository can bring sets of its own for its environment, which it gets once you trust them
+([below](#a-repositorys-own-sets)). For anything else, the agent is refused and told to ask:
 
 ```sh
 mondenkind env-log                                                   # what was refused
@@ -144,8 +146,9 @@ A change applies with a later `mondenkind local up`:
   first).
 - `subnet` when all of them are (`down --all` first).
 
-The file is yours alone: a repository cannot bring one, since an agent that may write to the
-repository would then decide what it is allowed.
+The file is yours alone: an agent that may write to a repository would otherwise decide what it
+is allowed. A repository brings sets in a file of its own, which gives nothing until you trust it
+([below](#a-repositorys-own-sets)).
 
 ### Secrets
 
@@ -215,6 +218,97 @@ With `[mounts]` they are directories of your machine instead, which the agent ma
 environment run as root writes there is root's, and your own Claude Code or Codex may then fail to
 write it. On macOS, Claude Code keeps its login in the Keychain, so log in inside once
 nevertheless. Unlike GitHub's, these logins can be read inside.
+
+## A repository's own sets
+
+A repository can say what its environment needs, in `.mondenkind/local.toml`, for everyone who
+works on it with `mondenkind local`:
+
+```toml
+# What its environment holds from the start, besides what every environment holds.
+granted = ["docs", "builtin:bazel"]
+# What may be asked for by name.
+requestable = ["deploy"]
+
+# Sets of its own, written as in docs/sandbox.md.
+[permission_sets.docs]
+domains = ["docs.example.com"]
+
+[permission_sets.deploy]
+domains = ["api.example.com"]
+secrets = ["example"] # yours, [secrets.example] of your local.toml
+inject = [
+  { secret = "example", domain = "api.example.com", header = "Authorization", format = "Bearer {value}" },
+]
+```
+
+The file gives nothing by being there: whoever may write to the repository may have written it,
+the agent too, and the author of a branch you check out. You trust it as it is:
+
+```sh
+mondenkind local trust   # shows what it asks for, and asks
+mondenkind local up      # applies it
+```
+
+`trust` shows what the file asks for, written again from what it read, without its comments, and
+each secret of yours its sets send: by which set, through which built-in one, and where to. A set
+can send the secrets it uses wherever it says, and `builtin:github-enterprise` with a `host` sends
+your server's login to that host: read where they go before you agree. `--yes` trusts without
+asking, for a file you have read.
+
+From the next `up` on, the environment gets the file as it was when you trusted it. A file that
+changed since, by a single byte, gives nothing until you trust it again; `up` warns of it, and
+goes on. So does a file that cannot be used, whatever you trusted:
+
+- a symbolic link, or anything else that is not a regular file;
+- one that is longer than 64 KiB, is not UTF-8, or is not valid;
+- one that ProxyBox refuses, which `up` finds as it applies it.
+
+`trust --forget` takes your trust back, and trusting the file as it is now takes back what you
+trusted of it before. With the next `up` or `down`, of whichever environment, the file's
+environment no longer has what you trusted before.
+
+Your trust is for the directory: the same file in another clone or worktree gives nothing until
+you trust it there. It is written down in `~/.local/state/mondenkind/local/`, which nothing inside
+reaches unless an environment has `~/.local/state/mondenkind` mounted, from a `devcontainer.json`
+for instance. What runs in that one can trust any file, and so give itself what it likes; `up`
+warns of such a mount.
+
+Each file you trust is a version of its own. `trust` names it by chance, `k7qm2xbd` for instance,
+and its sets have that name in theirs. What you approved is approved of one version's sets alone:
+change the file and trust it again, and its sets have new names, so what was approved of the
+earlier ones, for its environment or for another, grants nothing any more and is to be asked for
+again. What the file grants is not asked for: its environment holds it with the next `up`.
+Trusting the file again unchanged keeps its version; after `--forget`, or back at an earlier text,
+it is a new one.
+
+The file has `granted`, `requestable` and `[permission_sets]`, and nothing else:
+
+- A name in it is a set of its own, or a built-in one (`builtin:<name>`,
+  [built-in sets](builtin-sets.md)). Your sets are not for it to name.
+- Its sets use your secrets by name, as `example` above. `up` warns of one your `local.toml` does
+  not have; until it does, the sets go without it.
+- Secrets, which are commands run on your machine, are yours alone, as are `[mounts]`, `image`,
+  `proxybox_image`, `ssh_port`, `subnet`, `github_enterprise` and `[devcontainer_features]`: a
+  file that has one is refused.
+
+With your `local.toml`:
+
+- It adds, and takes nothing away: what your `local.toml` gives every environment holds as well.
+- Where a set your `local.toml` grants and one the repository grants give the same environment
+  variable or git configuration, yours wins.
+- What it grants is its environment's alone.
+- What it makes requestable, and what it grants too, can be asked for from every local
+  environment: ProxyBox offers sets to ask for by owner, and the local environments have one
+  owner. Each request is yours to decide, as ever. A request for a set it grants may be approved
+  without expiry, whatever the set's `max_request_duration` says, as ProxyBox does for a set the
+  owner may choose ([built-in sets](builtin-sets.md)).
+- Its sets have the environment's name and the version's in front of theirs:
+  `app--k7qm2xbd--docs` for the set `docs` in the environment `app`. So they are named in
+  `mondenkind status` inside, in requests and in notifications. ProxyBox takes 64 characters,
+  those in front included: a name of up to 17 characters fits whatever the environment is called,
+  and a file with a set whose name does not fit gives nothing, which `up` says. `up` refuses a set
+  of yours that has the name one of them gets.
 
 ## devcontainer.json
 
