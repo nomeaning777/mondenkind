@@ -7,6 +7,8 @@
 //! the isolation of a machine of one's own (`docs/local.md` says what it does not do).
 //!
 //! - [`config`]: what the user says about it, and what holds otherwise.
+//! - [`repository`]: what a repository says its own environment needs, used as the user
+//!   trusted it.
 //! - [`proxybox`]: ProxyBox's container, its definitions and the networks.
 //! - [`inside`]: what is done in an environment's container, whoever made it.
 //! - [`devcontainer`]: containers made from a repository's `devcontainer.json`.
@@ -33,6 +35,7 @@ mod herdr;
 mod inside;
 mod notify;
 mod proxybox;
+mod repository;
 mod requests;
 mod resident;
 mod state;
@@ -58,8 +61,13 @@ pub enum LocalCommand {
     /// Make the environment of a repository, or have it run again: from its
     /// `devcontainer.json` where it has one, from a default image otherwise. Starts ProxyBox
     /// with the first one. Idempotent: run it again after a reboot, or to apply a change of
-    /// what environments are allowed (`~/.config/mondenkind/local.toml`).
+    /// what environments are allowed (`~/.config/mondenkind/local.toml`, and the repository's
+    /// `.mondenkind/local.toml` once trusted).
     Up(UpArgs),
+    /// Show what the repository's `.mondenkind/local.toml` asks for its environment and, if
+    /// you agree, use it as it is now from the next `up` on. A file that is new, or changed
+    /// since, gives nothing until it is trusted again.
+    Trust(TrustArgs),
     /// Run a command in an environment, as its user, in the directory this one is in there:
     /// `mondenkind local run -- claude`. A shell without one.
     Run {
@@ -154,6 +162,19 @@ pub struct UpArgs {
     /// Do without SSH: no server is added to the image a `devcontainer.json` names.
     #[arg(long)]
     no_ssh: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct TrustArgs {
+    /// The directory the environment is made for, instead of the repository this one is in.
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<PathBuf>,
+    /// Trust it without asking: for a file you have read.
+    #[arg(long, short)]
+    yes: bool,
+    /// No longer use the file: from the next `up` on, the environment has nothing of it.
+    #[arg(long, conflicts_with = "yes")]
+    forget: bool,
 }
 
 /// Which environment is meant.
@@ -335,6 +356,16 @@ pub enum LocalError {
         "the request asks for a temporary secret, whose value ProxyBox takes on its user API alone; a local ProxyBox has none. Deny it, or give the environment the secret through ~/.config/mondenkind/local.toml"
     )]
     TemporarySecret,
+    #[error("{path} has no {file}", path = .0.display(), file = repository::FILE)]
+    NoRepositoryFile(PathBuf),
+    #[error(
+        "trusting a file needs an answer, and there is no terminal to ask in: read what it asks for, then run this again with --yes"
+    )]
+    NotAsked,
+    #[error(
+        "[permission_sets.{name}] of ~/.config/mondenkind/local.toml has the name the environment {environment} knows a set of its repository's by: name yours otherwise"
+    )]
+    SetClash { name: String, environment: String },
 }
 
 fn shown(paths: &[PathBuf]) -> String {
@@ -350,6 +381,15 @@ pub async fn run(args: LocalArgs, json: bool) -> Result<ExitCode, LocalError> {
     let paths = Paths::find()?;
     match args.command {
         LocalCommand::Up(args) => up(&paths, &args).await?,
+        LocalCommand::Trust(args) => {
+            let workspace = workspace(args.workspace.as_deref(), &paths.home)?;
+            if args.forget {
+                repository::forget(&paths, &workspace)?;
+            } else {
+                let (config, _) = Config::read(&paths.config)?;
+                repository::trust(&paths, &config, &workspace, args.yes)?;
+            }
+        }
         LocalCommand::Run { which, command } => {
             let environments = paths.load()?;
             return Err(run_in(choose(&environments, &which)?, &command));
@@ -536,6 +576,8 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
         None => devcontainer::find(&workspace)?,
     };
 
+    let found = repository::find(paths, &workspace)?;
+
     let mut environments = paths.load()?;
     let known = environments
         .iter()
@@ -547,10 +589,52 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
     if args.no_ssh {
         environment.ssh = false;
     }
-    // Written down before anything is made, so that `down` finds it whatever fails.
+    // Written down before anything is made, so that `down` finds it whatever fails; with what
+    // its repository gave it before, which ProxyBox has until it takes what it gives now.
     environments.push(environment.clone());
     environments.sort_by_key(|environment| environment.slot);
     paths.save(&environments)?;
+    let mut unused = None;
+    environment.repository = match found {
+        repository::Found::Trusted {
+            version,
+            repository,
+        } => {
+            let applied = repository::Applied {
+                version,
+                repository,
+            };
+            match applied.check_names(&environment.name) {
+                // Of no use to this environment: as one that cannot be read.
+                Err(why) => {
+                    unused = Some(repository::Found::Unreadable(format!(
+                        "is not valid: {why}"
+                    )));
+                    None
+                }
+                Ok(()) => Some(applied),
+            }
+        }
+        repository::Found::Nothing => None,
+        found => {
+            unused = Some(found);
+            None
+        }
+    };
+    for known in &mut environments {
+        if known.slot == environment.slot {
+            known.repository = environment.repository.clone();
+        }
+    }
+    // The others keep what their files gave them while the user trusts those as they were.
+    let lost = repository::still_trusted(paths, &mut environments)?;
+    if let Some(known) = environments
+        .iter()
+        .find(|known| known.slot == environment.slot)
+    {
+        environment.repository = known.repository.clone();
+    }
+    repository::check(&config, &environments)?;
 
     let save = |environment: &Environment, environments: &mut [Environment]| {
         for known in environments.iter_mut() {
@@ -566,19 +650,28 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
     // Nobody supplies a secret while where it goes changes: the earlier process has the
     // earlier commands, for the earlier destinations, and the next one those of `config`.
     resident::stop(paths)?;
-    if let Err(error) = client
-        .apply_definitions(proxybox::definitions(&config, &environments))
-        .await
-    {
-        // Refused, the earlier definitions hold still, and with them the earlier commands. After
-        // any other error it is not known which hold, and nobody supplies until an `up` knows.
-        if matches!(error, ClientError::Api { .. }) && paths.applied().exists() {
-            resident::start(paths)?;
+    match repository::apply(&client, &config, &mut environments, environment.slot).await {
+        Ok(None) => {}
+        // What only ProxyBox finds wrong in the file: as one that cannot be read.
+        Ok(Some(why)) => {
+            environment.repository = None;
+            unused = Some(repository::Found::Unreadable(format!(
+                "is refused by ProxyBox: {why}"
+            )));
         }
-        return Err(LocalError::Definitions(error));
+        Err(error) => {
+            // Refused, the earlier definitions hold still, and with them the earlier commands.
+            // After any other error it is not known which hold, and nobody supplies until an
+            // `up` knows.
+            if matches!(error, ClientError::Api { .. }) && paths.applied().exists() {
+                resident::start(paths)?;
+            }
+            return Err(LocalError::Definitions(error));
+        }
     }
     state::write(&paths.applied(), text.as_bytes())?;
     resident::start(paths)?;
+    paths.save(&environments)?;
 
     if !environment.clean {
         requests::end_all(&client, &environment.name).await?;
@@ -650,6 +743,12 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
         proxybox::set_rules(&config, &environments)?;
     }
     advise(&config, paths, &environment, args);
+    if let Some(found) = unused {
+        untrusted(&workspace, &found, args.workspace.is_some());
+    }
+    for name in lost {
+        no_longer_trusted(&name, &environments);
+    }
     Ok(())
 }
 
@@ -851,6 +950,42 @@ fn login(config: &Config, paths: &Paths, environment: &Environment) -> String {
     )
 }
 
+/// Warns that the repository's file gives the environment nothing, as the user has not trusted
+/// it, not as it is now, or it cannot be read.
+fn untrusted(workspace: &Path, found: &repository::Found, named: bool) {
+    let path = workspace.join(repository::FILE);
+    let path = path.display();
+    let trust = if named {
+        format!("mondenkind local trust --workspace {}", workspace.display())
+    } else {
+        "mondenkind local trust".to_owned()
+    };
+    let why = match found {
+        repository::Found::Unreadable(why) => {
+            eprintln!("mondenkind: warning: {path} gives the environment nothing: it {why}");
+            return;
+        }
+        repository::Found::Untrusted { changed: true } => " since it changed after you trusted it",
+        _ => ", as you have not trusted it",
+    };
+    eprintln!(
+        "mondenkind: warning: {path} gives the environment nothing{why}: `{trust}` shows what it asks for, then `mondenkind local up` applies it"
+    );
+}
+
+/// Warns that the environment `name` lost what its repository's file gave it, as the user no
+/// longer trusts the file as it was.
+fn no_longer_trusted(name: &str, environments: &[Environment]) {
+    let Some(environment) = environments.iter().find(|known| known.name == name) else {
+        return;
+    };
+    eprintln!(
+        "mondenkind: warning: {name} no longer has the sets of {}, as you no longer trust the file as it was given; `mondenkind local up --workspace {}` applies what you trust now",
+        environment.workspace.join(repository::FILE).display(),
+        environment.workspace.display()
+    );
+}
+
 /// What there is to know once an environment is up.
 fn advise(config: &Config, paths: &Paths, environment: &Environment, args: &UpArgs) {
     println!(
@@ -859,6 +994,22 @@ fn advise(config: &Config, paths: &Paths, environment: &Environment, args: &UpAr
         environment.workspace.display()
     );
     println!("  run a command  mondenkind local run -- claude");
+    if let Some(applied) = &environment.repository {
+        for (what, sets) in [
+            ("holds too", applied.granted(&environment.name)),
+            ("may ask for", applied.requestable(&environment.name)),
+        ] {
+            if !sets.is_empty() {
+                println!("  {what:<13}  {} ({})", sets.join(", "), repository::FILE);
+            }
+        }
+        for secret in repository::missing_secrets(&applied.repository, config) {
+            eprintln!(
+                "mondenkind: warning: the sets of {} use the secret {secret}, which ~/.config/mondenkind/local.toml does not have: they go without it until [secrets.{secret}] is there, and `up` runs again",
+                repository::FILE
+            );
+        }
+    }
     if environment.ssh {
         println!("  log in         {}", login(config, paths, environment));
     } else if !args.no_ssh {
@@ -1191,10 +1342,16 @@ async fn down(paths: &Paths, which: &Which, all: bool, volumes: bool) -> Result<
         println!("removed ProxyBox");
     } else if let Some(client) = &client {
         let config = Config::applied(paths)?;
+        // What the files of the environments left gave them holds while the user trusts it.
+        let lost = repository::still_trusted(paths, &mut environments)?;
         client
             .apply_definitions(proxybox::definitions(&config, &environments))
             .await
             .map_err(LocalError::Definitions)?;
+        paths.save(&environments)?;
+        for name in lost {
+            no_longer_trusted(&name, &environments);
+        }
     }
     Ok(())
 }

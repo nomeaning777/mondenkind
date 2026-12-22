@@ -598,7 +598,7 @@ fn render_declaration(
 /// the cursor, sets colours or turns the text around (the control characters, the line and
 /// paragraph separators, and the marks that change the direction of text or hide in it) is
 /// written out as an escape, `\n` or `\u{1b}`, and the rest is left as it is.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for c in text.chars() {
         let invisible = matches!(

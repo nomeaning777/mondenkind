@@ -32,8 +32,9 @@
 //! "ghcr.io/anthropics/devcontainer-features/claude-code:1" = {}
 //! ```
 //!
-//! The file is the user's alone. A repository cannot bring one: an agent that may write to
-//! the repository would decide what it is allowed.
+//! The file is the user's alone: an agent that may write to a repository would otherwise
+//! decide what it is allowed. A repository brings sets of its own in another file, which gives
+//! nothing until the user trusts it ([`super::repository`]).
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
