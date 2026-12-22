@@ -594,12 +594,35 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
     environments.push(environment.clone());
     environments.sort_by_key(|environment| environment.slot);
     paths.save(&environments)?;
-    let mut changed = None;
+    let mut unused = None;
     environment.repository = match found {
-        repository::Found::Trusted(repository) => Some(repository),
+        repository::Found::Trusted { digest, repository } => {
+            match repository.check_names(&environment.name) {
+                // Of no use to this environment: as one that cannot be read.
+                Err(why) => {
+                    unused = Some(repository::Found::Unreadable(format!(
+                        "is not valid: {why}"
+                    )));
+                    None
+                }
+                Ok(()) => {
+                    // As it is since the earlier `up`, where that applied the same file.
+                    let since = environment
+                        .repository
+                        .as_ref()
+                        .filter(|applied| applied.digest == digest)
+                        .map_or_else(jiff::Timestamp::now, |applied| applied.since);
+                    Some(repository::Applied {
+                        digest,
+                        since,
+                        repository,
+                    })
+                }
+            }
+        }
         repository::Found::Nothing => None,
-        repository::Found::Untrusted { changed: since } => {
-            changed = Some(since);
+        found => {
+            unused = Some(found);
             None
         }
     };
@@ -607,6 +630,14 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
         if known.slot == environment.slot {
             known.repository = environment.repository.clone();
         }
+    }
+    // The others keep what their files gave them while the user trusts those as they were.
+    let lost = repository::still_trusted(paths, &mut environments)?;
+    if let Some(known) = environments
+        .iter()
+        .find(|known| known.slot == environment.slot)
+    {
+        environment.repository = known.repository.clone();
     }
     repository::check(&config, &environments)?;
 
@@ -621,6 +652,8 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
 
     proxybox::start(&config, &environments)?;
     let client = proxybox::ready().await?;
+    // What was asked for under another file, before it can grant what that one does not.
+    repository::end_stale(&client, &environments, &config).await?;
     // Nobody supplies a secret while where it goes changes: the earlier process has the
     // earlier commands, for the earlier destinations, and the next one those of `config`.
     resident::stop(paths)?;
@@ -709,8 +742,11 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
         proxybox::set_rules(&config, &environments)?;
     }
     advise(&config, paths, &environment, args);
-    if let Some(changed) = changed {
-        untrusted(&workspace, changed, args.workspace.is_some());
+    if let Some(found) = unused {
+        untrusted(&workspace, &found, args.workspace.is_some());
+    }
+    for name in lost {
+        no_longer_trusted(&name, &environments);
     }
     Ok(())
 }
@@ -914,22 +950,38 @@ fn login(config: &Config, paths: &Paths, environment: &Environment) -> String {
 }
 
 /// Warns that the repository's file gives the environment nothing, as the user has not trusted
-/// it, or not as it is now.
-fn untrusted(workspace: &Path, changed: bool, named: bool) {
+/// it, not as it is now, or it cannot be read.
+fn untrusted(workspace: &Path, found: &repository::Found, named: bool) {
     let path = workspace.join(repository::FILE);
-    let since = if changed {
-        " since it changed after you trusted it"
-    } else {
-        ", as you have not trusted it"
-    };
+    let path = path.display();
     let trust = if named {
         format!("mondenkind local trust --workspace {}", workspace.display())
     } else {
         "mondenkind local trust".to_owned()
     };
+    let why = match found {
+        repository::Found::Unreadable(why) => {
+            eprintln!("mondenkind: warning: {path} gives the environment nothing: it {why}");
+            return;
+        }
+        repository::Found::Untrusted { changed: true } => " since it changed after you trusted it",
+        _ => ", as you have not trusted it",
+    };
     eprintln!(
-        "mondenkind: warning: {} gives the environment nothing{since}: `{trust}` shows what it asks for, then `mondenkind local up` applies it",
-        path.display()
+        "mondenkind: warning: {path} gives the environment nothing{why}: `{trust}` shows what it asks for, then `mondenkind local up` applies it"
+    );
+}
+
+/// Warns that the environment `name` lost what its repository's file gave it, as the user no
+/// longer trusts the file as it was.
+fn no_longer_trusted(name: &str, environments: &[Environment]) {
+    let Some(environment) = environments.iter().find(|known| known.name == name) else {
+        return;
+    };
+    eprintln!(
+        "mondenkind: warning: {name} no longer has the sets of {}, as you no longer trust the file as it was given; `mondenkind local up --workspace {}` applies what you trust now",
+        environment.workspace.join(repository::FILE).display(),
+        environment.workspace.display()
     );
 }
 
@@ -941,7 +993,8 @@ fn advise(config: &Config, paths: &Paths, environment: &Environment, args: &UpAr
         environment.workspace.display()
     );
     println!("  run a command  mondenkind local run -- claude");
-    if let Some(repository) = &environment.repository {
+    if let Some(applied) = &environment.repository {
+        let repository = &applied.repository;
         for (what, sets) in [
             ("holds too", repository.granted(&environment.name)),
             ("may ask for", repository.requestable(&environment.name)),
@@ -1289,10 +1342,17 @@ async fn down(paths: &Paths, which: &Which, all: bool, volumes: bool) -> Result<
         println!("removed ProxyBox");
     } else if let Some(client) = &client {
         let config = Config::applied(paths)?;
+        // What the files of the environments left gave them holds while the user trusts it.
+        let lost = repository::still_trusted(paths, &mut environments)?;
+        repository::end_stale(client, &environments, &config).await?;
         client
             .apply_definitions(proxybox::definitions(&config, &environments))
             .await
             .map_err(LocalError::Definitions)?;
+        paths.save(&environments)?;
+        for name in lost {
+            no_longer_trusted(&name, &environments);
+        }
     }
     Ok(())
 }

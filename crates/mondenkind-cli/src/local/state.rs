@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use super::LocalError;
 use super::config::SLOTS;
-use super::repository::Repository;
+use super::repository::Applied;
 
 /// The longest name an environment gets: with the number that may follow it, short enough for
 /// ProxyBox's ids and for a host name.
@@ -44,9 +44,10 @@ pub struct Environment {
     #[serde(default)]
     pub ssh: bool,
     /// What its repository's `.mondenkind/local.toml` gives it, as the user trusted it: what
-    /// the last `up` applied, which the definitions are made of until the next one.
+    /// the last `up` applied, which the definitions are made of while the user still trusts
+    /// it as it was.
     #[serde(default)]
-    pub repository: Option<Repository>,
+    pub repository: Option<Applied>,
 }
 
 impl Environment {

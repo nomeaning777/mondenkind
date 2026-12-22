@@ -278,9 +278,10 @@ pub fn definitions(config: &Config, environments: &[Environment]) -> String {
     let mut selectable: Vec<String> = Vec::new();
     let mut requestable = config.requestable.clone();
     for environment in environments {
-        let Some(repository) = &environment.repository else {
+        let Some(applied) = &environment.repository else {
             continue;
         };
+        let repository = &applied.repository;
         // None has the name of one of the user's (`repository::check`).
         for (name, set) in repository.permission_sets(&environment.name) {
             permission_sets.entry(name).or_insert(set);
@@ -323,10 +324,10 @@ pub fn definitions(config: &Config, environments: &[Environment]) -> String {
                 ("owner".to_owned(), Value::from(format!("user:{USER}"))),
                 ("addresses".to_owned(), list(&addresses)),
             ]);
-            if let Some(repository) = &environment.repository {
+            if let Some(applied) = &environment.repository {
                 spec.insert(
                     "permission_sets".to_owned(),
-                    list(&repository.granted(&environment.name)),
+                    list(&applied.repository.granted(&environment.name)),
                 );
             }
             (environment.name.clone(), Value::from(spec))
@@ -886,14 +887,16 @@ mod tests {
         )
         .unwrap();
         let mut app = Environment::new("app", 0, "/src/app".into());
-        app.repository = Some(
-            super::super::repository::Repository::parse(
+        app.repository = Some(super::super::repository::Applied {
+            digest: "d".to_owned(),
+            since: jiff::Timestamp::UNIX_EPOCH,
+            repository: super::super::repository::Repository::parse(
                 "granted = [\"docs\", \"builtin:bazel\"]\nrequestable = [\"deploy\", \"builtin:rust\"]\n\
                  [permission_sets.docs]\ndomains = [\"docs.example.com\"]\n\
                  [permission_sets.deploy]\nincludes = [\"docs\"]\n",
             )
             .unwrap(),
-        );
+        });
         let web = Environment::new("web", 1, "/src/web".into());
         let without: toml::Table = definitions(&config, std::slice::from_ref(&web))
             .parse()

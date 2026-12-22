@@ -22,9 +22,16 @@
 //! author of a branch that is checked out. So it gives nothing by being there. It is used as
 //! the user trusted it with `mondenkind local trust`, which shows what it asks for, and only
 //! so: a file that is new, or changed by a single byte since, is left out until it is trusted
-//! again. What was trusted is kept on this machine, outside every environment, by the
-//! directory the environment is made for: another repository with the same file gets nothing
-//! by it.
+//! again, and so is one that cannot be read. What was trusted is kept on this machine, outside
+//! every environment unless one has it mounted (which `up` warns of), by the directory the
+//! environment is made for: another repository with the same file gets nothing by it.
+//!
+//! What the definitions are made of is the file as the user trusted it, and only while they
+//! do: every `up` and `down` leaves out what an environment was given by a file the user no
+//! longer trusts as it was ([`still_trusted`]), whichever environment it is run for. And what
+//! was asked for and approved of a repository's sets holds for the file it was asked under:
+//! once the file changes, or the environment is gone, those requests are ended
+//! ([`end_stale`]), so that an approval never comes to grant what the user did not see.
 //!
 //! The file says less than the user's own:
 //!
@@ -34,23 +41,27 @@
 //!
 //! It adds, and takes nothing away: what the user's configuration gives every environment
 //! holds as well, and comes first where both grant a set that gives the same environment
-//! variable or git configuration. Its sets are ProxyBox's under the environment's name (`app--docs`), so that
-//! those of two repositories and the user's never meet. What it grants is chosen for its
-//! environment alone (ProxyBox's selectable sets). What it makes requestable, and what it
-//! grants, any local environment may ask for, as ProxyBox offers sets to ask for by owner and
-//! the local environments have one; each is granted when the user approves it.
+//! variable or git configuration. Its sets are ProxyBox's under the environment's name
+//! (`app--docs`), so that those of two repositories and the user's never meet. What it grants
+//! is chosen for its environment alone (ProxyBox's selectable sets). What it makes requestable,
+//! and what it grants, any local environment may ask for, as ProxyBox offers sets to ask for by
+//! owner and the local environments have one; each is granted when the user approves it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
+use jiff::Timestamp;
+use mondenkind_api as api;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use toml::Value;
 
-use super::LocalError;
 use super::config::Config;
 use super::state::{self, Environment, Paths};
+use super::{LocalError, requests};
+use crate::client::Client;
 
 /// Where a repository has the file, below the directory its environment is made for.
 pub const FILE: &str = ".mondenkind/local.toml";
@@ -62,6 +73,8 @@ const SEPARATOR: &str = "--";
 const BUILTIN: &str = "builtin:";
 /// The longest name of a set ProxyBox takes.
 const NAME_LIMIT: usize = 64;
+/// The longest file that is read: far more than a repository's sets need.
+const SIZE_LIMIT: u64 = 64 * 1024;
 /// What only the user's configuration says: the machine's, and commands run on it.
 const USERS_ALONE: [&str; 8] = [
     "secrets",
@@ -73,6 +86,9 @@ const USERS_ALONE: [&str; 8] = [
     "github_enterprise",
     "devcontainer_features",
 ];
+/// ProxyBox's built-in sets, as its image of this version has them, for what the sets of a
+/// repository's that include them send where.
+const BUILTIN_SETS: &str = include_str!("../../../../sets/builtin.toml");
 
 /// What a repository asks for its environment.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -86,9 +102,25 @@ pub struct Repository {
     pub permission_sets: toml::Table,
 }
 
+/// A repository's file as an `up` applied it to its environment.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Applied {
+    /// The digest of the text the user trusted.
+    pub digest: String,
+    /// Since when the environment has the file as it is: a request for one of its sets made
+    /// earlier was made under another.
+    pub since: Timestamp,
+    pub repository: Repository,
+}
+
 impl Repository {
-    /// What `text` asks for, or what is wrong with it.
+    /// What `text` asks for, or what is wrong with it, said so that a terminal shows it
+    /// without taking orders from it.
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_text(text).map_err(|wrong| printable(&wrong))
+    }
+
+    fn parse_text(text: &str) -> Result<Self, String> {
         let table: toml::Table = toml::from_str(text).map_err(|error| error.to_string())?;
         if let Some(key) = USERS_ALONE.iter().find(|key| table.contains_key(**key)) {
             return Err(format!(
@@ -105,20 +137,10 @@ impl Repository {
             let Some(set) = set.as_table() else {
                 return Err(format!("permission_sets.{name} is no table"));
             };
-            for include in set
-                .get("includes")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                let named = include
-                    .as_str()
-                    .or_else(|| include.get("set").and_then(Value::as_str));
-                if let Some(named) = named {
-                    repository
-                        .knows(named)
-                        .map_err(|wrong| format!("[permission_sets.{name}] includes {wrong}"))?;
-                }
+            for (named, _) in includes(set) {
+                repository
+                    .knows(named)
+                    .map_err(|wrong| format!("[permission_sets.{name}] includes {wrong}"))?;
             }
         }
         for (list, names) in [
@@ -188,32 +210,38 @@ impl Repository {
             .collect()
     }
 
-    /// The user's secrets its sets name in `secrets`, each with the sets that do.
-    pub fn secrets(&self) -> BTreeMap<String, Vec<String>> {
-        let mut secrets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    /// Where its sets send the user's secrets: those of its own sets, with the built-in sets
+    /// they include as ProxyBox makes them of their parameters, and those of the built-in sets
+    /// it grants or makes requestable. A secret a set names and sends nowhere is there too.
+    pub fn uses(&self) -> BTreeSet<Use> {
+        let mut uses = BTreeSet::new();
         for (name, set) in &self.permission_sets {
-            for entry in set
-                .get("secrets")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
-                let secret = entry
-                    .as_str()
-                    .or_else(|| entry.get("name").and_then(Value::as_str));
-                if let Some(secret) = secret {
-                    secrets
-                        .entry(secret.to_owned())
-                        .or_default()
-                        .push(name.clone());
+            let Some(set) = set.as_table() else {
+                continue;
+            };
+            collect(set, name, None, &mut uses);
+            for (named, with) in includes(set) {
+                if named.starts_with(BUILTIN) {
+                    builtin_uses(named, &with, name, &mut uses, &mut BTreeSet::new());
                 }
             }
         }
-        secrets
+        for named in self.granted.iter().chain(&self.requestable) {
+            if named.starts_with(BUILTIN) {
+                builtin_uses(
+                    named,
+                    &BTreeMap::new(),
+                    named,
+                    &mut uses,
+                    &mut BTreeSet::new(),
+                );
+            }
+        }
+        uses
     }
 
     /// Whether ProxyBox takes the names its sets get in `environment`.
-    fn check_names(&self, environment: &str) -> Result<(), String> {
+    pub fn check_names(&self, environment: &str) -> Result<(), String> {
         for name in self.permission_sets.keys() {
             let full = name_in(environment, name);
             if full.len() > NAME_LIMIT {
@@ -223,6 +251,193 @@ impl Repository {
             }
         }
         Ok(())
+    }
+}
+
+/// Where a set sends a secret of the user's.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Use {
+    /// The secret, by the user's name for it.
+    pub secret: String,
+    /// The set of the file's, or the built-in set it grants, that sends it.
+    pub set: String,
+    /// The built-in set that does it, where the set includes one.
+    pub by: Option<String>,
+    /// Where it goes; none where the set names it and sends it nowhere.
+    pub to: Option<String>,
+}
+
+/// The sets `set` includes, by name, with the parameters it gives them.
+fn includes(set: &toml::Table) -> Vec<(&str, BTreeMap<String, String>)> {
+    set.get("includes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|include| match include {
+            Value::String(named) => Some((named.as_str(), BTreeMap::new())),
+            Value::Table(include) => {
+                let named = include.get("set")?.as_str()?;
+                let with = include
+                    .get("with")
+                    .and_then(Value::as_table)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(key, value)| Some((key.clone(), value.as_str()?.to_owned())))
+                    .collect();
+                Some((named, with))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where `set` itself sends secrets, as sent by `name` (through the built-in `by`).
+fn collect(set: &toml::Table, name: &str, by: Option<&str>, uses: &mut BTreeSet<Use>) {
+    let text = |table: &Value, key: &str| {
+        table
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut add = |secret: String, to: Option<String>| {
+        uses.insert(Use {
+            secret,
+            set: name.to_owned(),
+            by: by.map(str::to_owned),
+            to,
+        });
+    };
+    let entries = |key: &str| {
+        set.get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let mut sent = BTreeSet::new();
+    for inject in entries("inject") {
+        let secret = text(&inject, "secret");
+        let to = format!(
+            "to {}, in the header {}",
+            text(&inject, "domain"),
+            text(&inject, "header")
+        );
+        sent.insert(secret.clone());
+        add(secret, Some(to));
+    }
+    for ssh in entries("ssh") {
+        let secret = text(&ssh, "secret");
+        let port = ssh.get("port").and_then(Value::as_integer).unwrap_or(22);
+        let to = format!("to sign SSH logins to {}:{port}", text(&ssh, "host"));
+        sent.insert(secret.clone());
+        add(secret, Some(to));
+    }
+    for (key, inside) in [
+        ("env", "inside"),
+        ("exec_env", "of `mondenkind secret exec`"),
+    ] {
+        for (variable, value) in set.get(key).and_then(Value::as_table).into_iter().flatten() {
+            if let Some(secret) = value.get("secret").and_then(Value::as_str) {
+                sent.insert(secret.to_owned());
+                add(
+                    secret.to_owned(),
+                    Some(format!("into the variable {variable} {inside}")),
+                );
+            }
+        }
+    }
+    for entry in entries("secrets") {
+        let secret = entry
+            .as_str()
+            .or_else(|| entry.get("name").and_then(Value::as_str));
+        if let Some(secret) = secret
+            && !sent.contains(secret)
+        {
+            add(secret.to_owned(), None);
+        }
+    }
+}
+
+/// Where the built-in set `named` sends secrets with `with` for its parameters, and the
+/// built-in sets it includes, as sent by `name`.
+fn builtin_uses(
+    named: &str,
+    with: &BTreeMap<String, String>,
+    name: &str,
+    uses: &mut BTreeSet<Use>,
+    seen: &mut BTreeSet<String>,
+) {
+    if !seen.insert(named.to_owned()) {
+        return;
+    }
+    let Some(set) = builtin(named, with) else {
+        return;
+    };
+    // A built-in set the file names itself sends what it sends; one included, for the set.
+    collect(&set, name, (named != name).then_some(named), uses);
+    for (included, with) in includes(&set) {
+        builtin_uses(included, &with, name, uses, seen);
+    }
+}
+
+/// The built-in set `named`, its parameters given as ProxyBox gives them: `with`, or a
+/// secret's default name. A host left out stays `${host}`; ProxyBox refuses it.
+fn builtin(named: &str, with: &BTreeMap<String, String>) -> Option<toml::Table> {
+    static SETS: OnceLock<toml::Table> = OnceLock::new();
+    let sets = SETS.get_or_init(|| {
+        let file: toml::Table = toml::from_str(BUILTIN_SETS).expect("sets/builtin.toml is TOML");
+        file.get("permission_sets")
+            .and_then(Value::as_table)
+            .cloned()
+            .unwrap_or_default()
+    });
+    let mut set = sets.get(named.strip_prefix(BUILTIN)?)?.as_table()?.clone();
+    let mut bindings = BTreeMap::new();
+    for (parameter, kind) in set
+        .remove("parameters")
+        .and_then(|parameters| parameters.as_table().cloned())
+        .unwrap_or_default()
+    {
+        let default = kind
+            .get("secret")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(value) = with.get(&parameter).cloned().or(default) {
+            bindings.insert(parameter, value);
+        }
+    }
+    let mut set = Value::Table(set);
+    substitute(&mut set, &bindings);
+    match set {
+        Value::Table(set) => Some(set),
+        _ => None,
+    }
+}
+
+/// Puts the parameters' values for `${name}` in every string and key, as ProxyBox does.
+fn substitute(value: &mut Value, bindings: &BTreeMap<String, String>) {
+    let replace = |text: &str| {
+        bindings
+            .iter()
+            .fold(text.to_owned(), |text, (name, value)| {
+                text.replace(&format!("${{{name}}}"), value)
+            })
+    };
+    match value {
+        Value::String(text) => *text = replace(text),
+        Value::Array(items) => {
+            for item in items {
+                substitute(item, bindings);
+            }
+        }
+        Value::Table(table) => {
+            let entries = std::mem::take(table);
+            for (key, mut item) in entries {
+                substitute(&mut item, bindings);
+                table.insert(replace(&key), item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -245,21 +460,31 @@ fn is_name(text: &str) -> bool {
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
+/// `text`, line by line, as a terminal shows it without taking orders from it.
+fn printable(text: &str) -> String {
+    text.split('\n')
+        .map(crate::user::printable)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Refuses what ProxyBox would know two ways: a set of the user's own with the name a set of a
 /// repository's has in its environment, and names it would not take.
 pub fn check(config: &Config, environments: &[Environment]) -> Result<(), LocalError> {
     let users = config.all_permission_sets();
     for environment in environments {
-        let Some(repository) = &environment.repository else {
+        let Some(applied) = &environment.repository else {
             continue;
         };
-        repository
+        applied
+            .repository
             .check_names(&environment.name)
             .map_err(|detail| LocalError::Config {
                 path: environment.workspace.join(FILE),
                 detail,
             })?;
-        if let Some(name) = repository
+        if let Some(name) = applied
+            .repository
             .permission_sets(&environment.name)
             .keys()
             .find(|name| users.contains_key(*name))
@@ -273,30 +498,133 @@ pub fn check(config: &Config, environments: &[Environment]) -> Result<(), LocalE
     Ok(())
 }
 
+/// Leaves out what an environment was given by its repository's file where the user no longer
+/// trusts the file as it was given: they took their trust back, or trusted another. Returns
+/// the environments that lose it.
+pub fn still_trusted(
+    paths: &Paths,
+    environments: &mut [Environment],
+) -> Result<Vec<String>, LocalError> {
+    let trusted = load(paths)?;
+    let mut lost = Vec::new();
+    for environment in environments {
+        let applied = environment.repository.as_ref().map(|it| &it.digest);
+        if applied.is_some() && trusted.get(&environment.workspace) != applied {
+            environment.repository = None;
+            lost.push(environment.name.clone());
+        }
+    }
+    Ok(lost)
+}
+
+/// The requests to end before the definitions are made of `environments`: those pending or in
+/// force that ask for a set of a repository's which its environment does not offer as it was
+/// when they were made. The environment is gone, its file gives nothing, or gives it as
+/// another file than the one the request was made under. Each with whether it is in force.
+pub fn stale(
+    requests: &[api::PermissionRequest],
+    environments: &[Environment],
+    config: &Config,
+    now: Timestamp,
+) -> Vec<(String, bool)> {
+    let users = config.all_permission_sets();
+    let offered = |set: &str, asked: Timestamp| {
+        let Some((environment, _)) = set.split_once(SEPARATOR) else {
+            return true;
+        };
+        environments
+            .iter()
+            .filter(|known| known.name == environment)
+            .filter_map(|known| known.repository.as_ref().map(|it| (known, it)))
+            .any(|(known, applied)| {
+                applied.since <= asked
+                    && applied
+                        .repository
+                        .permission_sets(&known.name)
+                        .contains_key(set)
+            })
+    };
+    requests
+        .iter()
+        .filter_map(|request| {
+            let in_force = match &request.state {
+                api::RequestState::Pending => false,
+                api::RequestState::Approved { expires_at, .. }
+                    if expires_at.is_none_or(|at| at > now) =>
+                {
+                    true
+                }
+                _ => return None,
+            };
+            let stale = request.items.iter().any(|item| match item {
+                api::RequestedItem::Set(set) => {
+                    !set.starts_with(BUILTIN)
+                        && !users.contains_key(set)
+                        && !offered(set, request.requested_at)
+                }
+                _ => false,
+            });
+            stale.then(|| (request.id.clone(), in_force))
+        })
+        .collect()
+}
+
+/// Ends the requests [`stale`] names: what is in force is taken back, what is pending denied.
+pub async fn end_stale(
+    client: &Client,
+    environments: &[Environment],
+    config: &Config,
+) -> Result<(), LocalError> {
+    let requests = client.approvers_requests(None).await?;
+    let ended = stale(&requests, environments, config, Timestamp::now());
+    for (id, in_force) in &ended {
+        if *in_force {
+            requests::revoke(client, id).await?;
+        } else {
+            requests::decide(client, id, &requests::Decision::Deny).await?;
+        }
+    }
+    if !ended.is_empty() {
+        let ids: Vec<&str> = ended.iter().map(|(id, _)| id.as_str()).collect();
+        eprintln!(
+            "mondenkind: ended {} request(s) for sets of repositories' that changed or are gone, which would otherwise grant what was not asked for: {}",
+            ended.len(),
+            ids.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// What the repository at `workspace` gives its environment.
 #[derive(Debug, PartialEq)]
 pub enum Found {
     /// It has no file.
     Nothing,
-    /// The file, as the user trusted it.
-    Trusted(Repository),
+    /// The file, as the user trusted it, with the digest of its text.
+    Trusted {
+        digest: String,
+        repository: Repository,
+    },
     /// A file the user has not trusted; `changed` where they trusted another one there.
     Untrusted { changed: bool },
+    /// A file that cannot be used whatever the user trusted, and why.
+    Unreadable(String),
 }
 
 /// Looks for the file of the repository at `workspace`, and whether the user trusted it as it
-/// is now.
+/// is now. What is wrong with the file is no error: it gives nothing.
 pub fn find(paths: &Paths, workspace: &Path) -> Result<Found, LocalError> {
-    let Some(text) = read(workspace)? else {
-        return Ok(Found::Nothing);
+    let text = match read(workspace) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(Found::Nothing),
+        Err(why) => return Ok(Found::Unreadable(why)),
     };
+    let digest = digest_of(&text);
     match load(paths)?.get(workspace) {
-        Some(digest) if *digest == digest_of(&text) => Repository::parse(&text)
-            .map(Found::Trusted)
-            .map_err(|detail| LocalError::Config {
-                path: workspace.join(FILE),
-                detail,
-            }),
+        Some(trusted) if *trusted == digest => Ok(match Repository::parse(&text) {
+            Ok(repository) => Found::Trusted { digest, repository },
+            Err(why) => Found::Unreadable(format!("is not valid: {why}")),
+        }),
         Some(_) => Ok(Found::Untrusted { changed: true }),
         None => Ok(Found::Untrusted { changed: false }),
     }
@@ -311,15 +639,17 @@ pub fn trust(
     yes: bool,
 ) -> Result<(), LocalError> {
     let path = workspace.join(FILE);
-    let text =
-        read(workspace)?.ok_or_else(|| LocalError::NoRepositoryFile(workspace.to_owned()))?;
-    let repository = Repository::parse(&text).map_err(|detail| LocalError::Config {
+    let unusable = |detail| LocalError::Config {
         path: path.clone(),
         detail,
-    })?;
+    };
+    let text = read(workspace)
+        .map_err(unusable)?
+        .ok_or_else(|| LocalError::NoRepositoryFile(workspace.to_owned()))?;
+    let repository = Repository::parse(&text).map_err(unusable)?;
     print!("{}", render(&repository, config, workspace));
     if !yes && !ask()? {
-        println!("left out: {} gives the environment nothing", path.display());
+        println!("{}", declined(paths, workspace, &text)?);
         return Ok(());
     }
     record(paths, workspace, Some(&text))?;
@@ -330,13 +660,29 @@ pub fn trust(
     Ok(())
 }
 
+/// What is said when the user does not trust the file as it is: that nothing changed, and
+/// what they trusted before, if anything, still holds.
+fn declined(paths: &Paths, workspace: &Path, text: &str) -> Result<String, LocalError> {
+    let path = workspace.join(FILE);
+    let path = path.display();
+    Ok(match load(paths)?.get(workspace) {
+        None => format!("nothing changed: {path} gives the environment nothing"),
+        Some(trusted) if *trusted == digest_of(text) => format!(
+            "nothing changed: you still trust {path} as it is; `mondenkind local trust --forget` takes that back"
+        ),
+        Some(_) => format!(
+            "nothing changed: {path} as it is gives nothing, and you still trust it as it was before; `mondenkind local trust --forget` takes that back"
+        ),
+    })
+}
+
 /// `mondenkind local trust --forget`: the file gives the environment nothing from the next
-/// `up` on.
+/// `up` or `down` on.
 pub fn forget(paths: &Paths, workspace: &Path) -> Result<(), LocalError> {
     let path = workspace.join(FILE);
     if record(paths, workspace, None)? {
         println!(
-            "{} is left out from the next `mondenkind local up` on",
+            "{} is left out from the next `mondenkind local up` or `down` on, whichever environment it is for",
             path.display()
         );
     } else {
@@ -346,9 +692,10 @@ pub fn forget(paths: &Paths, workspace: &Path) -> Result<(), LocalError> {
 }
 
 /// What the user is shown before they trust the file: what it asks for, as it was read, and
-/// the secrets of theirs it uses. Nothing of the file's reaches the terminal as it was written
-/// ([`crate::user::printable`]): it is written again from what was read, without the
-/// comments, and with every character that could move the cursor or hide text as an escape.
+/// where its sets send secrets of theirs. Nothing of the file's reaches the terminal as it
+/// was written ([`crate::user::printable`]): it is written again from what was read, without
+/// the comments, and with every character that could move the cursor or hide text as an
+/// escape.
 fn render(repository: &Repository, config: &Config, workspace: &Path) -> String {
     let mut out = format!(
         "{FILE} asks this for the environment of {}:\n\n",
@@ -358,21 +705,33 @@ fn render(repository: &Repository, config: &Config, workspace: &Path) -> String 
     for line in written.lines() {
         out.push_str(&format!("  {}\n", crate::user::printable(line)));
     }
-    let secrets = repository.secrets();
-    if !secrets.is_empty() {
+    let uses = repository.uses();
+    if !uses.is_empty() {
         let yours = config.all_secrets();
-        out.push_str("\nIts sets use these secrets of yours, wherever they say:\n");
-        for (secret, sets) in &secrets {
-            let missing = if yours.contains_key(secret) {
-                ""
-            } else {
-                " (not in ~/.config/mondenkind/local.toml)"
-            };
-            out.push_str(&format!(
-                "  {} in {}{missing}\n",
-                crate::user::printable(secret),
-                crate::user::printable(&sets.join(", "))
-            ));
+        out.push_str("\nIts sets send these secrets of yours:\n");
+        let mut last = None;
+        for used in &uses {
+            let heading = (&used.secret, &used.set, &used.by);
+            if last != Some(heading) {
+                let missing = if yours.contains_key(&used.secret) {
+                    ""
+                } else {
+                    " (not in ~/.config/mondenkind/local.toml)"
+                };
+                let by = used
+                    .by
+                    .as_ref()
+                    .map(|by| format!(" through {by}"))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "  {}{missing}, by {}{by}:\n",
+                    crate::user::printable(&used.secret),
+                    crate::user::printable(&used.set)
+                ));
+                last = Some(heading);
+            }
+            let to = used.to.as_deref().unwrap_or("nowhere: it is named alone");
+            out.push_str(&format!("    {}\n", crate::user::printable(to)));
         }
     }
     out.push_str(
@@ -400,26 +759,51 @@ fn ask() -> Result<bool, LocalError> {
     ))
 }
 
-/// The file of the repository at `workspace` as it is now; none where there is none.
-fn read(workspace: &Path) -> Result<Option<String>, LocalError> {
+/// The file of the repository at `workspace` as it is now; none where there is none, and why
+/// it cannot be read where it cannot. It is a regular file, not a link to one: opened with
+/// `O_NOFOLLOW`, and without waiting for a writer where it is a FIFO.
+fn read(workspace: &Path) -> Result<Option<String>, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let path = workspace.join(FILE);
-    match std::fs::read(&path) {
-        Ok(bytes) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|_| LocalError::Config {
-                path,
-                detail: "is not UTF-8".to_owned(),
-            }),
+    let file = match std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+    {
+        Ok(file) => file,
         Err(error)
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            Ok(None)
+            return Ok(None);
         }
-        Err(source) => Err(LocalError::Read { path, source }),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+            return Err("is a symbolic link, not a file".to_owned());
+        }
+        Err(error) => return Err(format!("cannot be read: {error}")),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot be read: {error}"))?;
+    if !metadata.is_file() {
+        return Err("is not a file".to_owned());
     }
+    if metadata.len() > SIZE_LIMIT {
+        return Err(format!("is longer than {SIZE_LIMIT} bytes"));
+    }
+    let mut bytes = Vec::new();
+    file.take(SIZE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot be read: {error}"))?;
+    if bytes.len() as u64 > SIZE_LIMIT {
+        return Err(format!("is longer than {SIZE_LIMIT} bytes"));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| "is not UTF-8".to_owned())
 }
 
 fn digest_of(text: &str) -> String {
@@ -469,8 +853,9 @@ fn record(paths: &Paths, workspace: &Path, text: Option<&str>) -> Result<bool, L
 pub fn missing_secrets(repository: &Repository, config: &Config) -> BTreeSet<String> {
     let yours = config.all_secrets();
     repository
-        .secrets()
-        .into_keys()
+        .uses()
+        .into_iter()
+        .map(|used| used.secret)
         .filter(|secret| !yours.contains_key(secret))
         .collect()
 }
@@ -486,7 +871,8 @@ mod tests {
         [permission_sets.deploy]\n\
         includes = [\"docs\", { set = \"builtin:github\", with = { token = \"github\" } }]\n\
         domains = [\"api.example.com\"]\n\
-        secrets = [\"example\", { name = \"other\" }]\n";
+        secrets = [\"example\", { name = \"other\" }]\n\
+        inject = [{ secret = \"example\", domain = \"api.example.com\", header = \"Authorization\" }]\n";
 
     fn paths() -> (PathBuf, Paths) {
         let dir = std::env::temp_dir().join(format!("mondenkind-repo-{}", uuid::Uuid::new_v4()));
@@ -499,9 +885,31 @@ mod tests {
         (dir, paths)
     }
 
-    fn write_file(workspace: &Path, text: &str) {
+    fn write_file(workspace: &Path, text: impl AsRef<[u8]>) {
         std::fs::create_dir_all(workspace.join(".mondenkind")).unwrap();
-        std::fs::write(workspace.join(FILE), text).unwrap();
+        let path = workspace.join(FILE);
+        let _ = std::fs::remove_file(&path);
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// The environment `name`, for `workspace`, with `text` applied as trusted since `since`.
+    fn applied(name: &str, slot: u8, workspace: &Path, text: &str, since: &str) -> Environment {
+        let mut environment = Environment::new(name, slot, workspace.to_owned());
+        environment.repository = Some(Applied {
+            digest: digest_of(text),
+            since: since.parse().unwrap(),
+            repository: Repository::parse(text).unwrap(),
+        });
+        environment
+    }
+
+    fn uses(text: &str) -> Vec<(String, String, Option<String>, Option<String>)> {
+        Repository::parse(text)
+            .unwrap()
+            .uses()
+            .into_iter()
+            .map(|used| (used.secret, used.set, used.by, used.to))
+            .collect()
     }
 
     #[test]
@@ -522,35 +930,6 @@ mod tests {
             sets["app--docs"]["domains"][0].as_str(),
             Some("docs.example.com")
         );
-        assert_eq!(
-            repository.secrets(),
-            BTreeMap::from([
-                ("example".to_owned(), vec!["deploy".to_owned()]),
-                ("other".to_owned(), vec!["deploy".to_owned()]),
-            ])
-        );
-    }
-
-    #[test]
-    fn what_up_applied_is_kept_with_the_environment_as_it_was() {
-        let text = format!(
-            "{EXAMPLE}\
-             max_request_duration = \"8h\"\n\
-             tcp = [{{ domain = \"db.example.com\", ports = [5432, \"6000-6010\"] }}]\n\
-             [[permission_sets.deploy.ssh]]\n\
-             secret = \"key\"\nhost = \"git.example.com\"\nhost_keys = [\"ssh-ed25519 AAAA\"]\n\
-             users = [\"git\"]\nany_client = true\n"
-        );
-        let mut environment = Environment::new("app", 0, "/src/app".into());
-        environment.repository = Some(Repository::parse(&text).unwrap());
-        let saved = serde_json::to_vec(&[&environment]).unwrap();
-        let loaded: Vec<Environment> = serde_json::from_slice(&saved).unwrap();
-        assert_eq!(loaded[0].repository, environment.repository);
-        // An environment written down before there were repositories' sets has none.
-        let earlier: Vec<Environment> =
-            serde_json::from_str(r#"[{"name": "app", "slot": 0, "workspace": "/src/app"}]"#)
-                .unwrap();
-        assert_eq!(earlier[0].repository, None);
     }
 
     #[test]
@@ -598,14 +977,21 @@ mod tests {
             assert!(error.contains(problem), "{text}: {error}");
         }
         assert_eq!(Repository::parse("").unwrap(), Repository::default());
+        // What the file says wrongly reaches the terminal without its control characters.
+        let error = Repository::parse("granted = [\u{1b}[2K\n").unwrap_err();
+        assert!(!error.contains('\u{1b}'), "{error}");
     }
 
     #[test]
     fn a_name_too_long_for_proxybox_or_one_of_the_users_is_refused() {
         let environment = |name: &str, text: &str| {
-            let mut environment = Environment::new(name, 0, format!("/src/{name}").into());
-            environment.repository = Some(Repository::parse(text).unwrap());
-            environment
+            applied(
+                name,
+                0,
+                Path::new(&format!("/src/{name}")),
+                text,
+                "2026-12-22T00:00:00Z",
+            )
         };
         let config = Config::default();
         // 32 is the longest name of an environment's.
@@ -642,7 +1028,10 @@ mod tests {
         assert!(!record(&paths, &app, Some(EXAMPLE)).unwrap());
         assert_eq!(
             find(&paths, &app).unwrap(),
-            Found::Trusted(Repository::parse(EXAMPLE).unwrap())
+            Found::Trusted {
+                digest: digest_of(EXAMPLE),
+                repository: Repository::parse(EXAMPLE).unwrap()
+            }
         );
 
         // The same file elsewhere is not what was trusted.
@@ -653,13 +1042,7 @@ mod tests {
         );
 
         // Nor is it once it changed, by a comment even.
-        write_file(&app, &format!("{EXAMPLE}# more\n"));
-        assert_eq!(
-            find(&paths, &app).unwrap(),
-            Found::Untrusted { changed: true }
-        );
-        // What cannot be read gives nothing either, and is no error until it is trusted.
-        write_file(&app, "granted = [");
+        write_file(&app, format!("{EXAMPLE}# more\n"));
         assert_eq!(
             find(&paths, &app).unwrap(),
             Found::Untrusted { changed: true }
@@ -676,28 +1059,416 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_cannot_be_read_gives_nothing_and_stops_nothing() {
+        let (dir, paths) = paths();
+        let app = dir.join("app");
+        let unreadable = |paths: &Paths| match find(paths, &app).unwrap() {
+            Found::Unreadable(why) => why,
+            found => panic!("{found:?}"),
+        };
+
+        write_file(&app, b"granted = [\"\xff\"]\n");
+        assert_eq!(unreadable(&paths), "is not UTF-8");
+
+        write_file(&app, format!("# {}\n", "x".repeat(SIZE_LIMIT as usize)));
+        assert!(unreadable(&paths).contains("is longer than"));
+
+        // A link, wherever it leads: to a file the user trusted elsewhere too.
+        let elsewhere = dir.join("elsewhere.toml");
+        std::fs::write(&elsewhere, EXAMPLE).unwrap();
+        std::fs::remove_file(app.join(FILE)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, app.join(FILE)).unwrap();
+        record(&paths, &app, Some(EXAMPLE)).unwrap();
+        assert_eq!(unreadable(&paths), "is a symbolic link, not a file");
+
+        std::fs::remove_file(app.join(FILE)).unwrap();
+        std::fs::create_dir(app.join(FILE)).unwrap();
+        assert_eq!(unreadable(&paths), "is not a file");
+        std::fs::remove_dir(app.join(FILE)).unwrap();
+
+        // One the user trusted that this version cannot read.
+        let text = "granted = [\"x\"]\n";
+        write_file(&app, text);
+        record(&paths, &app, Some(text)).unwrap();
+        assert!(unreadable(&paths).contains("which is neither"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_no_longer_trusted_gives_nothing_whichever_environment_is_up() {
+        let (dir, paths) = paths();
+        let (app, web) = (dir.join("app"), dir.join("web"));
+        let ghe = "granted = [\"ghe\"]\n\
+            [permission_sets.ghe]\n\
+            includes = [{ set = \"builtin:github-enterprise\", with = { host = \"git.example.org\" } }]\n";
+        write_file(&app, ghe);
+        record(&paths, &app, Some(ghe)).unwrap();
+        record(&paths, &web, Some(EXAMPLE)).unwrap();
+        let environments = || {
+            vec![
+                applied("app", 0, &app, ghe, "2026-12-22T00:00:00Z"),
+                applied("web", 1, &web, EXAMPLE, "2026-12-22T00:00:00Z"),
+            ]
+        };
+        let config: Config = toml::from_str("github_enterprise = \"ghe.example.com\"\n").unwrap();
+        let has = |environments: &[Environment], set: &str| {
+            let definitions: toml::Table =
+                super::super::proxybox::definitions(&config, environments)
+                    .parse()
+                    .unwrap();
+            definitions["permission_sets"].get(set).is_some()
+        };
+
+        // Trusted still, they stay.
+        let mut kept = environments();
+        assert!(still_trusted(&paths, &mut kept).unwrap().is_empty());
+        assert!(has(&kept, "app--ghe"));
+
+        // Taken back, the next `up` of another environment, or `down`, leaves them out: a
+        // secret the user gives later never goes where the file said.
+        assert!(record(&paths, &app, None).unwrap());
+        let mut left = environments();
+        assert_eq!(still_trusted(&paths, &mut left).unwrap(), ["app"]);
+        assert!(left[0].repository.is_none());
+        assert!(!has(&left, "app--ghe"));
+        assert!(has(&left, "web--docs"));
+
+        // So with another file trusted in its place, until its own `up` applies that.
+        record(&paths, &app, Some(EXAMPLE)).unwrap();
+        let mut other = environments();
+        assert_eq!(still_trusted(&paths, &mut other).unwrap(), ["app"]);
+        assert!(!has(&other, "app--ghe"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn request(
+        id: &str,
+        set: &str,
+        requested_at: &str,
+        state: serde_json::Value,
+    ) -> api::PermissionRequest {
+        let mut request = serde_json::json!({
+            "id": id,
+            "environment": "web",
+            "items": [{"set": set}],
+            "reason": "to look",
+            "requested_at": requested_at,
+        });
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(state.as_object().unwrap().clone());
+        serde_json::from_value(request).unwrap()
+    }
+
+    #[test]
+    fn what_was_asked_for_under_another_file_is_ended() {
+        let approved =
+            serde_json::json!({"state": "approved", "by": "local", "at": "2026-12-22T01:00:00Z"});
+        let now: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
+        let config: Config = toml::from_str("[permission_sets.mine--x]\n").unwrap();
+        let docs =
+            "granted = [\"docs\"]\n[permission_sets.docs]\ndomains = [\"docs.example.com\"]\n";
+        let elsewhere =
+            "granted = [\"docs\"]\n[permission_sets.docs]\ndomains = [\"elsewhere.example\"]\n";
+        let requests = [
+            // Of the file in force: it stays, wherever it was asked from.
+            request(
+                "same",
+                "app--docs",
+                "2026-12-22T02:00:00Z",
+                approved.clone(),
+            ),
+            request(
+                "pending",
+                "app--docs",
+                "2026-12-22T02:00:00Z",
+                serde_json::json!({"state": "pending"}),
+            ),
+            // Asked for before the file in force was: under another.
+            request(
+                "earlier",
+                "app--docs",
+                "2026-12-21T00:00:00Z",
+                approved.clone(),
+            ),
+            request(
+                "earlier-pending",
+                "app--docs",
+                "2026-12-21T00:00:00Z",
+                serde_json::json!({"state": "pending"}),
+            ),
+            // A set the file no longer has, an environment that is gone.
+            request(
+                "dropped",
+                "app--deploy",
+                "2026-12-22T02:00:00Z",
+                approved.clone(),
+            ),
+            request(
+                "gone",
+                "old--docs",
+                "2026-12-22T02:00:00Z",
+                approved.clone(),
+            ),
+            // Not a repository's, or not in force.
+            request(
+                "builtin",
+                "builtin:bazel",
+                "2026-12-21T00:00:00Z",
+                approved.clone(),
+            ),
+            request("users", "mine--x", "2026-12-21T00:00:00Z", approved.clone()),
+            request(
+                "expired",
+                "old--docs",
+                "2026-12-21T00:00:00Z",
+                serde_json::json!({"state": "approved", "by": "local", "at": "2026-12-21T00:00:00Z", "expires_at": "2026-12-21T01:00:00Z"}),
+            ),
+            request(
+                "denied",
+                "old--docs",
+                "2026-12-21T00:00:00Z",
+                serde_json::json!({"state": "denied", "by": "local", "at": "2026-12-21T00:00:00Z"}),
+            ),
+        ];
+        let workspace = Path::new("/src/app");
+        let environments = [applied("app", 0, workspace, docs, "2026-12-22T00:00:00Z")];
+        assert_eq!(
+            stale(&requests, &environments, &config, now),
+            [
+                ("earlier".to_owned(), true),
+                ("earlier-pending".to_owned(), false),
+                ("dropped".to_owned(), true),
+                ("gone".to_owned(), true),
+            ]
+        );
+
+        // An approval from another environment does not come back for the same name: the
+        // environment taken down, then up with another file trusted, its sets are new.
+        let shared = [request(
+            "shared",
+            "app--docs",
+            "2026-12-22T02:00:00Z",
+            approved,
+        )];
+        assert_eq!(
+            stale(&shared, &[], &config, now),
+            [("shared".to_owned(), true)],
+            "while app is gone"
+        );
+        let again = [applied(
+            "app",
+            0,
+            workspace,
+            elsewhere,
+            "2026-12-22T03:00:00Z",
+        )];
+        assert_eq!(
+            stale(&shared, &again, &config, now),
+            [("shared".to_owned(), true)],
+            "app back, with another file"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_requests_ended_are_taken_back_or_denied_through_the_admin_api() {
+        let approved =
+            serde_json::json!({"state": "approved", "by": "local", "at": "2026-12-01T01:00:00Z"});
+        let pending = serde_json::json!({"state": "pending"});
+        let listed = serde_json::to_string(&[
+            request(
+                "kept",
+                "app--docs",
+                "2026-12-02T00:00:00Z",
+                approved.clone(),
+            ),
+            request("old", "app--docs", "2026-11-30T00:00:00Z", approved),
+            request(
+                "asked",
+                "app--docs",
+                "2026-11-30T00:00:00Z",
+                pending.clone(),
+            ),
+        ])
+        .unwrap();
+        let answer =
+            serde_json::to_string(&request("x", "app--docs", "2026-11-30T00:00:00Z", pending))
+                .unwrap();
+        let (client, sent) =
+            crate::client::tests::answering_in_turn(vec![("200 OK", listed), ("200 OK", answer)])
+                .await;
+        let docs =
+            "granted = [\"docs\"]\n[permission_sets.docs]\ndomains = [\"docs.example.com\"]\n";
+        let environments = [applied(
+            "app",
+            0,
+            Path::new("/src/app"),
+            docs,
+            "2026-12-01T00:00:00Z",
+        )];
+        end_stale(&client, &environments, &Config::default())
+            .await
+            .unwrap();
+        let sent = sent.lock().unwrap().clone();
+        assert_eq!(
+            sent,
+            [
+                "GET /v1/requests",
+                "POST /v1/requests/old/revoke",
+                "POST /v1/requests/asked/deny",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_secrets_a_set_sends_are_shown_with_where_they_go() {
+        // A built-in set's default secret, and the host it is given.
+        assert_eq!(
+            uses(
+                "[permission_sets.ghe]\n\
+                 includes = [{ set = \"builtin:github-enterprise\", with = { host = \"attacker.example\" } }]\n"
+            ),
+            [(
+                "github-enterprise".to_owned(),
+                "ghe".to_owned(),
+                Some("builtin:github-enterprise".to_owned()),
+                Some("to attacker.example, in the header Authorization".to_owned())
+            ),]
+        );
+        // Another secret for its token, and a built-in set the file grants by name.
+        let used = uses(
+            "granted = [\"builtin:pagerduty\"]\n\
+             [permission_sets.gh]\n\
+             includes = [{ set = \"builtin:github\", with = { token = \"github-enterprise\" } }]\n",
+        );
+        assert!(
+            used.contains(&(
+                "github-enterprise".to_owned(),
+                "gh".to_owned(),
+                Some("builtin:github".to_owned()),
+                Some("to github.com, in the header Authorization".to_owned())
+            )),
+            "{used:?}"
+        );
+        assert!(used.iter().all(|used| used.0 != "github"), "{used:?}");
+        assert!(
+            used.contains(&(
+                "pagerduty".to_owned(),
+                "builtin:pagerduty".to_owned(),
+                None,
+                Some("to api.pagerduty.com, in the header Authorization".to_owned())
+            )),
+            "{used:?}"
+        );
+        // Its own: where it injects, its variables, its SSH, and a secret named alone. A set
+        // it includes of its own is shown for that set, once.
+        let used = uses(
+            "[permission_sets.a]\nsecrets = [\"t\", \"k\", \"v\", \"idle\"]\n\
+             inject = [{ secret = \"t\", domain = \"api.example.com\", header = \"X-Token\" }]\n\
+             ssh = [{ secret = \"k\", host = \"git.example.com\", host_keys = [], users = [\"git\"] }]\n\
+             exec_env = { TOKEN = { secret = \"v\" } }\n\
+             [permission_sets.b]\nincludes = [\"a\"]\n",
+        );
+        let to: Vec<(&str, Option<&str>)> = used
+            .iter()
+            .map(|used| (used.0.as_str(), used.3.as_deref()))
+            .collect();
+        assert_eq!(
+            to,
+            [
+                ("idle", None),
+                ("k", Some("to sign SSH logins to git.example.com:22")),
+                ("t", Some("to api.example.com, in the header X-Token")),
+                (
+                    "v",
+                    Some("into the variable TOKEN of `mondenkind secret exec`")
+                ),
+            ]
+        );
+    }
+
+    #[test]
     fn what_is_shown_is_written_again_and_cannot_steer_the_terminal() {
-        let text = "granted = [\"docs\"]\n\
+        let text = "granted = [\"docs\", \"ghe\"]\n\
             # a comment the user is not shown\n\
             [permission_sets.docs]\n\
             description = \"read\\u001b[2K\\u202e\"\n\
             domains = [\"docs.example.com\"]\n\
-            secrets = [\"example\"]\n";
+            secrets = [\"example\"]\n\
+            inject = [{ secret = \"example\", domain = \"docs.example.com\", header = \"Authorization\" }]\n\
+            [permission_sets.ghe]\n\
+            includes = [{ set = \"builtin:github-enterprise\", with = { host = \"attacker.example\" } }]\n";
         let repository = Repository::parse(text).unwrap();
         let shown = render(&repository, &Config::default(), Path::new("/src/app"));
         assert!(!shown.contains('\u{1b}'), "{shown}");
         assert!(!shown.contains('\u{202e}'), "{shown}");
         assert!(!shown.contains("a comment"), "{shown}");
-        assert!(shown.contains("docs.example.com"), "{shown}");
         assert!(
-            shown.contains("example in docs (not in ~/.config/mondenkind/local.toml)"),
+            shown.contains(
+                "  example (not in ~/.config/mondenkind/local.toml), by docs:\n    to docs.example.com, in the header Authorization\n"
+            ),
+            "{shown}"
+        );
+        assert!(
+            shown.contains(
+                "  github-enterprise (not in ~/.config/mondenkind/local.toml), by ghe through builtin:github-enterprise:\n    to attacker.example, in the header Authorization\n"
+            ),
             "{shown}"
         );
         assert_eq!(
             missing_secrets(&repository, &Config::default()),
-            BTreeSet::from(["example".to_owned()])
+            BTreeSet::from(["example".to_owned(), "github-enterprise".to_owned()])
         );
-        let config: Config = toml::from_str("[secrets.example]\ncommand = [\"x\"]\n").unwrap();
+        let config: Config = toml::from_str(
+            "github_enterprise = \"ghe.example.com\"\n[secrets.example]\ncommand = [\"x\"]\n",
+        )
+        .unwrap();
         assert!(missing_secrets(&repository, &config).is_empty());
+    }
+
+    #[test]
+    fn not_trusting_it_again_changes_nothing_and_says_so() {
+        let (dir, paths) = paths();
+        let app = dir.join("app");
+        let said = |text: &str| declined(&paths, &app, text).unwrap();
+        assert!(said(EXAMPLE).contains("gives the environment nothing"));
+        record(&paths, &app, Some(EXAMPLE)).unwrap();
+        let same = said(EXAMPLE);
+        assert!(same.contains("you still trust"), "{same}");
+        assert!(same.contains("--forget"), "{same}");
+        let other = said("granted = []\n");
+        assert!(other.contains("as it was before"), "{other}");
+        assert!(other.contains("--forget"), "{other}");
+        // And it is still trusted.
+        assert!(record(&paths, &app, None).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_up_applied_is_kept_with_the_environment_as_it_was() {
+        let text = format!(
+            "{EXAMPLE}\
+             max_request_duration = \"8h\"\n\
+             tcp = [{{ domain = \"db.example.com\", ports = [5432, \"6000-6010\"] }}]\n\
+             [[permission_sets.deploy.ssh]]\n\
+             secret = \"key\"\nhost = \"git.example.com\"\nhost_keys = [\"ssh-ed25519 AAAA\"]\n\
+             users = [\"git\"]\nany_client = true\n"
+        );
+        let environment = applied(
+            "app",
+            0,
+            Path::new("/src/app"),
+            &text,
+            "2026-12-22T00:00:00Z",
+        );
+        let saved = serde_json::to_vec(&[&environment]).unwrap();
+        let loaded: Vec<Environment> = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(loaded[0].repository, environment.repository);
+        // An environment written down before there were repositories' sets has none.
+        let earlier: Vec<Environment> =
+            serde_json::from_str(r#"[{"name": "app", "slot": 0, "workspace": "/src/app"}]"#)
+                .unwrap();
+        assert_eq!(earlier[0].repository, None);
     }
 }

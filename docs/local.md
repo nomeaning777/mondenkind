@@ -251,12 +251,23 @@ mondenkind local up      # applies it
 ```
 
 `trust` shows what the file asks for, written again from what it read, without its comments, and
-the secrets of yours its sets use. From the next `up` on the environment gets the file as it was
-when you trusted it. A file that changed since, by a single byte, gives nothing until you trust it
-again; `up` warns of it. Your trust is for the directory, and is kept in
-`~/.local/state/mondenkind/local/`, outside every environment: the same file in another clone or
-worktree gives nothing until you trust it there. `--yes` trusts without asking, for a file you
-have read; `trust --forget` takes it back, from the next `up` on.
+each secret of yours its sets send: by which set, through which built-in one, and where to. From
+the next `up` on the environment gets the file as it was when you trusted it. A file that changed
+since, by a single byte, gives nothing until you trust it again; `up` warns of it, and goes on.
+So does a file that is a symbolic link or no file at all, is longer than 64 KiB, is not UTF-8, or
+is not valid. Your trust is for the directory, and is kept in `~/.local/state/mondenkind/local/`,
+outside every environment: the same file in another clone or worktree gives nothing until you
+trust it there. `--yes` trusts without asking, for a file you have read. `trust --forget` takes
+it back, and so does trusting the file as it is now: with the next `up` or `down`, of whichever
+environment, the environment no longer has what you trusted before.
+
+What was asked for of the repository's sets is asked for under the file as it was: once the
+environment gets another, or none, or is removed, the next `up` or `down` revokes what was
+approved and denies what was not decided yet. Ask again, for the set as it is now.
+
+The records of your trust are out of reach inside only while no environment has
+`~/.local/state/mondenkind` mounted, from a `devcontainer.json` for instance: what runs in one
+that has it can trust any file, and so give itself what it likes. `up` warns of such a mount.
 
 The file has `granted`, `requestable` and `[permission_sets]`, and nothing else:
 
@@ -278,7 +289,9 @@ With your `local.toml`:
   variable or git configuration, yours wins.
 - What it grants is its environment's alone. What it makes requestable, and what it grants, can
   be asked for from every local environment, as ProxyBox offers sets to ask for by owner, and the
-  local environments have one: each request is yours to decide, as ever.
+  local environments have one: each request is yours to decide, as ever. A request for a set it
+  grants may be approved without expiry, whatever the set's `max_request_duration` says, as
+  ProxyBox does for a set the owner may choose ([built-in sets](builtin-sets.md)).
 
 A set can send the secrets it uses wherever it says, and `builtin:github-enterprise` with a `host`
 sends your server's login to that host: read where they go before you trust it.
