@@ -30,6 +30,12 @@
 //! # Added to every image a devcontainer.json names.
 //! [devcontainer_features]
 //! "ghcr.io/anthropics/devcontainer-features/claude-code:1" = {}
+//!
+//! # Installed with mise into the default image, the one of repositories without a
+//! # devcontainer.json, as mise.toml's [tools] has them.
+//! [tools]
+//! "npm:@google/gemini-cli" = "latest"
+//! go = "1.25"
 //! ```
 //!
 //! The file is the user's alone: an agent that may write to a repository would otherwise
@@ -93,6 +99,9 @@ pub struct Config {
     /// The image of environments whose repository has no `devcontainer.json`; one built here
     /// when not given.
     pub image: Option<String>,
+    /// Tools installed with mise into the image built here, by name with their versions, as
+    /// `[tools]` of a `mise.toml` has them: an agent the image does not have, say.
+    pub tools: toml::Table,
     /// ProxyBox's image, instead of the release of this CLI's version.
     pub proxybox_image: Option<String>,
     /// The first of the ports on this machine's loopback that lead to the environments' SSH,
@@ -121,6 +130,7 @@ impl Default for Config {
             mounts: Mounts::default(),
             devcontainer_features: toml::Table::new(),
             image: None,
+            tools: toml::Table::new(),
             proxybox_image: None,
             ssh_port: 2200,
             subnet: Subnet([10, 213, 0]),
@@ -322,6 +332,11 @@ impl Config {
                 .check()
                 .map_err(|wrong| format!("[secrets.{name}] cache {wrong}"))?;
         }
+        if config.image.is_some() && !config.tools.is_empty() {
+            return Err(
+                "[tools] are installed into the image built here, which image replaces: install them into yours, or remove image".to_owned(),
+            );
+        }
         if let Some(host) = &config.github_enterprise {
             if !is_host_name(host) {
                 return Err(format!(
@@ -391,6 +406,17 @@ impl Config {
                 .or_insert_with(|| login(host));
         }
         secrets
+    }
+
+    /// `[tools]` as mise's global configuration has them, for the image built here; nothing
+    /// where there are none.
+    pub fn mise_config(&self) -> String {
+        if self.tools.is_empty() {
+            return String::new();
+        }
+        let config =
+            toml::Table::from_iter([("tools".to_owned(), toml::Value::Table(self.tools.clone()))]);
+        toml::to_string(&config).expect("a table is TOML")
     }
 
     /// The sets every environment holds: `granted`, and the one `github_enterprise` makes.
@@ -626,6 +652,10 @@ mod tests {
                  includes = [{ set = \"builtin:github-enterprise\", with = { host = \"GHE.example.com\" } }]\n",
                 "[permission_sets.ghe] includes builtin:github-enterprise for ghe.example.com",
             ),
+            (
+                "image = \"ubuntu:24.04\"\n[tools]\nnode = \"22\"\n",
+                "[tools] are installed into the image built here, which image replaces",
+            ),
         ] {
             let error = Config::parse(text).unwrap_err();
             assert!(error.contains(problem), "{text}: {error}");
@@ -640,6 +670,28 @@ mod tests {
         ] {
             assert!(Config::parse(text).is_ok(), "{text}");
         }
+    }
+
+    #[test]
+    fn tools_are_mises_global_configuration() {
+        assert_eq!(Config::parse("").unwrap().mise_config(), "");
+        // An image of the user's own goes without them.
+        assert!(Config::parse("image = \"ubuntu:24.04\"\n[tools]\n").is_ok());
+        let config = Config::parse(
+            "[tools]\n\"npm:@google/gemini-cli\" = \"latest\"\n\
+             go = \"1.25\"\n\
+             python = [\"3.13\", \"3.12\"]\n\
+             ripgrep = { version = \"14\", os = [\"linux\"] }\n",
+        )
+        .unwrap();
+        let mise: toml::Table = toml::from_str(&config.mise_config()).unwrap();
+        assert_eq!(mise.keys().collect::<Vec<_>>(), ["tools"]);
+        assert_eq!(mise["tools"].as_table(), Some(&config.tools));
+        assert_eq!(
+            mise["tools"]["npm:@google/gemini-cli"].as_str(),
+            Some("latest")
+        );
+        assert_eq!(mise["tools"]["ripgrep"]["os"][0].as_str(), Some("linux"));
     }
 
     #[test]
