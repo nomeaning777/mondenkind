@@ -19,9 +19,10 @@ RUN apt-get update \
 # a repository's mise.toml decides which node or python its commands run; where nothing says,
 # a shim runs the system's. The PATH below has them for every process of the container's;
 # login shells, over SSH, get them from profile.d, as Debian's profile sets the PATH anew.
-# Every mise.toml is trusted (MISE_TRUSTED_CONFIG_PATHS, below): one with variables would
-# otherwise make every shim fail in its directory, Codex's node among them, and trust keeps
-# nothing from the agent, who can run whatever it likes here and trust the file itself.
+# A shim passes over a mise.toml nobody trusted (MISE_SHIMS_UNTRUSTED_CONFIG, below): one with
+# variables would otherwise make every shim fail in its directory, Codex's node among them.
+# It is not trusted for them, since what its variables run would then run whenever an agent
+# starts, before anyone looked at it; `mise trust` has it apply.
 COPY --from=mise /usr/local/bin/mise /usr/local/bin/mise
 RUN printf '%s\n' \
     'case ":$PATH:" in' \
@@ -40,7 +41,7 @@ RUN userdel --remove node \
 
 USER dev
 ENV LANG=C.UTF-8 PATH=/home/dev/.local/bin:/home/dev/.local/share/mise/shims:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-  MISE_TRUSTED_CONFIG_PATHS=/
+  MISE_SHIMS_UNTRUSTED_CONFIG=skip
 RUN mkdir -p ~/.local \
   && npm config set prefix ~/.local --location=user \
   && npm install --global --allow-scripts=@anthropic-ai/claude-code \
