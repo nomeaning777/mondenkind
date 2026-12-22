@@ -12,6 +12,10 @@
 //! transparent_tls_listen = ["0.0.0.0:3443"]   # TLS redirected from port 443 (needs netfilter)
 //! transparent_http_listen = ["0.0.0.0:3080"]  # HTTP redirected from port 80
 //!
+//! [[forward]]                        # optional, repeatable: a port that leads into an environment
+//! listen = "0.0.0.0:2200"            # only its operator is to reach it (docs/local.md)
+//! to = "10.90.0.10:22"
+//!
 //! [upstreams.kubernetes]             # optional: a host on a private network, under a name of
 //!                                    # ProxyBox's own (docs/upstreams.md)
 //! name = "kubernetes.mondenkind.internal"  # what environments reach it as, over HTTPS
@@ -149,6 +153,8 @@ pub enum ConfigError {
     Warpgate(String),
     #[error("[matrix]: {0}")]
     Matrix(String),
+    #[error("[[forward]] {listen}: {detail}")]
+    Forward { listen: SocketAddr, detail: String },
     #[error("[upstreams.{name}]: {detail}")]
     Upstream { name: String, detail: String },
     #[error(
@@ -181,6 +187,10 @@ pub struct Config {
     /// Raw TCP to hosts granted with `tcp`.
     #[serde(default)]
     pub tcp: TcpConfig,
+    /// Ports of ProxyBox's own that lead into environments, for whoever runs it next to
+    /// them ([`crate::forward`]).
+    #[serde(default)]
+    pub forward: Vec<ForwardConfig>,
     /// Hosts on private networks that environments reach under names of ProxyBox's own,
     /// by the section's name (`docs/upstreams.md`).
     #[serde(default)]
@@ -318,6 +328,18 @@ pub struct TcpConfig {
     /// proxy.
     #[serde(default)]
     pub transparent_listen: Vec<SocketAddr>,
+}
+
+/// A port that leads into an environment.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ForwardConfig {
+    /// Where ProxyBox listens. Whoever reaches it is let through, environments apart: only
+    /// the operator is to reach it, as through a port published on the host's loopback.
+    pub listen: SocketAddr,
+    /// Where connections are led, such as `10.90.0.10:22`. It need not be an environment's
+    /// address when ProxyBox starts; connections made while it is none are refused.
+    pub to: SocketAddr,
 }
 
 fn default_tcp_addresses() -> Ipv4Net {
@@ -1221,6 +1243,25 @@ impl Config {
         Ok(())
     }
 
+    /// The `[[forward]]` entries' own consistency: no port is 0, and no address is listened
+    /// on twice.
+    pub fn check_forwards(&self) -> Result<(), ConfigError> {
+        let mut seen = std::collections::BTreeSet::new();
+        for ForwardConfig { listen, to } in &self.forward {
+            let wrong = |detail: &str| ConfigError::Forward {
+                listen: *listen,
+                detail: detail.to_owned(),
+            };
+            if listen.port() == 0 || to.port() == 0 {
+                return Err(wrong("ports must not be 0"));
+            }
+            if !seen.insert(listen) {
+                return Err(wrong("listed twice"));
+            }
+        }
+        Ok(())
+    }
+
     /// The `[upstreams]` sections' own consistency: the section's name is a word of `a-z`,
     /// `0-9` and `-`; `name` is a domain name, outside the environments' domain, of no other
     /// upstream; where the host is, is said one way, `in_cluster` or `address` (with
@@ -1767,6 +1808,33 @@ state_dir = "/var/lib/mondenkind/matrix"
             let error = config.environment_names().unwrap_err();
             assert!(matches!(error, ConfigError::Dns(_)), "{bad}: {error}");
             assert!(error.to_string().starts_with("[dns]: "), "{error}");
+        }
+    }
+
+    #[test]
+    fn forwards_are_listed_and_checked() {
+        let config = Config::parse(
+            "[[forward]]\nlisten = \"0.0.0.0:2200\"\nto = \"10.90.0.10:22\"\n\
+             [[forward]]\nlisten = \"0.0.0.0:2201\"\nto = \"10.90.0.26:22\"\n",
+        )
+        .unwrap();
+        config.check_forwards().unwrap();
+        assert_eq!(config.forward.len(), 2);
+        assert_eq!(config.forward[1].to, "10.90.0.26:22".parse().unwrap());
+
+        for (second, problem) in [
+            ("listen = \"0.0.0.0:2200\"\nto = \"10.90.0.26:22\"", "twice"),
+            (
+                "listen = \"0.0.0.0:0\"\nto = \"10.90.0.26:22\"",
+                "must not be 0",
+            ),
+        ] {
+            let config = Config::parse(&format!(
+                "[[forward]]\nlisten = \"0.0.0.0:2200\"\nto = \"10.90.0.10:22\"\n[[forward]]\n{second}\n"
+            ))
+            .unwrap();
+            let error = config.check_forwards().unwrap_err().to_string();
+            assert!(error.contains(problem), "{error}");
         }
     }
 

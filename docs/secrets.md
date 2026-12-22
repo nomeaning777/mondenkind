@@ -1,7 +1,7 @@
 # Secrets
 
 A secret is a credential a user or group owns and lends to its environments: a GitHub token,
-a cloud key. There are two kinds of place a value comes from:
+a cloud key. A value comes from one of these places:
 
 - **A file the definitions name** (`file = ...`), which the administrator provides, read only
   when used. ProxyBox never keeps such a value.
@@ -11,6 +11,10 @@ a cloud key. There are two kinds of place a value comes from:
 - **What its owner gave for a request**: a temporary secret an environment declared, kept
   sealed while the request is in force and deleted when it ends
   ([Temporary secrets](#temporary-secrets)).
+- **What the operator's machine supplies** (`supplied = true`): a program beside ProxyBox that
+  holds the admin token gives the value when a request needs it, and ProxyBox keeps it in
+  memory alone, for as long as it was told
+  ([Supplied secrets](#supplied-secrets)).
 - **Tokens ProxyBox asks for**: a Kubernetes service account's (`kind =
   "kubernetes-service-account"`), made by the API server of the cluster ProxyBox runs in
   when a request needs one (`docs/upstreams.md`, "Service account tokens").
@@ -55,6 +59,27 @@ placeholder for a value ProxyBox injects) is the permission set's business: see
 [Environment variables and git configuration](#environment-variables-and-git-configuration).
 
 Secrets have the same name rules as other identifiers: lowercase letters, digits and `-`.
+
+### Supplied secrets
+
+`supplied = true`, in place of `file`, declares a secret whose value a program of the operator's
+gives when it is needed. [`mondenkind local`](local.md) uses it for the output of commands on the
+user's machine, such as `gh auth token`:
+
+```toml
+[users.local.secrets.github]
+kind = "github-token"
+supplied = true
+```
+
+When a request needs the secret, ProxyBox lists it as wanted on the admin API and holds the request
+until it is answered for, 20 seconds at most. The program asks with `GET /v1/supplies` (with
+`Prefer: wait=30`, the answer comes as soon as something is wanted) and answers with `PUT
+/v1/supplies/{owner}/{name}`: `{"value": "...", "good_for": "5m"}`, or `{"failed": "why"}`,
+which the request's 502 repeats. ProxyBox uses the value for as long as `good_for` says and
+never writes it down. Applying definitions has it forget every value, and fail the requests that
+wait for one, as the new definitions may send the secret elsewhere: a program whose values change
+with the definitions stops answering before it applies them, and starts again after.
 
 ## Secrets their owners store
 

@@ -88,6 +88,10 @@
 //! file = "/etc/mondenkind/secrets/alice/github-token"   # read when used; never stored
 //! description = "personal access token, repo scope"
 //!
+//! [users.alice.secrets.cloud-token]
+//! supplied = true                    # in place of `file`: asked for over the admin API when a
+//!                                    # request wants it (`GET /v1/supplies`), kept in memory alone
+//!
 //! [users.alice.secrets.github-app]   # installation tokens minted from the App's key
 //! kind = "github-app"
 //! # host = "ghe.example.com"       # a GitHub Enterprise Server; github.com otherwise
@@ -1019,6 +1023,11 @@ pub struct SecretConfig {
     /// tokens ProxyBox asks the cluster for, has one.
     #[serde(default)]
     pub file: Option<PathBuf>,
+    /// `opaque` and `github-token` only, in place of `file`: whoever runs ProxyBox supplies
+    /// the value over the admin API when a request wants it ([`crate::supplies`]). ProxyBox
+    /// keeps it in memory for a while, and nowhere else.
+    #[serde(default)]
+    pub supplied: bool,
     #[serde(default)]
     pub description: String,
     /// Whether the value is handed out to environments that hold the secret (`mondenkind
@@ -1567,7 +1576,20 @@ fn secret_specs(
                 source,
             }
         })?;
+        if config.supplied {
+            if config.file.is_some() {
+                return Err(fields_error(
+                    "file and supplied are both given; the value comes from one of them".to_owned(),
+                ));
+            }
+            if !matches!(kind, SecretKind::Opaque | SecretKind::GithubToken) {
+                return Err(fields_error(format!(
+                    "supplied is for opaque and github-token, not {kind_name}"
+                )));
+            }
+        }
         let source = match (kind.is_declared_only(), config.file) {
+            _ if config.supplied => SecretSource::Supplied,
             (true, None) => SecretSource::Issued,
             (true, Some(_)) => {
                 return Err(fields_error(format!(
@@ -5035,6 +5057,30 @@ owner = "user:bob"
             matches!(error, DefinitionsError::SecretFields { ref detail, .. } if detail.starts_with("file is missing")),
             "{error}"
         );
+        let supplied =
+            definitions("[users.alice.secrets.k]\nkind = \"github-token\"\nsupplied = true\n")
+                .unwrap();
+        let alice = Principal::User(UserId::new("alice").unwrap());
+        assert_eq!(
+            supplied
+                .secret(&alice, &SecretName::new("k").unwrap())
+                .unwrap()
+                .source,
+            SecretSource::Supplied
+        );
+        for (secret, problem) in [
+            ("supplied = true\nfile = \"/x\"", "both given"),
+            (
+                "kind = \"google-oauth-client\"\nclient_id = \"1-a.apps.googleusercontent.com\"\nsupplied = true",
+                "supplied is for",
+            ),
+        ] {
+            let error = definitions(&format!("[users.alice.secrets.k]\n{secret}\n")).unwrap_err();
+            assert!(
+                matches!(error, DefinitionsError::SecretFields { ref detail, .. } if detail.contains(problem)),
+                "{error}"
+            );
+        }
         let error = definitions("[permission_sets.a]\nsecrets = [\"Bad\"]\n").unwrap_err();
         assert!(
             matches!(error, DefinitionsError::SecretParameter { ref set, ref name, .. } if set == "a" && name == "Bad"),

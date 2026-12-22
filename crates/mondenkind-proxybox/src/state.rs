@@ -147,6 +147,8 @@ pub struct PersistentPolicy {
     store: Arc<Store>,
     /// The audit trail's counts, which the proxies and the API add to.
     audit: Arc<crate::audit::Audit>,
+    /// The values of the secrets that are supplied when a request wants them.
+    supplies: Arc<crate::supplies::Supplies>,
     /// Tells whoever waits for it that what the policy gives changed
     /// ([`PersistentPolicy::changes`]), with the generation it is now.
     changes: watch::Sender<u64>,
@@ -167,6 +169,7 @@ impl PersistentPolicy {
             applied: definitions.clone(),
             definitions,
             audit: Arc::new(crate::audit::Audit::new(store.clone())),
+            supplies: Arc::default(),
             store,
             changes: watch::Sender::new(0),
         }
@@ -175,6 +178,12 @@ impl PersistentPolicy {
     /// The audit trail's counts.
     pub fn audit(&self) -> &Arc<crate::audit::Audit> {
         &self.audit
+    }
+
+    /// The secrets that are supplied when a request wants them. They are asked for and waited
+    /// for without the policy's lock: take this out from under it first.
+    pub fn supplies(&self) -> &Arc<crate::supplies::Supplies> {
+        &self.supplies
     }
 
     /// For whoever keeps something outside ProxyBox as the policy says, to know when to
@@ -730,6 +739,7 @@ impl PersistentPolicy {
         );
         self.applied = definitions;
         self.rebuild(merged);
+        self.supplies.forget();
         // The values of environments that are gone, or another owner's now, go with them.
         self.forget_ended_temporary_secrets(Timestamp::now());
         self.changed();

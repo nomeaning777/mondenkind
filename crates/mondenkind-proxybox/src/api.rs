@@ -136,6 +136,8 @@ pub fn admin_router(state: ApiState) -> Router {
         .route("/v1/requests/{id}/deny", post(deny))
         .route("/v1/requests/{id}/revoke", post(revoke))
         .route("/v1/definitions", put(put_definitions))
+        .route("/v1/supplies", get(wanted_supplies))
+        .route("/v1/supplies/{owner}/{name}", put(supply))
         .route("/v1/audit", get(audit_trail))
         .with_state(state)
 }
@@ -1830,8 +1832,9 @@ async fn get_secret(
     use crate::env_log::{Event, Subject, What};
 
     let now = Timestamp::now();
-    // Looked up under the lock; the value may take a round trip to GitHub, taken without it.
-    let (secret, grant, spec, environment) = {
+    // Looked up under the lock; the value may take a round trip to GitHub, or to whoever
+    // supplies it, taken without it.
+    let (secret, grant, spec, environment, supplies) = {
         let policy = read(&policy);
         let environment = identify(&policy, peer.ip())?;
         let (secret, grant) = match secrets::find_grant(&policy, environment, &name, now) {
@@ -1860,14 +1863,15 @@ async fn get_secret(
             }
         };
         let spec = secrets::spec(&policy, &secret)?.clone();
-        (secret, grant, spec, environment.clone())
+        let supplies = policy.supplies().clone();
+        (secret, grant, spec, environment.clone(), supplies)
     };
     let scope = grant
         .permission
         .secret()
         .map(|(_, scope)| scope.clone())
         .unwrap_or_default();
-    let value = match secrets::resolve(&secret, &spec, &scope, &github).await {
+    let value = match secrets::resolve(&secret, &spec, &scope, &github, &supplies).await {
         Ok(value) => value,
         Err(error) => {
             let subject = Subject::Secret(secret.clone());
@@ -2152,6 +2156,71 @@ async fn revoke(
         &policy,
         &policy.request(&id).expect("exists").clone(),
     )))
+}
+
+/// The supplied secrets that requests are waiting for now; held for the first one as long as
+/// the question says (`Prefer: wait=<seconds>`) when there is none.
+async fn wanted_supplies(
+    State(ApiState { policy, .. }): State<ApiState>,
+    headers: axum::http::HeaderMap,
+) -> Json<api::Supplies> {
+    let supplies = read(&policy).supplies().clone();
+    let wait = preferred_wait(&headers).unwrap_or_default();
+    Json(api::Supplies {
+        wanted: supplies
+            .wanted(wait)
+            .await
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    })
+}
+
+/// Takes the value of a supplied secret, or word that there is none, for the requests that
+/// wait for it. Values are for secrets the definitions say are supplied, and no others.
+async fn supply(
+    State(ApiState { policy, .. }): State<ApiState>,
+    Path((owner, name)): Path<(String, String)>,
+    Json(body): Json<api::Supply>,
+) -> Result<StatusCode, ApiError> {
+    let secret: SecretRef = format!("{owner}/{name}")
+        .parse()
+        .map_err(|e| ApiError::invalid(format!("secret {owner}/{name}: {e}")))?;
+    let supplies = {
+        let policy = read(&policy);
+        let supplied = policy
+            .definitions()
+            .secret(&secret.owner, &secret.name)
+            .is_some_and(|spec| spec.source == mondenkind_store::SecretSource::Supplied);
+        if !supplied {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                api::ErrorCode::UnknownSecret,
+                format!("the definitions have no supplied secret {secret}"),
+            ));
+        }
+        policy.supplies().clone()
+    };
+    match body {
+        api::Supply::Value { value, good_for } => {
+            let value = value.trim();
+            if value.is_empty() {
+                return Err(ApiError::invalid(format!("the value of {secret} is empty")));
+            }
+            let good_for = span_to_duration(good_for)
+                .map_err(|e| ApiError::invalid(format!("good_for: {e}")))?;
+            let until = Timestamp::now()
+                .checked_add(good_for)
+                .map_err(|e| ApiError::invalid(format!("good_for: {e}")))?;
+            supplies.supply(&secret, secrets::Secret::new(value.to_owned()), until);
+            info!(%secret, %until, "a secret's value was supplied");
+        }
+        api::Supply::Failed { failed } => {
+            warn!(%secret, reason = %failed, "a secret's value could not be supplied");
+            supplies.fail(&secret, failed);
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Replaces every definition with the definitions file in the body (TOML, as written for
@@ -8103,6 +8172,83 @@ func main() {
         assert_eq!(reads.len(), 1);
         assert_eq!(reads[0].0.as_str(), "dev");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_supplied_secret_is_asked_for_over_the_admin_api_when_one_wants_it() {
+        let definitions = DefinitionsFile::parse(&format!(
+            "[permission_sets.cloud]\nsecrets = [\"token\", \"kept\"]\n\
+             [users.local]\npermission_sets = [\"cloud\"]\n\
+             [users.local.secrets.token]\nsupplied = true\nreadable = true\n\
+             [users.local.secrets.kept]\nfile = \"/nowhere\"\n\
+             [environments.dev]\nowner = \"user:local\"\naddresses = [\"{DEV_IP}/32\"]\n"
+        ))
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let path = "/v1/supplies/user:local/token";
+        // Nothing is wanted until somebody wants it.
+        let (status, json) = admin(&policy, "GET", "/v1/supplies", None).await;
+        assert_eq!((status, json), (StatusCode::OK, json!({"wanted": []})));
+
+        let wanting = || {
+            let policy = policy.clone();
+            tokio::spawn(
+                async move { env(&policy, DEV_IP, "GET", "/v1/secrets/token", None).await },
+            )
+        };
+        let wanted = || async {
+            loop {
+                let (_, json) = admin(&policy, "GET", "/v1/supplies", None).await;
+                if json != json!({"wanted": []}) {
+                    return json;
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        let asked = wanting();
+        assert_eq!(wanted().await, json!({"wanted": ["user:local/token"]}));
+        let failed = json!({"failed": "`gcloud auth print-access-token` failed"});
+        let (status, _) = admin(&policy, "PUT", path, Some(failed)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, json) = asked.await.unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let message = json["message"].as_str().unwrap();
+        assert!(message.contains("print-access-token` failed"), "{message}");
+
+        let asked = wanting();
+        wanted().await;
+        let value = json!({"value": "ya29.token\n", "good_for": "5m"});
+        let (status, _) = admin(&policy, "PUT", path, Some(value)).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, json) = asked.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["value"], "ya29.token");
+        assert!(json["expires_at"].is_string(), "{json}");
+        // Held for the next one, which asks nobody.
+        let (status, json) = wanting().await.unwrap();
+        assert_eq!(
+            (status, &json["value"]),
+            (StatusCode::OK, &json!("ya29.token"))
+        );
+
+        // Only the secrets that are supplied take a value, and not an empty one.
+        for (path, value, expected) in [
+            (path, "  ", StatusCode::UNPROCESSABLE_ENTITY),
+            ("/v1/supplies/user:local/kept", "x", StatusCode::NOT_FOUND),
+            ("/v1/supplies/user:local/none", "x", StatusCode::NOT_FOUND),
+            (
+                "/v1/supplies/local/token",
+                "x",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ] {
+            let body = json!({"value": value, "good_for": "5m"});
+            let (status, json) = admin(&policy, "PUT", path, Some(body)).await;
+            assert_eq!(status, expected, "{path}: {json}");
+        }
     }
 
     #[tokio::test]

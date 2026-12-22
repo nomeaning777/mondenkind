@@ -79,6 +79,8 @@ jobs:
           version: ${{ env.MISE_VERSION }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: mise run rust-check-all
+      # What the CLI does differently on macOS, which no job runs on.
+      - run: mise run darwin-check
 
   go:
     if: github.event.pull_request.draft != true
