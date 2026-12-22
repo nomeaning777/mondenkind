@@ -215,8 +215,9 @@ interface on your machine (`ip link`, `ifconfig`):
 mtu = 1200 # from 576 to 1500
 ```
 
-Where nothing on the way takes less than 1500, `mtu = 1500` works as well. The environments' own
-networks keep Docker's MTU: what they send ends at ProxyBox, on your machine.
+Below 1280, ProxyBox's way out is IPv4 alone, as IPv6 takes 1280 at least. Where nothing on the
+way takes less than 1500, `mtu = 1500` works as well. The environments' own networks keep Docker's
+MTU: what they send ends at ProxyBox, on your machine.
 
 ### Claude Code and Codex
 
