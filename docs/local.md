@@ -128,20 +128,24 @@ codex = "~/.codex"
 # Added to every image a devcontainer.json names.
 [devcontainer_features]
 "ghcr.io/anthropics/devcontainer-features/claude-code:1" = {}
+
+# Installed with mise into the default image (below), as a mise.toml names them.
+[tools]
+"npm:@google/gemini-cli" = "latest"
 ```
 
-Further keys: `image` (the image of environments without a `devcontainer.json`; it needs a shell
-and the `ca-certificates` package, and `openssh-server` for SSH), `proxybox_image`, `ssh_port`
-(the first of 16 ports, 2200) and `subnet` (a /24 that nothing else on your machine uses,
-10.213.0.0/24).
+Further keys: `image` (the image of environments without a `devcontainer.json`, in place of the
+[default image](#the-default-image); it needs a shell and the `ca-certificates` package, and
+`openssh-server` for SSH; `[tools]` is refused with it), `proxybox_image`, `ssh_port` (the first
+of 16 ports, 2200) and `subnet` (a /24 that nothing else on your machine uses, 10.213.0.0/24).
 
 A change applies with a later `mondenkind local up`:
 
 - the sets, the secrets, `github_enterprise`, `proxybox_image` and `ssh_port` with the next one.
   Until then a secret is still what the earlier command prints, and goes where the earlier sets
   say; this holds for a corrected command too.
-- `image`, `[mounts]` and `[devcontainer_features]` when the environment is made anew (`down`
-  first).
+- `image`, `[tools]`, `[mounts]` and `[devcontainer_features]` when the environment is made anew
+  (`down` first).
 - `subnet` when all of them are (`down --all` first).
 
 The file is yours alone: a repository cannot bring one, since an agent that may write to the
@@ -215,6 +219,45 @@ With `[mounts]` they are directories of your machine instead, which the agent ma
 environment run as root writes there is root's, and your own Claude Code or Codex may then fail to
 write it. On macOS, Claude Code keeps its login in the Keychain, so log in inside once
 nevertheless. Unlike GitHub's, these logins can be read inside.
+
+## The default image
+
+A repository without a `devcontainer.json` gets an image built on your machine: Debian 13 with
+Node.js 24, git, `gh`, Python 3, ripgrep and the like, Claude Code and Codex, an SSH server, and
+[mise](https://mise.jdx.dev). Its user, `dev`, has your user's and group's ids, and may use `sudo`.
+
+mise installs what a repository's `mise.toml` or `.tool-versions` names, and other agents:
+
+```sh
+mondenkind local run -- mise install                        # what the repository names
+mondenkind local run -- mise use -g npm:@google/gemini-cli  # another agent, from npm
+```
+
+Its shims come first on the `PATH`, for the agents and over SSH alike: a command run in the
+repository gets the versions its `mise.toml` names, and the system's where nothing names one.
+Every `mise.toml` is trusted inside, with no `mise trust`: the agent could trust it itself. What
+mise downloads goes through ProxyBox, as everything does: the registries and GitHub above are
+allowed from the start, and the rest is asked for.
+
+What is installed inside is lost when the environment is made anew (`down`, then `up`). What
+every environment is to have from the start goes into `[tools]` of
+`~/.config/mondenkind/local.toml`, written as in a `mise.toml`:
+
+```toml
+[tools]
+"npm:@google/gemini-cli" = "latest"
+"npm:opencode-ai" = "latest"
+go = "1.25"
+```
+
+They are installed when the image is built, on your machine's own network and not through
+ProxyBox; a tool that fails to install fails `up`, with what mise said. The image is built once
+and kept, until `[tools]` or a new CLI changes it, so `latest` is what was latest then: `mise
+upgrade` inside takes the newest. To build it again, remove it (`docker image ls
+mondenkind-local-environment`, then `docker image rm`), and run `down` and `up`.
+
+`[tools]` goes into this image alone. To a `devcontainer.json`'s, tools are added with features
+(`[devcontainer_features]`), and an `image` of your own is to have them already.
 
 ## devcontainer.json
 

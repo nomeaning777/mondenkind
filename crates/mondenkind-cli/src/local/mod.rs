@@ -754,7 +754,11 @@ fn start_default(
             let image = proxybox::build(
                 "environment",
                 include_str!("images/environment.Dockerfile"),
-                &[("UID", of(uid)), ("GID", of(gid))],
+                &[
+                    ("UID", of(uid)),
+                    ("GID", of(gid)),
+                    ("TOOLS", config.mise_config()),
+                ],
             )?;
             (image, Some(USER))
         }
