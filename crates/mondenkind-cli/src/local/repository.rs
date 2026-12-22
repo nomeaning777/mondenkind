@@ -28,10 +28,15 @@
 //!
 //! What the definitions are made of is the file as the user trusted it, and only while they
 //! do: every `up` and `down` leaves out what an environment was given by a file the user no
-//! longer trusts as it was ([`still_trusted`]), whichever environment it is run for. And what
-//! was asked for and approved of a repository's sets holds for the file it was asked under:
-//! once the file changes, or the environment is gone, those requests are ended
-//! ([`end_stale`]), so that an approval never comes to grant what the user did not see.
+//! longer trusts as it was ([`still_trusted`]), whichever environment it is run for. A file
+//! the user trusts is a version of its own, which its sets have the name of in theirs
+//! ([`Applied::name`]): what was asked for and approved of one version's sets is not of
+//! another's, so that an approval never comes to grant what the user did not see. `trust`
+//! gives each version its name by chance ([`version`]): no file can be written to have the
+//! name of another.
+//!
+//! What only ProxyBox finds wrong in a file, it refuses: the environment then goes without
+//! it ([`apply`]), as with a file that cannot be read.
 //!
 //! The file says less than the user's own:
 //!
@@ -41,8 +46,9 @@
 //!
 //! It adds, and takes nothing away: what the user's configuration gives every environment
 //! holds as well, and comes first where both grant a set that gives the same environment
-//! variable or git configuration. Its sets are ProxyBox's under the environment's name
-//! (`app--docs`), so that those of two repositories and the user's never meet. What it grants
+//! variable or git configuration. Its sets are ProxyBox's under the environment's name and
+//! the version's (`app--k7qm2xbd--docs`), so that those of two repositories, of two versions
+//! and the user's never meet. What it grants
 //! is chosen for its environment alone (ProxyBox's selectable sets). What it makes requestable,
 //! and what it grants, any local environment may ask for, as ProxyBox offers sets to ask for by
 //! owner and the local environments have one; each is granted when the user approves it.
@@ -52,23 +58,28 @@ use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use jiff::Timestamp;
-use mondenkind_api as api;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use toml::Value;
 
+use super::LocalError;
 use super::config::Config;
+use super::proxybox;
 use super::state::{self, Environment, Paths};
-use super::{LocalError, requests};
-use crate::client::Client;
+use crate::client::{Client, ClientError};
 
 /// Where a repository has the file, below the directory its environment is made for.
 pub const FILE: &str = ".mondenkind/local.toml";
-/// Between an environment's name and the name of a set of its repository's, in the name
-/// ProxyBox knows the set by. An environment's name has single hyphens alone, so the sets of
-/// two environments never have the same name.
+/// Between an environment's name, the version's and the name of a set of its repository's, in
+/// the name ProxyBox knows the set by. An environment's name has single hyphens alone, and a
+/// version's none, so the sets of two environments, or of two versions, never have the same
+/// name.
 const SEPARATOR: &str = "--";
+/// What a version's name is written in: a-z and 2-7, 5 bits a character.
+const VERSION_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+/// How long a version's name is: 40 bits, of which two versions of an environment's file
+/// have the same by chance once in 10¹² times.
+const VERSION_LENGTH: usize = 8;
 /// What the names of ProxyBox's own sets start with.
 const BUILTIN: &str = "builtin:";
 /// The longest name of a set ProxyBox takes.
@@ -105,12 +116,45 @@ pub struct Repository {
 /// A repository's file as an `up` applied it to its environment.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 pub struct Applied {
-    /// The digest of the text the user trusted.
-    pub digest: String,
-    /// Since when the environment has the file as it is: a request for one of its sets made
-    /// earlier was made under another.
-    pub since: Timestamp,
+    /// The version's name, which `trust` gave the file as the user trusted it.
+    pub version: String,
     pub repository: Repository,
+}
+
+impl Applied {
+    /// What the names of its sets start with in `environment`: `app--k7qm2xbd`.
+    pub fn name(&self, environment: &str) -> String {
+        format!("{environment}{SEPARATOR}{}", self.version)
+    }
+
+    /// Its sets by the names ProxyBox knows them by in `environment`.
+    pub fn permission_sets(&self, environment: &str) -> toml::Table {
+        self.repository.permission_sets(&self.name(environment))
+    }
+
+    /// What `environment` holds from the start, by ProxyBox's names.
+    pub fn granted(&self, environment: &str) -> Vec<String> {
+        self.repository.granted(&self.name(environment))
+    }
+
+    /// What may be asked for, by ProxyBox's names.
+    pub fn requestable(&self, environment: &str) -> Vec<String> {
+        self.repository.requestable(&self.name(environment))
+    }
+
+    /// Whether ProxyBox takes the names its sets get in `environment`.
+    pub fn check_names(&self, environment: &str) -> Result<(), String> {
+        let prefix = self.name(environment);
+        for name in self.repository.permission_sets.keys() {
+            let full = name_in(&prefix, name);
+            if full.len() > NAME_LIMIT {
+                return Err(format!(
+                    "[permission_sets.{name}]: the environment {environment} knows it as {full}, which is longer than ProxyBox takes ({NAME_LIMIT}): name it shorter"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Repository {
@@ -167,9 +211,9 @@ impl Repository {
         }
     }
 
-    /// Its sets by the names ProxyBox knows them by in `environment`, with the sets they
+    /// Its sets by the names ProxyBox knows them by, after `prefix`, with the sets they
     /// include named alike.
-    pub fn permission_sets(&self, environment: &str) -> toml::Table {
+    fn permission_sets(&self, prefix: &str) -> toml::Table {
         self.permission_sets
             .iter()
             .map(|(name, set)| {
@@ -185,28 +229,28 @@ impl Repository {
                             _ => None,
                         };
                         if let Some(named) = named {
-                            *named = name_in(environment, named);
+                            *named = name_in(prefix, named);
                         }
                     }
                 }
-                (name_in(environment, name), set)
+                (name_in(prefix, name), set)
             })
             .collect()
     }
 
-    /// What `environment` holds from the start, by ProxyBox's names.
-    pub fn granted(&self, environment: &str) -> Vec<String> {
+    /// What the environment holds from the start, by ProxyBox's names, after `prefix`.
+    fn granted(&self, prefix: &str) -> Vec<String> {
         self.granted
             .iter()
-            .map(|name| name_in(environment, name))
+            .map(|name| name_in(prefix, name))
             .collect()
     }
 
-    /// What may be asked for, by ProxyBox's names.
-    pub fn requestable(&self, environment: &str) -> Vec<String> {
+    /// What may be asked for, by ProxyBox's names, after `prefix`.
+    fn requestable(&self, prefix: &str) -> Vec<String> {
         self.requestable
             .iter()
-            .map(|name| name_in(environment, name))
+            .map(|name| name_in(prefix, name))
             .collect()
     }
 
@@ -238,19 +282,6 @@ impl Repository {
             }
         }
         uses
-    }
-
-    /// Whether ProxyBox takes the names its sets get in `environment`.
-    pub fn check_names(&self, environment: &str) -> Result<(), String> {
-        for name in self.permission_sets.keys() {
-            let full = name_in(environment, name);
-            if full.len() > NAME_LIMIT {
-                return Err(format!(
-                    "[permission_sets.{name}]: the environment {environment} knows it as {full}, which is longer than ProxyBox takes ({NAME_LIMIT}): name it shorter"
-                ));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -441,12 +472,12 @@ fn substitute(value: &mut Value, bindings: &BTreeMap<String, String>) {
     }
 }
 
-/// The name ProxyBox knows the set `name` of a repository's by in `environment`.
-fn name_in(environment: &str, name: &str) -> String {
+/// The name ProxyBox knows the set `name` of a repository's by, after `prefix`.
+fn name_in(prefix: &str, name: &str) -> String {
     if name.starts_with(BUILTIN) {
         name.to_owned()
     } else {
-        format!("{environment}{SEPARATOR}{name}")
+        format!("{prefix}{SEPARATOR}{name}")
     }
 }
 
@@ -477,14 +508,12 @@ pub fn check(config: &Config, environments: &[Environment]) -> Result<(), LocalE
             continue;
         };
         applied
-            .repository
             .check_names(&environment.name)
             .map_err(|detail| LocalError::Config {
                 path: environment.workspace.join(FILE),
                 detail,
             })?;
         if let Some(name) = applied
-            .repository
             .permission_sets(&environment.name)
             .keys()
             .find(|name| users.contains_key(*name))
@@ -508,8 +537,9 @@ pub fn still_trusted(
     let trusted = load(paths)?;
     let mut lost = Vec::new();
     for environment in environments {
-        let applied = environment.repository.as_ref().map(|it| &it.digest);
-        if applied.is_some() && trusted.get(&environment.workspace) != applied {
+        let applied = environment.repository.as_ref().map(|it| &it.version);
+        let version = trusted.get(&environment.workspace).map(|it| &it.version);
+        if applied.is_some() && version != applied {
             environment.repository = None;
             lost.push(environment.name.clone());
         }
@@ -517,82 +547,40 @@ pub fn still_trusted(
     Ok(lost)
 }
 
-/// The requests to end before the definitions are made of `environments`: those pending or in
-/// force that ask for a set of a repository's which its environment does not offer as it was
-/// when they were made. The environment is gone, its file gives nothing, or gives it as
-/// another file than the one the request was made under. Each with whether it is in force.
-pub fn stale(
-    requests: &[api::PermissionRequest],
-    environments: &[Environment],
-    config: &Config,
-    now: Timestamp,
-) -> Vec<(String, bool)> {
-    let users = config.all_permission_sets();
-    let offered = |set: &str, asked: Timestamp| {
-        let Some((environment, _)) = set.split_once(SEPARATOR) else {
-            return true;
-        };
-        environments
-            .iter()
-            .filter(|known| known.name == environment)
-            .filter_map(|known| known.repository.as_ref().map(|it| (known, it)))
-            .any(|(known, applied)| {
-                applied.since <= asked
-                    && applied
-                        .repository
-                        .permission_sets(&known.name)
-                        .contains_key(set)
-            })
-    };
-    requests
-        .iter()
-        .filter_map(|request| {
-            let in_force = match &request.state {
-                api::RequestState::Pending => false,
-                api::RequestState::Approved { expires_at, .. }
-                    if expires_at.is_none_or(|at| at > now) =>
-                {
-                    true
-                }
-                _ => return None,
-            };
-            let stale = request.items.iter().any(|item| match item {
-                api::RequestedItem::Set(set) => {
-                    !set.starts_with(BUILTIN)
-                        && !users.contains_key(set)
-                        && !offered(set, request.requested_at)
-                }
-                _ => false,
-            });
-            stale.then(|| (request.id.clone(), in_force))
-        })
-        .collect()
-}
-
-/// Ends the requests [`stale`] names: what is in force is taken back, what is pending denied.
-pub async fn end_stale(
+/// Applies the definitions made of `environments`. Where ProxyBox refuses them, and the
+/// environment in `slot` has sets of its repository's, it goes without them, and the rest are
+/// applied again: the file is wrong in a way only ProxyBox knows. Returns, then, why ProxyBox
+/// refused it, as a terminal shows it without taking orders from it.
+pub async fn apply(
     client: &Client,
-    environments: &[Environment],
     config: &Config,
-) -> Result<(), LocalError> {
-    let requests = client.approvers_requests(None).await?;
-    let ended = stale(&requests, environments, config, Timestamp::now());
-    for (id, in_force) in &ended {
-        if *in_force {
-            requests::revoke(client, id).await?;
-        } else {
-            requests::decide(client, id, &requests::Decision::Deny).await?;
+    environments: &mut [Environment],
+    slot: u8,
+) -> Result<Option<String>, ClientError> {
+    let error = match client
+        .apply_definitions(proxybox::definitions(config, environments))
+        .await
+    {
+        Ok(_) => return Ok(None),
+        Err(error) => error,
+    };
+    let refused = match &error {
+        ClientError::Api { status, error } if *status == http::StatusCode::UNPROCESSABLE_ENTITY => {
+            printable(&error.message)
         }
-    }
-    if !ended.is_empty() {
-        let ids: Vec<&str> = ended.iter().map(|(id, _)| id.as_str()).collect();
-        eprintln!(
-            "mondenkind: ended {} request(s) for sets of repositories' that changed or are gone, which would otherwise grant what was not asked for: {}",
-            ended.len(),
-            ids.join(", ")
-        );
-    }
-    Ok(())
+        _ => return Err(error),
+    };
+    let Some(environment) = environments
+        .iter_mut()
+        .find(|known| known.slot == slot && known.repository.is_some())
+    else {
+        return Err(error);
+    };
+    environment.repository = None;
+    client
+        .apply_definitions(proxybox::definitions(config, environments))
+        .await?;
+    Ok(Some(refused))
 }
 
 /// What the repository at `workspace` gives its environment.
@@ -600,9 +588,9 @@ pub async fn end_stale(
 pub enum Found {
     /// It has no file.
     Nothing,
-    /// The file, as the user trusted it, with the digest of its text.
+    /// The file, as the user trusted it, with the name of the version.
     Trusted {
-        digest: String,
+        version: String,
         repository: Repository,
     },
     /// A file the user has not trusted; `changed` where they trusted another one there.
@@ -620,9 +608,12 @@ pub fn find(paths: &Paths, workspace: &Path) -> Result<Found, LocalError> {
         Err(why) => return Ok(Found::Unreadable(why)),
     };
     let digest = digest_of(&text);
-    match load(paths)?.get(workspace) {
-        Some(trusted) if *trusted == digest => Ok(match Repository::parse(&text) {
-            Ok(repository) => Found::Trusted { digest, repository },
+    match load(paths)?.remove(workspace) {
+        Some(trusted) if trusted.digest == digest => Ok(match Repository::parse(&text) {
+            Ok(repository) => Found::Trusted {
+                version: trusted.version,
+                repository,
+            },
             Err(why) => Found::Unreadable(format!("is not valid: {why}")),
         }),
         Some(_) => Ok(Found::Untrusted { changed: true }),
@@ -653,8 +644,12 @@ pub fn trust(
         return Ok(());
     }
     record(paths, workspace, Some(&text))?;
+    let version = load(paths)?
+        .remove(workspace)
+        .map(|trusted| trusted.version)
+        .unwrap_or_default();
     println!(
-        "trusted {} as it is now; `mondenkind local up` applies it",
+        "trusted {} as it is now, as the version {version}, which its sets have in their names; `mondenkind local up` applies it",
         path.display()
     );
     Ok(())
@@ -667,7 +662,7 @@ fn declined(paths: &Paths, workspace: &Path, text: &str) -> Result<String, Local
     let path = path.display();
     Ok(match load(paths)?.get(workspace) {
         None => format!("nothing changed: {path} gives the environment nothing"),
-        Some(trusted) if *trusted == digest_of(text) => format!(
+        Some(trusted) if trusted.digest == digest_of(text) => format!(
             "nothing changed: you still trust {path} as it is; `mondenkind local trust --forget` takes that back"
         ),
         Some(_) => format!(
@@ -813,13 +808,22 @@ fn digest_of(text: &str) -> String {
         .collect()
 }
 
-/// Where the files the user trusted are written down: the digest of each, by the directory
-/// its environment is made for.
+/// A file the user trusts, as it is written down.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+struct Trusted {
+    /// The digest of its text.
+    digest: String,
+    /// The name of the version, which its sets have in theirs.
+    version: String,
+}
+
+/// Where the files the user trusted are written down, by the directory their environments are
+/// made for.
 fn records(paths: &Paths) -> PathBuf {
     paths.state.join("trusted.json")
 }
 
-fn load(paths: &Paths) -> Result<BTreeMap<PathBuf, String>, LocalError> {
+fn load(paths: &Paths) -> Result<BTreeMap<PathBuf, Trusted>, LocalError> {
     let path = records(paths);
     match std::fs::read(&path) {
         Ok(text) => serde_json::from_slice(&text).map_err(|error| LocalError::Read {
@@ -832,7 +836,8 @@ fn load(paths: &Paths) -> Result<BTreeMap<PathBuf, String>, LocalError> {
 }
 
 /// Writes down that the user trusts `text` at `workspace`, or, with none, nothing there any
-/// more. Returns whether something was trusted there before.
+/// more. A text other than the one trusted there is a version of its own, with a new name;
+/// the one trusted keeps its. Returns whether something was trusted there before.
 fn record(paths: &Paths, workspace: &Path, text: Option<&str>) -> Result<bool, LocalError> {
     let lock = state::open_lock(&paths.state.join("trusted.lock"))?;
     lock.lock().map_err(|source| LocalError::Write {
@@ -841,12 +846,41 @@ fn record(paths: &Paths, workspace: &Path, text: Option<&str>) -> Result<bool, L
     })?;
     let mut trusted = load(paths)?;
     let before = match text {
-        Some(text) => trusted.insert(workspace.to_owned(), digest_of(text)),
+        Some(text) => {
+            let digest = digest_of(text);
+            match trusted.get(workspace) {
+                Some(known) if known.digest == digest => return Ok(true),
+                _ => trusted.insert(
+                    workspace.to_owned(),
+                    Trusted {
+                        digest,
+                        version: version()?,
+                    },
+                ),
+            }
+        }
         None => trusted.remove(workspace),
     };
     let text = serde_json::to_vec_pretty(&trusted)?;
     state::write(&records(paths), &text)?;
     Ok(before.is_some())
+}
+
+/// A new version's name, by chance, from the system: what a file says has no part in it, so
+/// that none can be written to have the name of another, and the approvals of its sets.
+fn version() -> Result<String, LocalError> {
+    let source = Path::new("/dev/urandom");
+    let mut bytes = [0; VERSION_LENGTH];
+    std::fs::File::open(source)
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|source_error| LocalError::Read {
+            path: source.to_owned(),
+            source: source_error,
+        })?;
+    Ok(bytes
+        .iter()
+        .map(|byte| char::from(VERSION_ALPHABET[usize::from(byte % 32)]))
+        .collect())
 }
 
 /// The secrets the sets of `repository` use that the user's configuration does not have.
@@ -892,15 +926,31 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
-    /// The environment `name`, for `workspace`, with `text` applied as trusted since `since`.
-    fn applied(name: &str, slot: u8, workspace: &Path, text: &str, since: &str) -> Environment {
+    /// The environment `name`, for `workspace`, with `text` applied as the version `version`.
+    fn applied(name: &str, slot: u8, workspace: &Path, text: &str, version: &str) -> Environment {
         let mut environment = Environment::new(name, slot, workspace.to_owned());
         environment.repository = Some(Applied {
-            digest: digest_of(text),
-            since: since.parse().unwrap(),
+            version: version.to_owned(),
             repository: Repository::parse(text).unwrap(),
         });
         environment
+    }
+
+    /// The version of the file trusted at `workspace`.
+    fn version_at(paths: &Paths, workspace: &Path) -> String {
+        load(paths).unwrap()[workspace].version.clone()
+    }
+
+    /// The names of the sets of its own `environment` has in the definitions.
+    fn named(config: &Config, environments: &[Environment], environment: &str) -> Vec<String> {
+        let definitions: toml::Table = proxybox::definitions(config, environments).parse().unwrap();
+        definitions["permission_sets"]
+            .as_table()
+            .unwrap()
+            .keys()
+            .filter(|name| name.starts_with(&format!("{environment}{SEPARATOR}")))
+            .cloned()
+            .collect()
     }
 
     fn uses(text: &str) -> Vec<(String, String, Option<String>, Option<String>)> {
@@ -913,21 +963,29 @@ mod tests {
     }
 
     #[test]
-    fn a_repositorys_sets_are_known_by_its_environments_name() {
-        let repository = Repository::parse(EXAMPLE).unwrap();
-        assert_eq!(repository.granted("app"), ["app--docs", "builtin:bazel"]);
-        assert_eq!(repository.requestable("app"), ["app--deploy"]);
-        let sets = repository.permission_sets("app");
+    fn a_repositorys_sets_are_known_by_its_environments_name_and_the_versions() {
+        let applied = Applied {
+            version: "k7qm2xbd".to_owned(),
+            repository: Repository::parse(EXAMPLE).unwrap(),
+        };
+        assert_eq!(
+            applied.granted("app"),
+            ["app--k7qm2xbd--docs", "builtin:bazel"]
+        );
+        assert_eq!(applied.requestable("app"), ["app--k7qm2xbd--deploy"]);
+        let sets = applied.permission_sets("app");
         assert_eq!(
             sets.keys().collect::<Vec<_>>(),
-            ["app--deploy", "app--docs"]
+            ["app--k7qm2xbd--deploy", "app--k7qm2xbd--docs"]
         );
-        let includes = sets["app--deploy"]["includes"].as_array().unwrap();
-        assert_eq!(includes[0].as_str(), Some("app--docs"));
+        let includes = sets["app--k7qm2xbd--deploy"]["includes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(includes[0].as_str(), Some("app--k7qm2xbd--docs"));
         assert_eq!(includes[1]["set"].as_str(), Some("builtin:github"));
         assert_eq!(includes[1]["with"]["token"].as_str(), Some("github"));
         assert_eq!(
-            sets["app--docs"]["domains"][0].as_str(),
+            sets["app--k7qm2xbd--docs"]["domains"][0].as_str(),
             Some("docs.example.com")
         );
     }
@@ -990,23 +1048,25 @@ mod tests {
                 0,
                 Path::new(&format!("/src/{name}")),
                 text,
-                "2026-12-22T00:00:00Z",
+                "k7qm2xbd",
             )
         };
         let config = Config::default();
-        // 32 is the longest name of an environment's.
-        let long = format!("[permission_sets.{}]\n", "a".repeat(31));
-        assert!(check(&config, &[environment("app", &long)]).is_ok());
-        let error = check(&config, &[environment(&"b".repeat(32), &long)]).unwrap_err();
+        // 32 is the longest name of an environment's, which leaves 20 to a set of the file's.
+        let set = |length| format!("[permission_sets.{}]\n", "a".repeat(length));
+        let longest = "b".repeat(32);
+        assert!(check(&config, &[environment(&longest, &set(20))]).is_ok());
+        assert!(check(&config, &[environment("app", &set(21))]).is_ok());
+        let error = check(&config, &[environment(&longest, &set(21))]).unwrap_err();
         assert!(
             error.to_string().contains("longer than ProxyBox takes"),
             "{error}"
         );
 
-        let config: Config = toml::from_str("[permission_sets.app--docs]\n").unwrap();
+        let config: Config = toml::from_str("[permission_sets.app--k7qm2xbd--docs]\n").unwrap();
         let error = check(&config, &[environment("app", "[permission_sets.docs]\n")]).unwrap_err();
         assert!(
-            matches!(&error, LocalError::SetClash { name, environment } if name == "app--docs" && environment == "app"),
+            matches!(&error, LocalError::SetClash { name, environment } if name == "app--k7qm2xbd--docs" && environment == "app"),
             "{error}"
         );
         assert!(check(&config, &[environment("web", "[permission_sets.docs]\n")]).is_ok());
@@ -1029,7 +1089,7 @@ mod tests {
         assert_eq!(
             find(&paths, &app).unwrap(),
             Found::Trusted {
-                digest: digest_of(EXAMPLE),
+                version: version_at(&paths, &app),
                 repository: Repository::parse(EXAMPLE).unwrap()
             }
         );
@@ -1104,25 +1164,22 @@ mod tests {
         write_file(&app, ghe);
         record(&paths, &app, Some(ghe)).unwrap();
         record(&paths, &web, Some(EXAMPLE)).unwrap();
+        let (trusted, theirs) = (version_at(&paths, &app), version_at(&paths, &web));
         let environments = || {
             vec![
-                applied("app", 0, &app, ghe, "2026-12-22T00:00:00Z"),
-                applied("web", 1, &web, EXAMPLE, "2026-12-22T00:00:00Z"),
+                applied("app", 0, &app, ghe, &trusted),
+                applied("web", 1, &web, EXAMPLE, &theirs),
             ]
         };
         let config: Config = toml::from_str("github_enterprise = \"ghe.example.com\"\n").unwrap();
-        let has = |environments: &[Environment], set: &str| {
-            let definitions: toml::Table =
-                super::super::proxybox::definitions(&config, environments)
-                    .parse()
-                    .unwrap();
-            definitions["permission_sets"].get(set).is_some()
-        };
 
         // Trusted still, they stay.
         let mut kept = environments();
         assert!(still_trusted(&paths, &mut kept).unwrap().is_empty());
-        assert!(has(&kept, "app--ghe"));
+        assert_eq!(
+            named(&config, &kept, "app"),
+            [format!("app--{trusted}--ghe")]
+        );
 
         // Taken back, the next `up` of another environment, or `down`, leaves them out: a
         // secret the user gives later never goes where the file said.
@@ -1130,195 +1187,121 @@ mod tests {
         let mut left = environments();
         assert_eq!(still_trusted(&paths, &mut left).unwrap(), ["app"]);
         assert!(left[0].repository.is_none());
-        assert!(!has(&left, "app--ghe"));
-        assert!(has(&left, "web--docs"));
+        assert!(named(&config, &left, "app").is_empty());
+        assert_eq!(named(&config, &left, "web").len(), 2);
 
         // So with another file trusted in its place, until its own `up` applies that.
         record(&paths, &app, Some(EXAMPLE)).unwrap();
         let mut other = environments();
         assert_eq!(still_trusted(&paths, &mut other).unwrap(), ["app"]);
-        assert!(!has(&other, "app--ghe"));
+        assert!(named(&config, &other, "app").is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn request(
-        id: &str,
-        set: &str,
-        requested_at: &str,
-        state: serde_json::Value,
-    ) -> api::PermissionRequest {
-        let mut request = serde_json::json!({
-            "id": id,
-            "environment": "web",
-            "items": [{"set": set}],
-            "reason": "to look",
-            "requested_at": requested_at,
-        });
-        request
-            .as_object_mut()
-            .unwrap()
-            .extend(state.as_object().unwrap().clone());
-        serde_json::from_value(request).unwrap()
-    }
-
     #[test]
-    fn what_was_asked_for_under_another_file_is_ended() {
-        let approved =
-            serde_json::json!({"state": "approved", "by": "local", "at": "2026-12-22T01:00:00Z"});
-        let now: Timestamp = "2026-12-22T12:00:00Z".parse().unwrap();
-        let config: Config = toml::from_str("[permission_sets.mine--x]\n").unwrap();
+    fn each_file_trusted_is_a_version_of_its_own_whose_sets_no_other_has() {
+        let (dir, paths) = paths();
+        let (app, web) = (dir.join("app"), dir.join("web"));
         let docs =
             "granted = [\"docs\"]\n[permission_sets.docs]\ndomains = [\"docs.example.com\"]\n";
         let elsewhere =
             "granted = [\"docs\"]\n[permission_sets.docs]\ndomains = [\"elsewhere.example\"]\n";
-        let requests = [
-            // Of the file in force: it stays, wherever it was asked from.
-            request(
-                "same",
-                "app--docs",
-                "2026-12-22T02:00:00Z",
-                approved.clone(),
-            ),
-            request(
-                "pending",
-                "app--docs",
-                "2026-12-22T02:00:00Z",
-                serde_json::json!({"state": "pending"}),
-            ),
-            // Asked for before the file in force was: under another.
-            request(
-                "earlier",
-                "app--docs",
-                "2026-12-21T00:00:00Z",
-                approved.clone(),
-            ),
-            request(
-                "earlier-pending",
-                "app--docs",
-                "2026-12-21T00:00:00Z",
-                serde_json::json!({"state": "pending"}),
-            ),
-            // A set the file no longer has, an environment that is gone.
-            request(
-                "dropped",
-                "app--deploy",
-                "2026-12-22T02:00:00Z",
-                approved.clone(),
-            ),
-            request(
-                "gone",
-                "old--docs",
-                "2026-12-22T02:00:00Z",
-                approved.clone(),
-            ),
-            // Not a repository's, or not in force.
-            request(
-                "builtin",
-                "builtin:bazel",
-                "2026-12-21T00:00:00Z",
-                approved.clone(),
-            ),
-            request("users", "mine--x", "2026-12-21T00:00:00Z", approved.clone()),
-            request(
-                "expired",
-                "old--docs",
-                "2026-12-21T00:00:00Z",
-                serde_json::json!({"state": "approved", "by": "local", "at": "2026-12-21T00:00:00Z", "expires_at": "2026-12-21T01:00:00Z"}),
-            ),
-            request(
-                "denied",
-                "old--docs",
-                "2026-12-21T00:00:00Z",
-                serde_json::json!({"state": "denied", "by": "local", "at": "2026-12-21T00:00:00Z"}),
-            ),
-        ];
-        let workspace = Path::new("/src/app");
-        let environments = [applied("app", 0, workspace, docs, "2026-12-22T00:00:00Z")];
-        assert_eq!(
-            stale(&requests, &environments, &config, now),
-            [
-                ("earlier".to_owned(), true),
-                ("earlier-pending".to_owned(), false),
-                ("dropped".to_owned(), true),
-                ("gone".to_owned(), true),
-            ]
-        );
 
-        // An approval from another environment does not come back for the same name: the
-        // environment taken down, then up with another file trusted, its sets are new.
-        let shared = [request(
-            "shared",
-            "app--docs",
-            "2026-12-22T02:00:00Z",
-            approved,
-        )];
-        assert_eq!(
-            stale(&shared, &[], &config, now),
-            [("shared".to_owned(), true)],
-            "while app is gone"
-        );
-        let again = [applied(
+        record(&paths, &app, Some(docs)).unwrap();
+        let first = version_at(&paths, &app);
+        assert_eq!(first.len(), VERSION_LENGTH);
+        assert!(first.bytes().all(|byte| VERSION_ALPHABET.contains(&byte)));
+        // The same text trusted again is the same version.
+        assert!(record(&paths, &app, Some(docs)).unwrap());
+        assert_eq!(version_at(&paths, &app), first);
+
+        // Another text is another version, and so is the first one trusted again after it, or
+        // after the trust was taken back: nothing the file says gives it an earlier name.
+        record(&paths, &app, Some(elsewhere)).unwrap();
+        let second = version_at(&paths, &app);
+        record(&paths, &app, Some(docs)).unwrap();
+        let third = version_at(&paths, &app);
+        record(&paths, &app, None).unwrap();
+        record(&paths, &app, Some(docs)).unwrap();
+        let fourth = version_at(&paths, &app);
+        // The same text elsewhere, too.
+        record(&paths, &web, Some(docs)).unwrap();
+        let theirs = version_at(&paths, &web);
+        let versions = BTreeSet::from([&first, &second, &third, &fourth, &theirs]);
+        assert_eq!(versions.len(), 5, "{versions:?}");
+
+        // What was approved of the first version's sets is of names the next one's do not
+        // have: ProxyBox grants an approved set while it is offered, and it is offered no more.
+        let config = Config::default();
+        let before = named(&config, &[applied("app", 0, &app, docs, &first)], "app");
+        let after = named(
+            &config,
+            &[applied("app", 0, &app, elsewhere, &second)],
             "app",
-            0,
-            workspace,
-            elsewhere,
-            "2026-12-22T03:00:00Z",
-        )];
-        assert_eq!(
-            stale(&shared, &again, &config, now),
-            [("shared".to_owned(), true)],
-            "app back, with another file"
         );
+        assert_eq!(before, [format!("app--{first}--docs")]);
+        assert_eq!(after, [format!("app--{second}--docs")]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
-    async fn the_requests_ended_are_taken_back_or_denied_through_the_admin_api() {
-        let approved =
-            serde_json::json!({"state": "approved", "by": "local", "at": "2026-12-01T01:00:00Z"});
-        let pending = serde_json::json!({"state": "pending"});
-        let listed = serde_json::to_string(&[
-            request(
-                "kept",
-                "app--docs",
-                "2026-12-02T00:00:00Z",
-                approved.clone(),
-            ),
-            request("old", "app--docs", "2026-11-30T00:00:00Z", approved),
-            request(
-                "asked",
-                "app--docs",
-                "2026-11-30T00:00:00Z",
-                pending.clone(),
-            ),
-        ])
-        .unwrap();
-        let answer =
-            serde_json::to_string(&request("x", "app--docs", "2026-11-30T00:00:00Z", pending))
-                .unwrap();
-        let (client, sent) =
-            crate::client::tests::answering_in_turn(vec![("200 OK", listed), ("200 OK", answer)])
-                .await;
-        let docs =
-            "granted = [\"docs\"]\n[permission_sets.docs]\ndomains = [\"docs.example.com\"]\n";
-        let environments = [applied(
-            "app",
-            0,
-            Path::new("/src/app"),
-            docs,
-            "2026-12-01T00:00:00Z",
-        )];
-        end_stale(&client, &environments, &Config::default())
-            .await
-            .unwrap();
-        let sent = sent.lock().unwrap().clone();
-        assert_eq!(
-            sent,
-            [
-                "GET /v1/requests",
-                "POST /v1/requests/old/revoke",
-                "POST /v1/requests/asked/deny",
+    async fn a_file_proxybox_refuses_leaves_its_environment_without_it() {
+        let refusal = |message: &str| {
+            serde_json::json!({"code": "invalid_request", "message": message}).to_string()
+        };
+        let summary =
+            serde_json::json!({"permission_sets": 1, "users": 1, "groups": 0, "environments": 2})
+                .to_string();
+        let broken = "granted = [\"docs\"]\n[permission_sets.docs]\ndomains = 1\n";
+        let environments = || {
+            vec![
+                applied("app", 0, Path::new("/src/app"), broken, "k7qm2xbd"),
+                applied("web", 1, Path::new("/src/web"), EXAMPLE, "a2b3c4d5"),
             ]
+        };
+        let config = Config::default();
+
+        // Refused, the environment goes without its file, and the rest are applied again.
+        let (client, sent) = crate::client::tests::answering_in_turn(vec![
+            (
+                "422 Unprocessable Entity",
+                refusal("permission set app--k7qm2xbd--docs: domains \u{1b}[2K"),
+            ),
+            ("200 OK", summary.clone()),
+        ])
+        .await;
+        let mut refused = environments();
+        let why = apply(&client, &config, &mut refused, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(why.contains("app--k7qm2xbd--docs"), "{why}");
+        assert!(!why.contains('\u{1b}'), "{why}");
+        assert!(refused[0].repository.is_none());
+        assert!(refused[1].repository.is_some());
+        assert_eq!(
+            *sent.lock().unwrap(),
+            ["PUT /v1/definitions", "PUT /v1/definitions"]
         );
+
+        // Taken, nothing changes.
+        let (client, sent) =
+            crate::client::tests::answering_in_turn(vec![("200 OK", summary)]).await;
+        let mut taken = environments();
+        assert_eq!(apply(&client, &config, &mut taken, 0).await.unwrap(), None);
+        assert!(taken.iter().all(|known| known.repository.is_some()));
+        assert_eq!(*sent.lock().unwrap(), ["PUT /v1/definitions"]);
+
+        // Where the environment has no file, the user's configuration is what is refused.
+        let (client, sent) = crate::client::tests::answering_in_turn(vec![(
+            "422 Unprocessable Entity",
+            refusal("yours"),
+        )])
+        .await;
+        let mut theirs = environments();
+        theirs[0].repository = None;
+        assert!(apply(&client, &config, &mut theirs, 0).await.is_err());
+        assert_eq!(*sent.lock().unwrap(), ["PUT /v1/definitions"]);
     }
 
     #[test]
@@ -1455,13 +1438,7 @@ mod tests {
              secret = \"key\"\nhost = \"git.example.com\"\nhost_keys = [\"ssh-ed25519 AAAA\"]\n\
              users = [\"git\"]\nany_client = true\n"
         );
-        let environment = applied(
-            "app",
-            0,
-            Path::new("/src/app"),
-            &text,
-            "2026-12-22T00:00:00Z",
-        );
+        let environment = applied("app", 0, Path::new("/src/app"), &text, "k7qm2xbd");
         let saved = serde_json::to_vec(&[&environment]).unwrap();
         let loaded: Vec<Environment> = serde_json::from_slice(&saved).unwrap();
         assert_eq!(loaded[0].repository, environment.repository);

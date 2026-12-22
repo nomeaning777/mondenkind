@@ -255,15 +255,19 @@ each secret of yours its sets send: by which set, through which built-in one, an
 the next `up` on the environment gets the file as it was when you trusted it. A file that changed
 since, by a single byte, gives nothing until you trust it again; `up` warns of it, and goes on.
 So does a file that is a symbolic link or no file at all, is longer than 64 KiB, is not UTF-8, or
-is not valid. Your trust is for the directory, and is kept in `~/.local/state/mondenkind/local/`,
-outside every environment: the same file in another clone or worktree gives nothing until you
-trust it there. `--yes` trusts without asking, for a file you have read. `trust --forget` takes
-it back, and so does trusting the file as it is now: with the next `up` or `down`, of whichever
-environment, the environment no longer has what you trusted before.
+is not valid, and one ProxyBox refuses, which `up` finds as it applies it. Your trust is for the
+directory, and is kept in `~/.local/state/mondenkind/local/`, outside every environment: the same
+file in another clone or worktree gives nothing until you trust it there. `--yes` trusts without
+asking, for a file you have read. `trust --forget` takes it back, and so does trusting the file
+as it is now: with the next `up` or `down`, of whichever environment, the environment no longer
+has what you trusted before.
 
-What was asked for of the repository's sets is asked for under the file as it was: once the
-environment gets another, or none, or is removed, the next `up` or `down` revokes what was
-approved and denies what was not decided yet. Ask again, for the set as it is now.
+Each file you trust is a version of its own, which `trust` names by chance, `k7qm2xbd` for
+instance, and which its sets have in their names. What was approved of them is of that version
+alone: change the file and trust it again, and its sets have new names, so that what was approved
+of the earlier ones, for its environment or for another, grants nothing more and is to be asked
+for again. What the file grants its environment, the environment has at once. Trusting it again
+unchanged keeps its version.
 
 The records of your trust are out of reach inside only while no environment has
 `~/.local/state/mondenkind` mounted, from a `devcontainer.json` for instance: what runs in one
@@ -282,9 +286,11 @@ The file has `granted`, `requestable` and `[permission_sets]`, and nothing else:
 With your `local.toml`:
 
 - It adds, and takes nothing away: what your `local.toml` gives every environment holds as well.
-- Its sets have the environment's name in front of theirs, `app--docs` for the environment `app`:
-  so they are named in `mondenkind status` inside, in requests and in notifications. `up` refuses
-  a set of yours that has the name one of them gets.
+- Its sets have the environment's name and the version's in front of theirs,
+  `app--k7qm2xbd--docs` for the set `docs` in the environment `app`: so they are named in
+  `mondenkind status` inside, in requests and in notifications. ProxyBox takes 64 characters,
+  those in front included; `up` says which set has a name too long. `up` refuses a set of yours
+  that has the name one of them gets.
 - Where a set your `local.toml` grants and one the repository grants give the same environment
   variable or git configuration, yours wins.
 - What it grants is its environment's alone. What it makes requestable, and what it grants, can

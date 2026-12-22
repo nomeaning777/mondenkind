@@ -596,8 +596,15 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
     paths.save(&environments)?;
     let mut unused = None;
     environment.repository = match found {
-        repository::Found::Trusted { digest, repository } => {
-            match repository.check_names(&environment.name) {
+        repository::Found::Trusted {
+            version,
+            repository,
+        } => {
+            let applied = repository::Applied {
+                version,
+                repository,
+            };
+            match applied.check_names(&environment.name) {
                 // Of no use to this environment: as one that cannot be read.
                 Err(why) => {
                     unused = Some(repository::Found::Unreadable(format!(
@@ -605,19 +612,7 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
                     )));
                     None
                 }
-                Ok(()) => {
-                    // As it is since the earlier `up`, where that applied the same file.
-                    let since = environment
-                        .repository
-                        .as_ref()
-                        .filter(|applied| applied.digest == digest)
-                        .map_or_else(jiff::Timestamp::now, |applied| applied.since);
-                    Some(repository::Applied {
-                        digest,
-                        since,
-                        repository,
-                    })
-                }
+                Ok(()) => Some(applied),
             }
         }
         repository::Found::Nothing => None,
@@ -652,21 +647,27 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
 
     proxybox::start(&config, &environments)?;
     let client = proxybox::ready().await?;
-    // What was asked for under another file, before it can grant what that one does not.
-    repository::end_stale(&client, &environments, &config).await?;
     // Nobody supplies a secret while where it goes changes: the earlier process has the
     // earlier commands, for the earlier destinations, and the next one those of `config`.
     resident::stop(paths)?;
-    if let Err(error) = client
-        .apply_definitions(proxybox::definitions(&config, &environments))
-        .await
-    {
-        // Refused, the earlier definitions hold still, and with them the earlier commands. After
-        // any other error it is not known which hold, and nobody supplies until an `up` knows.
-        if matches!(error, ClientError::Api { .. }) && paths.applied().exists() {
-            resident::start(paths)?;
+    match repository::apply(&client, &config, &mut environments, environment.slot).await {
+        Ok(None) => {}
+        // What only ProxyBox finds wrong in the file: as one that cannot be read.
+        Ok(Some(why)) => {
+            environment.repository = None;
+            unused = Some(repository::Found::Unreadable(format!(
+                "is refused by ProxyBox: {why}"
+            )));
         }
-        return Err(LocalError::Definitions(error));
+        Err(error) => {
+            // Refused, the earlier definitions hold still, and with them the earlier commands.
+            // After any other error it is not known which hold, and nobody supplies until an
+            // `up` knows.
+            if matches!(error, ClientError::Api { .. }) && paths.applied().exists() {
+                resident::start(paths)?;
+            }
+            return Err(LocalError::Definitions(error));
+        }
     }
     state::write(&paths.applied(), text.as_bytes())?;
     resident::start(paths)?;
@@ -994,16 +995,15 @@ fn advise(config: &Config, paths: &Paths, environment: &Environment, args: &UpAr
     );
     println!("  run a command  mondenkind local run -- claude");
     if let Some(applied) = &environment.repository {
-        let repository = &applied.repository;
         for (what, sets) in [
-            ("holds too", repository.granted(&environment.name)),
-            ("may ask for", repository.requestable(&environment.name)),
+            ("holds too", applied.granted(&environment.name)),
+            ("may ask for", applied.requestable(&environment.name)),
         ] {
             if !sets.is_empty() {
                 println!("  {what:<13}  {} ({})", sets.join(", "), repository::FILE);
             }
         }
-        for secret in repository::missing_secrets(repository, config) {
+        for secret in repository::missing_secrets(&applied.repository, config) {
             eprintln!(
                 "mondenkind: warning: the sets of {} use the secret {secret}, which ~/.config/mondenkind/local.toml does not have: they go without it until [secrets.{secret}] is there, and `up` runs again",
                 repository::FILE
@@ -1344,7 +1344,6 @@ async fn down(paths: &Paths, which: &Which, all: bool, volumes: bool) -> Result<
         let config = Config::applied(paths)?;
         // What the files of the environments left gave them holds while the user trusts it.
         let lost = repository::still_trusted(paths, &mut environments)?;
-        repository::end_stale(client, &environments, &config).await?;
         client
             .apply_definitions(proxybox::definitions(&config, &environments))
             .await

@@ -281,14 +281,13 @@ pub fn definitions(config: &Config, environments: &[Environment]) -> String {
         let Some(applied) = &environment.repository else {
             continue;
         };
-        let repository = &applied.repository;
         // None has the name of one of the user's (`repository::check`).
-        for (name, set) in repository.permission_sets(&environment.name) {
+        for (name, set) in applied.permission_sets(&environment.name) {
             permission_sets.entry(name).or_insert(set);
         }
         for (names, into) in [
-            (repository.granted(&environment.name), &mut selectable),
-            (repository.requestable(&environment.name), &mut requestable),
+            (applied.granted(&environment.name), &mut selectable),
+            (applied.requestable(&environment.name), &mut requestable),
         ] {
             for name in names {
                 if !into.contains(&name) {
@@ -327,7 +326,7 @@ pub fn definitions(config: &Config, environments: &[Environment]) -> String {
             if let Some(applied) = &environment.repository {
                 spec.insert(
                     "permission_sets".to_owned(),
-                    list(&applied.repository.granted(&environment.name)),
+                    list(&applied.granted(&environment.name)),
                 );
             }
             (environment.name.clone(), Value::from(spec))
@@ -888,8 +887,7 @@ mod tests {
         .unwrap();
         let mut app = Environment::new("app", 0, "/src/app".into());
         app.repository = Some(super::super::repository::Applied {
-            digest: "d".to_owned(),
-            since: jiff::Timestamp::UNIX_EPOCH,
+            version: "k7qm2xbd".to_owned(),
             repository: super::super::repository::Repository::parse(
                 "granted = [\"docs\", \"builtin:bazel\"]\nrequestable = [\"deploy\", \"builtin:rust\"]\n\
                  [permission_sets.docs]\ndomains = [\"docs.example.com\"]\n\
@@ -920,27 +918,27 @@ mod tests {
         assert_eq!(names(&user["permission_sets"]), ["builtin:github"]);
         assert_eq!(
             names(&user["selectable_permission_sets"]),
-            ["app--docs", "builtin:bazel"]
+            ["app--k7qm2xbd--docs", "builtin:bazel"]
         );
         assert_eq!(
             names(&user["requestable_permission_sets"]),
-            ["builtin:rust", "app--deploy"]
+            ["builtin:rust", "app--k7qm2xbd--deploy"]
         );
         let environments = &definitions["environments"];
         assert_eq!(
             names(&environments["app"]["permission_sets"]),
-            ["app--docs", "builtin:bazel"]
+            ["app--k7qm2xbd--docs", "builtin:bazel"]
         );
         assert!(environments["web"].get("permission_sets").is_none());
         let sets = &definitions["permission_sets"];
         assert_eq!(sets["mine"]["domains"][0].as_str(), Some("example.com"));
         assert_eq!(
-            sets["app--docs"]["domains"][0].as_str(),
+            sets["app--k7qm2xbd--docs"]["domains"][0].as_str(),
             Some("docs.example.com")
         );
         assert_eq!(
-            sets["app--deploy"]["includes"][0].as_str(),
-            Some("app--docs")
+            sets["app--k7qm2xbd--deploy"]["includes"][0].as_str(),
+            Some("app--k7qm2xbd--docs")
         );
         assert!(sets.get("docs").is_none());
     }
