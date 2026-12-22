@@ -9,6 +9,8 @@
 //! # A GitHub Enterprise Server every environment reaches, with the login `gh` has for it
 //! # here (`gh auth token --hostname`), and at the address it has here.
 //! github_enterprise = "ghe.example.com"
+//! # A script of this machine's that every environment runs as its user once it is up.
+//! provision = "~/.config/mondenkind/provision.sh"
 //!
 //! # Permission sets of your own, written as in ProxyBox's definitions (docs/sandbox.md).
 //! [permission_sets.cloud]
@@ -99,6 +101,9 @@ pub struct Config {
     /// The host name of a GitHub Enterprise Server that every environment reaches, with the
     /// token `gh` has for it here.
     pub github_enterprise: Option<String>,
+    /// A script of this machine's that every environment runs as its user once it is up: the
+    /// user's git configuration, say, which no repository brings.
+    pub provision: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -116,6 +121,7 @@ impl Default for Config {
             ssh_port: 2200,
             subnet: Subnet([10, 213, 0]),
             github_enterprise: None,
+            provision: None,
         }
     }
 }
@@ -294,6 +300,16 @@ impl Config {
         let config: Self = toml::from_str(text).map_err(|error| error.to_string())?;
         if config.ssh_port == 0 || config.ssh_port > u16::MAX - u16::from(SLOTS) {
             return Err(format!("ssh_port {} has no room", config.ssh_port));
+        }
+        // Relative, it would be another file in every directory `up` is run in.
+        if let Some(path) = &config.provision
+            && !path.is_absolute()
+            && !path.starts_with("~")
+        {
+            return Err(format!(
+                "provision {path:?} is a path from where `up` is run: start it with / or ~/",
+                path = path.display().to_string()
+            ));
         }
         for (name, secret) in &config.secrets {
             if secret.command.is_empty() {
@@ -575,6 +591,11 @@ mod tests {
                 "longer than 1000 years",
             ),
             ("subnet = \"10.0.0.0/16\"", "is not a /24"),
+            ("provision = \"provision.sh\"", "start it with / or ~/"),
+            (
+                "provision = \"~alice/provision.sh\"",
+                "start it with / or ~/",
+            ),
             ("subnet = \"10.0.0.7/24\"", "is not a /24"),
             ("ssh_port = 65530", "has no room"),
             (
@@ -637,6 +658,15 @@ mod tests {
         assert_eq!(config.port(1), 2301);
         let last = config.slot(SLOTS - 1);
         assert_eq!(last.others(), "192.168.77.248/29");
+    }
+
+    #[test]
+    fn the_script_every_environment_runs_is_a_file_of_this_machines() {
+        assert_eq!(Config::parse("").unwrap().provision, None);
+        for path in ["~/.config/mondenkind/provision.sh", "/srv/provision.sh"] {
+            let config = Config::parse(&format!("provision = {path:?}")).unwrap();
+            assert_eq!(config.provision.as_deref(), Some(Path::new(path)));
+        }
     }
 
     #[test]
