@@ -70,6 +70,9 @@ const GRANTED: [&str; 12] = [
 const REQUESTABLE: [&str; 2] = ["builtin:bazel", "builtin:github-ssh"];
 /// The name of the set `github_enterprise` makes, and of its secret.
 pub const GITHUB_ENTERPRISE: &str = "github-enterprise";
+/// The MTUs `mtu` may be: from the least every IPv4 host takes in whole to Ethernet's, beyond
+/// which no way to the internet goes.
+const MTUS: std::ops::RangeInclusive<u16> = 576..=1500;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -96,6 +99,11 @@ pub struct Config {
     pub ssh_port: u16,
     /// The range the environments' networks are cut out of: a /24 nothing else here uses.
     pub subnet: Subnet,
+    /// The MTU of ProxyBox's network to the outside, which every connection of the
+    /// environments' goes out over, ProxyBox ending theirs and making its own. Within the
+    /// smallest on the way out: with a larger one, the first handshake with a host stalls
+    /// wherever path-MTU discovery has to find it.
+    pub mtu: u16,
     /// The host name of a GitHub Enterprise Server that every environment reaches, with the
     /// token `gh` has for it here.
     pub github_enterprise: Option<String>,
@@ -115,6 +123,7 @@ impl Default for Config {
             proxybox_image: None,
             ssh_port: 2200,
             subnet: Subnet([10, 213, 0]),
+            mtu: 1280,
             github_enterprise: None,
         }
     }
@@ -294,6 +303,14 @@ impl Config {
         let config: Self = toml::from_str(text).map_err(|error| error.to_string())?;
         if config.ssh_port == 0 || config.ssh_port > u16::MAX - u16::from(SLOTS) {
             return Err(format!("ssh_port {} has no room", config.ssh_port));
+        }
+        if !MTUS.contains(&config.mtu) {
+            return Err(format!(
+                "mtu {} is out of range; {} to {}",
+                config.mtu,
+                MTUS.start(),
+                MTUS.end()
+            ));
         }
         for (name, secret) in &config.secrets {
             if secret.command.is_empty() {
@@ -577,6 +594,10 @@ mod tests {
             ("subnet = \"10.0.0.0/16\"", "is not a /24"),
             ("subnet = \"10.0.0.7/24\"", "is not a /24"),
             ("ssh_port = 65530", "has no room"),
+            ("mtu = 575", "mtu 575 is out of range; 576 to 1500"),
+            ("mtu = 1501", "mtu 1501 is out of range"),
+            ("mtu = 0", "out of range"),
+            ("mtu = 70000", "invalid value"),
             (
                 "github_enterprise = \"https://ghe.example.com\"",
                 "is not a host name",
@@ -637,6 +658,14 @@ mod tests {
         assert_eq!(config.port(1), 2301);
         let last = config.slot(SLOTS - 1);
         assert_eq!(last.others(), "192.168.77.248/29");
+    }
+
+    #[test]
+    fn proxybox_goes_out_with_1280_unless_told_another_mtu() {
+        assert_eq!(Config::parse("").unwrap().mtu, 1280);
+        for mtu in [576, 1200, 1500] {
+            assert_eq!(Config::parse(&format!("mtu = {mtu}")).unwrap().mtu, mtu);
+        }
     }
 
     #[test]

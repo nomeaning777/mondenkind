@@ -39,6 +39,8 @@ const CONFIG_LABEL: &str = "dev.mondenkind.local.config";
 pub const CONTAINER: &str = "mondenkind-local-proxybox";
 /// ProxyBox's way out.
 const EGRESS: &str = "mondenkind-local-egress";
+/// The option of Docker's that gives a bridge network its MTU.
+const MTU_OPTION: &str = "com.docker.network.driver.mtu";
 /// Keeps ProxyBox's CA, the requests and the record of what was done.
 pub const STATE_VOLUME: &str = "mondenkind-local-state";
 /// The user of the definitions: whoever runs `mondenkind local`.
@@ -542,7 +544,13 @@ pub fn start(config: &Config, environments: &[Environment]) -> Result<(), LocalE
         &format!("{{{{index .Config.Labels {CONFIG_LABEL:?}}}}}"),
         CONTAINER,
     ]);
-    if label.ok().as_deref() != Some(&started_with) || !docker::is_running(CONTAINER) {
+    // While ProxyBox runs, its way out is there: an MTU that cannot be read is an error, which
+    // leaves ProxyBox and the environments' connections as they are, and no reason to start it
+    // anew.
+    if label.ok().as_deref() != Some(&started_with)
+        || !docker::is_running(CONTAINER)
+        || egress_mtu()? != config.mtu.to_string()
+    {
         create(config, &image, &text, ca.as_deref(), &started_with)?;
     }
     // Set again however ProxyBox came to run: a container started again has none of them.
@@ -596,21 +604,9 @@ fn create(
     ca: Option<&str>,
     started_with: &str,
 ) -> Result<(), LocalError> {
-    if !docker::succeeds(["network", "inspect", EGRESS]) {
-        docker::output([
-            "network",
-            "create",
-            "--label",
-            LABEL,
-            // Within the smallest MTU on the way out: with a larger one, the first handshake
-            // with a host stalls wherever path-MTU discovery has to find it.
-            "--opt",
-            "com.docker.network.driver.mtu=1280",
-            EGRESS,
-        ])?;
-    }
-    docker::output(["volume", "create", "--label", LABEL, STATE_VOLUME])?;
     let _ = docker::output(["container", "rm", "--force", CONTAINER]);
+    make_egress(config.mtu)?;
+    docker::output(["volume", "create", "--label", LABEL, STATE_VOLUME])?;
     let last = config.port(SLOTS - 1);
     docker::output([
         "container",
@@ -658,6 +654,48 @@ fn create(
             }
             other => other,
         })
+}
+
+/// The MTU ProxyBox's way out has, as Docker says it. An error where there is no such network,
+/// and where Docker could not be asked.
+fn egress_mtu() -> Result<String, LocalError> {
+    docker::output([
+        "network",
+        "inspect",
+        "--format",
+        &format!("{{{{index .Options {MTU_OPTION:?}}}}}"),
+        EGRESS,
+    ])
+}
+
+/// Makes ProxyBox's way out with `mtu` ([`Config::mtu`]), unless it is there with it already.
+/// One with another MTU is made anew, as Docker does not change a network's: ProxyBox, which is
+/// all there is on it, has to be gone from it first.
+fn make_egress(mtu: u16) -> Result<(), LocalError> {
+    match egress_mtu() {
+        Ok(theirs) if theirs == mtu.to_string() => return Ok(()),
+        Ok(_) => {
+            docker::output(["network", "rm", EGRESS])?;
+        }
+        // There is none, as a rule. Where there is one that could not be read, making it fails,
+        // and an `up` later makes it once Docker answers.
+        Err(_) => {}
+    }
+    docker::output(egress_options(mtu)).map(|_| ())
+}
+
+/// What `docker` makes ProxyBox's way out with. Below 1280 it has no IPv6, which takes 1280 at
+/// least: Docker refuses to make it otherwise where its bridges have IPv6 by default.
+fn egress_options(mtu: u16) -> Vec<String> {
+    let mut options: Vec<String> = ["network", "create", "--label", LABEL, "--opt"]
+        .map(str::to_owned)
+        .into();
+    options.push(format!("{MTU_OPTION}={mtu}"));
+    if mtu < 1280 {
+        options.push("--ipv6=false".to_owned());
+    }
+    options.push(EGRESS.to_owned());
+    options
 }
 
 /// The admin API of the ProxyBox that runs, with its token. The token stays in ProxyBox's
@@ -882,6 +920,29 @@ mod tests {
         assert_ne!(moved(&theirs), moved(&others));
         assert!(moved(&theirs).len() <= 15);
         assert!(ours.contains(&format!("ip link set {} name env-19\n", moved(&theirs))));
+    }
+
+    #[test]
+    fn proxybox_goes_out_without_ipv6_below_its_least_mtu() {
+        let ipv6 = |mtu| !egress_options(mtu).contains(&"--ipv6=false".to_owned());
+        assert!(!ipv6(576));
+        assert!(!ipv6(1279));
+        // As Docker has it: with IPv6 where its bridges have it by default.
+        assert!(ipv6(1280));
+        assert!(ipv6(1500));
+        assert_eq!(
+            egress_options(1200),
+            [
+                "network",
+                "create",
+                "--label",
+                LABEL,
+                "--opt",
+                "com.docker.network.driver.mtu=1200",
+                "--ipv6=false",
+                EGRESS,
+            ]
+        );
     }
 
     #[test]
