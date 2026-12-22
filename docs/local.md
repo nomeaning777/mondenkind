@@ -108,6 +108,8 @@ granted = ["builtin:github", "builtin:claude-code", "builtin:node", "cloud"]
 requestable = ["builtin:rust"]
 # A GitHub Enterprise Server, with your login (below).
 github_enterprise = "ghe.example.com"
+# A script of yours that every environment runs (below).
+provision = "~/.config/mondenkind/provision.sh"
 
 # Permission sets of your own, written as in docs/sandbox.md.
 [permission_sets.cloud]
@@ -150,6 +152,8 @@ A change applies with a later `mondenkind local up`:
 - `image`, `[tools]`, `[mounts]` and `[devcontainer_features]` when the environment is made anew
   (`down` first).
 - `subnet` when all of them are (`down --all` first).
+- `provision` with the next `up` of each environment, which runs the script again where it
+  changed.
 
 The file is yours alone: an agent that may write to a repository would otherwise decide what it
 is allowed. A repository brings sets in a file of its own, which gives nothing until you trust it
@@ -227,6 +231,41 @@ Below 1280, ProxyBox's way out is IPv4 alone, also where Docker gives its networ
 takes 1280 at least. Where nothing on the way takes less than 1500, `mtu = 1500` works as well.
 The environments' own networks keep Docker's MTU: what they send ends at ProxyBox, on your
 machine.
+
+### A script of your own
+
+`provision` names a script on your machine that every environment runs, for what all of yours are
+to have and no repository brings: your git configuration, your dotfiles, the tools you use
+yourself. `up` gives an environment the name and address you commit with; the rest of your
+`~/.gitconfig` is for the script.
+
+```toml
+provision = "~/.config/mondenkind/provision.sh" # from / or ~/
+```
+
+```sh
+#!/bin/sh
+set -eu
+git config --global pull.rebase true
+git config --global alias.st status
+```
+
+- It runs once in an environment, as a `postCreateCommand` does: when `up` makes the environment,
+  after the repository's own commands, and again at an `up` after the script changed or failed.
+  Each time it runs whole, so write it to be run again: `>> ~/.bashrc` adds a line every time.
+- It runs as `mondenkind local run` runs a command: as the environment's user, in the repository's
+  directory, without a terminal. Its first line names the program that runs it (`#!/bin/bash`);
+  without one, `sh` does. What is to be installed as root takes `sudo`, which the default image
+  has; for a `devcontainer.json`, a feature of `[devcontainer_features]` installs it instead, on
+  your machine's network.
+- It goes out through ProxyBox, with what the environment is allowed. Where it fails, `up` warns
+  and the environment is up nevertheless; what was refused, `mondenkind local run -- mondenkind
+  env-log` says. Allow it, and run `up` again.
+- It is copied into the environment, to `/etc/mondenkind/provision`, where the agent can read it:
+  put no secret in it. `/etc/mondenkind/provisioned` is a copy of the script that last ran to its
+  end; after one that failed there is none.
+
+A script that is not there stops `up` before anything is made.
 
 ### Claude Code and Codex
 
@@ -396,7 +435,8 @@ newer version in every environment, name it in `[tools]` in place of `latest`, s
 `"npm:@google/gemini-cli" = "0.74.1"`, and make the environment anew: `down`, then `up`.
 
 `[tools]` goes into this image alone. To a `devcontainer.json`'s, tools are added with features
-(`[devcontainer_features]`), and an `image` of your own is to have them already.
+(`[devcontainer_features]`) or from your own [script](#a-script-of-your-own), and an `image` of
+your own is to have them already.
 
 ## devcontainer.json
 
@@ -419,8 +459,9 @@ Features, Compose files and `remoteEnv` work as they do there. What differs:
   Where that is refused something it needs, `up` says so; allow it, and run `up` again.
 - **An SSH server** is added to the image (the feature `sshd`), which works on Debian, Ubuntu and
   the like. Use `--no-ssh` for other images.
-- **The agents** are not: add them in the repository, or for yourself with
-  `[devcontainer_features]`.
+- **The agents** are not: add them in the repository, or for yourself, in every image, with
+  [`[devcontainer_features]`](#configuration), or from your own [script](#a-script-of-your-own).
+  The tools you use yourself, mise for instance, come the same way.
 
 The repository itself is not changed. `--devcontainer <file>` chooses among several, and
 `--no-devcontainer` uses the default image. Where the environment's container was made the other

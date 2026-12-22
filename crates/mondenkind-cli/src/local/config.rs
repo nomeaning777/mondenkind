@@ -9,6 +9,8 @@
 //! # A GitHub Enterprise Server every environment reaches, with the login `gh` has for it
 //! # here (`gh auth token --hostname`), and at the address it has here.
 //! github_enterprise = "ghe.example.com"
+//! # A script of this machine's that every environment runs as its user once it is up.
+//! provision = "~/.config/mondenkind/provision.sh"
 //!
 //! # Permission sets of your own, written as in ProxyBox's definitions (docs/sandbox.md).
 //! [permission_sets.cloud]
@@ -117,6 +119,9 @@ pub struct Config {
     /// The host name of a GitHub Enterprise Server that every environment reaches, with the
     /// token `gh` has for it here.
     pub github_enterprise: Option<String>,
+    /// A script of this machine's that every environment runs as its user once it is up: the
+    /// user's git configuration, say, which no repository brings.
+    pub provision: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -136,6 +141,7 @@ impl Default for Config {
             subnet: Subnet([10, 213, 0]),
             mtu: 1280,
             github_enterprise: None,
+            provision: None,
         }
     }
 }
@@ -321,6 +327,16 @@ impl Config {
                 config.mtu,
                 MTUS.start(),
                 MTUS.end()
+            ));
+        }
+        // Relative, it would be another file in every directory `up` is run in.
+        if let Some(path) = &config.provision
+            && !path.is_absolute()
+            && !path.starts_with("~")
+        {
+            return Err(format!(
+                "provision {path:?} is a path from where `up` is run: start it with / or ~/",
+                path = path.display().to_string()
             ));
         }
         for (name, secret) in &config.secrets {
@@ -619,6 +635,11 @@ mod tests {
                 "longer than 1000 years",
             ),
             ("subnet = \"10.0.0.0/16\"", "is not a /24"),
+            ("provision = \"provision.sh\"", "start it with / or ~/"),
+            (
+                "provision = \"~alice/provision.sh\"",
+                "start it with / or ~/",
+            ),
             ("subnet = \"10.0.0.7/24\"", "is not a /24"),
             ("ssh_port = 65530", "has no room"),
             ("mtu = 575", "mtu 575 is out of range; 576 to 1500"),
@@ -718,6 +739,15 @@ mod tests {
         assert_eq!(Config::parse("").unwrap().mtu, 1280);
         for mtu in [576, 1200, 1500] {
             assert_eq!(Config::parse(&format!("mtu = {mtu}")).unwrap().mtu, mtu);
+        }
+    }
+
+    #[test]
+    fn the_script_every_environment_runs_is_a_file_of_this_machines() {
+        assert_eq!(Config::parse("").unwrap().provision, None);
+        for path in ["~/.config/mondenkind/provision.sh", "/srv/provision.sh"] {
+            let config = Config::parse(&format!("provision = {path:?}")).unwrap();
+            assert_eq!(config.provision.as_deref(), Some(Path::new(path)));
         }
     }
 
