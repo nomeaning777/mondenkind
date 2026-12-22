@@ -236,7 +236,8 @@ git config --global alias.st status
   and the environment is up nevertheless; what was refused, `mondenkind local run -- mondenkind
   env-log` says. Allow it, and run `up` again.
 - It is copied into the environment, to `/etc/mondenkind/provision`, where the agent can read it:
-  put no secret in it. `/etc/mondenkind/provisioned` is the copy of what last ran to its end.
+  put no secret in it. `/etc/mondenkind/provisioned` is the copy of what last ran to its end,
+  which goes as another script starts.
 
 A script that is not there stops `up` before anything is made.
 
@@ -276,7 +277,8 @@ Features, Compose files and `remoteEnv` work as they do there. What differs:
 - **An SSH server** is added to the image (the feature `sshd`), which works on Debian, Ubuntu and
   the like. Use `--no-ssh` for other images.
 - **The agents** are not, nor mise and the like: add them in the repository, or for yourself, in
-  every image, with `[devcontainer_features]`, or from your own [script](#a-script-of-your-own).
+  every image, with [`[devcontainer_features]`](#configuration), or from your own
+  [script](#a-script-of-your-own).
 
 The repository itself is not changed. `--devcontainer <file>` chooses among several, and
 `--no-devcontainer` uses the default image. Where the environment's container was made the other
