@@ -226,11 +226,12 @@ A repository without a `devcontainer.json` gets an image built on your machine: 
 Node.js 24, git, `gh`, Python 3, ripgrep and the like, Claude Code and Codex, an SSH server, and
 [mise](https://mise.jdx.dev). Its user, `dev`, has your user's and group's ids, and may use `sudo`.
 
-mise installs what a repository's `mise.toml` or `.tool-versions` names, and other agents:
+mise installs other agents, and what a repository's `mise.toml` or `.tool-versions` names
+(below). An agent is installed from `/` (`-C /`), away from the repository's `mise.toml`, which
+mise would otherwise trust there and run:
 
 ```sh
-mondenkind local run -- mise install                        # what the repository names
-mondenkind local run -- mise use -g npm:@google/gemini-cli  # another agent, from npm
+mondenkind local run -- mise -C / use -g npm:@google/gemini-cli  # another agent, from npm
 ```
 
 The `PATH` has `~/.local/bin` first, then mise's shims, then the system's tools, for the agents
@@ -238,23 +239,24 @@ and over SSH alike. Claude Code and Codex, which the image has in `~/.local/bin`
 `claude` and `codex` run, also where mise installed others. Any other command run in the
 repository gets the version its `mise.toml` names, and the system's where nothing names one.
 
-A `mise.toml` that names tools and nothing else is used as it is. One that does more, such as
-setting variables with `[env]`, can run commands of its own, so the shims pass over it until it
-is trusted ([mise trust](https://mise.jdx.dev/cli/trust.html)): the agents start, and commands run
-as if it were not there. Look at it, then trust it:
+A `mise.toml` that names versions alone, as plain strings or arrays of them, is used as it is.
+Whether another has to be trusted first is mise's to say
+([mise trust](https://mise.jdx.dev/cli/trust.html)); the shims pass over one that has not been,
+and say so (`skipping … it is not trusted`), so that the agents start and commands run as if it
+were not there. From a terminal, Codex has mise ask whether to trust it, and starts though the
+answer is No. Look at the file, then trust it and install what it names:
 
 ```sh
 mondenkind local run -- mise trust    # the mise.toml of the directory you are in
-mondenkind local run -- mise install
+mondenkind local run -- mise install  # what it names
 ```
 
-mise's own commands do not wait for this: `mise install` and `mise exec` trust the file of the
-directory they run in, and run what it says.
+In the repository, mise's own commands, `mise install` among them, trust the file without asking
+and run what it says: look at it first.
 
 What mise downloads goes through ProxyBox, as everything does: the registries and GitHub above are
 allowed from the start, and the rest is asked for. A tool from GitHub's releases (`aqua:` and
-`github:` in mise's registry) has its signature checked, at two hosts more that are to be asked
-for:
+`github:` in mise's registry) may need two hosts more, where its signature is checked:
 
 ```sh
 mondenkind local run -- mondenkind request --read tuf-repo-cdn.sigstore.dev \
