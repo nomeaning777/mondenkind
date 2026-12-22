@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.6.0](https://github.com/nomeaning777/mondenkind/compare/v0.5.0...v0.6.0) (2026-12-22)
+
+
+### Features
+
+* `mondenkind local` runs environments on a person's own machine, with Docker alone ([#76](https://github.com/nomeaning777/mondenkind/issues/76)) ([e0d648a](https://github.com/nomeaning777/mondenkind/commit/e0d648a454b561f73d5a11f889d08249be8fa721))
+* a server without a name is granted and asked for by its address and port ([#75](https://github.com/nomeaning777/mondenkind/issues/75)) ([96322ab](https://github.com/nomeaning777/mondenkind/commit/96322ab25070318ae3e273cae92014c507624ff3))
+
+
+### Bug Fixes
+
+* **deps:** update rust crate matrix-sdk to v0.20.1 [security] ([#82](https://github.com/nomeaning777/mondenkind/issues/82)) ([d2adfda](https://github.com/nomeaning777/mondenkind/commit/d2adfdaed2ac8eb94dfb6362fe31fd744cde329c))
+* **deps:** update rust crate matrix-sdk-crypto to v0.20.1 [security] ([#83](https://github.com/nomeaning777/mondenkind/issues/83)) ([77f95a2](https://github.com/nomeaning777/mondenkind/commit/77f95a2a262e900997825df32ee63f5fe915fb8f))
+
 ## [0.5.0](https://github.com/nomeaning777/mondenkind/compare/v0.4.0...v0.5.0) (2026-12-17)
 
 
