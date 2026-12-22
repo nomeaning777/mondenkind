@@ -132,14 +132,14 @@ codex = "~/.codex"
 
 Further keys: `image` (the image of environments without a `devcontainer.json`; it needs a shell
 and the `ca-certificates` package, and `openssh-server` for SSH), `proxybox_image`, `ssh_port`
-(the first of 16 ports, 2200) and `subnet` (a /24 that nothing else on your machine uses,
-10.213.0.0/24).
+(the first of 16 ports, 2200), `subnet` (a /24 that nothing else on your machine uses,
+10.213.0.0/24) and `mtu` (of ProxyBox's way out, 1280; [below](#mtu)).
 
 A change applies with a later `mondenkind local up`:
 
-- the sets, the secrets, `github_enterprise`, `proxybox_image` and `ssh_port` with the next one.
-  Until then a secret is still what the earlier command prints, and goes where the earlier sets
-  say; this holds for a corrected command too.
+- the sets, the secrets, `github_enterprise`, `proxybox_image`, `ssh_port` and `mtu` with the next
+  one. Until then a secret is still what the earlier command prints, and goes where the earlier
+  sets say; this holds for a corrected command too.
 - `image`, `[mounts]` and `[devcontainer_features]` when the environment is made anew (`down`
   first).
 - `subnet` when all of them are (`down --all` first).
@@ -201,6 +201,22 @@ A set of your own that includes `builtin:github-enterprise` for the same host is
 It is HTTPS on port 443 alone: no SSH to the server. Its subdomains (`media.`, `raw.`, with
 subdomain isolation) are reached only at public addresses. A `<name>.ghe.com` is not such a server:
 `gh` takes its API at `api.<name>.ghe.com`, with `GH_TOKEN`, and `github_enterprise` refuses it.
+
+### MTU
+
+ProxyBox ends the environments' connections and makes its own to their destinations, over a
+network of its own whose MTU is `mtu`: 1280 unless set. Where the way out takes less, through a
+VPN for instance, ProxyBox's packets can be too large for it, and are dropped where nothing comes
+back to say so: HTTPS connections hang, in their handshake or partway through a download, the
+first to a host above all. Set `mtu` to the smallest MTU on the way; for a VPN, that of its
+interface on your machine (`ip link`, `ifconfig`):
+
+```toml
+mtu = 1200 # from 576 to 1500
+```
+
+Where nothing on the way takes less than 1500, `mtu = 1500` works as well. The environments' own
+networks keep Docker's MTU: what they send ends at ProxyBox, on your machine.
 
 ### Claude Code and Codex
 
@@ -446,5 +462,6 @@ The containers, networks and volumes are named `mondenkind-local-*` and carry th
 | no notification                                         | `mondenkind local requests`; on Linux, `notify-send hello` has to show something                         |
 | `something here uses 10.213.0.0/24 already`             | set `subnet`                                                                                             |
 | `one of the ports 2200 to 2215 is taken`                | set `ssh_port`                                                                                           |
+| HTTPS connections hang, in the handshake or partway     | set `mtu` lower: see [MTU](#mtu)                                                                         |
 | `no system certificate store found`                     | install `ca-certificates` in the image                                                                   |
 | volumes of a Compose file are there after `down`        | they are kept, as the project's data: `docker volume ls`, then `docker volume rm`                        |

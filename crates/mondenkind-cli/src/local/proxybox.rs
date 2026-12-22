@@ -39,6 +39,8 @@ const CONFIG_LABEL: &str = "dev.mondenkind.local.config";
 pub const CONTAINER: &str = "mondenkind-local-proxybox";
 /// ProxyBox's way out.
 const EGRESS: &str = "mondenkind-local-egress";
+/// The option of Docker's that gives a bridge network its MTU.
+const MTU_OPTION: &str = "com.docker.network.driver.mtu";
 /// Keeps ProxyBox's CA, the requests and the record of what was done.
 pub const STATE_VOLUME: &str = "mondenkind-local-state";
 /// The user of the definitions: whoever runs `mondenkind local`.
@@ -542,7 +544,10 @@ pub fn start(config: &Config, environments: &[Environment]) -> Result<(), LocalE
         &format!("{{{{index .Config.Labels {CONFIG_LABEL:?}}}}}"),
         CONTAINER,
     ]);
-    if label.ok().as_deref() != Some(&started_with) || !docker::is_running(CONTAINER) {
+    if label.ok().as_deref() != Some(&started_with)
+        || !docker::is_running(CONTAINER)
+        || egress_mtu().as_deref() != Some(&config.mtu.to_string())
+    {
         create(config, &image, &text, ca.as_deref(), &started_with)?;
     }
     // Set again however ProxyBox came to run: a container started again has none of them.
@@ -596,21 +601,9 @@ fn create(
     ca: Option<&str>,
     started_with: &str,
 ) -> Result<(), LocalError> {
-    if !docker::succeeds(["network", "inspect", EGRESS]) {
-        docker::output([
-            "network",
-            "create",
-            "--label",
-            LABEL,
-            // Within the smallest MTU on the way out: with a larger one, the first handshake
-            // with a host stalls wherever path-MTU discovery has to find it.
-            "--opt",
-            "com.docker.network.driver.mtu=1280",
-            EGRESS,
-        ])?;
-    }
-    docker::output(["volume", "create", "--label", LABEL, STATE_VOLUME])?;
     let _ = docker::output(["container", "rm", "--force", CONTAINER]);
+    make_egress(config.mtu)?;
+    docker::output(["volume", "create", "--label", LABEL, STATE_VOLUME])?;
     let last = config.port(SLOTS - 1);
     docker::output([
         "container",
@@ -658,6 +651,42 @@ fn create(
             }
             other => other,
         })
+}
+
+/// The MTU ProxyBox's way out has, as Docker says it; None where there is no such network.
+fn egress_mtu() -> Option<String> {
+    docker::output([
+        "network",
+        "inspect",
+        "--format",
+        &format!("{{{{index .Options {MTU_OPTION:?}}}}}"),
+        EGRESS,
+    ])
+    .ok()
+}
+
+/// Makes ProxyBox's way out with `mtu` ([`Config::mtu`]), unless it is there with it already.
+/// One with another MTU is made anew, as Docker does not change a network's: ProxyBox, which is
+/// all there is on it, has to be gone from it first.
+fn make_egress(mtu: u16) -> Result<(), LocalError> {
+    let mtu = mtu.to_string();
+    match egress_mtu() {
+        Some(theirs) if theirs == mtu => return Ok(()),
+        Some(_) => {
+            docker::output(["network", "rm", EGRESS])?;
+        }
+        None => {}
+    }
+    docker::output([
+        "network",
+        "create",
+        "--label",
+        LABEL,
+        "--opt",
+        &format!("{MTU_OPTION}={mtu}"),
+        EGRESS,
+    ])
+    .map(|_| ())
 }
 
 /// The admin API of the ProxyBox that runs, with its token. The token stays in ProxyBox's
