@@ -268,11 +268,34 @@ fn configuration(config: &Config, upstream: Option<&Upstream>) -> String {
 }
 
 /// The definitions: one user, who owns every environment and approves for it, and holds the
-/// sets and secrets the configuration says.
+/// sets and secrets the configuration says. The sets of an environment's repository are chosen
+/// for it alone, among those the user may choose; those it makes requestable are the user's.
 pub fn definitions(config: &Config, environments: &[Environment]) -> String {
     use toml::{Table, Value};
 
     let list = |names: &[String]| Value::from(names.to_vec());
+    let mut permission_sets = config.all_permission_sets();
+    let mut selectable: Vec<String> = Vec::new();
+    let mut requestable = config.requestable.clone();
+    for environment in environments {
+        let Some(repository) = &environment.repository else {
+            continue;
+        };
+        // None has the name of one of the user's (`repository::check`).
+        for (name, set) in repository.permission_sets(&environment.name) {
+            permission_sets.entry(name).or_insert(set);
+        }
+        for (names, into) in [
+            (repository.granted(&environment.name), &mut selectable),
+            (repository.requestable(&environment.name), &mut requestable),
+        ] {
+            for name in names {
+                if !into.contains(&name) {
+                    into.push(name);
+                }
+            }
+        }
+    }
     let secrets: Table = config
         .all_secrets()
         .into_iter()
@@ -284,30 +307,33 @@ pub fn definitions(config: &Config, environments: &[Environment]) -> String {
             (name, Value::from(spec))
         })
         .collect();
-    let user = Table::from_iter([
+    let mut user = Table::from_iter([
         ("permission_sets".to_owned(), list(&config.all_granted())),
-        (
-            "requestable_permission_sets".to_owned(),
-            list(&config.requestable),
-        ),
+        ("requestable_permission_sets".to_owned(), list(&requestable)),
         ("secrets".to_owned(), Value::from(secrets)),
     ]);
+    if !selectable.is_empty() {
+        user.insert("selectable_permission_sets".to_owned(), list(&selectable));
+    }
     let environments: Table = environments
         .iter()
         .map(|environment| {
             let addresses = config.slot(environment.slot).addresses();
-            let spec = Table::from_iter([
+            let mut spec = Table::from_iter([
                 ("owner".to_owned(), Value::from(format!("user:{USER}"))),
                 ("addresses".to_owned(), list(&addresses)),
             ]);
+            if let Some(repository) = &environment.repository {
+                spec.insert(
+                    "permission_sets".to_owned(),
+                    list(&repository.granted(&environment.name)),
+                );
+            }
             (environment.name.clone(), Value::from(spec))
         })
         .collect();
     Table::from_iter([
-        (
-            "permission_sets".to_owned(),
-            Value::from(config.all_permission_sets()),
-        ),
+        ("permission_sets".to_owned(), Value::from(permission_sets)),
         (
             "users".to_owned(),
             Value::from(Table::from_iter([(USER.to_owned(), Value::from(user))])),
@@ -850,6 +876,70 @@ mod tests {
             definitions["permission_sets"]["mine"]["domains"][0].as_str(),
             Some("example.com")
         );
+    }
+
+    #[test]
+    fn a_repositorys_sets_are_its_environments_alone() {
+        let config: Config = toml::from_str(
+            "granted = [\"builtin:github\"]\nrequestable = [\"builtin:rust\"]\n\
+             [permission_sets.mine]\ndomains = [\"example.com\"]\n",
+        )
+        .unwrap();
+        let mut app = Environment::new("app", 0, "/src/app".into());
+        app.repository = Some(
+            super::super::repository::Repository::parse(
+                "granted = [\"docs\", \"builtin:bazel\"]\nrequestable = [\"deploy\", \"builtin:rust\"]\n\
+                 [permission_sets.docs]\ndomains = [\"docs.example.com\"]\n\
+                 [permission_sets.deploy]\nincludes = [\"docs\"]\n",
+            )
+            .unwrap(),
+        );
+        let web = Environment::new("web", 1, "/src/web".into());
+        let without: toml::Table = definitions(&config, std::slice::from_ref(&web))
+            .parse()
+            .unwrap();
+        assert!(
+            without["users"][USER]
+                .get("selectable_permission_sets")
+                .is_none()
+        );
+        let definitions: toml::Table = definitions(&config, &[app, web]).parse().unwrap();
+        let user = &definitions["users"][USER];
+        let names = |value: &toml::Value| -> Vec<String> {
+            value
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|name| name.as_str().unwrap().to_owned())
+                .collect()
+        };
+        // What every environment holds is the user's alone.
+        assert_eq!(names(&user["permission_sets"]), ["builtin:github"]);
+        assert_eq!(
+            names(&user["selectable_permission_sets"]),
+            ["app--docs", "builtin:bazel"]
+        );
+        assert_eq!(
+            names(&user["requestable_permission_sets"]),
+            ["builtin:rust", "app--deploy"]
+        );
+        let environments = &definitions["environments"];
+        assert_eq!(
+            names(&environments["app"]["permission_sets"]),
+            ["app--docs", "builtin:bazel"]
+        );
+        assert!(environments["web"].get("permission_sets").is_none());
+        let sets = &definitions["permission_sets"];
+        assert_eq!(sets["mine"]["domains"][0].as_str(), Some("example.com"));
+        assert_eq!(
+            sets["app--docs"]["domains"][0].as_str(),
+            Some("docs.example.com")
+        );
+        assert_eq!(
+            sets["app--deploy"]["includes"][0].as_str(),
+            Some("app--docs")
+        );
+        assert!(sets.get("docs").is_none());
     }
 
     #[test]
