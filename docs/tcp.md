@@ -104,8 +104,9 @@ permission_sets = ["build-cache"]
   instance's address in its VPC are not reached by it, whatever is granted (above).
 - Where ProxyBox is not the environment's gateway, `mondenkind setup` leads connections to
   the address, on the ports granted, to the relay ([below](#reaching-the-host)). In an
-  environment of `mondenkind local`, nothing leads them to ProxyBox: the server is reached
-  through the forward proxy, as `nc -X connect -x <ProxyBox>:3128 192.168.10.5 8888`.
+  environment of `mondenkind local`, the rules lead a few ports of every address to ProxyBox,
+  and no other ([below](#reaching-the-host)): on 8888, the server is reached through the
+  forward proxy, as `nc -X connect -x <ProxyBox>:3128 192.168.10.5 8888`.
 
 ### Upgrading a ProxyBox from before addresses
 
@@ -195,27 +196,37 @@ ProxyBox as well:
   let it ask for through a set, are led to the relay too, on the ports the sets name alone:
   ProxyBox lists them in `GET /v1/setup`, as they are when setup runs. An address a set came
   to name since is led there once the machine boots again, or `mondenkind setup` runs;
-  until then it is reached through the forward proxy. ProxyBox may be at a public address
-  itself, and its name may come to resolve to another: the rules leave the relay's own
-  connections alone by the mark they carry (`SO_MARK` `0x3940`, for which the service has
-  `CAP_NET_ADMIN`), and the relay passes other connections to ProxyBox's address straight on.
-  Other rules of the machine's are to leave that mark as it is: a connection of the relay's
-  that loses it, to an address of ProxyBox's that the rules were not written with, is led back
-  to the relay, and each opens another until the relay runs out of files.
-- In an environment of `mondenkind local`, ProxyBox's rules lead the range and Cloud SQL's port
-  to it, and no other address: a server granted by its address, public or on a private
-  network, is reached through the forward proxy alone, on port 3128 of ProxyBox's address on
-  the environment's network (`nc -X connect -x <ProxyBox>:3128 192.168.10.5 8888`, or a
-  tool's own proxy option).
+  until then, it is reached on the three ports below as any address is, and on its other ports
+  through the forward proxy. ProxyBox may be at a public address itself, and its name may come
+  to resolve to another: the rules leave the relay's own connections alone by the mark they
+  carry (`SO_MARK` `0x3940`, for which the service has `CAP_NET_ADMIN`), and the relay passes
+  other connections to ProxyBox's address straight on. Other rules of the machine's are to
+  leave that mark as it is: a connection of the relay's that loses it, to an address of
+  ProxyBox's that the rules were not written with, is led back to the relay, and each opens
+  another until the relay runs out of files.
+- In an environment of `mondenkind local`, ProxyBox's rules lead the range to it, and of the
+  other addresses the three ports below alone: on its other ports, a server granted by its
+  address, public or on a private network, is reached through the forward proxy, on port 3128
+  of ProxyBox's address on the environment's network
+  (`nc -X connect -x <ProxyBox>:3128 192.168.10.5 8888`, or a tool's own proxy option).
+
+Three ports of every address are led to ProxyBox wherever the rules above are, whether the
+address is led there otherwise or not: 80 and 443, to the transparent HTTP(S) proxy where
+ProxyBox listens for them, and Cloud SQL's port (3307), as raw TCP, where ProxyBox carries
+connections to Cloud SQL ([cloudsql.md](cloudsql.md)) and always in `mondenkind local`. On
+them, a server granted by its address is reached as [above](#a-server-without-a-name) says:
+plain HTTP on 80, the bytes as they are on 3307, and on 443 nothing but through the forward
+proxy. On any other port, an address that the rules do not lead to ProxyBox is reached
+through the forward proxy alone.
 
 Where the rules lead a connection to ProxyBox, one to an address that no grant names is
 refused there: the client sees it open and close at once, and `mondenkind env-log` has the
-address and the port, and what to do about them. Some connections are not led there, and
-ProxyBox neither sees nor logs them: in an environment that runs the relay, one to an address
-on a private network, or to a port of one, that ProxyBox did not list when setup ran; and in
-one of `mondenkind local`, one to an address outside the range, on any port but 80, 443 and
-Cloud SQL's. Such a connection goes where the environment's own network takes it, which lets
-it reach nothing: it times out or is refused there. Through the forward proxy
+address and the port, and what to do about them. On the other ports than those three, some
+connections are not led there, and ProxyBox neither sees nor logs them: in an environment that
+runs the relay, one to an address on a private network, or to a port of one, that ProxyBox did
+not list when setup ran; and in one of `mondenkind local`, one to any address outside the
+range. Such a connection goes where the environment's own network takes it, which lets it
+reach nothing: it times out or is refused there. Through the forward proxy
 (`CONNECT address:port`), every connection reaches ProxyBox, which decides on it and logs it.
 
 Either way the environment just connects, with no proxy settings:

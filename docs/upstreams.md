@@ -3,11 +3,11 @@
 ProxyBox keeps environments off private networks: its DNS refuses an answer with a private
 address in it, and it connects to public addresses alone. The exceptions are the
 administrator's to make, one host at a time. A `tcp` rule of the definitions may name an
-address on a private network, which is then reached over raw TCP on the ports it names, the
-bytes untouched ([tcp.md](tcp.md#a-server-on-a-private-network)). An **upstream** is the
-other exception, which the operator declares in `proxybox.toml`: a host at a private address,
-under a name of ProxyBox's own, known by certificates of its own. What it is made for is the
-API server of the Kubernetes cluster ProxyBox runs in
+address on a private network, which is then reached on the ports it names as a server on the
+internet granted by its address is ([tcp.md](tcp.md#a-server-on-a-private-network)). An
+**upstream** is the other exception, which the operator declares in `proxybox.toml`: a host at
+a private address, under a name of ProxyBox's own, known by certificates of its own. What it is
+made for is the API server of the Kubernetes cluster ProxyBox runs in
 ([The cluster's own API server](#the-clusters-own-api-server)), but nothing in it is
 Kubernetes's.
 

@@ -408,11 +408,12 @@ flowchart LR
   `internal`, and with an `isolated` gateway, so that not even your machine can be reached. Its
   default route and its resolver are ProxyBox's. Ports 80 and 443, the hosts granted by name
   over [raw TCP](tcp.md) and Cloud SQL's port are redirected to ProxyBox's transparent
-  listeners, so that nothing has to be told of a proxy. A server granted by its address, public
-  or on a private network (`192.168.10.5:8888`, say), is not: it is reached through ProxyBox's
-  forward proxy, on port 3128 of its address on the network
-  (`nc -X connect -x <ProxyBox>:3128 192.168.10.5 8888`), and a connection made to it directly
-  times out ([tcp.md](tcp.md#reaching-the-host)).
+  listeners, so that nothing has to be told of a proxy. Of a server granted by its address,
+  public or on a private network, those ports alone are led there, and
+  [tcp.md](tcp.md#reaching-the-host) says what each carries: on any other, as
+  `192.168.10.5:8888`, it is reached through ProxyBox's forward proxy, on port 3128 of its
+  address on the network (`nc -X connect -x <ProxyBox>:3128 192.168.10.5 8888`), and a
+  connection made to it directly times out.
 - The default route is a link between the environment and ProxyBox alone (`mondenkind0` inside),
   beside the network. What an environment sends to the outside goes over it and not over the
   network's bridge, where your machine's firewall may see it: with
