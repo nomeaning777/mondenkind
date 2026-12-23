@@ -61,5 +61,7 @@ pub mod warpgate_plan;
 pub mod warpgate_round;
 pub mod warpgate_sync;
 
-pub use net::{NotPublic, check_tcp_address, is_public_address};
+pub use net::{
+    AddressRefused, check_declared_tcp_address, check_requested_tcp_address, is_public_address,
+};
 pub use state::SharedPolicy;

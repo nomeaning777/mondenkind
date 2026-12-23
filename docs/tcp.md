@@ -54,10 +54,12 @@ Such a request is approved, runs out, is revoked and given back as any other.
 - The grant is for that one address, on those ports. Addresses and names do not stand for
   one another: a grant for names covers no address, not even `regex:.*`, and one for an
   address covers no name that resolves to it.
-- Only public IPv4 addresses are taken. A private address, loopback, a link-local one (a
-  cloud's metadata service among them) or any other that is not on the internet is refused
-  in the definitions and in requests, as it is when a name resolves to one. There are no
-  ranges of addresses: each is named.
+- Only an IPv4 address that is public, or on a private network (`10.0.0.0/8`,
+  `172.16.0.0/12`, `192.168.0.0/16`), is taken, and one on a private network in the
+  definitions alone ([below](#a-server-on-a-private-network)). Loopback, a link-local
+  address (a cloud's metadata service among them), carrier-grade NAT (a tailnet's),
+  ProxyBox's own range and any other that is not on the internet is refused in the
+  definitions and in requests. There are no ranges of addresses: each is named.
 - Some addresses are in a public range and still not the internet's, where a network uses
   such a range as its own. A grant for one changes nothing: an environment's address (in
   its `addresses`) is not reached by address at all, a Cloud SQL instance's in its VPC, once
@@ -71,17 +73,56 @@ Such a request is approved, runs out, is revoked and given back as any other.
   proxy takes both ports as raw TCP: `curl -p -x http://proxybox:3128 ...`,
   `nc -X connect -x proxybox:3128 203.0.113.5 443`.
 
+### A server on a private network
+
+A server on the network ProxyBox runs in, such as a tool the environments are to reach at
+`192.168.10.5:8888`, is granted by its address in the definitions, as a server on the
+internet is:
+
+```toml
+[permission_sets.build-cache]
+description = "the build cache on the office network"
+tcp = [{ domain = "192.168.10.5", ports = [8888] }]
+
+[users.alice]
+permission_sets = ["build-cache"]
+```
+
+- The definitions alone grant such an address, since the administrator writes them. A
+  request for one by itself (`mondenkind request --tcp 192.168.10.5:8888`) is refused, and
+  an approval of one that ProxyBox took up to 0.5.0 grants nothing. A set that names one
+  may be made requestable (`requestable_permission_sets`): it is then asked for and approved
+  as any set, and grants what the administrator wrote in it.
+- ProxyBox connects to it over its own network, as to a declared upstream
+  ([upstreams.md](upstreams.md)), and never through an egress ([egress.md](egress.md)),
+  where it would be the exit node's network.
+- A name never leads to a private network: one that resolves to a private address is refused
+  at the DNS and at the proxy, whatever is granted. The address is what is granted.
+- The rest is as for an address on the internet: the grant is for that one address, on those
+  ports, connected to by the address; plain HTTP on port 80, and on 443 the forward proxy
+  alone. An environment's own address, ProxyBox's range (`[tcp] addresses`) and a Cloud SQL
+  instance's address in its VPC are not reached by it, whatever is granted (above).
+- Where ProxyBox is not the environment's gateway, `mondenkind setup` leads connections to
+  the address, on the ports granted, to the relay ([below](#reaching-the-host)).
+
 ### Upgrading a ProxyBox from before addresses
 
 Up to 0.5.0 an address in a `tcp` rule was taken and did nothing. Look through the definitions
 for such rules before upgrading:
 
-- One with an address that is not public is now an error. The definitions are refused when they
-  are next applied, and a ProxyBox that applies them as it starts (`run --apply`, as in
-  `examples/compose`) does not start until the rule is taken out.
-- One with a public address takes effect at once, without being applied again: a set in the
-  store grants the address from the first start on, and so does a request for one that was
-  approved and has not run out.
+- One with an address that is neither public nor on a private network is now an error. The
+  definitions are refused when they are next applied, and a ProxyBox that applies them as it
+  starts (`run --apply`, as in `examples/compose`) does not start until the rule is taken out.
+- One with a public address, or one on a private network, takes effect at once, without being
+  applied again: a set in the store grants the address from the first start on, and so does
+  a request for a public one that was approved and has not run out. A request for an address
+  on a private network grants nothing.
+
+### Upgrading a ProxyBox that refused private networks
+
+Up to 0.7.0 an address on a private network was refused in a `tcp` rule of the definitions, as
+in a request. Definitions applied then name none, and nothing in force changes on upgrading:
+such an address is reached once a set names it.
 
 The environment's network has to lead such connections to ProxyBox too
 ([below](#reaching-the-host)).
@@ -139,7 +180,11 @@ ProxyBox as well:
   address to the relay, and leaves private networks (containers' in the environment, say)
   alone. A machine set up by an earlier version gets it when it next boots, or from
   `mondenkind setup`; the relay is restarted then, once, and the connections it carries end
-  with it. ProxyBox may be at a public address itself, and its name may come to resolve to
+  with it. The addresses on private networks that the definitions grant the environment, or
+  let it ask for through a set, are led to the relay too, on the ports the sets name alone:
+  ProxyBox lists them in `GET /v1/setup`, as they are when setup runs. An address a set came
+  to name since is led there once the machine boots again, or `mondenkind setup` runs;
+  until then it is reached through the forward proxy. ProxyBox may be at a public address itself, and its name may come to resolve to
   another: the rules leave the relay's own connections alone by the mark they carry (`SO_MARK`
   `0x3940`, for which the service has `CAP_NET_ADMIN`), and the relay passes other connections
   to ProxyBox's address straight on. Other rules of the machine's are to leave that mark as it

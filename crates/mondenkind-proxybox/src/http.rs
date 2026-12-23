@@ -611,19 +611,36 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             }
         }
         info!(%peer, %host, port = target.port, "rejected: address is not granted");
-        // Only a public IPv4 address can be granted, and no environment's: for any other
-        // there is nothing to ask.
-        if !address.is_ipv4()
-            || !crate::is_public_address(address)
-            || read(&self.policy).identify(address).is_some()
-        {
+        // Only an IPv4 address that is public, or on a private network, can be granted, and
+        // no environment's: for any other there is nothing to ask.
+        let private =
+            matches!(address, IpAddr::V4(v4) if mondenkind_core::on_a_private_network(v4));
+        let grantable = address.is_ipv4() && (crate::is_public_address(address) || private);
+        if !grantable || read(&self.policy).identify(address).is_some() {
             self.note(
                 peer.ip(),
                 Event::refused(What::Connect, subject, "connected by address").advice(
-                    "connect by name, not by address; only a public IPv4 address that is no environment's is ever granted",
+                    "connect by name, not by address; only an IPv4 address that is no environment's is ever granted: a public one, or one on a private network that the definitions grant",
                 ),
             );
             return Err(refused("connect by name, not by address"));
+        }
+        // The definitions alone grant an address on a private network: whether a set that
+        // may be asked for does is the log's to say, and nothing is to be asked for by
+        // itself.
+        if private {
+            self.note(
+                peer.ip(),
+                Event::refused(
+                    What::Connect,
+                    subject,
+                    "connected by address, which is not granted",
+                ),
+            );
+            return Err(refused(format!(
+                "port {} of {address} is not granted; an address on a private network is reached only where the definitions grant it, and is not asked for by itself",
+                target.port
+            )));
         }
         // An instance's connector connects by address, which is known once ProxyBox saw the
         // Admin API give it.
@@ -911,13 +928,17 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     /// decide. A plain HTTP request that the proxy forwards goes too: it is some of what the
     /// grant lets through, and no grant for HTTP(S) can name an address.
     ///
-    /// Only what is on the internet is reached, as for the addresses names resolve to. The
-    /// other rules also decide, whatever the grant names, on a private address, and on one
-    /// in a public range that is known not to be the internet's: an address that stands for
-    /// a name, an environment's, and a Cloud SQL instance's in its VPC (`PRIVATE`).
+    /// What is on the internet is reached, as for the addresses names resolve to, and what is
+    /// on a private network where the definitions grant it, which the policy sees to. The
+    /// other rules decide, whatever the grant names, on any other address that is not
+    /// public (this host's, a link-local one), and on one that is known to be another
+    /// thing's: an address that stands for a name, an environment's, and a Cloud SQL
+    /// instance's in its VPC (`PRIVATE`).
     fn authorize_address(&self, target: &Target) -> Option<Authorized> {
         let address: Ipv4Addr = target.host.parse().ok()?;
-        if !crate::is_public_address(address.into()) {
+        if !crate::is_public_address(address.into())
+            && !mondenkind_core::on_a_private_network(address)
+        {
             return None;
         }
         // ProxyBox's own addresses stand for names, whichever range they are from: the one
@@ -1195,15 +1216,16 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         }
     }
 
-    /// Where the policy sent a connection to a host off the tailnet, to an address a `tcp`
-    /// grant names, or to a Cloud SQL instance's public address (one the Admin API said is
-    /// `PRIMARY`, in a public range), when it is to go out through an egress: the one the connection chose (`chosen`), or
-    /// else the one the environment's definition names. Through it, while a set of the
-    /// environment's gives it and its node is on the tailnet; refused when no set gives it,
-    /// failed when it is not there. Never directly instead. A name on the tailnet, another
-    /// environment, a declared upstream, an instance's private address (`PRIVATE`, whatever
-    /// its range: the instance's VPC, not the internet), and a connection for which no egress
-    /// is named stay as they were.
+    /// Where the policy sent a connection to a host off the tailnet, to a public address a
+    /// `tcp` grant names, or to a Cloud SQL instance's public address (one the Admin API said
+    /// is `PRIMARY`, in a public range), when it is to go out through an egress: the one the
+    /// connection chose (`chosen`), or else the one the environment's definition names.
+    /// Through it, while a set of the environment's gives it and its node is on the tailnet;
+    /// refused when no set gives it, failed when it is not there. Never directly instead. A
+    /// name on the tailnet, another environment, a declared upstream, an address on a private
+    /// network that a `tcp` grant names (ProxyBox's network's, not the internet), an
+    /// instance's private address (`PRIVATE`, whatever its range: the instance's VPC, not the
+    /// internet), and a connection for which no egress is named stay as they were.
     fn out_through_egress(
         &self,
         road: Road,
@@ -1218,7 +1240,9 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 to,
                 kind: crate::cloudsql::Kind::Primary,
             } if crate::is_public_address(to.ip()) => Subject::CloudSql(instance.clone()),
-            Road::Address(to) => Subject::address(to.ip(), Some(to.port())),
+            Road::Address(to) if crate::is_public_address(to.ip()) => {
+                Subject::address(to.ip(), Some(to.port()))
+            }
             _ => return Ok(road),
         };
         let environment = &access.environment;
@@ -8157,7 +8181,7 @@ members = ["alice"]
                     "203.0.113.5:443".to_owned(),
                     "connected by address".to_owned(),
                     Some(
-                        "connect by name, not by address; only a public IPv4 address that is no environment's is ever granted"
+                        "connect by name, not by address; only an IPv4 address that is no environment's is ever granted: a public one, or one on a private network that the definitions grant"
                             .to_owned()
                     ),
                 ),
@@ -10102,9 +10126,14 @@ members = ["alice"]
         );
     }
 
-    /// `dev`, alice's, which holds raw TCP to [`PUBLIC`] on 1337, 8080 and 80, and to every
-    /// name there is on any port; and, however they got there, to addresses that are not
-    /// public. It goes out through the egress `jp`, which alice holds, when `egress` says so.
+    /// Where a server on a private network is, which the definitions grant by its address.
+    const ON_A_PRIVATE_NETWORK: Ipv4Addr = Ipv4Addr::new(192, 168, 10, 5);
+
+    /// `dev`, alice's, which holds raw TCP to [`PUBLIC`] on 1337, 8080 and 80, to
+    /// [`ON_A_PRIVATE_NETWORK`] on 1337, and to every name there is on any port; and,
+    /// however they got there, to addresses that are neither public nor on a private
+    /// network. It goes out through the egress `jp`, which alice holds, when `egress` says
+    /// so.
     fn by_address(egress: bool) -> SharedPolicy {
         use mondenkind_core::{Permission, TcpAccess};
 
@@ -10113,6 +10142,7 @@ members = ["alice"]
 [permission_sets.ctf]
 tcp = [
   {{ domain = "{PUBLIC}", ports = [1337, 8080, 80] }},
+  {{ domain = "{ON_A_PRIVATE_NETWORK}", ports = [1337] }},
   {{ domain = "regex:.*", ports = ["1-65535"] }},
 ]
 egress = ["jp"]
@@ -10130,11 +10160,11 @@ addresses = ["{DEV_IP}/32"]
         .unwrap()
         .into_definitions()
         .unwrap();
-        for private in ["10.20.0.3", "127.0.0.1", "169.254.169.254", "198.18.0.1"] {
+        for unreached in ["127.0.0.1", "169.254.169.254", "198.18.0.1", "100.64.0.1"] {
             definitions.permission_sets[0]
                 .permissions
                 .push(Permission::Tcp(
-                    TcpAccess::from_parts(private, &["1337".to_owned()]).unwrap(),
+                    TcpAccess::from_parts(unreached, &["1337".to_owned()]).unwrap(),
                 ));
         }
         crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions)
@@ -10172,8 +10202,9 @@ addresses = ["{DEV_IP}/32"]
         let reached = [1337, 80, 8080].map(|port| SocketAddr::from((PUBLIC, port)));
         assert_eq!(*f.dialed.lock().unwrap(), reached);
 
-        // Another port, another address, another environment; and private addresses, granted
-        // or not.
+        // Another port, another address, another environment; an address on a private network
+        // that is not granted; and addresses that are neither public nor on a private
+        // network, granted or not.
         for (peer, host, port, why) in [
             (
                 DEV_IP,
@@ -10184,7 +10215,12 @@ addresses = ["{DEV_IP}/32"]
             (DEV_IP, PUBLIC.to_string(), 443, "port 443 of 93.184.216.34"),
             (DEV_IP, PUBLIC_2.to_string(), 1337, "is not granted"),
             (STRANGER_IP, PUBLIC.to_string(), 1337, "is not granted"),
-            (DEV_IP, "10.20.0.3".to_owned(), 1337, "connect by name"),
+            (
+                DEV_IP,
+                "10.20.0.3".to_owned(),
+                1337,
+                "port 1337 of 10.20.0.3 is not granted",
+            ),
             (DEV_IP, "127.0.0.1".to_owned(), 1337, "connect by name"),
             (
                 DEV_IP,
@@ -10193,6 +10229,7 @@ addresses = ["{DEV_IP}/32"]
                 "connect by name",
             ),
             (DEV_IP, "198.18.0.1".to_owned(), 1337, "connect by name"),
+            (DEV_IP, "100.64.0.1".to_owned(), 1337, "connect by name"),
             (
                 DEV_IP,
                 "[::ffff:93.184.216.34]".to_owned(),
@@ -10517,6 +10554,172 @@ addresses = ["{PUBLIC}/32"]
         assert_eq!(failed.len(), 1, "{failed:?}");
         assert_eq!(failed[0].target, "egress:jp");
         assert_eq!(failed[0].example, Some(to.to_string()));
+    }
+
+    /// A server on a private network that the definitions grant by its address is reached
+    /// there, on the ports granted, as a tunnel and as plain HTTP that the proxy forwards,
+    /// and nothing is resolved for it. Another address of the network, or another port, is
+    /// refused, and nothing is dialled for it; the log leaves what to make of that to the
+    /// policy.
+    #[tokio::test]
+    async fn an_address_on_a_private_network_is_reached_where_the_definitions_grant_it() {
+        let f = fixture_on(
+            granted_address(ON_A_PRIVATE_NETWORK, ""),
+            Ok(answer(vec![])),
+            vec![],
+            vec![],
+        )
+        .await;
+        let host = ON_A_PRIVATE_NETWORK.to_string();
+        let connection = f
+            .handler
+            .connect(target(DEV_IP, &host, 1337))
+            .await
+            .unwrap();
+        let mut stream = connection.tunnel().unwrap();
+        let (mut accepted, _) = f.listener.accept().await.unwrap();
+        accepted.write_all(b"hi").await.unwrap();
+        let mut buf = [0; 2];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hi");
+        let connection = f
+            .handler
+            .connect(Target {
+                kind: TargetKind::Http,
+                ..target(DEV_IP, &host, 3307)
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(connection, Connection::Tunnel(_)),
+            "{connection:?}"
+        );
+        assert_eq!(
+            *f.dialed.lock().unwrap(),
+            [
+                SocketAddr::from((ON_A_PRIVATE_NETWORK, 1337)),
+                SocketAddr::from((ON_A_PRIVATE_NETWORK, 3307)),
+            ]
+        );
+
+        for (peer, host, port, why) in [
+            (
+                DEV_IP,
+                host.as_str(),
+                1338,
+                "port 1338 of 192.168.10.5 is not granted",
+            ),
+            (
+                DEV_IP,
+                "192.168.10.6",
+                1337,
+                "port 1337 of 192.168.10.6 is not granted",
+            ),
+            (STRANGER_IP, host.as_str(), 1337, "is not granted"),
+        ] {
+            let rejection = f
+                .handler
+                .connect(target(peer, host, port))
+                .await
+                .unwrap_err();
+            assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{host}:{port}");
+            assert!(
+                rejection.reason.contains(why),
+                "{host}:{port}: {}",
+                rejection.reason
+            );
+        }
+        assert_eq!(f.dialed.lock().unwrap().len(), 2);
+        assert!(f.handler.origins.resolver.seen.lock().unwrap().is_empty());
+        let entries = f.log.entries(&EnvironmentId::new("dev").unwrap(), None);
+        let refused = entries
+            .iter()
+            .find(|entry| entry.target == "192.168.10.6:1337")
+            .unwrap();
+        assert_eq!(refused.reason, "connected by address, which is not granted");
+        assert_eq!(refused.advice, None);
+    }
+
+    /// An address on a private network that an approval of the address by itself names, as
+    /// an older ProxyBox took in a request, is not reached: the definitions alone grant such
+    /// an address.
+    #[tokio::test]
+    async fn an_address_on_a_private_network_asked_for_by_itself_is_not_reached() {
+        use mondenkind_core::{PermissionRequest, RequestId, RequestedItem};
+        use mondenkind_store::audit::Via;
+
+        let policy = granted_address(PUBLIC, "");
+        let request = RequestId::new("r1").unwrap();
+        {
+            let mut state = crate::state::write(&policy);
+            let access = mondenkind_core::TcpAccess::from_parts(
+                &ON_A_PRIVATE_NETWORK.to_string(),
+                &["8888".to_owned()],
+            )
+            .unwrap();
+            state
+                .submit_request(
+                    PermissionRequest::new(
+                        request.clone(),
+                        EnvironmentId::new("dev").unwrap(),
+                        vec![RequestedItem::Permission(mondenkind_core::Permission::Tcp(
+                            access,
+                        ))],
+                        "the tool",
+                        None,
+                        Timestamp::now(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            state
+                .approve_request(
+                    &request,
+                    &mondenkind_core::UserId::new("alice").unwrap(),
+                    Timestamp::now(),
+                    None,
+                    Via::AdminApi,
+                )
+                .unwrap();
+        }
+        let f = fixture_on(policy, Ok(answer(vec![])), vec![], vec![]).await;
+        let rejection = f
+            .handler
+            .connect(target(DEV_IP, &ON_A_PRIVATE_NETWORK.to_string(), 8888))
+            .await
+            .unwrap_err();
+        assert!(
+            rejection
+                .reason
+                .contains("port 8888 of 192.168.10.5 is not granted"),
+            "{}",
+            rejection.reason
+        );
+        assert!(f.dialed.lock().unwrap().is_empty());
+    }
+
+    /// An address on a private network is no address on the internet: where the environment
+    /// goes out through an egress, a granted one is reached over ProxyBox's network all the
+    /// same, as a declared upstream is, and not from the egress node, where it would be the
+    /// exit node's network.
+    #[tokio::test]
+    async fn a_granted_address_on_a_private_network_does_not_go_out_through_the_egress() {
+        let out = going_out(Ok(())).await;
+        let f = fixture_on(by_address(true), Ok(answer(vec![])), vec![], vec![]).await;
+        let handler = f.handler.with_egresses(out.egresses.clone());
+        handler
+            .connect(target(DEV_IP, &ON_A_PRIVATE_NETWORK.to_string(), 1337))
+            .await
+            .unwrap();
+        assert!(
+            out.tailnet.dialed().is_empty(),
+            "{:?}",
+            out.tailnet.dialed()
+        );
+        assert_eq!(
+            *f.dialed.lock().unwrap(),
+            [SocketAddr::from((ON_A_PRIVATE_NETWORK, 1337))]
+        );
     }
 
     /// Where `main` was learnt to be: its public address (`PRIMARY`), and two private ones

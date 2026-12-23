@@ -48,6 +48,16 @@ impl Grant {
             Provenance::Approved { expires_at, .. } => expires_at.is_none_or(|expiry| now < expiry),
         }
     }
+
+    /// Whether the definitions say what the permission is: it is a set's, held, or approved
+    /// when the set was asked for, and the set's as the definitions have it now. A permission
+    /// asked for by itself is the environment's own words, whoever approved it.
+    pub fn is_declared(&self) -> bool {
+        match &self.provenance {
+            Provenance::Static { .. } => true,
+            Provenance::Approved { permission_set, .. } => permission_set.is_some(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -89,6 +99,25 @@ mod tests {
         };
         assert!(grant.is_active_at(at("2026-11-05T10:00:00Z")));
         assert!(grant.is_active_at(at("2099-01-01T00:00:00Z")));
+    }
+
+    #[test]
+    fn a_grant_is_declared_when_a_set_of_the_definitions_gives_it() {
+        let held = Grant {
+            permission: permission(),
+            provenance: Provenance::Static {
+                permission_set: PermissionSetId::new("nodejs").unwrap(),
+                principal: Principal::User(UserId::new("alice").unwrap()),
+            },
+        };
+        assert!(held.is_declared());
+        assert!(!approved(None).is_declared());
+        let mut of_a_set = approved(None);
+        let Provenance::Approved { permission_set, .. } = &mut of_a_set.provenance else {
+            unreachable!()
+        };
+        *permission_set = Some(PermissionSetId::new("nodejs").unwrap());
+        assert!(of_a_set.is_declared());
     }
 
     #[test]

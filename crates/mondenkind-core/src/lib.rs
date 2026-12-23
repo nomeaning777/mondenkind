@@ -63,5 +63,5 @@ pub use secret::{
 pub use ssh::{
     HOST_KEY_ALGORITHMS, HostKey, SshTarget, SshTargetError, SshTargetParts, UserPattern,
 };
-pub use tcp::{Ports, TcpAccess, TcpError, TcpHost};
+pub use tcp::{Ports, TcpAccess, TcpError, TcpHost, on_a_private_network};
 pub use warpgate::{BastionAddress, MAX_WARPGATE_ROLE_LEN, WarpgateRole, WarpgateRoleError};

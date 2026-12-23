@@ -1,8 +1,11 @@
 # Upstreams: hosts on private networks
 
 ProxyBox keeps environments off private networks: its DNS refuses an answer with a private
-address in it, and it connects to public addresses alone. An **upstream** is the exception
-the operator declares in `proxybox.toml`, one host at a time: a host at a private address,
+address in it, and it connects to public addresses alone. The exceptions are the
+administrator's to make, one host at a time. A `tcp` rule of the definitions may name an
+address on a private network, which is then reached over raw TCP on the ports it names, the
+bytes untouched ([tcp.md](tcp.md#a-server-on-a-private-network)). An **upstream** is the
+other exception, which the operator declares in `proxybox.toml`: a host at a private address,
 under a name of ProxyBox's own, known by certificates of its own. What it is made for is the
 API server of the Kubernetes cluster ProxyBox runs in
 ([The cluster's own API server](#the-clusters-own-api-server)), but nothing in it is
@@ -183,8 +186,9 @@ led to ProxyBox, or `HTTPS_PROXY`).
 
 **ProxyBox's**, and nothing configured changes it:
 
-- no private address but a declared upstream's is reached, and an upstream's address is
-  the one the configuration says, never one a resolver gave;
+- no private address is reached but a declared upstream's and one that a `tcp` rule of the
+  definitions names, and an upstream's address is the one the configuration says, never one
+  a resolver gave;
 - an upstream's certificates verify that upstream and nothing else, and the system's do not
   verify it;
 - the environment sees ProxyBox's certificate for the name, never the host's, nor the host's

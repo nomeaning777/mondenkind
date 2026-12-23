@@ -57,7 +57,10 @@ access with the `mondenkind` command:
    `--tcp db.example.com:5432` (`--tcp host:22,6000-6010` for several). A server you were
    given only as an address and a port (a CTF challenge, `nc 203.0.113.5 1337`) is asked for
    the same way, `--tcp 203.0.113.5:1337`; say in the reason where the address comes from,
-   since it tells the owner nothing by itself. When `env-log` shows an address but it was a
+   since it tells the owner nothing by itself. An address on a private network
+   (`10.x.x.x`, `172.16.x.x` to `172.31.x.x`, `192.168.x.x`) cannot be asked for: only a
+   permission set the administrator wrote grants one, so ask for such a set where
+   `env-log` names one, and otherwise tell the user. When `env-log` shows an address but it was a
    name you connected to, ask for the name and the port instead. Several `--set`,
    `--read`, `--domain` and `--tcp` may be combined in one request.
    Pick a duration (`--for`) that covers the task; the owner may shorten it.
