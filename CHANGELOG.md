@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/nomeaning777/mondenkind/compare/v0.6.0...v0.7.0) (2026-12-23)
+
+
+### Features
+
+* `mtu` in local.toml sets the MTU of ProxyBox's way out for `mondenkind local` ([#85](https://github.com/nomeaning777/mondenkind/issues/85)) ([0319349](https://github.com/nomeaning777/mondenkind/commit/0319349b2ee65f3404cf6a791187dfa8442bbc90))
+
 ## [0.6.0](https://github.com/nomeaning777/mondenkind/compare/v0.5.0...v0.6.0) (2026-12-22)
 
 
