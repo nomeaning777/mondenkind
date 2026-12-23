@@ -578,12 +578,20 @@ pub fn judge(
             "--tcp {name}:{}",
             port.expect("a port that is not an HTTP port is some port")
         )),
+        // Granted by the definitions alone, so that there is nothing to ask for when no set
+        // that may be asked for grants it.
+        Subject::Address {
+            address: IpAddr::V4(address),
+            port: Some(_),
+        } if mondenkind_core::on_a_private_network(*address) => Now::Advice(
+            "an address on a private network is granted by the definitions alone, through a permission set, and is not asked for by itself; no set you may ask for grants this one on this port: tell the user, whose administrator may grant it".to_owned(),
+        ),
         Subject::Address {
             address: IpAddr::V4(address),
             port: Some(port),
         } => Now::Ask(format!("--tcp {address}:{port}")),
         Subject::Address { .. } => Now::Advice(
-            "connect by name; only a public IPv4 address is ever granted, with a port".to_owned(),
+            "connect by name; only an IPv4 address is ever granted, with a port: a public one, or one on a private network that the definitions grant".to_owned(),
         ),
         // Reached through sets alone, so that there is nothing to ask for when no set that
         // may be asked for reaches it.
@@ -1299,6 +1307,87 @@ mod tests {
             ));
         }
 
+        /// An address on a private network is granted by the definitions alone: through a
+        /// set that grants it, held or asked for, and never by itself. Where no set the
+        /// environment may ask for grants it, there is nothing to ask for, and the user is
+        /// the one to tell, who may have the administrator grant it.
+        #[test]
+        fn an_address_on_a_private_network_is_asked_for_through_a_set_or_not_at_all() {
+            let tcp = |host: &str| {
+                Permission::Tcp(TcpAccess::from_parts(host, &["8888".to_owned()]).unwrap())
+            };
+            let alice = Principal::User(UserId::new("alice").unwrap());
+            let dev = IsolatedEnvironment::new(env("dev"), alice.clone());
+            let mut policy = Policy::new(
+                vec![
+                    set("tool", vec![tcp("192.168.10.5")]),
+                    set("lab", vec![tcp("10.1.2.3")]),
+                ],
+                BTreeMap::from([(
+                    alice,
+                    Attachment {
+                        granted: ids(&["tool"]),
+                        requestable: ids(&["lab"]),
+                        selectable: Vec::new(),
+                    },
+                )]),
+                vec![dev.clone()],
+            )
+            .unwrap();
+            // Asked for by itself, as an older ProxyBox took it, and approved: nothing.
+            policy
+                .restore_request(
+                    PermissionRequest::new(
+                        RequestId::new("req-1").unwrap(),
+                        env("dev"),
+                        vec![RequestedItem::Permission(tcp("172.16.0.9"))],
+                        "the tool",
+                        None,
+                        at(0),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            policy
+                .approve_request(
+                    &RequestId::new("req-1").unwrap(),
+                    &UserId::new("alice").unwrap(),
+                    at(0),
+                    None,
+                )
+                .unwrap();
+            let judged = |address: &str, port| {
+                let log = EnvLog::new();
+                log.record_at(
+                    &dev.id,
+                    Event::refused(
+                        What::Connect,
+                        Subject::address(address.parse().unwrap(), Some(port)),
+                        "connected by address, which is not granted",
+                    ),
+                    at(0),
+                );
+                judge(
+                    &policy,
+                    &dev,
+                    &log.entries_at(&dev.id, None, at(1))[0],
+                    at(1),
+                )
+            };
+            assert_eq!(judged("192.168.10.5", 8888), Now::Granted);
+            assert_eq!(judged("10.1.2.3", 8888), Now::Requestable(ids(&["lab"])));
+            for (address, port) in [("192.168.10.5", 8889), ("172.16.0.9", 8888)] {
+                let Now::Advice(advice) = judged(address, port) else {
+                    panic!("{address}:{port}: not advice");
+                };
+                assert!(
+                    advice.contains("granted by the definitions alone"),
+                    "{address}:{port}: {advice}"
+                );
+                assert!(!advice.contains("--tcp"), "{address}:{port}: {advice}");
+            }
+        }
+
         #[test]
         fn a_refusal_the_policy_now_allows_is_granted() {
             // GET on api.github.com is allowed; a tunnel to it too (limited, intercepted).
@@ -1525,7 +1614,7 @@ mod tests {
                     "address"
                 )),
                 Now::Advice(
-                    "connect by name; only a public IPv4 address is ever granted, with a port"
+                    "connect by name; only an IPv4 address is ever granted, with a port: a public one, or one on a private network that the definitions grant"
                         .to_owned()
                 )
             );

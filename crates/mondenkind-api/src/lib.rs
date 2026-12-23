@@ -299,6 +299,21 @@ pub struct Setup {
     /// is (`docs/cloudsql.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloudsql_port: Option<u16>,
+    /// The addresses on private networks that the definitions grant the caller over raw TCP,
+    /// or let it ask for through a set, with their ports: where ProxyBox is not the gateway,
+    /// connections to them are to be led to `mondenkind relay`, as those to public addresses
+    /// are. The rest of the private networks is left alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_tcp: Vec<PrivateTcp>,
+}
+
+/// An address on a private network that the definitions grant over raw TCP, and the ports of
+/// it they name (`docs/tcp.md`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrivateTcp {
+    pub address: std::net::Ipv4Addr,
+    /// Each a port (`"8888"`) or a range (`"6000-6010"`).
+    pub ports: Vec<String>,
 }
 
 /// GCP through workload identity federation, from `GET /v1/gcp`: what the pool is told, and

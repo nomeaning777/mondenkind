@@ -6,6 +6,9 @@
 //! A host is named, or is an IPv4 address for a server that has no name. The two never stand
 //! for one another: a rule for names covers no connection to an address, however wide it is
 //! written, and a rule for an address covers that address alone, and no name.
+//!
+//! An address on a private network ([`on_a_private_network`]) is granted by the definitions
+//! alone, which the administrator writes: an environment does not get one by asking for it.
 
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -27,6 +30,13 @@ pub enum TcpError {
     Zero,
     #[error("no ports")]
     NoPorts,
+}
+
+/// Whether `address` is on a private network (RFC 1918: 10.0.0.0/8, 172.16.0.0/12 and
+/// 192.168.0.0/16). It is not on the internet, and a server there is reached only where the
+/// definitions grant it by its address.
+pub fn on_a_private_network(address: Ipv4Addr) -> bool {
+    address.is_private()
 }
 
 /// The ports granted: ranges, sorted and merged, never empty, never 0.

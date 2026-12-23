@@ -49,7 +49,8 @@
 //!   { secret = "github-token", domain = "github.com", header = "Authorization", format = "Basic {basic:x-access-token}", when = "always" },
 //! ]
 //! # raw TCP to a host on given ports, nothing inside checked; a port or a "first-last" range
-//! # (a server that has no name is written by its public IPv4 address: domain = "198.51.100.7")
+//! # (a server that has no name is written by its IPv4 address: domain = "198.51.100.7"; one on
+//! # a private network, 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16, is granted here alone)
 //! tcp = [{ domain = "db.example.com", ports = [5432, "6000-6010"] }]
 //! gcp = ["deploy"] # roles towards GCP, for the tokens of workload identity federation
 //! gcp_hosts = ["*.googleapis.com", "*.pkg.dev"] # Google's hosts, credentials pinned to those tokens
@@ -213,7 +214,7 @@ pub enum DefinitionsError {
     TcpAddress {
         set: String,
         #[source]
-        source: crate::NotPublic,
+        source: crate::AddressRefused,
     },
     #[error("permission set {set}: environments: {source}")]
     EnvironmentRule {
@@ -747,7 +748,8 @@ pub struct McpRuleConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TcpRuleConfig {
-    /// As elsewhere, or a public IPv4 address, for a server that has no name.
+    /// As elsewhere, or an IPv4 address, for a server that has no name: public, or on a
+    /// private network, which the definitions alone grant.
     pub domain: String,
     /// Each a port (`5432`) or a range (`"6000-6010"`).
     pub ports: Vec<PortSpec>,
@@ -1986,9 +1988,11 @@ fn permission_set(name: &str, set: PermissionSetConfig) -> Result<PermissionSet,
                     source,
                 }
             })?;
-        crate::check_tcp_address(&access).map_err(|source| DefinitionsError::TcpAddress {
-            set: name.to_owned(),
-            source,
+        crate::check_declared_tcp_address(&access).map_err(|source| {
+            DefinitionsError::TcpAddress {
+                set: name.to_owned(),
+                source,
+            }
         })?;
         permissions.push(Permission::Tcp(access));
     }
@@ -4098,12 +4102,50 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
         );
         assert_eq!(
             rule("169.254.169.254").unwrap_err().to_string(),
-            "permission set ctf: tcp: 169.254.169.254 is not a public address, and only those are reached"
+            "permission set ctf: tcp: 169.254.169.254 is neither a public address nor one on a private network (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), and is never reached"
         );
         assert_eq!(
             rule("2606:4700::1111").unwrap_err().to_string(),
             "permission set ctf: tcp \"2606:4700::1111\": an IPv6 address cannot be granted, only an IPv4 one"
         );
+    }
+
+    /// The administrator grants a server on a private network by its address, as a server
+    /// on the internet is granted: the definitions are where such an address is taken. The
+    /// other addresses that are not the internet's stay refused: this host, link-local ones
+    /// (a cloud's metadata service), carrier-grade NAT (a tailnet's), ProxyBox's own range,
+    /// documentation, multicast and the like.
+    #[test]
+    fn tcp_rules_name_a_server_on_a_private_network_by_its_address() {
+        let rule = |host: &str| {
+            definitions(&format!(
+                "[permission_sets.tool]\ntcp = [{{ domain = \"{host}\", ports = [8888] }}]\n"
+            ))
+        };
+        for host in ["192.168.10.5", "10.1.2.3", "172.31.255.254"] {
+            let parsed = rule(host).unwrap();
+            assert_eq!(
+                parsed.permission_sets[0].permissions[0].to_string(),
+                format!("tcp {host}:8888")
+            );
+        }
+        for host in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "198.18.0.1",
+            "192.0.2.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert_eq!(
+                rule(host).unwrap_err().to_string(),
+                format!(
+                    "permission set tool: tcp: {host} is neither a public address nor one on a private network (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), and is never reached"
+                ),
+            );
+        }
     }
 
     #[test]

@@ -1030,9 +1030,10 @@ fn resolve(host: &str) -> Result<String, SetupError> {
 }
 
 /// The addresses that are not the internet's: private networks, this host, link-local,
-/// carrier-grade NAT, benchmarking, multicast and reserved ones. ProxyBox grants no such
-/// address, and what is at them may be near: containers in this machine, on networks of
-/// their own, say.
+/// carrier-grade NAT, benchmarking, multicast and reserved ones. ProxyBox grants none of them
+/// but the addresses on private networks that the definitions name, which ProxyBox lists
+/// (`private_tcp`), and what is at the others may be near: containers in this machine, on
+/// networks of their own, say.
 const NOT_THE_INTERNET: &str = "0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 198.18.0.0/15, 224.0.0.0/3";
 
 /// The nft rules leading the redirected ports to ProxyBox at `address`, or none when
@@ -1074,6 +1075,17 @@ pub fn redirect_rules(setup: &api::Setup, address: &str) -> Option<String> {
         if address.parse::<std::net::Ipv4Addr>().is_ok() {
             rules.push(format!("ip daddr {address} return"));
         }
+        // A server on a private network that the definitions grant is connected to at its
+        // address too: on the ports they name alone, since the rest of that network may be
+        // near, and is left alone.
+        for private in &setup.private_tcp {
+            if let Some(ports) = nft_ports(&private.ports) {
+                rules.push(format!(
+                    "ip daddr {} tcp dport {{ {ports} }} {raw_tcp}",
+                    private.address
+                ));
+            }
+        }
         rules.push(format!(
             "ip daddr != {{ {NOT_THE_INTERNET} }} meta l4proto tcp {raw_tcp}"
         ));
@@ -1101,6 +1113,23 @@ pub fn redirect_rules(setup: &api::Setup, address: &str) -> Option<String> {
         chain("output", &[relays]),
         chain("prerouting", &[])
     ))
+}
+
+/// `ports` as nft writes a set of them, `22, 6000-6010`; none when one of them is no port or
+/// range of ports, or there are none, so that only numbers ProxyBox gave go into the rules.
+fn nft_ports(ports: &[String]) -> Option<String> {
+    let port = |text: &str| text.trim().parse::<u16>().ok().filter(|port| *port != 0);
+    let written = ports
+        .iter()
+        .map(|part| match part.split_once('-') {
+            Some((first, last)) => {
+                let (first, last) = (port(first)?, port(last)?);
+                (first <= last).then(|| format!("{first}-{last}"))
+            }
+            None => port(part).map(|port| port.to_string()),
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!written.is_empty()).then(|| written.join(", "))
 }
 
 const REDIRECT_UNIT: &str = "[Unit]\n\
@@ -1407,6 +1436,7 @@ mod tests {
             tcp_addresses: "198.18.0.0/16".into(),
             tcp_transparent_port: None,
             cloudsql_port: None,
+            private_tcp: Vec::new(),
         }
     }
 
@@ -1599,6 +1629,58 @@ mod tests {
         );
         assert_eq!(resolve("10.43.0.53").unwrap(), "10.43.0.53");
         assert_eq!(resolve("localhost").unwrap(), "127.0.0.1");
+    }
+
+    /// A server on a private network that the definitions grant is led to the relay on the
+    /// ports they name, and the rest of the network is left alone. Where ProxyBox is the
+    /// gateway, the route takes it there already. Only numbers go into the rules.
+    #[test]
+    fn the_private_addresses_proxybox_lists_lead_to_the_relay_on_their_ports() {
+        let private = |address: &str, ports: &[&str]| api::PrivateTcp {
+            address: address.parse().unwrap(),
+            ports: ports.iter().map(|p| (*p).to_owned()).collect(),
+        };
+        let mut listed = setup();
+        listed.private_tcp = vec![
+            private("10.1.2.3", &["22", "6000-6010"]),
+            private("192.168.10.5", &["8888"]),
+            // Not what ProxyBox gives: left out.
+            private("192.168.10.6", &["8888; drop"]),
+            private("192.168.10.7", &["0"]),
+            private("192.168.10.8", &["9-8"]),
+            private("192.168.10.9", &[]),
+        ];
+        let rules = redirect_rules(&listed, "10.43.0.53").unwrap();
+        let lines: Vec<&str> = rules.lines().map(str::trim).collect();
+        let at = |line: &str| {
+            lines
+                .iter()
+                .position(|l| *l == line)
+                .unwrap_or_else(|| panic!("{line}: {rules}"))
+        };
+        let lab = at("ip daddr 10.1.2.3 tcp dport { 22, 6000-6010 } redirect to :3940");
+        let tool = at("ip daddr 192.168.10.5 tcp dport { 8888 } redirect to :3940");
+        let internet = lines
+            .iter()
+            .position(|line| line.starts_with("ip daddr != {"))
+            .unwrap();
+        assert!(at("ip daddr 10.43.0.53 return") < lab, "{rules}");
+        assert!(lab < tool && tool < internet, "{rules}");
+        for address in [
+            "192.168.10.6",
+            "192.168.10.7",
+            "192.168.10.8",
+            "192.168.10.9",
+        ] {
+            assert!(!rules.contains(address), "{address}: {rules}");
+        }
+        // Both chains: this machine's own connections, and its containers'.
+        assert_eq!(rules.matches("ip daddr 192.168.10.5 ").count(), 2);
+
+        let mut gateway = listed;
+        gateway.tcp_transparent_port = Some(3940);
+        let rules = redirect_rules(&gateway, "10.43.0.53").unwrap();
+        assert!(!rules.contains("192.168.10.5"), "{rules}");
     }
 
     #[test]
