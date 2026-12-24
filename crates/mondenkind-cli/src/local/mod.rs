@@ -835,7 +835,30 @@ fn in_the_way(environment: &Environment, name: &str, of: &str, devcontainer: boo
     }
 }
 
-/// The container of a repository that brings no configuration: made, or started again.
+/// The image of a repository that brings no configuration: the user's, or the one built here,
+/// which is built the first time.
+fn default_image(config: &Config) -> Result<String, LocalError> {
+    if let Some(image) = &config.image {
+        return Ok(image.clone());
+    }
+    // SAFETY: these cannot fail and touch no memory.
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    // root's files are nobody's here: the agents refuse to work as root.
+    let of = |id: u32| if id == 0 { 1000 } else { id }.to_string();
+    proxybox::build(
+        "environment",
+        include_str!("images/environment.Dockerfile"),
+        &[
+            ("UID", of(uid)),
+            ("GID", of(gid)),
+            ("TOOLS", config.mise_config()),
+        ],
+    )
+}
+
+/// The container of a repository that brings no configuration: made, or started again. The
+/// image is built only to make it: a container that is there keeps the image it was made
+/// from, whatever `[tools]` says since.
 fn start_default(
     config: &Config,
     environment: &mut Environment,
@@ -843,24 +866,12 @@ fn start_default(
     also: &[PathBuf],
 ) -> Result<(), LocalError> {
     let name = default_container(environment);
-    let (image, user) = match &config.image {
-        Some(image) => (image.clone(), None),
-        None => {
-            // SAFETY: these cannot fail and touch no memory.
-            let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
-            // root's files are nobody's here: the agents refuse to work as root.
-            let of = |id: u32| if id == 0 { 1000 } else { id }.to_string();
-            let image = proxybox::build(
-                "environment",
-                include_str!("images/environment.Dockerfile"),
-                &[("UID", of(uid)), ("GID", of(gid))],
-            )?;
-            (image, Some(USER))
-        }
-    };
+    // The image built here runs as its user; one of the user's own as whoever it says (below).
+    let user = config.image.is_none().then_some(USER);
     let slot = config.slot(environment.slot);
     let workspace = environment.workspace.display().to_string();
     if !docker::succeeds(["container", "inspect", &name]) {
+        let image = default_image(config)?;
         let mut command: Vec<String> = [
             "container",
             "create",
@@ -896,7 +907,7 @@ fn start_default(
         for (name, value) in inside::variables(slot) {
             command.extend(["--env".to_owned(), format!("{name}={value}")]);
         }
-        command.extend([image.clone(), "sleep".to_owned(), "infinity".to_owned()]);
+        command.extend([image, "sleep".to_owned(), "infinity".to_owned()]);
         docker::output(command)?;
     }
     if !docker::is_running(&name) {

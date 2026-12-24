@@ -130,20 +130,25 @@ codex = "~/.codex"
 # Added to every image a devcontainer.json names.
 [devcontainer_features]
 "ghcr.io/anthropics/devcontainer-features/claude-code:1" = {}
+
+# Installed with mise into the default image (below), as a mise.toml names them.
+[tools]
+"npm:@google/gemini-cli" = "latest"
 ```
 
-Further keys: `image` (the image of environments without a `devcontainer.json`; it needs a shell
-and the `ca-certificates` package, and `openssh-server` for SSH), `proxybox_image`, `ssh_port`
-(the first of 16 ports, 2200), `subnet` (a /24 that nothing else on your machine uses,
-10.213.0.0/24) and `mtu` (of ProxyBox's way out, 1280; [below](#mtu)).
+Further keys: `image` (the image of environments without a `devcontainer.json`, in place of the
+[default image](#the-default-image); it needs a shell and the `ca-certificates` package, and
+`openssh-server` for SSH; `[tools]` is refused with it), `proxybox_image`, `ssh_port` (the first
+of 16 ports, 2200), `subnet` (a /24 that nothing else on your machine uses, 10.213.0.0/24) and
+`mtu` (of ProxyBox's way out, 1280; [below](#mtu)).
 
 A change applies with a later `mondenkind local up`:
 
 - the sets, the secrets, `github_enterprise`, `proxybox_image`, `ssh_port` and `mtu` with the next
   one. Until then a secret is still what the earlier command prints, and goes where the earlier
   sets say; this holds for a corrected command too.
-- `image`, `[mounts]` and `[devcontainer_features]` when the environment is made anew (`down`
-  first).
+- `image`, `[tools]`, `[mounts]` and `[devcontainer_features]` when the environment is made anew
+  (`down` first).
 - `subnet` when all of them are (`down --all` first).
 
 The file is yours alone: an agent that may write to a repository would otherwise decide what it
@@ -327,6 +332,71 @@ With your `local.toml`:
   those in front included: a name of up to 17 characters fits whatever the environment is called,
   and a file with a set whose name does not fit gives nothing, which `up` says. `up` refuses a set
   of yours that has the name one of them gets.
+
+## The default image
+
+A repository without a `devcontainer.json` gets an image built on your machine: Debian 13 with
+Node.js 24, git, `gh`, Python 3, ripgrep and the like, Claude Code and Codex, an SSH server, and
+[mise](https://mise.jdx.dev). Its user, `dev`, has your user's and group's ids, and may use `sudo`.
+
+mise installs other agents, and what a repository's `mise.toml` or `.tool-versions` names
+(below). An agent is installed from `/` (`-C /`), where mise does not read the repository's
+`mise.toml`:
+
+```sh
+mondenkind local run -- mise -C / use -g npm:@google/gemini-cli  # another agent, from npm
+```
+
+The `PATH` has `~/.local/bin` first, then mise's shims, then the system's tools, for the agents
+and over SSH alike. Claude Code and Codex, which the image has in `~/.local/bin`, are what
+`claude` and `codex` run, even when mise has installed another version of them. Any other command
+run in the repository gets the version its `mise.toml` names, and the system's where nothing
+names one.
+
+A `mise.toml` that names versions alone, as plain strings or arrays of them, is used as it is.
+Whether another has to be trusted first is mise's to say
+([mise trust](https://mise.jdx.dev/cli/trust.html)); the shims pass over one that has not been,
+and say so (`skipping … it is not trusted`), so that the agents start and commands run as if it
+were not there. From a terminal, mise may ask whether to trust it as Codex starts, and Codex
+starts though the answer is No. Look at the file, then trust it and install what it names:
+
+```sh
+mondenkind local run -- mise trust    # the mise.toml of the directory you are in
+mondenkind local run -- mise install  # what it names
+```
+
+In the repository, `mise install` and `mise exec` trust the file without asking and run what it
+says, and from a terminal `mise use -g` and `mise env` do too: look at it first.
+
+What mise downloads goes through ProxyBox, as everything does: the registries and GitHub above are
+allowed from the start, and the rest is asked for. A tool from GitHub's releases (`aqua:` and
+`github:` in mise's registry) may need two hosts more, where its signature is checked:
+
+```sh
+mondenkind local run -- mondenkind request --read tuf-repo-cdn.sigstore.dev \
+  --read tuf-repo.github.com --reason "check the signatures of tools from GitHub" --for 1h --wait
+```
+
+What is installed inside is lost when the environment is made anew (`down`, then `up`). What
+every environment is to have from the start goes into `[tools]` of
+`~/.config/mondenkind/local.toml`, written as in a `mise.toml`:
+
+```toml
+[tools]
+"npm:@google/gemini-cli" = "latest"
+opencode = "latest"
+go = "1.25"
+```
+
+They are installed when the environment is made, as its image is built, on your machine's own
+network and not through ProxyBox; a tool that fails to install fails `up`, with what mise said.
+Docker keeps what it built, so `latest` stays what was latest the first time, in an image built
+again too. Inside, `mise upgrade` takes the newest, until the environment is made anew. For a
+newer version in every environment, name it in `[tools]` in place of `latest`, such as
+`"npm:@google/gemini-cli" = "0.74.1"`, and make the environment anew: `down`, then `up`.
+
+`[tools]` goes into this image alone. To a `devcontainer.json`'s, tools are added with features
+(`[devcontainer_features]`), and an `image` of your own is to have them already.
 
 ## devcontainer.json
 
