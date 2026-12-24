@@ -24,6 +24,7 @@ mod pagerduty_login;
 mod relay;
 mod setup;
 mod skill;
+mod slack_login;
 mod ssh;
 mod user;
 mod watch;
