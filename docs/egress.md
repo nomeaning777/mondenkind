@@ -63,8 +63,8 @@ What does not change:
   instance's VPC, not the internet. Its public address, one it says is `PRIMARY`, goes out
   through the egress, as raw TCP to a host does, at the address ProxyBox learnt for it.
 - **ProxyBox's own calls** go out as before, over the host's network: the tokens of GitHub
-  Apps, Google's and PagerDuty's tokens, the calls to Warpgate's API, and the MCP servers
-  ProxyBox relays.
+  Apps, Google's, PagerDuty's and Slack's tokens, the calls to Warpgate's API, and the MCP
+  servers ProxyBox relays.
 - **The environment's own lookups** go to ProxyBox's DNS and on to its usual upstream, not
   through the egress: an egress chooses where connections come from, and does not hide the
   names an environment looks up. The address a connection goes to is resolved again when it

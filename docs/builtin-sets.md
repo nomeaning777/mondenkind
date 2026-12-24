@@ -34,6 +34,7 @@ them as this ProxyBox has them.
 | `builtin:claude-code`        | Claude Code logged in to inside: Anthropic's API, login and updates    |
 | `builtin:codex`              | Codex logged in to inside: OpenAI's API and login                      |
 | `builtin:pagerduty`          | PagerDuty's REST API with the owner's token, put in by ProxyBox        |
+| `builtin:slack`              | Slack's Web API with the owner's token, put in by ProxyBox             |
 | `builtin:google-apis`        | Workspace's REST APIs, as the person signed in to Google               |
 | `builtin:google-gmail`       | Gmail through Google's MCP server, as the person signed in             |
 | `builtin:google-calendar`    | Google Calendar through Google's MCP server                            |
@@ -213,6 +214,29 @@ permission_sets = ["builtin:pagerduty"] # sre's App, as the App
   secret. A set of one's own narrows an App's scopes, which this one does not
   ([secrets.md](secrets.md#pagerduty)).
 - The Events API (`events.pagerduty.com`) is not in it: it takes a routing key, not a token.
+
+## Slack
+
+`builtin:slack` opens Slack's Web API (`slack.com`, `/api/**`), and on `files.slack.com`
+fetching the files people shared and their thumbnails (`/files-pri/**`, `/files-tmb/**`) and
+uploading (`/upload/v1/**`). It has ProxyBox put the owner's secret `slack` into the requests
+to the Web API and the fetches of files that carry the placeholder, as `Authorization: Bearer
+<token>`. The token goes there alone, whatever another set opens on the two hosts; uploads go
+without it. Tools get the placeholder as `SLACK_TOKEN`:
+
+```toml
+[users.alice]
+permission_sets = ["builtin:slack"] # alice's sign-in, as alice
+```
+
+- A user's `slack` is most often their sign-in (`mondenkind user slack login`), whose user
+  token acts as them; any token stored as an `opaque` secret under the name, a bot's say,
+  goes in the same way.
+- Slack takes a token in a form's `token` field too, but only the header is looked at for
+  the placeholder: tools are to send `Authorization: Bearer $SLACK_TOKEN`.
+- `{ set = "builtin:slack", with = { token = "slack-work" } }` names another secret.
+  [secrets.md](secrets.md#slack-as-a-person-signing-in) has the sign-in, and how to have a
+  bot's token and a person's in one environment.
 
 ## Google as the person signed in
 
