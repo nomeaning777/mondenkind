@@ -13,6 +13,7 @@
 //! - [`inside`]: what is done in an environment's container, whoever made it.
 //! - [`devcontainer`]: containers made from a repository's `devcontainer.json`.
 //! - [`check`]: what a container turned out to be.
+//! - [`provision`]: the user's own script, which every environment runs once.
 //! - [`resident`]: the process that supplies the secrets and puts requests before the user,
 //!   with [`requests`] and [`notify`].
 
@@ -34,6 +35,7 @@ mod editor;
 mod herdr;
 mod inside;
 mod notify;
+mod provision;
 mod proxybox;
 mod repository;
 mod requests;
@@ -366,6 +368,8 @@ pub enum LocalError {
         "[permission_sets.{name}] of ~/.config/mondenkind/local.toml has the name the environment {environment} knows a set of its repository's by: name yours otherwise"
     )]
     SetClash { name: String, environment: String },
+    #[error("{path} failed in the environment ({status})", path = .path.display())]
+    Provision { path: PathBuf, status: String },
 }
 
 fn shown(paths: &[PathBuf]) -> String {
@@ -567,6 +571,18 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
     let _lock = paths.lock()?;
     let (config, text) = Config::read(&paths.config)?;
     let dirs = AgentDir::all(&config, paths)?;
+    // Read before anything is made, so that a script that is not there fails nothing.
+    let script = match &config.provision {
+        Some(path) => {
+            let path = config::expand(path, &paths.home);
+            let script = std::fs::read(&path).map_err(|source| LocalError::Read {
+                path: path.clone(),
+                source,
+            })?;
+            Some((path, script))
+        }
+        None => None,
+    };
     let file = match &args.devcontainer {
         Some(file) => Some(file.canonicalize().map_err(|source| LocalError::Read {
             path: file.clone(),
@@ -730,6 +746,14 @@ async fn up(paths: &Paths, args: &UpArgs) -> Result<(), LocalError> {
                 "mondenkind: warning: {error}; the environment is up nevertheless. What ProxyBox refused: `mondenkind local run -- mondenkind env-log`"
             );
         }
+    }
+    // After the repository's own commands, so that what the user says has the last word.
+    if let Some((path, script)) = &script
+        && let Err(error) = provision::run(&environment, path, script)
+    {
+        eprintln!(
+            "mondenkind: warning: {error}; the environment is up nevertheless, and the next `up` runs it again. What ProxyBox refused: `mondenkind local run -- mondenkind env-log`"
+        );
     }
     let answered = environment.ssh;
     environment.ssh = !args.no_ssh
@@ -1071,29 +1095,43 @@ fn run_in(environment: &Environment, command: &[String]) -> LocalError {
     else {
         return LocalError::NotUp(environment.name.clone());
     };
-    let mut docker = docker::command(["container", "exec", "--interactive"]);
+    let mut options = vec!["--interactive"];
     if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-        docker.arg("--tty");
+        options.push("--tty");
         // Others may be unknown inside, and then nothing that draws works.
         if std::env::var("TERM").is_ok_and(|term| term.ends_with("256color")) {
-            docker.args(["--env", "TERM=xterm-256color"]);
+            options.extend(["--env", "TERM=xterm-256color"]);
         }
         if std::env::var_os("COLORTERM").is_some() {
-            docker.args(["--env", "COLORTERM"]);
+            options.extend(["--env", "COLORTERM"]);
         }
     }
-    for (name, value) in &environment.variables {
-        docker.arg("--env").arg(format!("{name}={value}"));
-    }
-    docker.args(["--user", &environment.user]);
-    docker.args(["--workdir", &folder_of(environment)]);
-    docker
-        .args([container, "sh", "-c", RUN, "sh"])
-        .args(command);
+    let mut docker = exec_as_user(environment, container, &folder_of(environment), &options);
+    docker.args(command);
     LocalError::Start {
         program: "docker".to_owned(),
         source: docker.exec(),
     }
+}
+
+/// `docker container exec` with `options`, which runs the arguments it is given next as `run`
+/// does: as the environment's user, in `folder`, with the variables of its configuration, in a
+/// login shell ([`RUN`]).
+fn exec_as_user(
+    environment: &Environment,
+    container: &str,
+    folder: &str,
+    options: &[&str],
+) -> std::process::Command {
+    let mut docker = docker::command(["container", "exec"]);
+    docker.args(options);
+    for (name, value) in &environment.variables {
+        docker.arg("--env").arg(format!("{name}={value}"));
+    }
+    docker.args(["--user", &environment.user]);
+    docker.args(["--workdir", folder]);
+    docker.args([container, "sh", "-c", RUN, "sh"]);
+    docker
 }
 
 /// Runs its arguments, or a shell, as a login shell has them: with what profiles set, the
