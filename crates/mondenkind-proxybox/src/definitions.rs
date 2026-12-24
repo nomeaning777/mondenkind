@@ -1016,13 +1016,14 @@ pub struct GroupConfig {
 #[serde(deny_unknown_fields)]
 pub struct SecretConfig {
     /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app`,
-    /// `google-oauth-client`, `pagerduty-app` or `kubernetes-service-account`.
+    /// `google-oauth-client`, `pagerduty-app`, `slack-oauth-app` or
+    /// `kubernetes-service-account`.
     #[serde(default)]
     pub kind: Option<String>,
     /// File holding the value; read when the secret is used. The private key (PEM) for a
     /// GitHub App, the client secret for a GitHub App as an OAuth client, for a Google OAuth
-    /// client and for a PagerDuty App. Every kind but `kubernetes-service-account`, whose
-    /// tokens ProxyBox asks the cluster for, has one.
+    /// client, for a PagerDuty App and for a Slack app. Every kind but
+    /// `kubernetes-service-account`, whose tokens ProxyBox asks the cluster for, has one.
     #[serde(default)]
     pub file: Option<PathBuf>,
     /// `opaque` and `github-token` only, in place of `file`: whoever runs ProxyBox supplies
@@ -1050,7 +1051,8 @@ pub struct SecretConfig {
     /// by host name; github.com otherwise.
     #[serde(default)]
     pub host: Option<String>,
-    /// `github-oauth-app`, `google-oauth-client` and `pagerduty-app`: the client ID.
+    /// `github-oauth-app`, `google-oauth-client`, `pagerduty-app` and `slack-oauth-app`: the
+    /// client ID.
     #[serde(default)]
     pub client_id: Option<String>,
     /// `pagerduty-app` only: the account's subdomain, `acme` of acme.pagerduty.com.
@@ -1059,14 +1061,19 @@ pub struct SecretConfig {
     /// `pagerduty-app` only: `us` (the default) or `eu`.
     #[serde(default)]
     pub region: Option<String>,
-    /// `pagerduty-app` only: the permissions the App was given on PagerDuty, the most its
-    /// tokens ask for.
+    /// `pagerduty-app`: the permissions the App was given on PagerDuty, the most its tokens
+    /// ask for. `slack-oauth-app`: the user scopes people sign in for, the most a sign-in asks
+    /// for.
     #[serde(default)]
     pub scopes: Vec<String>,
-    /// `pagerduty-app` only: the redirect URL registered with the App, for people to sign in
-    /// through it.
+    /// `pagerduty-app` and `slack-oauth-app`: the redirect URL registered with the app, for
+    /// people to sign in through it.
     #[serde(default)]
     pub redirect_uri: Option<String>,
+    /// `slack-oauth-app` only: the workspace (`T…`) or organization (`E…`) people sign in to,
+    /// when only one is to be.
+    #[serde(default)]
+    pub team: Option<String>,
     /// `kubernetes-service-account` only: the namespace of the service account.
     #[serde(default)]
     pub namespace: Option<String>,
@@ -1432,13 +1439,21 @@ fn secret_specs(
         };
         let has_app_fields =
             config.app_id.is_some() || !config.installations.is_empty() || config.default.is_some();
-        let has_pagerduty_fields = config.subdomain.is_some()
-            || config.region.is_some()
-            || !config.scopes.is_empty()
-            || config.redirect_uri.is_some();
+        let has_pagerduty_fields = config.subdomain.is_some() || config.region.is_some();
         if has_pagerduty_fields && kind_name != "pagerduty-app" {
             return Err(fields_error(format!(
-                "subdomain, region, scopes and redirect_uri are for pagerduty-app, not {kind_name}"
+                "subdomain and region are for pagerduty-app, not {kind_name}"
+            )));
+        }
+        let has_sign_in_fields = !config.scopes.is_empty() || config.redirect_uri.is_some();
+        if has_sign_in_fields && !matches!(kind_name, "pagerduty-app" | "slack-oauth-app") {
+            return Err(fields_error(format!(
+                "scopes and redirect_uri are for pagerduty-app and slack-oauth-app, not {kind_name}"
+            )));
+        }
+        if config.team.is_some() && kind_name != "slack-oauth-app" {
+            return Err(fields_error(format!(
+                "team is for slack-oauth-app, not {kind_name}"
             )));
         }
         let has_account_fields = config.namespace.is_some() || config.service_account.is_some();
@@ -1538,6 +1553,28 @@ fn secret_specs(
                 };
                 serde_json::to_string(&app).expect("plain data")
             }
+            "slack-user" => {
+                return Err(fields_error(
+                    "a slack-user comes from its owner signing in (mondenkind user slack login), not from definitions".to_owned(),
+                ));
+            }
+            "slack-oauth-app" => {
+                if has_app_fields || config.host.is_some() {
+                    return Err(fields_error(
+                        "app_id, installations, default and host are for github-app and github-oauth-app, not slack-oauth-app".to_owned(),
+                    ));
+                }
+                let Some(client_id) = config.client_id.clone() else {
+                    return Err(fields_error("a slack-oauth-app needs client_id".to_owned()));
+                };
+                let app = mondenkind_store::slack::SlackOauthAppConfig {
+                    client_id,
+                    scopes: config.scopes.clone(),
+                    redirect_uri: config.redirect_uri.clone(),
+                    team: config.team.clone(),
+                };
+                serde_json::to_string(&app).expect("plain data")
+            }
             "ssh-key" => {
                 return Err(fields_error(
                     "an ssh-key is made by ProxyBox for its owner (mondenkind user ssh-key create), not read from a file".to_owned(),
@@ -1546,7 +1583,7 @@ fn secret_specs(
             KUBERNETES_SERVICE_ACCOUNT => {
                 if has_app_fields || config.host.is_some() || config.client_id.is_some() {
                     return Err(fields_error(format!(
-                        "app_id, installations, default, host and client_id are for github-app, github-oauth-app, google-oauth-client and pagerduty-app, not {KUBERNETES_SERVICE_ACCOUNT}"
+                        "app_id, installations, default, host and client_id are for github-app, github-oauth-app, google-oauth-client, pagerduty-app and slack-oauth-app, not {KUBERNETES_SERVICE_ACCOUNT}"
                     )));
                 }
                 let (Some(namespace), Some(service_account)) =
@@ -1565,7 +1602,7 @@ fn secret_specs(
             _ => {
                 if has_app_fields || config.host.is_some() || config.client_id.is_some() {
                     return Err(fields_error(format!(
-                        "app_id, installations, default, host and client_id are for github-app, github-oauth-app and google-oauth-client (client_id for pagerduty-app too), not {kind_name}"
+                        "app_id, installations, default, host and client_id are for github-app, github-oauth-app and google-oauth-client (client_id for pagerduty-app and slack-oauth-app too), not {kind_name}"
                     )));
                 }
                 "{}".to_owned()
@@ -4369,7 +4406,17 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
         assert!(
             error
                 .to_string()
-                .contains("subdomain, region, scopes and redirect_uri are for pagerduty-app"),
+                .contains("subdomain and region are for pagerduty-app"),
+            "{error}"
+        );
+        let error = definitions(
+            "[users.alice.secrets.t]\nkind = \"github-token\"\nfile = \"/t\"\nscopes = [\"a\"]\n",
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("scopes and redirect_uri are for pagerduty-app and slack-oauth-app"),
             "{error}"
         );
         // Only signing in makes a sign-in.
@@ -4381,6 +4428,88 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
             error
                 .to_string()
                 .contains("mondenkind user pagerduty login"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_slack_app_is_its_user_scopes_and_redirect_and_a_sign_in_is_never_written() {
+        let parsed = definitions(
+            "[groups.staff.secrets.slack-login]\nkind = \"slack-oauth-app\"\nfile = \"/client-secret\"\n\
+             client_id = \"33336676.569200954261\"\nscopes = [\"search:read\", \"users:read\"]\n\
+             redirect_uri = \"https://example.com/slack/callback\"\nteam = \"T0123ABCDE\"\n",
+        )
+        .unwrap();
+        let spec = parsed
+            .secret(
+                &Principal::Group(mondenkind_core::GroupId::new("staff").unwrap()),
+                &mondenkind_core::SecretName::new("slack-login").unwrap(),
+            )
+            .unwrap();
+        let SecretKind::SlackOauthApp(app) = &spec.kind else {
+            panic!("{:?}", spec.kind);
+        };
+        assert_eq!(app.client_id, "33336676.569200954261");
+        assert_eq!(app.scopes, ["search:read", "users:read"]);
+        assert_eq!(app.redirect_uri, "https://example.com/slack/callback");
+        assert_eq!(app.team.as_deref(), Some("T0123ABCDE"));
+        assert!(!spec.readable);
+
+        let app = |fields: &str| {
+            definitions(&format!(
+                "[users.alice.secrets.s]\nkind = \"slack-oauth-app\"\nfile = \"/s\"\n{fields}"
+            ))
+            .unwrap_err()
+            .to_string()
+        };
+        const ID: &str = "client_id = \"1.2\"\n";
+        const OK: &str = "scopes = [\"search:read\"]\nredirect_uri = \"https://example.com/cb\"\n";
+        assert!(app(OK).contains("needs client_id"));
+        assert!(
+            app(&format!("{ID}redirect_uri = \"https://example.com/cb\"\n"))
+                .contains("scopes is needed")
+        );
+        assert!(
+            app(&format!("{ID}scopes = [\"search:read\"]\n")).contains("redirect_uri is needed")
+        );
+        assert!(
+            app(&format!(
+                "{ID}scopes = [\"search:read\"]\nredirect_uri = \"http://localhost:8765/cb\"\n"
+            ))
+            .contains("PKCE")
+        );
+        assert!(app(&format!("{ID}{OK}subdomain = \"acme\"\n")).contains("are for pagerduty-app"));
+        assert!(app(&format!("{ID}{OK}readable = true\n")).contains("is never handed out"));
+        // team is the app's alone.
+        let error = definitions(
+            "[users.alice.secrets.t]\nkind = \"opaque\"\nfile = \"/t\"\nteam = \"T1\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("team is for slack-oauth-app"),
+            "{error}"
+        );
+        // Only signing in makes a sign-in.
+        let error =
+            definitions("[users.alice.secrets.slack]\nkind = \"slack-user\"\nfile = \"/s\"\n")
+                .unwrap_err();
+        assert!(
+            error.to_string().contains("mondenkind user slack login"),
+            "{error}"
+        );
+        // No set lends the app.
+        let error = definitions(
+            "[permission_sets.s]\nsecrets = [\"slack-login\"]\n\
+             inject = [{ secret = \"slack-login\", domain = \"slack.com\", header = \"Authorization\" }]\n\
+             [users.alice]\npermission_sets = [\"s\"]\n\
+             [users.alice.secrets.slack-login]\nkind = \"slack-oauth-app\"\nfile = \"/s\"\n\
+             client_id = \"1.2\"\nscopes = [\"search:read\"]\nredirect_uri = \"https://example.com/cb\"\n",
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("a slack-oauth-app is for people to sign in with"),
             "{error}"
         );
     }

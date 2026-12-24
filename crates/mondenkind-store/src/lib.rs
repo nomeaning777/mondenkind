@@ -22,6 +22,7 @@ pub mod pagerduty;
 mod requests;
 mod schema;
 mod secrets;
+pub mod slack;
 mod temporary;
 mod warpgate;
 

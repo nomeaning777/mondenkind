@@ -45,6 +45,7 @@ use crate::private_names::PrivateNames;
 use crate::resolve::{ResolveError, resolve_public};
 use crate::secrets;
 use crate::service_accounts::ServiceAccounts;
+use crate::slack::Slack;
 use crate::state::read;
 use crate::tailnet::{self, Nodes};
 use crate::upstreams::{Upstream, Upstreams};
@@ -123,6 +124,9 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     /// Makes the tokens of PagerDuty Apps and sign-ins that are injected; none in tests that
     /// inject none.
     pagerduty: Option<Arc<Pagerduty>>,
+    /// Makes the user tokens of Slack sign-ins that are injected; none in tests that inject
+    /// none.
+    slack: Option<Arc<Slack>>,
     /// Makes the tokens of the cluster's service accounts that are injected; none in tests
     /// that inject none.
     service_accounts: Option<Arc<ServiceAccounts>>,
@@ -472,6 +476,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             jwt: None,
             google: None,
             pagerduty: None,
+            slack: None,
             service_accounts: None,
             environment_names: EnvironmentNames::default(),
             nodes: None,
@@ -564,6 +569,13 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     /// Before [`with_tls`](Self::with_tls).
     pub fn with_pagerduty(mut self, pagerduty: Arc<Pagerduty>) -> Self {
         self.pagerduty = Some(pagerduty);
+        self
+    }
+
+    /// Has `slack` make the user tokens of Slack sign-ins that are injected. Before
+    /// [`with_tls`](Self::with_tls).
+    pub fn with_slack(mut self, slack: Arc<Slack>) -> Self {
+        self.slack = Some(slack);
         self
     }
 
@@ -688,6 +700,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             jwt: self.jwt.clone(),
             google: self.google.clone(),
             pagerduty: self.pagerduty.clone(),
+            slack: self.slack.clone(),
             service_accounts: self.service_accounts.clone(),
             cloudsql: self.cloudsql.clone(),
         });
@@ -2116,6 +2129,8 @@ pub struct PolicyRequestHandler {
     google: Option<Arc<Google>>,
     /// Makes the tokens of PagerDuty Apps and sign-ins that are injected.
     pagerduty: Option<Arc<Pagerduty>>,
+    /// Makes the user tokens of Slack sign-ins that are injected.
+    slack: Option<Arc<Slack>>,
     /// Makes the tokens of the cluster's service accounts that are injected.
     service_accounts: Option<Arc<ServiceAccounts>>,
     /// Where the addresses of Cloud SQL instances that the Admin API answers are learnt.
@@ -2155,6 +2170,11 @@ enum Plan {
     /// An access token acting as the person signed in to PagerDuty.
     PagerdutyUser {
         user: mondenkind_store::pagerduty::PagerdutyUser,
+    },
+    /// The user token of the person signed in to Slack: the one stored, or with token
+    /// rotation one made from the refresh token.
+    SlackUser {
+        user: mondenkind_store::slack::SlackUser,
     },
     /// A token of a service account of the cluster ProxyBox runs in.
     ServiceAccount {
@@ -2226,6 +2246,7 @@ impl Planned {
                 | Plan::Google { .. }
                 | Plan::PagerdutyApp { .. }
                 | Plan::PagerdutyUser { .. }
+                | Plan::SlackUser { .. }
                 | Plan::ServiceAccount { .. } => Writer::Minted,
             });
         }
@@ -2282,6 +2303,7 @@ impl PolicyRequestHandler {
             jwt: None,
             google: None,
             pagerduty: None,
+            slack: None,
             service_accounts: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
         }
@@ -2329,6 +2351,12 @@ impl PolicyRequestHandler {
     /// Has `pagerduty` make the tokens of PagerDuty Apps and sign-ins that are injected.
     pub fn with_pagerduty(mut self, pagerduty: Arc<Pagerduty>) -> Self {
         self.pagerduty = Some(pagerduty);
+        self
+    }
+
+    /// Has `slack` make the user tokens of Slack sign-ins that are injected.
+    pub fn with_slack(mut self, slack: Arc<Slack>) -> Self {
+        self.slack = Some(slack);
         self
     }
 
@@ -2933,7 +2961,9 @@ impl PolicyRequestHandler {
                     relay,
                 );
                 let plan = match &spec.kind {
-                    SecretKind::GithubOauthApp(_) | SecretKind::GoogleOauthClient(_) => {
+                    SecretKind::GithubOauthApp(_)
+                    | SecretKind::GoogleOauthClient(_)
+                    | SecretKind::SlackOauthApp(_) => {
                         // Refused when the definitions are applied; here only if a race let
                         // one through.
                         warn!(%environment, %name, secret = %injected.secret, "rejected: an OAuth client's secret is never injected");
@@ -2942,10 +2972,14 @@ impl PolicyRequestHandler {
                             &injected.secret,
                             "secret is ProxyBox's own",
                         );
-                        let why = if matches!(spec.kind, SecretKind::GoogleOauthClient(_)) {
-                            mondenkind_store::github::ScopeError::GoogleNotLent
-                        } else {
-                            mondenkind_store::github::ScopeError::NotLent
+                        let why = match spec.kind {
+                            SecretKind::GoogleOauthClient(_) => {
+                                mondenkind_store::github::ScopeError::GoogleNotLent
+                            }
+                            SecretKind::SlackOauthApp(_) => {
+                                mondenkind_store::github::ScopeError::SlackNotLent
+                            }
+                            _ => mondenkind_store::github::ScopeError::NotLent,
                         };
                         return Err(bad_gateway(format!(
                             "secret {} is unavailable: {why}",
@@ -2956,6 +2990,7 @@ impl PolicyRequestHandler {
                     // what the person allowed, narrowed by the set's `http`.
                     SecretKind::GoogleUser(user) => Plan::Google { user: user.clone() },
                     SecretKind::PagerdutyUser(user) => Plan::PagerdutyUser { user: user.clone() },
+                    SecretKind::SlackUser(user) => Plan::SlackUser { user: user.clone() },
                     // The account's token, for every request: what it may do is what the
                     // cluster's RBAC lets the account, narrowed by the set's `http`.
                     SecretKind::KubernetesServiceAccount(account) => Plan::ServiceAccount {
@@ -3236,6 +3271,18 @@ impl PolicyRequestHandler {
                         .map_err(|e| unavailable(e.to_string(), "token could not be made"))?;
                     pagerduty_sent.push((injected.secret.clone(), made.serial));
                     made.token
+                }
+                Plan::SlackUser { user } => {
+                    let slack = self.slack.as_ref().ok_or_else(|| {
+                        unavailable(
+                            "this ProxyBox makes no Slack user tokens".to_owned(),
+                            "token could not be made",
+                        )
+                    })?;
+                    slack
+                        .user_token(&self.policy, &injected.secret, &user)
+                        .await
+                        .map_err(|e| unavailable(e.to_string(), "token could not be made"))?
                 }
                 Plan::ServiceAccount { account } => {
                     let accounts = self.service_accounts.as_ref().ok_or_else(|| {
@@ -4471,6 +4518,7 @@ mod tests {
             jwt: None,
             google: None,
             pagerduty: None,
+            slack: None,
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
@@ -5532,6 +5580,7 @@ addresses = ["{DEV_IP}/32"]
             jwt: None,
             google: None,
             pagerduty: None,
+            slack: None,
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
@@ -5900,6 +5949,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            slack: None,
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
@@ -6213,6 +6263,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            slack: None,
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
@@ -6409,6 +6460,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            slack: None,
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
@@ -6531,6 +6583,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: Some(Arc::new(crate::google::tests::test_google(base))),
             pagerduty: None,
+            slack: None,
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
@@ -6877,6 +6930,7 @@ additional_groups = ["docs"]
             jwt: None,
             google: None,
             pagerduty: None,
+            slack: None,
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
@@ -7756,6 +7810,143 @@ permission_sets = ["builtin:pagerduty"]
         assert_eq!(fake.calls_of("refresh_token").len(), 1);
     }
 
+    /// A handler whose definitions are `sets`, where alice is a member of `staff`, which
+    /// keeps the Slack app `group:staff/slack-login`, and has signed in through it as
+    /// `user:alice/slack`, `rotating` or not; `dev` is her environment, `ops` staff's.
+    async fn slack_handler(
+        sets: &str,
+        rotating: bool,
+    ) -> (
+        PolicyRequestHandler,
+        Arc<crate::slack::tests::Fake>,
+        SharedPolicy,
+    ) {
+        use crate::slack::tests::{CLIENT_ID, CLIENT_SECRET, REDIRECT, fake_slack};
+        crate::secrets::test_vault();
+        let (fake, base) = fake_slack().await;
+        let file =
+            std::env::temp_dir().join(format!("mondenkind-slack-secret-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&file, format!("{CLIENT_SECRET}\n")).unwrap();
+        let text = format!(
+            r#"
+{sets}
+
+[groups.staff.secrets.slack-login]
+kind = "slack-oauth-app"
+file = "{file}"
+client_id = "{CLIENT_ID}"
+scopes = ["search:read", "users:read", "chat:write"]
+redirect_uri = "{REDIRECT}"
+
+[environments.ops]
+owner = "group:staff"
+addresses = ["{OPS_IP}/32"]
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["{DEV_IP}/32"]
+"#,
+            file = file.display(),
+        );
+        let definitions = crate::definitions::DefinitionsFile::parse(&text)
+            .unwrap()
+            .into_definitions()
+            .unwrap();
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let value = if rotating { "xoxe-1-0" } else { "xoxp-0" };
+        crate::slack::tests::store(
+            &policy,
+            &crate::slack::tests::secret(),
+            SecretKind::SlackUser(crate::slack::tests::user(rotating)),
+            value,
+        );
+        let handler = PolicyRequestHandler::new(policy.clone(), minter())
+            .with_slack(Arc::new(crate::slack::tests::test_slack(base)));
+        (handler, fake, policy)
+    }
+
+    const SLACK_USERS: &str = r#"
+[users.alice]
+permission_sets = ["builtin:slack"]
+
+[groups.staff]
+members = ["alice"]
+"#;
+
+    #[tokio::test]
+    async fn builtin_slack_puts_a_persons_user_token_into_slacks_api() {
+        let (handler, fake, _policy) = slack_handler(SLACK_USERS, false).await;
+        let dev = SocketAddr::from((DEV_IP, 40000));
+        let mut asking =
+            with_authorization("/api/search.messages", Some("Bearer mondenkind-injected"));
+        handler
+            .inspect(dev, "slack.com", &mut asking)
+            .await
+            .unwrap();
+        assert_eq!(authorization_of(&asking), Some("Bearer xoxp-0"));
+        // Files people shared, with the same token.
+        let mut file =
+            with_authorization("/files-pri/T1-F1/a.png", Some("Bearer mondenkind-injected"));
+        handler
+            .inspect(dev, "files.slack.com", &mut file)
+            .await
+            .unwrap();
+        assert_eq!(authorization_of(&file), Some("Bearer xoxp-0"));
+        // A token of the environment's own is refused, and nothing is asked of Slack.
+        let mut own = with_authorization("/api/auth.test", Some("Bearer xoxp-mine"));
+        let rejection = handler
+            .inspect(dev, "slack.com", &mut own)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+        // Only the Web API: the rest of slack.com is not granted.
+        let mut page = with_authorization("/apps", None);
+        assert!(handler.inspect(dev, "slack.com", &mut page).await.is_err());
+        assert!(fake.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_rotating_slack_sign_in_gets_a_user_token_made_from_its_refresh_token() {
+        let (handler, fake, policy) = slack_handler(SLACK_USERS, true).await;
+        let dev = SocketAddr::from((DEV_IP, 40000));
+        for _ in 0..2 {
+            let mut asking = with_authorization(
+                "/api/conversations.history",
+                Some("Bearer mondenkind-injected"),
+            );
+            handler
+                .inspect(dev, "slack.com", &mut asking)
+                .await
+                .unwrap();
+            assert_eq!(
+                authorization_of(&asking),
+                Some("Bearer xoxe.xoxp-1-from-xoxe-1-0")
+            );
+        }
+        assert_eq!(fake.calls_of("refresh_token").len(), 1);
+        assert_eq!(
+            crate::slack::tests::stored_value(&policy, &crate::slack::tests::secret()),
+            "xoxe-1-rotated-1"
+        );
+        // Slack refusing the refresh token says to sign in again.
+        let (handler, fake, _policy) = slack_handler(SLACK_USERS, true).await;
+        *fake.refuse_refresh.lock().unwrap() = true;
+        let mut asking = with_authorization("/api/auth.test", Some("Bearer mondenkind-injected"));
+        let rejection = handler
+            .inspect(dev, "slack.com", &mut asking)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        assert!(
+            rejection.reason.contains(
+                "sign in again: mondenkind user slack login --app group:staff/slack-login"
+            ),
+            "{}",
+            rejection.reason
+        );
+    }
+
     #[tokio::test]
     async fn a_secret_not_held_says_to_sign_in_again_or_store_it_whatever_its_kind() {
         let (handler, fake, policy) = pagerduty_handler(
@@ -7846,6 +8037,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            slack: None,
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
@@ -7926,6 +8118,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            slack: None,
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
@@ -7978,6 +8171,7 @@ members = ["alice"]
             jwt: None,
             google: None,
             pagerduty: None,
+            slack: None,
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),

@@ -897,6 +897,166 @@ forgot user:alice/google; the sign-in is ended on Google
 
 So remove sign-ins before the client they were made through.
 
+## Slack as a person: signing in
+
+People sign in to Slack through a Slack app, and their environments call Slack's Web API as
+them, with the user token (`xoxp-…`) Slack gives the app for them. The app is not the one
+that sends approvals ([slack.md](slack.md)), whose bot token is ProxyBox's own: it is one
+whose only use is for people to sign in through. Two kinds of secret take part:
+
+- `slack-oauth-app`: the app. Its value is the client secret; it says the `client_id`, the
+  user scopes people sign in for, and the redirect URL. Any principal may keep one, a group
+  for its members say. No set lends it, and it is never readable.
+- `slack-user`: a person's sign-in. Signing in makes it, as the person's own secret; it is
+  never stored by hand nor declared in the definitions. It holds the user token Slack gave,
+  or, where the app has token rotation on, the refresh token, sealed like any stored value;
+  and the app it came through, who signed in (their user ID, and the workspace or
+  organization) and the scopes they allowed.
+
+Neither is ever handed out: `secret get` and `secret exec` refuse them. A bot token
+(`xoxb-…`), or a user token got some other way, is an `opaque` secret, as before.
+
+### The app
+
+On https://api.slack.com/apps, **Create New App** (from scratch), in the workspace people
+are to sign in to:
+
+1. On **OAuth & Permissions**, add a redirect URL: an `https://` address, such as
+   `https://example.com/slack/callback`. Nothing has to answer there: Slack sends the browser
+   to it with a code, and the person pastes the address the browser ended up at. Slack sends
+   the browser to a plain `http://localhost` address only for an app with PKCE turned on,
+   which ProxyBox's sign-in, holding the client secret, does not use: leave PKCE off.
+2. Under **User Token Scopes**, add the scopes people's tokens may ever need (`search:read`,
+   `channels:history`, `chat:write`, …). No bot scope is needed: a sign-in asks for none.
+3. For people of other workspaces to sign in, turn on public distribution under **Manage
+   Distribution**; within one workspace it is not needed. A workspace that approves apps has
+   an admin approve it first.
+4. Copy the client ID and the client secret from **Basic Information**.
+
+Token rotation (**OAuth & Permissions** → **Advanced token security via token rotation**)
+may be on or off; [its tokens](#a-slack-sign-ins-tokens) says what changes. Slack does not
+let it be turned off again.
+
+Then keep it, as yourself or for a group:
+
+```sh
+cat > app.json <<'EOF'
+{
+  "client_id": "33336676.569200954261",
+  "scopes": ["search:read", "channels:history", "users:read"],
+  "redirect_uri": "https://example.com/slack/callback"
+}
+EOF
+mondenkind user secret put slack-login --owner group:staff \
+  --kind slack-oauth-app --config app.json --value-file client-secret.txt
+```
+
+or in the definitions:
+
+```toml
+[groups.staff.secrets.slack-login]
+kind = "slack-oauth-app"
+file = "/etc/mondenkind/secrets/staff/slack-login" # the client secret
+client_id = "33336676.569200954261"
+scopes = ["search:read", "channels:history", "users:read"] # user scopes
+redirect_uri = "https://example.com/slack/callback"
+team = "T0123ABCDE" # optional: sign-ins to this workspace (T…) or organization (E…) alone
+```
+
+- `client_id`, `scopes` and `redirect_uri` are needed. `scopes` lists user scopes as Slack
+  names them; it is the most a sign-in asks for. `redirect_uri` is one of the app's
+  redirect URLs on Slack, exactly.
+- With `team`, Slack's page opens on that workspace or organization, and a sign-in to any
+  other is not kept: its token is revoked.
+
+### Signing in to Slack
+
+```sh
+mondenkind user slack login --app group:staff/slack-login
+# mondenkind: open this address in a browser and sign in:
+#   https://slack.com/oauth/v2/authorize?...
+# Slack then sends the browser to https://example.com/slack/callback?…, which may not load; that is expected.
+# Paste that address here (Slack's code lasts 10 minutes):
+https://example.com/slack/callback?code=...&state=...
+# signed in as U0123ABCDE on Acme; stored user:alice/slack
+```
+
+- Anyone signs in through an app they keep or a group of theirs keeps, in their own browser,
+  which the CLI opens; `--no-browser` only prints the address. Signing in goes through no
+  approval; what an environment gets of it is decided by the sets, as for any secret.
+- The CLI hands ProxyBox the code in the pasted address, and ProxyBox trades it for the token
+  with the client secret (`oauth.v2.access`). No token passes through the CLI. A code is
+  taken once, from whoever started the sign-in, with the sign-in's `state`.
+- The sign-in asks for the app's `scopes`, as user scopes. `--scope` asks for fewer (given
+  more than once), each among the app's: one that is not is refused before Slack is asked.
+  What Slack did not give is said, and the sign-in is kept without it.
+- The sign-in is stored as `user:<them>/slack`, the name `builtin:slack` uses; `--name` picks
+  another. A name that holds another kind of secret is left alone. Signing in again under
+  the name replaces the sign-in. `mondenkind user secret list` shows who signed in where
+  (`U0123ABCDE on Acme`).
+- A sign-in waits ten minutes for its code, three at a time per person. Slack's errors are
+  said as Slack gave them (`access_denied` when the person cancelled, `invalid_code`).
+- On the audit trail as any stored secret: `secret.stored`.
+
+### A Slack sign-in's tokens
+
+- Without token rotation, the user token Slack gave is stored, and lasts until it is
+  revoked. It goes into requests as it is; the app is not needed for that, and removing or
+  replacing the app does not stop the sign-ins made through it. A token Slack no longer
+  takes is answered by Slack (`{"ok": false, "error": "token_revoked"}`), passed back as it
+  came: sign in again.
+- With token rotation, the refresh token is stored. When a request needs one, ProxyBox makes
+  a user token from it, which lasts twelve hours and is kept in memory alone, until five
+  minutes before it expires. Slack's refresh tokens serve once: the new one Slack gives with
+  each user token takes the stored one's place (`refresh token renewed` in ProxyBox's log, at
+  `info`). Tokens are made only while the app signed in through is still that app: one
+  removed, or replaced by another app's, stops the sign-ins made through it. One Slack no
+  longer accepts fails the request (`502`), saying to sign in again, and how
+  (`mondenkind user slack login --app group:staff/slack-login`).
+- A sign-in takes no scope: it does what the person allowed, at most the app's scopes, and
+  the sets' `http` narrows the requests.
+- The token acts as the person: what they may read and post in Slack, the environment may,
+  within the scopes. Lend the sign-in only to environments that are to.
+
+### Ending a Slack sign-in
+
+`mondenkind user secret rm slack` forgets the sign-in and revokes its user token at Slack
+(`auth.revoke`):
+
+```
+forgot user:alice/slack; the sign-in is ended on Slack
+```
+
+- Slack gives a person one user token for an app, the same however often they sign in
+  through it. So a sign-in of the same person through the same app, kept under another name,
+  holds the same token: removing one does not revoke it, and says which other still serves.
+  Signing in again under the name replaces the sign-in without revoking anything, for the
+  same reason; a sign-in not kept (to another workspace than the app's `team`, say) has its
+  token revoked, unless a sign-in kept holds it.
+- With token rotation, the refresh token is forgotten, and so is the user token ProxyBox
+  kept, which is revoked; one made before it lapses within twelve hours:
+
+  ```
+  forgot user:alice/slack; the refresh token, which never left ProxyBox, is forgotten, and the user token ProxyBox kept is revoked, and one Slack made before it lapses within 12 hours
+  ```
+- When Slack does not revoke the token, or cannot be reached, it is said: the token may still
+  work until the person removes the app from their account on Slack.
+
+### Putting it into requests
+
+`builtin:slack` puts the owner's `slack` secret into requests to `slack.com` (`/api/**`, the
+Web API) and to `files.slack.com` (files people shared, and uploads), as `Authorization:
+Bearer <token>`, and gives tools the placeholder, `SLACK_TOKEN=mondenkind-injected`
+([builtin-sets.md](builtin-sets.md#slack)). A user who keeps the name has their sign-in used;
+a group or user that stored an `opaque` token under it, that token.
+
+- Tools send the placeholder as `Authorization: Bearer $SLACK_TOKEN`. Slack takes the token
+  in a form's `token` field as well, but ProxyBox looks for the placeholder only in headers:
+  sent there, it reaches Slack as it is, and Slack refuses it.
+- To use both in one environment, a person's sign-in and a bot's token, write the sets
+  yourself, and have one of the two answer to a name (`placeholder =
+  "mondenkind-injected:user"`, [below](#injecting-them-into-requests)).
+
 ## Injecting them into requests
 
 A set can have ProxyBox put a secret into the requests itself, so that the environment never

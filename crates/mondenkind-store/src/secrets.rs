@@ -19,6 +19,7 @@ use crate::google::{
 use crate::pagerduty::{
     PagerdutyApp, PagerdutyAppConfig, PagerdutyError, PagerdutyUser, PagerdutyUserConfig,
 };
+use crate::slack::{SlackError, SlackOauthApp, SlackOauthAppConfig, SlackUser, SlackUserConfig};
 
 /// What a secret is, which tells how it is used: how it is injected into requests, the
 /// environment variable it is usually handed over in, and what a scope means for it.
@@ -49,6 +50,13 @@ pub enum SecretKind {
     /// A person signed in to PagerDuty through a `pagerduty-app`, whose refresh token is the
     /// value; access tokens are made from it. Only the sign-in makes one.
     PagerdutyUser(PagerdutyUser),
+    /// A Slack app, whose client secret is the value: people sign in to Slack through it.
+    /// ProxyBox's own; never lent.
+    SlackOauthApp(SlackOauthApp),
+    /// A person signed in to Slack through a `slack-oauth-app`: the value is their user
+    /// token, or with token rotation the refresh token user tokens are made from. Only the
+    /// sign-in makes one.
+    SlackUser(SlackUser),
     /// An SSH key ProxyBox made and alone holds: the private key is the value, and never
     /// leaves; ProxyBox signs SSH logins with it. Only its public half is shown.
     SshKey(SshKey),
@@ -165,7 +173,7 @@ impl SshKey {
 }
 
 /// The kinds, as written in definitions.
-pub const KIND_NAMES: [&str; 11] = [
+pub const KIND_NAMES: [&str; 13] = [
     "opaque",
     "github-token",
     "github-app",
@@ -175,6 +183,8 @@ pub const KIND_NAMES: [&str; 11] = [
     "google-user",
     "pagerduty-app",
     "pagerduty-user",
+    "slack-oauth-app",
+    "slack-user",
     "ssh-key",
     "kubernetes-service-account",
 ];
@@ -192,6 +202,8 @@ impl SecretKind {
             SecretKind::GoogleUser(_) => "google-user",
             SecretKind::PagerdutyApp(_) => "pagerduty-app",
             SecretKind::PagerdutyUser(_) => "pagerduty-user",
+            SecretKind::SlackOauthApp(_) => "slack-oauth-app",
+            SecretKind::SlackUser(_) => "slack-user",
             SecretKind::SshKey(_) => "ssh-key",
             SecretKind::KubernetesServiceAccount(_) => "kubernetes-service-account",
         }
@@ -252,6 +264,19 @@ impl SecretKind {
                     PagerdutyUser::from_config(config).map_err(KindError::PagerdutyUser)?,
                 ))
             }
+            "slack-oauth-app" => {
+                let config: SlackOauthAppConfig =
+                    serde_json::from_str(config).map_err(config_error)?;
+                Ok(SecretKind::SlackOauthApp(
+                    SlackOauthApp::from_config(config).map_err(KindError::SlackOauthApp)?,
+                ))
+            }
+            "slack-user" => {
+                let config: SlackUserConfig = serde_json::from_str(config).map_err(config_error)?;
+                Ok(SecretKind::SlackUser(
+                    SlackUser::from_config(config).map_err(KindError::SlackUser)?,
+                ))
+            }
             "ssh-key" => {
                 let config: SshKeyConfig = serde_json::from_str(config).map_err(config_error)?;
                 Ok(SecretKind::SshKey(SshKey::new(&config.public_key)?))
@@ -292,6 +317,12 @@ impl SecretKind {
             SecretKind::PagerdutyUser(user) => {
                 serde_json::to_string(&user.to_config()).expect("plain data")
             }
+            SecretKind::SlackOauthApp(app) => {
+                serde_json::to_string(&app.to_config()).expect("plain data")
+            }
+            SecretKind::SlackUser(user) => {
+                serde_json::to_string(&user.to_config()).expect("plain data")
+            }
             SecretKind::SshKey(key) => serde_json::to_string(&SshKeyConfig {
                 public_key: key.public_key.clone(),
             })
@@ -303,8 +334,9 @@ impl SecretKind {
         (self.name(), config)
     }
 
-    /// Whether `scope` fits this kind and its definition. A `github-oauth-app` and a
-    /// `google-oauth-client` fit none: they are ProxyBox's own, and no set lends them.
+    /// Whether `scope` fits this kind and its definition. A `github-oauth-app`, a
+    /// `google-oauth-client` and a `slack-oauth-app` fit none: they are ProxyBox's own, and no
+    /// set lends them.
     pub fn check_scope(&self, scope: &Scope) -> Result<(), ScopeError> {
         match self {
             SecretKind::Opaque | SecretKind::GithubToken => {
@@ -331,6 +363,15 @@ impl SecretKind {
             SecretKind::PagerdutyApp(app) => app.narrow(scope).map(|_| ()),
             // What the person allowed at sign-in is the most it does, as for Google.
             SecretKind::PagerdutyUser(_) => {
+                if scope.is_empty() {
+                    Ok(())
+                } else {
+                    Err(ScopeError::NotScopable)
+                }
+            }
+            SecretKind::SlackOauthApp(_) => Err(ScopeError::SlackNotLent),
+            // The scopes the person allowed at sign-in, as for Google and PagerDuty.
+            SecretKind::SlackUser(_) => {
                 if scope.is_empty() {
                     Ok(())
                 } else {
@@ -383,6 +424,10 @@ pub enum KindError {
     PagerdutyApp(PagerdutyError),
     #[error("pagerduty-user: {0}")]
     PagerdutyUser(PagerdutyError),
+    #[error("slack-oauth-app: {0}")]
+    SlackOauthApp(SlackError),
+    #[error("slack-user: {0}")]
+    SlackUser(SlackError),
     #[error("ssh-key: {0}")]
     SshKey(#[from] SshKeyError),
     #[error("kubernetes-service-account: {0}")]
@@ -390,13 +435,16 @@ pub enum KindError {
 }
 
 impl SecretKind {
-    /// Whether only ProxyBox makes secrets of this kind: a `github-user`, a `google-user` or
-    /// a `pagerduty-user` comes from a person signing in, never from a definitions file or a
-    /// value someone sends.
+    /// Whether only ProxyBox makes secrets of this kind: a `github-user`, a `google-user`, a
+    /// `pagerduty-user` or a `slack-user` comes from a person signing in, never from a
+    /// definitions file or a value someone sends.
     pub fn is_made_by_sign_in(&self) -> bool {
         matches!(
             self,
-            SecretKind::GithubUser(_) | SecretKind::GoogleUser(_) | SecretKind::PagerdutyUser(_)
+            SecretKind::GithubUser(_)
+                | SecretKind::GoogleUser(_)
+                | SecretKind::PagerdutyUser(_)
+                | SecretKind::SlackUser(_)
         )
     }
 
@@ -425,12 +473,14 @@ impl SecretKind {
                 | SecretKind::GoogleUser(_)
                 | SecretKind::PagerdutyApp(_)
                 | SecretKind::PagerdutyUser(_)
+                | SecretKind::SlackOauthApp(_)
+                | SecretKind::SlackUser(_)
         )
     }
 
     /// Whether a secret of this kind may be readable at all. An OAuth client's secret is
-    /// ProxyBox's own, a sign-in reaches whatever its person does on GitHub, Google or
-    /// PagerDuty, a PagerDuty App's tokens go only into requests, an SSH key is made so
+    /// ProxyBox's own, a sign-in reaches whatever its person does on GitHub, Google,
+    /// PagerDuty or Slack, a PagerDuty App's tokens go only into requests, an SSH key is made so
     /// as never to leave, and a service account's tokens go only into requests: none is
     /// ever handed out.
     pub fn may_be_readable(&self) -> bool {
@@ -443,6 +493,8 @@ impl SecretKind {
                 | SecretKind::GoogleUser(_)
                 | SecretKind::PagerdutyApp(_)
                 | SecretKind::PagerdutyUser(_)
+                | SecretKind::SlackOauthApp(_)
+                | SecretKind::SlackUser(_)
                 | SecretKind::SshKey(_)
         )
     }
@@ -507,6 +559,12 @@ mod tests {
                 "pagerduty-user" => {
                     r#"{"app":"group:sre/pagerduty","client_id":"90b153bf-cfeb-4837-8b6a-864b7ff85656","subdomain":"acme","region":"us","account_id":"P9JEHMK","user_id":"P8OGMIK","sub":"alice@example.com","scopes":["incidents.read"]}"#
                 }
+                "slack-oauth-app" => {
+                    r#"{"client_id":"33336676.569200954261","scopes":["search:read"],"redirect_uri":"https://example.com/slack/callback","team":"T0123ABCDE"}"#
+                }
+                "slack-user" => {
+                    r#"{"app":"group:staff/slack-login","client_id":"33336676.569200954261","user_id":"U0123ABCDE","team_id":"T0123ABCDE","team_name":"Acme","scopes":["search:read"],"rotating":true}"#
+                }
                 "ssh-key" => r#"{"public_key":"ssh-ed25519 AAAAC3Nz user:alice/warpgate"}"#,
                 "kubernetes-service-account" => {
                     r#"{"namespace":"agents","service_account":"alice"}"#
@@ -522,7 +580,7 @@ mod tests {
         let error = SecretKind::from_parts("aws", "{}").unwrap_err();
         assert_eq!(
             error.to_string(),
-            "unknown secret kind \"aws\"; known kinds: opaque, github-token, github-app, github-oauth-app, github-user, google-oauth-client, google-user, pagerduty-app, pagerduty-user, ssh-key, kubernetes-service-account"
+            "unknown secret kind \"aws\"; known kinds: opaque, github-token, github-app, github-oauth-app, github-user, google-oauth-client, google-user, pagerduty-app, pagerduty-user, slack-oauth-app, slack-user, ssh-key, kubernetes-service-account"
         );
         assert!(matches!(
             SecretKind::from_parts("github-app", r#"{"app_id":1}"#).unwrap_err(),
@@ -550,6 +608,46 @@ mod tests {
     fn an_oauth_app_is_never_lent() {
         let app = SecretKind::from_parts("github-oauth-app", r#"{"client_id":"Iv1.x"}"#).unwrap();
         assert_eq!(app.check_scope(&Scope::new()), Err(ScopeError::NotLent));
+    }
+
+    #[test]
+    fn a_slack_app_is_never_lent_nor_handed_out_and_a_sign_in_only_made_by_signing_in() {
+        let app = SecretKind::from_parts(
+            "slack-oauth-app",
+            r#"{"client_id":"33336676.569200954261","scopes":["search:read"],"redirect_uri":"https://example.com/slack/callback"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            app.check_scope(&Scope::new()),
+            Err(ScopeError::SlackNotLent)
+        );
+        assert!(!app.may_be_readable());
+        assert!(!app.is_made_by_sign_in());
+        let user = SecretKind::from_parts(
+            "slack-user",
+            r#"{"app":"user:alice/slack-login","client_id":"33336676.569200954261","user_id":"U0123ABCDE","team_id":"T0123ABCDE"}"#,
+        )
+        .unwrap();
+        assert!(user.is_made_by_sign_in());
+        assert!(user.is_minted());
+        assert!(!user.may_be_readable());
+        assert_eq!(user.check_scope(&Scope::new()), Ok(()));
+        assert_eq!(
+            user.check_scope(&Scope::from([(
+                "scopes".to_owned(),
+                "search:read".to_owned()
+            )])),
+            Err(ScopeError::NotScopable)
+        );
+        assert_eq!(
+            SecretKind::from_parts(
+                "slack-oauth-app",
+                r#"{"client_id":"33336676.569200954261","scopes":["search:read"]}"#
+            )
+            .unwrap_err()
+            .to_string(),
+            "slack-oauth-app: redirect_uri is needed: the redirect URL registered with the app on Slack, https://<host>/<path>"
+        );
     }
 
     #[test]

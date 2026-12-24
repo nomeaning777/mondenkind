@@ -49,6 +49,8 @@ pub struct UserApiState {
     pub google_logins: Arc<crate::google_login::Logins>,
     /// People signing in to PagerDuty, and the tokens of PagerDuty Apps and sign-ins.
     pub pagerduty_logins: Arc<crate::pagerduty_login::Logins>,
+    /// People signing in to Slack, and the user tokens of their sign-ins.
+    pub slack_logins: Arc<crate::slack_login::Logins>,
     /// The names environments have for one another.
     pub environment_names: crate::environment_names::EnvironmentNames,
 }
@@ -82,6 +84,9 @@ pub fn user_router(state: UserApiState) -> Router {
         .route("/v1/pagerduty/logins", post(start_pagerduty_login))
         .route("/v1/pagerduty/logins/{id}", get(pagerduty_login))
         .route("/v1/pagerduty/logins/{id}/code", post(pagerduty_login_code))
+        .route("/v1/slack/logins", post(start_slack_login))
+        .route("/v1/slack/logins/{id}", get(slack_login))
+        .route("/v1/slack/logins/{id}/code", post(slack_login_code))
         .route(crate::jwt::JWKS_PATH, get(issuer_jwks))
         .route(crate::jwt::DISCOVERY_PATH, get(issuer_discovery))
         .with_state(state)
@@ -335,6 +340,7 @@ async fn store_owned_secret(
         let service = match kind {
             mondenkind_store::SecretKind::GoogleUser(_) => "google",
             mondenkind_store::SecretKind::PagerdutyUser(_) => "pagerduty",
+            mondenkind_store::SecretKind::SlackUser(_) => "slack",
             _ => "github",
         };
         return Err(ApiError::invalid(format!(
@@ -484,15 +490,16 @@ async fn conceal_owned_secret(
 /// What forgetting a PagerDuty sign-in leaves, which ProxyBox cannot end.
 const PAGERDUTY_LAPSING: &str = "PagerDuty has no way to revoke a token, so the access tokens it already gave lapse on their own within a day; to end them now, use Revoke All Tokens in the App's settings on PagerDuty, which ends every token of the App, everyone's";
 
-/// Forgets a secret of `owner`'s, as `person`; a sign-in is ended on GitHub or Google too,
-/// and the tokens ProxyBox kept of a PagerDuty App or sign-in are dropped. A temporary secret
-/// is forgotten by revoking the request that brought it.
+/// Forgets a secret of `owner`'s, as `person`; a sign-in is ended on GitHub, Google or Slack
+/// too, and the tokens ProxyBox kept of a PagerDuty App or sign-in are dropped. A temporary
+/// secret is forgotten by revoking the request that brought it.
 async fn delete_owned_secret(
     State(UserApiState {
         policy,
         github_logins,
         pagerduty_logins,
         google_logins,
+        slack_logins,
         notifications,
         ..
     }): State<UserApiState>,
@@ -539,7 +546,7 @@ async fn delete_owned_secret(
         crate::google_login::sign_in_at(policy, &secret).map(|(user, nonce, _)| (user, nonce))
     };
     let mut alone = None;
-    let (signed_in, google, kind) = loop {
+    let (signed_in, google, slack, kind) = loop {
         let now = seen(&read(&policy));
         if now.as_ref() != alone.as_ref().map(|(seen, _)| seen) {
             // Let go of the project held for what was seen before: the one now may be the
@@ -557,6 +564,7 @@ async fn delete_owned_secret(
         }
         let signed_in = crate::github_user::sign_in_at(&policy, &secret);
         let google = crate::google_login::sign_in_at(&policy, &secret);
+        let slack = crate::slack_login::sign_in_at(&policy, &secret);
         let kind = policy
             .definitions()
             .secret(&owner, &name)
@@ -568,23 +576,37 @@ async fn delete_owned_secret(
                 format!("{owner} stored no secret {name}"),
             ));
         }
-        break (signed_in, google, kind);
+        // Read once it is gone: another sign-in of the person's left with the same user token.
+        let slack = slack.map(|(user, value)| {
+            let shared = crate::slack_login::shared_with(&policy, &owner, &user);
+            (user, value, shared)
+        });
+        break (signed_in, google, slack, kind);
     };
     let tokens = github.take_tokens(&secret);
     drop(held);
     // Gone from the policy, a sign-in or an App makes no token any more; what is kept goes.
     pagerduty_logins.pagerduty().forget(&secret);
+    let slack_kept = slack_logins.slack().forget(&secret);
     info!(%secret, by = %person.user, "owner's secret deleted");
-    let (sign_in, kind) = match (signed_in, google, kind) {
-        (Some((user, refresh)), _, _) => (
+    let (sign_in, kind) = match (signed_in, google, slack, kind) {
+        (Some((user, refresh)), _, _, _) => (
             Some(github.end_sign_in(&policy, &user, refresh, tokens).await),
             Some("github-user"),
         ),
-        (None, Some((_, _, refresh)), _) => (
+        (None, Some((_, _, refresh)), _, _) => (
             Some(google_logins.end(&secret, refresh).await),
             Some("google-user"),
         ),
-        (None, None, Some(mondenkind_store::SecretKind::PagerdutyUser(_))) => (
+        (None, None, Some((user, value, shared)), _) => (
+            Some(
+                slack_logins
+                    .end(&secret, &user, value, slack_kept, shared)
+                    .await,
+            ),
+            Some("slack-user"),
+        ),
+        (None, None, None, Some(mondenkind_store::SecretKind::PagerdutyUser(_))) => (
             Some(api::SignInEnd {
                 state: api::SignInEndState::Lapsing,
                 reason: Some(PAGERDUTY_LAPSING.to_owned()),
@@ -1014,6 +1036,142 @@ async fn pagerduty_login_code(
     Ok(Json(done))
 }
 
+/// Starts `person` signing in to Slack through a `slack-oauth-app` they keep, or a group of
+/// theirs keeps; the sign-in becomes their own `slack-user` secret once their CLI hands over
+/// the code Slack sends them back with. What the app's definition does not list is refused
+/// here, before anyone is sent to Slack.
+async fn start_slack_login(
+    State(UserApiState {
+        policy,
+        slack_logins,
+        ..
+    }): State<UserApiState>,
+    person: Person,
+    Json(body): Json<api::StartSlackLogin>,
+) -> ApiResult<api::SlackLogin> {
+    if crate::secrets::vault().is_none() {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            api::ErrorCode::InvalidRequest,
+            "this ProxyBox keeps no owners' secrets ([secrets] key_file is not configured)",
+        ));
+    }
+    let (app_ref, app, name, scopes) = {
+        let policy = read(&policy);
+        let app_ref: mondenkind_core::SecretRef = body
+            .app
+            .parse()
+            .map_err(|e| ApiError::invalid(format!("app {:?}: {e}", body.app)))?;
+        if !may_keep(&policy, &person, &app_ref.owner) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                api::ErrorCode::NotAnApprover,
+                format!(
+                    "{} signs in only through apps they keep or their groups keep",
+                    person.user
+                ),
+            ));
+        }
+        let spec = policy
+            .definitions()
+            .secret(&app_ref.owner, &app_ref.name)
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    api::ErrorCode::UnknownSecret,
+                    format!("{app_ref} is no secret"),
+                )
+            })?;
+        let mondenkind_store::SecretKind::SlackOauthApp(app) = &spec.kind else {
+            return Err(ApiError::invalid(format!(
+                "{app_ref} is a {}, not a slack-oauth-app",
+                spec.kind.name()
+            )));
+        };
+        let scopes =
+            crate::slack_login::scopes_to_ask(app, &body.scopes).map_err(ApiError::invalid)?;
+        let name = body
+            .name
+            .as_deref()
+            .unwrap_or(crate::slack_login::DEFAULT_NAME);
+        let name = mondenkind_core::SecretName::new(name)
+            .map_err(|e| ApiError::invalid(format!("name {name:?}: {e}")))?;
+        let owner = Principal::User(person.user.clone());
+        // Refused now rather than once the person has signed in.
+        if name.is_temporary() {
+            return Err(crate::state::WriteError::Reserved { name }.into());
+        }
+        if policy.declares(&owner, &name) {
+            return Err(crate::state::WriteError::Declared { owner, name }.into());
+        }
+        let secret = mondenkind_core::SecretRef::new(owner, name.clone());
+        if let Some(kind) = crate::slack_login::other_secret_at(&policy, &secret) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                api::ErrorCode::InvalidRequest,
+                crate::slack_login::taken(&secret, kind),
+            ));
+        }
+        (app_ref, app.clone(), name, scopes)
+    };
+    let started = slack_logins
+        .start(person.user.clone(), app_ref, app, name, scopes)
+        .map_err(|error| match error {
+            crate::slack_login::LoginError::TooMany { .. } => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                api::ErrorCode::InvalidRequest,
+                error.to_string(),
+            ),
+        })?;
+    // ProxyBox logs the sign-in itself; this says from where.
+    info!(by = %person.user, login = %person.login, device = %person.device, sign_in = %started.id, "Slack sign-in asked for");
+    Ok(Json(started))
+}
+
+/// Where a sign-in to Slack `person` started is.
+async fn slack_login(
+    State(UserApiState { slack_logins, .. }): State<UserApiState>,
+    person: Person,
+    Path(id): Path<String>,
+) -> ApiResult<api::SlackLogin> {
+    slack_logins
+        .view(&id, &person.user)
+        .map(Json)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                api::ErrorCode::InvalidRequest,
+                format!(
+                    "{} started no sign-in {id}, or it finished long ago",
+                    person.user
+                ),
+            )
+        })
+}
+
+/// The code Slack sent `person` back with, for their sign-in: traded for the user token, and
+/// the sign-in stored. Answers once that is done, or has failed.
+async fn slack_login_code(
+    State(UserApiState { slack_logins, .. }): State<UserApiState>,
+    person: Person,
+    Path(id): Path<String>,
+    Json(body): Json<api::SlackLoginCode>,
+) -> ApiResult<api::SlackLogin> {
+    let done = slack_logins
+        .code(&id, &person.user, body.code, &body.state)
+        .await
+        .map_err(|error| {
+            let status = match error {
+                crate::slack_login::CodeError::Unknown { .. } => StatusCode::NOT_FOUND,
+                crate::slack_login::CodeError::NotWaiting => StatusCode::CONFLICT,
+                crate::slack_login::CodeError::State => StatusCode::UNPROCESSABLE_ENTITY,
+            };
+            ApiError::new(status, api::ErrorCode::InvalidRequest, error.to_string())
+        })?;
+    info!(by = %person.user, login = %person.login, device = %person.device, sign_in = %done.id, state = ?done.state, "Slack sign-in code handed over");
+    Ok(Json(done))
+}
+
 /// Gives the value of the temporary secret that request `id` declares, as `person`, which
 /// approves the request: from now, for as long as it asks or for less. A value is given
 /// once: there is no giving another, and none for a request that declares no secret.
@@ -1217,11 +1375,37 @@ mod tests {
         github: Arc<crate::github::Minter>,
         google: Arc<crate::google::Google>,
     ) -> (Router, SharedPolicy, Arc<crate::google_login::Logins>) {
-        // Nothing listens there: no test that reaches PagerDuty comes this way.
+        // Nothing listens there: no test that reaches PagerDuty or Slack comes this way.
         let pagerduty = Arc::new(crate::pagerduty::tests::test_pagerduty(
             "http://127.0.0.1:9".to_owned(),
         ));
-        router_talking_to_all(jwt, github, google, pagerduty).await
+        router_talking_to_all(jwt, github, google, pagerduty, nowhere_slack()).await
+    }
+
+    /// Slack where nothing listens.
+    fn nowhere_slack() -> Arc<crate::slack::Slack> {
+        Arc::new(crate::slack::tests::test_slack(
+            "http://127.0.0.1:9".to_owned(),
+        ))
+    }
+
+    /// As [`router_talking_to`], talking to `slack`.
+    async fn router_talking_to_slack(slack: Arc<crate::slack::Slack>) -> (Router, SharedPolicy) {
+        let google = Arc::new(crate::google::tests::test_google(
+            "http://127.0.0.1:9".to_owned(),
+        ));
+        let pagerduty = Arc::new(crate::pagerduty::tests::test_pagerduty(
+            "http://127.0.0.1:9".to_owned(),
+        ));
+        let (router, policy, _) = router_talking_to_all(
+            None,
+            Arc::new(crate::github::tests::test_minter()),
+            google,
+            pagerduty,
+            slack,
+        )
+        .await;
+        (router, policy)
     }
 
     /// As [`router_talking_to`], talking to `pagerduty`.
@@ -1236,6 +1420,7 @@ mod tests {
             Arc::new(crate::github::tests::test_minter()),
             google,
             pagerduty,
+            nowhere_slack(),
         )
         .await;
         (router, policy)
@@ -1246,6 +1431,7 @@ mod tests {
         github: Arc<crate::github::Minter>,
         google: Arc<crate::google::Google>,
         pagerduty: Arc<crate::pagerduty::Pagerduty>,
+        slack: Arc<crate::slack::Slack>,
     ) -> (Router, SharedPolicy, Arc<crate::google_login::Logins>) {
         let user = |name: &str| Principal::User(UserId::new(name).unwrap());
         let ops = GroupId::new("ops").unwrap();
@@ -1335,6 +1521,7 @@ mod tests {
                 policy.clone(),
                 pagerduty,
             )),
+            slack_logins: Arc::new(crate::slack_login::Logins::new(policy.clone(), slack)),
             environment_names: Default::default(),
             egresses: None,
         });
@@ -2479,6 +2666,247 @@ mod tests {
             "{json}"
         );
         assert!(!pagerduty.keeps(&app_ref));
+    }
+
+    #[tokio::test]
+    async fn people_sign_in_to_slack_through_apps_they_or_their_groups_keep() {
+        use crate::slack::tests::{CLIENT_ID, CLIENT_SECRET, REDIRECT, fake_slack};
+        use crate::slack_login::tests::consent;
+        crate::secrets::test_vault();
+        let (fake, base) = fake_slack().await;
+        let slack = Arc::new(crate::slack::tests::test_slack(base));
+        let (router, policy) = router_talking_to_slack(slack.clone()).await;
+        let app = |extra: Value| {
+            let mut config = json!({
+                "client_id": CLIENT_ID,
+                "scopes": ["search:read", "users:read"],
+                "redirect_uri": REDIRECT,
+            });
+            config
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({ "kind": "slack-oauth-app", "value": CLIENT_SECRET, "config": config })
+        };
+        // A Slack app is stored with its user scopes and an https:// redirect URL.
+        for (body, says) in [
+            (
+                json!({ "kind": "slack-oauth-app", "value": "x", "config": { "client_id": CLIENT_ID, "redirect_uri": REDIRECT } }),
+                "scopes is needed",
+            ),
+            (
+                app(json!({ "redirect_uri": "http://127.0.0.1:8765/callback" })),
+                "PKCE",
+            ),
+            (app(json!({ "client_id": "xoxb-1" })), "client ID"),
+            (app(json!({ "team": "acme" })), "workspace's ID"),
+        ] {
+            let (status, json) = call(
+                &router,
+                LAPTOP,
+                "PUT",
+                "/v1/secrets/group:ops/slack-login",
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {json}");
+            assert!(json.to_string().contains(says), "{body}: {json}");
+        }
+        let mut readable = app(json!({}));
+        readable["readable"] = json!(true);
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/group:ops/slack-login",
+            Some(readable),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert!(json.to_string().contains("is never handed out"), "{json}");
+        for (name, body) in [
+            ("plain", json!({ "value": "x" })),
+            ("slack-login", app(json!({}))),
+        ] {
+            let path = format!("/v1/secrets/group:ops/{name}");
+            let (status, json) = call(&router, LAPTOP, "PUT", &path, Some(body)).await;
+            assert_eq!(status, StatusCode::OK, "{json}");
+        }
+        // A slack-user comes from signing in, never from a value sent.
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/user:alice/slack",
+            Some(json!({
+                "value": "xoxp-mine",
+                "kind": "slack-user",
+                "config": {
+                    "app": "group:ops/slack-login", "client_id": CLIENT_ID,
+                    "user_id": "U1", "team_id": "T1",
+                },
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        assert!(
+            json.to_string().contains("mondenkind user slack login"),
+            "{json}"
+        );
+
+        let start = |peer, body: Value| {
+            let router = router.clone();
+            async move { call(&router, peer, "POST", "/v1/slack/logins", Some(body)).await }
+        };
+        for (peer, body, expected, says) in [
+            (
+                LAPTOP,
+                json!({ "app": "group:ops/nothing" }),
+                StatusCode::NOT_FOUND,
+                "is no secret",
+            ),
+            (
+                LAPTOP,
+                json!({ "app": "group:ops/plain" }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "not a slack-oauth-app",
+            ),
+            (
+                BOBS_LAPTOP,
+                json!({ "app": "group:ops/slack-login" }),
+                StatusCode::FORBIDDEN,
+                "keep",
+            ),
+            (
+                LAPTOP,
+                json!({ "app": "group:ops/slack-login", "scopes": ["chat:write"] }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "is not among the app's scopes",
+            ),
+            (
+                LAPTOP,
+                json!({ "app": "group:ops/slack-login", "name": "temporary-slack" }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "temporary",
+            ),
+        ] {
+            let (status, json) = start(peer, body.clone()).await;
+            assert_eq!(status, expected, "{body}: {json}");
+            assert!(json.to_string().contains(says), "{body}: {json}");
+        }
+
+        let (status, started) = start(
+            LAPTOP,
+            json!({ "app": "group:ops/slack-login", "scopes": ["search:read"] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let started: api::SlackLogin = serde_json::from_value(started).unwrap();
+        assert_eq!(started.state, api::SlackLoginState::Waiting);
+        assert_eq!(started.secret, "user:alice/slack");
+        assert_eq!(started.redirect_uri, REDIRECT);
+        assert!(
+            started
+                .authorization_url
+                .contains("user_scope=search%3Aread")
+        );
+        let (status, _) = get(
+            &router,
+            BOBS_LAPTOP,
+            &format!("/v1/slack/logins/{}", started.id),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (code, state) = consent(&fake, &started);
+        let path = format!("/v1/slack/logins/{}/code", started.id);
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "POST",
+            &path,
+            Some(json!({ "code": code, "state": "forged" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{json}");
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "POST",
+            &path,
+            Some(json!({ "code": code, "state": state })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["state"], "done");
+        assert_eq!(json["account"], "U0123ABCDE on Acme");
+        // The token never comes this way.
+        assert!(!json.to_string().contains("xoxp-"), "{json}");
+
+        // Listed as hers, never readable.
+        let (_, listed) = get(&router, LAPTOP, "/v1/secrets").await;
+        assert!(!listed.to_string().contains("xoxp-"), "{listed}");
+        let signed_in = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["name"] == "slack")
+            .unwrap()
+            .clone();
+        assert_eq!(signed_in["owner"], "user:alice");
+        assert_eq!(signed_in["kind"], "slack-user");
+        assert_eq!(signed_in["readable"], false);
+        assert_eq!(signed_in["description"], "U0123ABCDE on Acme");
+
+        // Removed: the user token is revoked on Slack.
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "DELETE",
+            "/v1/secrets/user:alice/slack",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["kind"], "slack-user");
+        assert_eq!(json["sign_in"]["state"], "ended");
+        assert_eq!(json["sign_in"]["service"], "slack");
+        assert_eq!(*fake.revoked.lock().unwrap(), [format!("xoxp-{code}")]);
+        let secret: mondenkind_core::SecretRef = "user:alice/slack".parse().unwrap();
+        assert!(crate::secrets::spec(&read(&policy), &secret).is_err());
+
+        // A rotating one: its refresh token goes, and the user token ProxyBox kept is revoked.
+        *fake.answer.lock().unwrap() = crate::slack::tests::Answer::Rotating;
+        let (_, started) = start(LAPTOP, json!({ "app": "group:ops/slack-login" })).await;
+        let started: api::SlackLogin = serde_json::from_value(started).unwrap();
+        let (code, state) = consent(&fake, &started);
+        let path = format!("/v1/slack/logins/{}/code", started.id);
+        let (_, json) = call(
+            &router,
+            LAPTOP,
+            "POST",
+            &path,
+            Some(json!({ "code": code, "state": state })),
+        )
+        .await;
+        assert_eq!(json["rotating"], true, "{json}");
+        assert!(slack.keeps(&secret));
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "DELETE",
+            "/v1/secrets/user:alice/slack",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["sign_in"]["state"], "lapsing");
+        let reason = json["sign_in"]["reason"].as_str().unwrap();
+        assert!(reason.contains("within 12 hours"), "{reason}");
+        assert!(!slack.keeps(&secret));
+        assert_eq!(
+            fake.revoked.lock().unwrap().last().unwrap(),
+            &format!("xoxe.xoxp-{code}")
+        );
     }
 
     #[tokio::test]
