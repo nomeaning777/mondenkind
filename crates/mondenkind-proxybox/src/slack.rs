@@ -14,6 +14,10 @@
 //! status, and a request with a token it refuses is answered so too. So no token is dropped on
 //! an answer, as PagerDuty's are; a user token Slack stopped taking is the sign-in's end, which
 //! the person sees in the answer.
+//!
+//! Nothing of what Slack answers is repeated but an error's name among those Slack documents
+//! ([`KNOWN_ERRORS`]) and an HTTP status: an answer may hold what it was sent, the client
+//! secret or a token, and the errors go to environments, to the log and to the CLI.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -58,28 +62,104 @@ const TOKEN_ENDED: [&str; 5] = [
     "account_inactive",
     "invalid_refresh_token",
 ];
+/// The errors `auth.revoke` answers a token with that is ended already. Not `invalid_auth`,
+/// which Slack answers a token from an address it does not take too, nor `account_inactive`,
+/// which is of a person or workspace deactivated, who may come back.
+const ALREADY_ENDED: [&str; 2] = ["token_revoked", "token_expired"];
+/// The errors Slack's documents name for `oauth.v2.access` and `auth.revoke`, and those every
+/// method may answer: the only words of Slack's that are repeated.
+pub(crate) const KNOWN_ERRORS: [&str; 46] = [
+    "access_denied",
+    "accesslimited",
+    "account_inactive",
+    "bad_client_secret",
+    "bad_redirect_uri",
+    "cannot_install_an_org_installed_app",
+    "code_already_used",
+    "deprecated_endpoint",
+    "ekm_access_denied",
+    "enterprise_is_restricted",
+    "fatal_error",
+    "internal_error",
+    "invalid_arg_name",
+    "invalid_arguments",
+    "invalid_array_arg",
+    "invalid_auth",
+    "invalid_charset",
+    "invalid_client_id",
+    "invalid_code",
+    "invalid_form_data",
+    "invalid_grant_type",
+    "invalid_post_type",
+    "invalid_refresh_token",
+    "invalid_scope",
+    "invalid_team_for_non_distributed_app",
+    "method_deprecated",
+    "missing_argument",
+    "missing_post_type",
+    "missing_scope",
+    "no_permission",
+    "no_scopes",
+    "not_allowed_token_type",
+    "not_authed",
+    "not_bearer_token",
+    "oauth_authorization_url_mismatch",
+    "org_login_required",
+    "preview_feature_not_available",
+    "ratelimited",
+    "request_timeout",
+    "service_unavailable",
+    "team_access_not_granted",
+    "team_added_to_org",
+    "token_expired",
+    "token_revoked",
+    "two_factor_setup_required",
+    "unapproved_app",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum SlackError {
     #[error("TLS configuration for Slack: {0}")]
     Tls(rustls::Error),
+    /// Of the connection: what the HTTP client says, never what Slack sent.
     #[error("Slack did not answer: {0}")]
     Transport(String),
-    /// A method's error, as Slack named it (`invalid_code`).
+    /// A method's error, as Slack named it (`invalid_code`), one of [`KNOWN_ERRORS`].
     #[error("Slack said {error}")]
-    Api { error: String },
-    #[error("Slack answered {status}: {detail}")]
-    Refused { status: u16, detail: String },
+    Api { error: &'static str },
+    /// A method's error of another name, which is not repeated.
+    #[error("Slack refused it, with an error ProxyBox does not know")]
+    Unknown,
+    /// An HTTP status other than success; what came with it is not repeated.
+    #[error("Slack answered {status}")]
+    Refused { status: u16 },
+    /// An answer that is not what was expected; what it holds is not repeated.
     #[error("Slack's answer could not be read: {0}")]
-    Answer(String),
+    Answer(&'static str),
 }
 
 impl SlackError {
+    /// The error of the name Slack gave, said only when Slack documents it.
+    fn named(error: Option<&str>) -> Self {
+        match error.and_then(|error| KNOWN_ERRORS.iter().find(|known| **known == error)) {
+            Some(error) => SlackError::Api { error },
+            None => SlackError::Unknown,
+        }
+    }
+
     /// Whether Slack said the token it was called with works no more.
     pub(crate) fn token_ended(&self) -> bool {
-        matches!(self, SlackError::Api { error } if TOKEN_ENDED.contains(&error.as_str()))
+        matches!(self, SlackError::Api { error } if TOKEN_ENDED.contains(error))
+    }
+
+    /// Whether `auth.revoke` said the token is ended already.
+    fn already_ended(&self) -> bool {
+        matches!(self, SlackError::Api { error } if ALREADY_ENDED.contains(error))
     }
 }
+
+/// What an answer that is not JSON of the expected shape is said to be.
+const NOT_READ: &str = "it is not what the method answers";
 
 /// Why no user token could be put in for a sign-in.
 #[derive(Debug, thiserror::Error)]
@@ -182,6 +262,22 @@ fn expires_at(expires_in: Option<u64>, now: Timestamp) -> Timestamp {
     now + expires_in
         .and_then(|s| i64::try_from(s).ok())
         .map_or(TOKEN_LIFETIME, SignedDuration::from_secs)
+}
+
+/// Whether `id` is as Slack's IDs of people, workspaces and organizations are: `U0123ABCDE`.
+fn is_slack_id(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Whether `scope` is as Slack's scopes are: `search:read`.
+fn is_scope(scope: &str) -> bool {
+    (1..=64).contains(&scope.len())
+        && scope
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.:-".contains(&b))
 }
 
 /// The scopes of `asked` that `scope` (comma separated, as Slack gives them) leaves out.
@@ -375,10 +471,28 @@ impl Slack {
             .map(|kept| kept.token.clone())
     }
 
-    /// Forgets the user token kept for `secret`, removed, and gives it back while it is good.
-    pub fn forget(&self, secret: &SecretRef) -> Option<Secret> {
-        let kept = locked(&self.users).remove(secret)?;
+    /// Forgets the user token kept for the sign-in at `secret` whose value was stored with
+    /// `nonce`, removed or replaced, and gives it back while it is good. One kept for another
+    /// sign-in stored there since is left alone.
+    pub fn forget(&self, secret: &SecretRef, nonce: &[u8]) -> Option<Secret> {
+        let mut users = locked(&self.users);
+        if users.get(secret).is_none_or(|kept| kept.of.nonce != nonce) {
+            return None;
+        }
+        let kept = users.remove(secret)?;
         (kept.expires_at > Timestamp::now()).then_some(kept.token)
+    }
+
+    /// A sign-in of `owner`'s whose kept user token is `token`.
+    pub(crate) fn keeping(
+        &self,
+        owner: &mondenkind_core::Principal,
+        token: &Secret,
+    ) -> Option<SecretRef> {
+        locked(&self.users)
+            .iter()
+            .find(|(secret, kept)| secret.owner == *owner && kept.token == *token)
+            .map(|(secret, _)| secret.clone())
     }
 
     /// Whether a user token of `secret`'s is kept.
@@ -436,16 +550,35 @@ impl Slack {
             )
             .await?;
         let answer: Answer =
-            serde_json::from_slice(&body).map_err(|e| SlackError::Answer(e.to_string()))?;
+            serde_json::from_slice(&body).map_err(|_| SlackError::Answer(NOT_READ))?;
         let user = answer.authed_user;
         let access_token = user
             .access_token
             .filter(|token| !token.trim().is_empty())
-            .ok_or_else(|| SlackError::Answer("it holds no user token".to_owned()))?;
+            .ok_or(SlackError::Answer("it holds no user token"))?;
+        // What is shown and logged of it is of the shape Slack's IDs and scopes have; a
+        // workspace's name, of printable characters, or none.
+        let ids = std::iter::once(&user.id)
+            .chain(answer.team.as_ref().map(|team| &team.id))
+            .chain(answer.enterprise.as_ref().map(|enterprise| &enterprise.id));
+        if !ids.into_iter().all(|id| is_slack_id(id)) {
+            return Err(SlackError::Answer(
+                "it names someone or somewhere not as Slack's IDs are",
+            ));
+        }
+        if !scopes_of(user.scope.as_deref())
+            .iter()
+            .all(|scope| is_scope(scope))
+        {
+            return Err(SlackError::Answer("it holds a scope not as Slack's are"));
+        }
         Ok(Exchanged {
             user_id: user.id,
             team_id: answer.team.as_ref().map(|team| team.id.clone()),
-            team_name: answer.team.and_then(|team| team.name),
+            team_name: answer
+                .team
+                .and_then(|team| team.name)
+                .filter(|name| name.chars().count() <= 100 && !name.chars().any(char::is_control)),
             enterprise_id: answer.enterprise.map(|enterprise| enterprise.id),
             access_token: Secret::new(access_token),
             scope: user.scope,
@@ -499,7 +632,7 @@ impl Slack {
             )
             .await?;
         let answer: Answer =
-            serde_json::from_slice(&body).map_err(|e| SlackError::Answer(e.to_string()))?;
+            serde_json::from_slice(&body).map_err(|_| SlackError::Answer(NOT_READ))?;
         let token = match answer.authed_user {
             Some(user) if user.access_token.is_some() => user,
             _ => answer.top,
@@ -509,14 +642,12 @@ impl Slack {
             .as_deref()
             .is_some_and(|kind| kind == "bot")
         {
-            return Err(SlackError::Answer(
-                "it holds a bot token, not the person's".to_owned(),
-            ));
+            return Err(SlackError::Answer("it holds a bot token, not the person's"));
         }
         let access_token = token
             .access_token
             .filter(|token| !token.trim().is_empty())
-            .ok_or_else(|| SlackError::Answer("it holds no user token".to_owned()))?;
+            .ok_or(SlackError::Answer("it holds no user token"))?;
         Ok(Renewed {
             access_token: Secret::new(access_token),
             refresh_token: token
@@ -527,8 +658,9 @@ impl Slack {
         })
     }
 
-    /// Revokes `token` on Slack; whether Slack says it was. One Slack says works no more is
-    /// as good as revoked.
+    /// Revokes `token` on Slack; whether Slack says it was. One Slack says is revoked or
+    /// expired already is as good as revoked; any other error is not, `invalid_auth` among
+    /// them, which Slack answers a token from an address it does not take as well.
     pub(crate) async fn revoke(&self, token: &Secret) -> Result<bool, SlackError> {
         #[derive(Deserialize)]
         struct Answer {
@@ -538,8 +670,8 @@ impl Slack {
         match self.call("auth.revoke", &[], Some(token)).await {
             Ok(body) => serde_json::from_slice::<Answer>(&body)
                 .map(|answer| answer.revoked)
-                .map_err(|e| SlackError::Answer(e.to_string())),
-            Err(error) if error.token_ended() => Ok(true),
+                .map_err(|_| SlackError::Answer(NOT_READ)),
+            Err(error) if error.already_ended() => Ok(true),
             Err(error) => Err(error),
         }
     }
@@ -561,25 +693,23 @@ impl Slack {
         let mut request = form_post(&self.method_url(method), form);
         if let Some(token) = bearer {
             let mut value = http::HeaderValue::from_str(&format!("Bearer {}", token.expose()))
-                .map_err(|_| SlackError::Answer("the token is no header value".to_owned()))?;
+                .map_err(|_| SlackError::Answer("the token is no header value"))?;
             value.set_sensitive(true);
             request
                 .headers_mut()
                 .insert(http::header::AUTHORIZATION, value);
         }
         let (status, bytes) = self.send(request).await?;
+        // Nothing of the answer is repeated, which may hold what was sent.
         if !status.is_success() {
             return Err(SlackError::Refused {
                 status: status.as_u16(),
-                detail: String::from_utf8_lossy(&bytes).chars().take(200).collect(),
             });
         }
         let outcome: Outcome =
-            serde_json::from_slice(&bytes).map_err(|e| SlackError::Answer(e.to_string()))?;
+            serde_json::from_slice(&bytes).map_err(|_| SlackError::Answer(NOT_READ))?;
         if !outcome.ok {
-            return Err(SlackError::Api {
-                error: outcome.error.unwrap_or_else(|| "nothing of why".to_owned()),
-            });
+            return Err(SlackError::named(outcome.error.as_deref()));
         }
         Ok(bytes)
     }
@@ -738,6 +868,9 @@ pub(crate) mod tests {
         pub(crate) during_renewal: Mutex<Option<Hook>>,
         /// Done while a code is traded, before Slack answers.
         pub(crate) during_exchange: Mutex<Option<Hook>>,
+        /// The user token a code is traded for, the same every time, as Slack gives a person
+        /// signing in again; one made of the code when none.
+        pub(crate) same_token: Mutex<Option<String>>,
     }
 
     impl Fake {
@@ -837,6 +970,9 @@ pub(crate) mod tests {
                     user["access_token"] = json!(format!("xoxe.xoxp-{code}"));
                     user["refresh_token"] = json!(format!("xoxe-1-{code}"));
                     user["expires_in"] = json!(43200);
+                }
+                if let Some(same) = fake.same_token.lock().unwrap().clone() {
+                    user["access_token"] = json!(same);
                 }
                 if answer == Answer::NoUserToken {
                     user.as_object_mut().unwrap().remove("access_token");
@@ -1067,8 +1203,18 @@ pub(crate) mod tests {
             first
         );
         assert_eq!(fake.calls_of("refresh_token").len(), 1);
+        // Kept for the sign-in stored with another nonce, it stays.
+        assert_eq!(slack.forget(&secret, b"another"), None);
+        assert_eq!(slack.keeping(&secret.owner, &first), Some(secret.clone()));
         // Gone with the secret; the next one comes from the new refresh token.
-        assert_eq!(slack.forget(&secret), Some(first));
+        let nonce = match &crate::secrets::spec(&read(&policy), &secret)
+            .unwrap()
+            .source
+        {
+            SecretSource::Stored { nonce, .. } => nonce.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(slack.forget(&secret, &nonce), Some(first));
         *fake.nested_renewal.lock().unwrap() = true;
         let next = slack.user_token(&policy, &secret, &user).await.unwrap();
         assert_eq!(next.expose(), "xoxe.xoxp-2-from-xoxe-1-rotated-1");
@@ -1146,6 +1292,18 @@ pub(crate) mod tests {
             slack.revoke(&token).await.unwrap_err().to_string(),
             "Slack said ratelimited"
         );
+    }
+
+    #[test]
+    fn what_is_shown_of_a_sign_in_is_as_slacks_ids_and_scopes_are() {
+        assert!(is_slack_id("U0123ABCDE") && is_slack_id("E0123ABCDE"));
+        for id in ["", "u0123", "U0123 ABC", "U\u{1b}[31m", &"U".repeat(33)] {
+            assert!(!is_slack_id(id), "{id:?}");
+        }
+        assert!(is_scope("search:read") && is_scope("admin.users:read"));
+        for scope in ["", "Search:read", "a b", "a\nb", &"a".repeat(65)] {
+            assert!(!is_scope(scope), "{scope:?}");
+        }
     }
 
     #[test]

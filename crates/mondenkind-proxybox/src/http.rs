@@ -7875,6 +7875,82 @@ members = ["alice"]
 "#;
 
     #[tokio::test]
+    async fn refresh_502_hides_tokens() {
+        use axum::{Router, routing::post};
+        let (mut handler, _, _) = slack_handler(SLACK_USERS, true).await;
+        let router = Router::new().route(
+            "/api/oauth.v2.access",
+            post(|body: String| async move { (axum::http::StatusCode::BAD_GATEWAY, body) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        handler.slack = Some(Arc::new(crate::slack::tests::test_slack(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        ))));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let dev = SocketAddr::from((DEV_IP, 40000));
+        let mut call = with_authorization("/api/auth.test", Some("Bearer mondenkind-injected"));
+        let rejection = handler
+            .inspect(dev, "slack.com", &mut call)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::BAD_GATEWAY);
+        let leaked = (
+            rejection
+                .reason
+                .contains(crate::slack::tests::CLIENT_SECRET),
+            rejection.reason.contains("xoxe-1-0"),
+        );
+        assert_eq!(
+            leaked,
+            (false, false),
+            "(client secret, refresh token) in 502"
+        );
+    }
+
+    #[tokio::test]
+    async fn slack_another_permission_set() {
+        let sets = r#"
+[users.alice]
+permission_sets = ["builtin:slack", "other"]
+
+[permission_sets.other]
+domains = ["slack.com"]
+
+[groups.staff]
+members = ["alice"]
+"#;
+        let (handler, _, _) = slack_handler(sets, false).await;
+        let dev = SocketAddr::from((DEV_IP, 40000));
+        let mut outside = with_authorization("/apps", Some("Bearer mondenkind-injected"));
+        let result = handler.inspect(dev, "slack.com", &mut outside).await;
+        assert!(
+            result.is_err() || authorization_of(&outside) != Some("Bearer xoxp-0"),
+            "outside API path"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_not_authenticated() {
+        let (handler, _, _) = slack_handler(SLACK_USERS, false).await;
+        let dev = SocketAddr::from((DEV_IP, 40000));
+        let mut upload = with_authorization("/upload/v1/url", None);
+        upload.method = http::Method::POST;
+        handler
+            .inspect(dev, "files.slack.com", &mut upload)
+            .await
+            .unwrap();
+        assert!(authorization_of(&upload).is_none());
+        let mut upload = with_authorization("/upload/v1/url", Some("Bearer mondenkind-injected"));
+        upload.method = http::Method::POST;
+        let result = handler.inspect(dev, "files.slack.com", &mut upload).await;
+        assert!(
+            result.is_err() || authorization_of(&upload) != Some("Bearer xoxp-0"),
+            "injected on upload"
+        );
+    }
+
+    #[tokio::test]
     async fn builtin_slack_puts_a_persons_user_token_into_slacks_api() {
         let (handler, fake, _policy) = slack_handler(SLACK_USERS, false).await;
         let dev = SocketAddr::from((DEV_IP, 40000));
@@ -7893,6 +7969,15 @@ members = ["alice"]
             .await
             .unwrap();
         assert_eq!(authorization_of(&file), Some("Bearer xoxp-0"));
+        let mut thumbnail = with_authorization(
+            "/files-tmb/T1-F1-abc/a_360.png",
+            Some("Bearer mondenkind-injected"),
+        );
+        handler
+            .inspect(dev, "files.slack.com", &mut thumbnail)
+            .await
+            .unwrap();
+        assert_eq!(authorization_of(&thumbnail), Some("Bearer xoxp-0"));
         // A token of the environment's own is refused, and nothing is asked of Slack.
         let mut own = with_authorization("/api/auth.test", Some("Bearer xoxp-mine"));
         let rejection = handler

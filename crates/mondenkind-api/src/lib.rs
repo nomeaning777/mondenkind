@@ -967,6 +967,10 @@ pub struct OwnedSecret {
     /// For an `ssh-key`: its public half, a line for an `authorized_keys` file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
+    /// In the answer of `PUT /v1/secrets/{owner}/{name}`, when it replaced a Slack sign-in
+    /// with another token: how ending that one on Slack went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<SignInEnd>,
 }
 
 /// Body of `POST /v1/ssh-keys/{owner}/{name}` on the user API: an SSH key ProxyBox makes
@@ -1278,13 +1282,16 @@ pub struct SlackLogin {
     /// Who signed in, once done: `U0123ABCDE on Acme`, their member ID and the workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    /// What the user token may do, once done: the scopes Slack gave it, which may hold more
-    /// than was asked, those the person gave the app before.
+    /// What the user token may do, once done: the scopes Slack gave it, all among the app's,
+    /// which may hold more than was asked, those the person gave the app before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
     /// What was asked for and not given, once done.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
+    /// What was given and not asked for, once done: allowed before, which Slack keeps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<String>,
     /// Whether, once done, the app has token rotation on: ProxyBox keeps a refresh token and
     /// makes user tokens from it, each lasting twelve hours.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1292,6 +1299,10 @@ pub struct SlackLogin {
     /// Why it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Once done, when it replaced a sign-in stored under that name with another token: how
+    /// ending that one on Slack went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<SignInEnd>,
 }
 
 /// Body of `POST /v1/slack/logins/{id}/code`: what Slack sent the person back with.

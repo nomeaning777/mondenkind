@@ -4476,7 +4476,7 @@ jwt = [{ audience = "notes", claims = { team = "eng" } }]
             app(&format!(
                 "{ID}scopes = [\"search:read\"]\nredirect_uri = \"http://localhost:8765/cb\"\n"
             ))
-            .contains("PKCE")
+            .contains("ProxyBox requires an https://")
         );
         assert!(app(&format!("{ID}{OK}subdomain = \"acme\"\n")).contains("are for pagerduty-app"));
         assert!(app(&format!("{ID}{OK}readable = true\n")).contains("is never handed out"));

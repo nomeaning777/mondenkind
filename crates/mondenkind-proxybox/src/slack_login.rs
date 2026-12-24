@@ -7,10 +7,16 @@
 //! with the client secret, and stores it as their `slack-user` secret: the user token, or the
 //! refresh token where the app has token rotation on. Neither passes through the CLI.
 //!
-//! Slack gives a person one user token for an app, the same again when they sign in through
-//! it again, with the scopes of both sign-ins. So a sign-in replaced is not ended on Slack, as
-//! that would end the one replacing it; and a sign-in is ended on Slack when it is removed,
-//! unless another of the person's holds the same token.
+//! A sign-in removed or replaced is ended on Slack: its user token is revoked, unless another
+//! secret of the person's holds that very token, as when Slack gave it again to a sign-in
+//! through the same app. Revoking a token of an app without token rotation usually ends the
+//! person's authorization of the app, and every token of it. So a sign-in removed tells of
+//! another one of the same authorization, which may go with it; and one replaced is not ended
+//! when what replaces it, or another sign-in kept, is of its authorization, which ending it
+//! would end too.
+//!
+//! A sign-in has no more scopes than its app lists: Slack's user token keeps every scope the
+//! person allowed the app before, so one Slack gives with more is not kept.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -91,6 +97,53 @@ struct Done {
     user: SlackUser,
     /// The scopes asked for and not given.
     missing: Vec<String>,
+    /// The scopes given and not asked for, among the app's: allowed before.
+    extra: Vec<String>,
+    /// The sign-in stored under the name before, and how ending it went.
+    replaced: Option<api::SignInEnd>,
+}
+
+/// A Slack sign-in removed or replaced, as it was, to be ended on Slack once the policy's lock
+/// is let go: read before it went, and what else of the person's its token goes with, read
+/// once it is gone.
+pub(crate) struct Ending {
+    secret: SecretRef,
+    user: SlackUser,
+    /// Its stored value: the user token, or with token rotation the refresh token.
+    value: Result<Secret, String>,
+    /// With token rotation: the user token ProxyBox kept of it.
+    kept: Option<Secret>,
+    with: With,
+}
+
+/// What else of the person's a token to revoke goes with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum With {
+    Nothing,
+    /// Another secret holds the token itself: revoking it would end that one.
+    Held(SecretRef),
+    /// Another sign-in is of the same authorization, with a token of its own, which revoking
+    /// this one, without token rotation, usually ends too.
+    Authorization(SecretRef),
+}
+
+/// Why a sign-in is ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Why {
+    /// The person removed it.
+    Removed,
+    /// Something else was stored under its name.
+    Replaced,
+}
+
+/// What became of the token of a sign-in not kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Discarded {
+    Revoked,
+    /// Not revoked: it would end the sign-in named.
+    Spared(SecretRef),
+    /// Slack did not revoke it.
+    Failed,
 }
 
 impl Logins {
@@ -159,8 +212,10 @@ impl Logins {
             account: None,
             scopes: Vec::new(),
             missing: Vec::new(),
+            extra: Vec::new(),
             rotating: false,
             reason: None,
+            replaced: None,
         };
         info!(%by, app = %app_ref, %secret, sign_in = %id, %user_scope, "Slack sign-in started");
         logins.insert(
@@ -245,13 +300,20 @@ impl Logins {
         };
         login.finished_at = Some(Timestamp::now());
         match outcome {
-            Ok(Done { user, missing }) => {
+            Ok(Done {
+                user,
+                missing,
+                extra,
+                replaced,
+            }) => {
                 info!(%secret, account = user.who(), rotating = user.rotating, "Slack sign-in stored");
                 login.view.state = api::SlackLoginState::Done;
                 login.view.account = Some(user.who());
                 login.view.rotating = user.rotating;
                 login.view.scopes = user.scopes;
                 login.view.missing = missing;
+                login.view.extra = extra;
+                login.view.replaced = replaced;
             }
             Err(reason) => {
                 info!(%secret, %reason, "Slack sign-in failed");
@@ -291,11 +353,35 @@ impl Logins {
             scopes: crate::slack::scopes_of(exchanged.scope.as_deref()),
             rotating: exchanged.refresh_token.is_some(),
         };
+        // The app's scopes are the most a sign-in has, whatever Slack kept from before.
+        let beyond: Vec<String> = user
+            .scopes
+            .iter()
+            .filter(|scope| !app.scopes.contains(scope))
+            .cloned()
+            .collect();
+        if !beyond.is_empty() {
+            let discarded = self.discard(secret, &user, &exchanged.access_token).await;
+            return Err(beyond_the_app(&beyond, app, &discarded));
+        }
         match self.keep(pending, secret, &user, &exchanged, asked_at) {
-            Ok(()) => Ok(Done {
-                missing: crate::slack::missing(&pending.asked, exchanged.scope.as_deref()),
-                user,
-            }),
+            Ok(replaced) => {
+                let replaced = match replaced {
+                    Some(ending) => self.end(ending, Why::Replaced).await,
+                    None => None,
+                };
+                Ok(Done {
+                    missing: crate::slack::missing(&pending.asked, exchanged.scope.as_deref()),
+                    extra: user
+                        .scopes
+                        .iter()
+                        .filter(|scope| !pending.asked.contains(scope))
+                        .cloned()
+                        .collect(),
+                    replaced,
+                    user,
+                })
+            }
             Err(reason) => {
                 self.discard(secret, &user, &exchanged.access_token).await;
                 Err(reason)
@@ -303,7 +389,8 @@ impl Logins {
         }
     }
 
-    /// Stores the sign-in `user` as `secret`, once it is found to be one to keep.
+    /// Stores the sign-in `user` as `secret`, once it is found to be one to keep; the sign-in
+    /// it replaced, to be ended.
     fn keep(
         &self,
         pending: &Pending,
@@ -311,7 +398,7 @@ impl Logins {
         user: &SlackUser,
         exchanged: &Exchanged,
         asked_at: Timestamp,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Ending>, String> {
         if user.user_id.trim().is_empty() {
             return Err("Slack did not say who signed in".to_owned());
         }
@@ -369,9 +456,15 @@ impl Logins {
         if let Some(kind) = other_secret_at(&policy, secret) {
             return Err(taken(secret, kind));
         }
+        let before = sign_in_at(&policy, secret);
         policy
             .put_owned_secret(owned)
             .map_err(|e| format!("the sign-in could not be stored: {e}"))?;
+        // The user token kept of the sign-in replaced goes, before this one's is kept in its
+        // place; what else holds the replaced one's is read once this one is kept.
+        let kept = before
+            .as_ref()
+            .and_then(|(_, _, nonce)| self.slack.forget(secret, nonce));
         // A rotating sign-in's user token serves first. Kept under the lock that stored the
         // sign-in, so that removing it, which takes the lock, never comes between the two and
         // leaves the token kept.
@@ -384,46 +477,77 @@ impl Logins {
                 exchanged.expires_at(asked_at),
             );
         }
+        let replaced = before.map(|before| ending(&policy, &self.slack, secret, before, kept));
         drop(policy);
-        Ok(())
+        Ok(replaced)
     }
 
-    /// Revokes `token`, which Slack gave for the sign-in `user` that is not kept, unless
-    /// another sign-in of the person's holds it.
-    async fn discard(&self, secret: &SecretRef, user: &SlackUser, token: &Secret) {
-        if let Some(other) = shared_with(&read(&self.policy), &secret.owner, user) {
-            info!(%secret, %other, "the user token of a sign-in not kept is another sign-in's too, and is not revoked");
-            return;
+    /// Revokes `token`, which Slack gave for the sign-in `user` that is not kept, unless that
+    /// would end a sign-in of the person's that is: one that holds the token, or one of the
+    /// same authorization.
+    async fn discard(&self, secret: &SecretRef, user: &SlackUser, token: &Secret) -> Discarded {
+        let with = with(
+            &read(&self.policy),
+            &self.slack,
+            &secret.owner,
+            user,
+            Some(token),
+        );
+        if let With::Held(other) | With::Authorization(other) = with {
+            info!(%secret, %other, "the user token of a sign-in not kept is not revoked: that would end another sign-in");
+            return Discarded::Spared(other);
         }
         match self.slack.revoke(token).await {
-            Ok(true) => info!(%secret, "the user token of a sign-in not kept is revoked"),
+            Ok(true) => {
+                info!(%secret, "the user token of a sign-in not kept is revoked");
+                Discarded::Revoked
+            }
             Ok(false) => {
-                warn!(%secret, "Slack did not revoke the user token of a sign-in not kept")
+                warn!(%secret, "Slack did not revoke the user token of a sign-in not kept");
+                Discarded::Failed
             }
             Err(error) => {
                 warn!(%secret, %error, "the user token of a sign-in not kept could not be revoked");
+                Discarded::Failed
             }
         }
     }
 
-    /// Ends on Slack the sign-in `user` at `secret`, forgotten: revokes its user token
-    /// (`value`), unless another sign-in of the person's (`shared`) holds the same one. With
-    /// token rotation `value` is the refresh token, which never left ProxyBox and is gone with
-    /// the secret, and the user token ProxyBox kept (`kept`) is revoked; one Slack made before
-    /// it lapses on its own.
-    pub async fn end(
-        &self,
-        secret: &SecretRef,
-        user: &SlackUser,
-        value: Result<Secret, String>,
-        kept: Option<Secret>,
-        shared: Option<SecretRef>,
-    ) -> api::SignInEnd {
-        let ended = |state, reason: Option<String>| api::SignInEnd {
-            state,
-            reason,
-            service: api::SignInService::Slack,
+    /// Ends on Slack the sign-in `ending` is of, removed or replaced (`why`): revokes its user
+    /// token, unless another secret of the person's holds it. With token rotation the stored
+    /// value is the refresh token, which never left ProxyBox and is gone with the secret, and
+    /// the user token ProxyBox kept is revoked; one Slack made before it lapses on its own.
+    /// Without, revoking usually ends the person's authorization of the app: another sign-in of
+    /// it goes too, which a sign-in removed tells of, and for which a sign-in replaced is not
+    /// ended. Nothing, when the sign-in replacing it holds its very token.
+    pub(crate) async fn end(&self, ending: Ending, why: Why) -> Option<api::SignInEnd> {
+        let Ending {
+            secret,
+            user,
+            value,
+            kept,
+            with,
+        } = ending;
+        let ended = |state, reason: Option<String>| {
+            Some(api::SignInEnd {
+                state,
+                reason,
+                service: api::SignInService::Slack,
+            })
         };
+        if let With::Held(other) = &with {
+            if why == Why::Replaced && *other == secret {
+                info!(%secret, "Slack sign-in replaced by one holding the same user token");
+                return None;
+            }
+            info!(%secret, %other, "Slack sign-in forgotten; its user token is another secret's too, and is not revoked");
+            return ended(
+                api::SignInEndState::Alive,
+                Some(format!(
+                    "{other} holds the same user token, and still serves; remove it too to end the token"
+                )),
+            );
+        }
         if user.rotating {
             let revoked = match &kept {
                 Some(token) => match self.slack.revoke(token).await {
@@ -448,12 +572,17 @@ impl Logins {
                 )),
             );
         }
-        if let Some(other) = shared {
-            info!(%secret, %other, "Slack sign-in forgotten; its user token is another sign-in's too, and is not revoked");
+        if let (With::Authorization(other), Why::Replaced) = (&with, why) {
+            info!(%secret, %other, "Slack sign-in replaced; its user token is not revoked, which would end another sign-in of its authorization");
+            let other = if *other == secret {
+                "the sign-in replacing it".to_owned()
+            } else {
+                other.to_string()
+            };
             return ended(
                 api::SignInEndState::Alive,
                 Some(format!(
-                    "{other} holds the same user token, as Slack gives a person one for an app, and still serves; remove it too to end the token"
+                    "its user token is not revoked: that usually ends the person's authorization of the app, and {other} is of it too; it goes when that one is ended"
                 )),
             );
         }
@@ -471,7 +600,13 @@ impl Logins {
         match self.slack.revoke(&token).await {
             Ok(true) => {
                 info!(%secret, account = user.who(), "Slack sign-in ended: its user token is revoked");
-                ended(api::SignInEndState::Ended, None)
+                let reason = match &with {
+                    With::Authorization(other) => Some(format!(
+                        "revoking it usually ends the person's authorization of the app, which {other} is of too: should that one stop working, sign in again"
+                    )),
+                    _ => None,
+                };
+                ended(api::SignInEndState::Ended, reason)
             }
             Ok(false) => ended(
                 api::SignInEndState::Alive,
@@ -493,44 +628,120 @@ impl Logins {
     }
 }
 
-/// The sign-in at `secret`, if it is a Slack sign-in, with its value; read before it is
-/// forgotten, to end it with.
+/// The sign-in at `secret`, if it is a Slack sign-in, with its value and the nonce it was
+/// stored with; read before it is removed or replaced, to end it with.
 pub(crate) fn sign_in_at(
     policy: &PersistentPolicy,
     secret: &SecretRef,
-) -> Option<(SlackUser, Result<Secret, String>)> {
+) -> Option<(SlackUser, Result<Secret, String>, Vec<u8>)> {
     let spec = policy.definitions().secret(&secret.owner, &secret.name)?;
     let SecretKind::SlackUser(user) = &spec.kind else {
         return None;
     };
+    let SecretSource::Stored { nonce, .. } = &spec.source else {
+        return None;
+    };
     let value = crate::secrets::read_source(secret, &spec.source).map_err(|e| e.to_string());
-    Some((user.clone(), value))
+    Some((user.clone(), value, nonce.clone()))
 }
 
-/// A sign-in `owner` keeps of the same person through the same app, without token rotation,
-/// as `user` is: it holds the same user token, which Slack gives a person once for an app.
-pub(crate) fn shared_with(
+/// The sign-in `before` was at `secret`, once it is gone from there (removed, or replaced);
+/// `kept`, the user token ProxyBox kept of it, forgotten with it. Read under the lock that
+/// took it away, so that what else holds its token is read as it is then.
+pub(crate) fn ending(
     policy: &PersistentPolicy,
+    slack: &Slack,
+    secret: &SecretRef,
+    before: (SlackUser, Result<Secret, String>, Vec<u8>),
+    kept: Option<Secret>,
+) -> Ending {
+    let (user, value, _) = before;
+    // The token that would be revoked.
+    let token = if user.rotating {
+        kept.as_ref()
+    } else {
+        value.as_ref().ok()
+    };
+    let with = with(policy, slack, &secret.owner, &user, token);
+    Ending {
+        secret: secret.clone(),
+        user,
+        value,
+        kept,
+        with,
+    }
+}
+
+/// What else of `owner`'s revoking `token`, of the sign-in `user`, would end: a secret that
+/// holds the token itself, stored or kept; else, without token rotation, a sign-in of the same
+/// authorization (the same person, through the same app, in the same place).
+fn with(
+    policy: &PersistentPolicy,
+    slack: &Slack,
     owner: &Principal,
     user: &SlackUser,
-) -> Option<SecretRef> {
-    if user.rotating {
-        return None;
+    token: Option<&Secret>,
+) -> With {
+    if let Some(token) = token
+        && let Some(other) = holding(policy, owner, token).or_else(|| slack.keeping(owner, token))
+    {
+        return With::Held(other);
     }
+    if user.rotating {
+        return With::Nothing;
+    }
+    policy
+        .definitions()
+        .secrets
+        .get(owner)
+        .and_then(|secrets| {
+            secrets.iter().find(|(_, spec)| {
+                matches!(&spec.kind, SecretKind::SlackUser(other)
+                    if other.client_id == user.client_id
+                        && other.user_id == user.user_id
+                        && other.team_id == user.team_id
+                        && other.enterprise_id == user.enterprise_id)
+            })
+        })
+        .map_or(With::Nothing, |(name, _)| {
+            With::Authorization(SecretRef::new(owner.clone(), name.clone()))
+        })
+}
+
+/// A secret `owner` stored whose value is `token`.
+fn holding(policy: &PersistentPolicy, owner: &Principal, token: &Secret) -> Option<SecretRef> {
     policy
         .definitions()
         .secrets
         .get(owner)?
         .iter()
-        .find(|(_, spec)| {
-            matches!(&spec.kind, SecretKind::SlackUser(other)
-                if !other.rotating
-                    && other.client_id == user.client_id
-                    && other.user_id == user.user_id
-                    && other.team_id == user.team_id
-                    && other.enterprise_id == user.enterprise_id)
+        .filter(|(_, spec)| matches!(spec.source, SecretSource::Stored { .. }))
+        .find(|(name, spec)| {
+            let secret = SecretRef::new(owner.clone(), (*name).clone());
+            crate::secrets::read_source(&secret, &spec.source).is_ok_and(|value| value == *token)
         })
         .map(|(name, _)| SecretRef::new(owner.clone(), name.clone()))
+}
+
+/// Why a sign-in Slack gave `beyond`, scopes the app does not list, is not kept, and what to
+/// do; `discarded`, what became of its token.
+fn beyond_the_app(beyond: &[String], app: &SlackOauthApp, discarded: &Discarded) -> String {
+    let how = match discarded {
+        Discarded::Revoked => "sign in again: the token Slack gave is revoked now, which usually ends the authorization, and the scopes allowed before with it".to_owned(),
+        Discarded::Spared(other) => format!(
+            "remove {other}, which is of that authorization (mondenkind user secret rm {}), and sign in again",
+            other.name
+        ),
+        Discarded::Failed => {
+            "remove the app from the person's account on Slack, and sign in again".to_owned()
+        }
+    };
+    format!(
+        "Slack gave the sign-in {} besides, beyond the app's scopes ({}): Slack's user token keeps every scope the person allowed the app before, and a sign-in has no more than the app lists. Add {} to the app's scopes, or {how}",
+        beyond.join(", "),
+        app.scopes.join(", "),
+        if beyond.len() == 1 { "it" } else { "them" },
+    )
 }
 
 /// The client secret of `app`, the secret `app_ref`, while `app_ref` is still that app: one
@@ -676,6 +887,109 @@ pub(crate) mod tests {
             panic!("{:?}", spec.kind);
         };
         Some((user.clone(), spec.description.clone()))
+    }
+
+    #[tokio::test]
+    async fn revoke_failure_hides_user_token() {
+        use axum::{Router, routing::post};
+        let router = Router::new().route(
+            "/api/auth.revoke",
+            post(|headers: axum::http::HeaderMap| async move {
+                (
+                    axum::http::StatusCode::BAD_GATEWAY,
+                    headers["authorization"].to_str().unwrap().to_string(),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slack = Arc::new(test_slack(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let logins = Arc::new(Logins::new(with_app(Definitions::default(), None), slack));
+        let result = logins
+            .end(alone(false, "xoxp-review", None), Why::Removed)
+            .await
+            .unwrap();
+        assert_eq!(result.state, api::SignInEndState::Alive);
+        assert!(
+            !serde_json::to_string(&result)
+                .unwrap()
+                .contains("xoxp-review"),
+            "user token in SignInEnd"
+        );
+    }
+
+    #[tokio::test]
+    async fn replacing_with_another_workspace() {
+        let (logins, fake, policy) = logins(None).await;
+        let first = hand_over(&logins, &fake, &start(&logins, "slack", &[])).await;
+        let before = stored_value(&policy, &crate::slack::tests::secret());
+        *fake.answer.lock().unwrap() = Answer::OtherTeam;
+        let second = hand_over(&logins, &fake, &start(&logins, "slack", &[])).await;
+        assert_eq!(second.state, api::SlackLoginState::Done);
+        assert_ne!(first.account, second.account);
+        assert!(
+            fake.revoked.lock().unwrap().contains(&before),
+            "previous workspace token never revoked"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_auth_is_ambiguous() {
+        let (logins, fake, _) = logins(None).await;
+        *fake.refuse_revoke.lock().unwrap() = Some("invalid_auth".to_string());
+        let end = logins
+            .end(alone(false, "test", None), Why::Removed)
+            .await
+            .unwrap();
+        assert_eq!(end.state, api::SignInEndState::Alive);
+        assert!(end.reason.unwrap().contains("Slack said invalid_auth"));
+    }
+
+    #[tokio::test]
+    async fn exchange_errors_do_not_return_client_secret() {
+        use axum::{Router, routing::post};
+        crate::secrets::test_vault();
+        let (fake, _) = fake_slack().await;
+        let router = Router::new().route(
+            "/api/oauth.v2.access",
+            post(|body: String| async move { (axum::http::StatusCode::BAD_GATEWAY, body) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slack = Arc::new(test_slack(format!(
+            "http://{}",
+            listener.local_addr().unwrap()
+        )));
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let logins = Arc::new(Logins::new(with_app(Definitions::default(), None), slack));
+        let result = hand_over(&logins, &fake, &start(&logins, "slack", &[])).await;
+        assert_eq!(result.state, api::SlackLoginState::Failed);
+        assert!(
+            !serde_json::to_string(&result)
+                .unwrap()
+                .contains(CLIENT_SECRET),
+            "client secret in failed SlackLogin response"
+        );
+    }
+
+    #[tokio::test]
+    async fn scopes_outside_the_app_definition() {
+        let (logins, fake, policy) = logins(None).await;
+        let login = start(&logins, "slack", &["search:read"]);
+        // Simulate an earlier authorization with a scope no longer in the app definition.
+        assert!(!app().scopes.iter().any(|s| s == "files:write"));
+        let code = fake.code_for("search:read,files:write");
+        let result = logins
+            .code(&login.id, &alice(), code, &query(&login)["state"])
+            .await
+            .unwrap();
+        assert!(
+            result.state != api::SlackLoginState::Done
+                && stored(&policy, "user:alice/slack").is_none(),
+            "stored scopes exceed the app definition"
+        );
     }
 
     #[tokio::test]
@@ -866,33 +1180,47 @@ pub(crate) mod tests {
         assert_eq!(*fake.revoked.lock().unwrap(), ["xoxp-slack-code-1"]);
     }
 
-    #[tokio::test]
-    async fn ending_a_sign_in_revokes_its_token_unless_another_sign_in_holds_it() {
-        let (logins, fake, policy) = logins(Some(false)).await;
+    /// The sign-in `user:alice/slack`, rotating or not, of `value`, with `kept`, removed with
+    /// nothing else of alice's holding its token.
+    fn alone(rotating: bool, value: &str, kept: Option<&str>) -> Ending {
+        Ending {
+            secret: crate::slack::tests::secret(),
+            user: crate::slack::tests::user(rotating),
+            value: Ok(Secret::new(value.to_owned())),
+            kept: kept.map(|kept| Secret::new(kept.to_owned())),
+            with: With::Nothing,
+        }
+    }
+
+    /// Removes `user:alice/slack` as the user API does: what else holds its token is read once
+    /// it is gone.
+    fn remove(policy: &SharedPolicy, slack: &Slack) -> Ending {
         let secret = crate::slack::tests::secret();
-        let user = crate::slack::tests::user(false);
-        // A second sign-in of alice's through the app holds the same token; the one ended is
-        // forgotten first.
+        let mut policy = write(policy);
+        let before = sign_in_at(&policy, &secret).unwrap();
+        policy
+            .delete_owned_secret(&secret.owner, &secret.name, &alice(), Timestamp::now())
+            .unwrap();
+        let kept = slack.forget(&secret, &before.2);
+        ending(&policy, slack, &secret, before, kept)
+    }
+
+    #[tokio::test]
+    async fn ending_a_sign_in_revokes_its_token_unless_another_secret_holds_that_very_token() {
+        let (logins, fake, policy) = logins(Some(false)).await;
+        // Another secret of alice's holds the same token: it is not revoked.
         crate::slack::tests::store(
             &policy,
             &"user:alice/slack-too".parse().unwrap(),
-            SecretKind::SlackUser(user.clone()),
+            SecretKind::SlackUser(crate::slack::tests::user(false)),
             "xoxp-0",
         );
-        write(&policy)
-            .delete_owned_secret(&secret.owner, &secret.name, &alice(), Timestamp::now())
-            .unwrap();
-        let shared = shared_with(&read(&policy), &secret.owner, &user);
-        assert_eq!(shared, Some("user:alice/slack-too".parse().unwrap()));
-        let end = logins
-            .end(
-                &secret,
-                &user,
-                Ok(Secret::new("xoxp-0".into())),
-                None,
-                shared,
-            )
-            .await;
+        let ending = remove(&policy, logins.slack());
+        assert_eq!(
+            ending.with,
+            With::Held("user:alice/slack-too".parse().unwrap())
+        );
+        let end = logins.end(ending, Why::Removed).await.unwrap();
         assert_eq!(end.state, api::SignInEndState::Alive);
         assert!(
             end.reason
@@ -902,30 +1230,38 @@ pub(crate) mod tests {
         assert!(fake.revoked.lock().unwrap().is_empty());
         // Alone, it is revoked.
         let end = logins
-            .end(&secret, &user, Ok(Secret::new("xoxp-0".into())), None, None)
-            .await;
+            .end(alone(false, "xoxp-0", None), Why::Removed)
+            .await
+            .unwrap();
         assert_eq!(end.state, api::SignInEndState::Ended);
+        assert_eq!(end.reason, None);
         assert_eq!(end.service, api::SignInService::Slack);
         assert_eq!(*fake.revoked.lock().unwrap(), ["xoxp-0"]);
         // Slack refusing to revoke leaves it alive, and says so.
         *fake.refuse_revoke.lock().unwrap() = Some("ratelimited".into());
         let end = logins
-            .end(&secret, &user, Ok(Secret::new("xoxp-1".into())), None, None)
-            .await;
+            .end(alone(false, "xoxp-1", None), Why::Removed)
+            .await
+            .unwrap();
         assert_eq!(end.state, api::SignInEndState::Alive);
         assert!(end.reason.unwrap().contains("Slack said ratelimited"));
+        // Or with an error Slack does not document: it is not repeated.
+        *fake.refuse_revoke.lock().unwrap() = Some("xoxp-1 is the token".into());
+        let end = logins
+            .end(alone(false, "xoxp-1", None), Why::Removed)
+            .await
+            .unwrap();
+        assert_eq!(end.state, api::SignInEndState::Alive);
+        assert!(!end.reason.unwrap().contains("xoxp-1"));
         // A rotating one: the refresh token goes with the secret, the kept token is revoked.
         *fake.refuse_revoke.lock().unwrap() = None;
-        let rotating = crate::slack::tests::user(true);
         let end = logins
             .end(
-                &secret,
-                &rotating,
-                Ok(Secret::new("xoxe-1-0".into())),
-                Some(Secret::new("xoxe.xoxp-kept".into())),
-                None,
+                alone(true, "xoxe-1-0", Some("xoxe.xoxp-kept")),
+                Why::Removed,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(end.state, api::SignInEndState::Lapsing);
         assert!(
             end.reason
@@ -937,6 +1273,127 @@ pub(crate) mod tests {
             "xoxe.xoxp-kept"
         );
         assert!(!fake.revoked.lock().unwrap().iter().any(|t| t == "xoxe-1-0"));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_of_the_same_authorization_with_another_token_is_told_of_when_one_is_removed()
+    {
+        let (logins, fake, policy) = logins(Some(false)).await;
+        crate::slack::tests::store(
+            &policy,
+            &"user:alice/slack-old".parse().unwrap(),
+            SecretKind::SlackUser(crate::slack::tests::user(false)),
+            "xoxp-old",
+        );
+        let ending = remove(&policy, logins.slack());
+        assert_eq!(
+            ending.with,
+            With::Authorization("user:alice/slack-old".parse().unwrap())
+        );
+        // Removed, it is revoked all the same; the other may go with it.
+        let end = logins.end(ending, Why::Removed).await.unwrap();
+        assert_eq!(end.state, api::SignInEndState::Ended);
+        assert!(
+            end.reason
+                .unwrap()
+                .contains("which user:alice/slack-old is of too"),
+        );
+        assert_eq!(*fake.revoked.lock().unwrap(), ["xoxp-0"]);
+    }
+
+    #[tokio::test]
+    async fn signing_in_again_ends_the_sign_in_replaced_unless_that_ends_the_new_one() {
+        let (logins, fake, policy) = logins(None).await;
+        let secret = crate::slack::tests::secret();
+        let first = hand_over(&logins, &fake, &start(&logins, "slack", &[])).await;
+        assert_eq!(first.replaced, None);
+        // Slack gives the same token again: nothing to end.
+        let same = stored_value(&policy, &secret);
+        let again = start(&logins, "slack", &[]);
+        let (code, state) = consent(&fake, &again);
+        *fake.same_token.lock().unwrap() = Some(same.clone());
+        let done = logins
+            .code(&again.id, &alice(), code, &state)
+            .await
+            .unwrap();
+        assert_eq!(done.state, api::SlackLoginState::Done, "{done:?}");
+        assert_eq!(done.replaced, None);
+        assert!(fake.revoked.lock().unwrap().is_empty());
+        // Another token of the same authorization: revoking the old one would end the new
+        // one, so it is not.
+        *fake.same_token.lock().unwrap() = None;
+        let done = hand_over(&logins, &fake, &start(&logins, "slack", &[])).await;
+        let replaced = done.replaced.unwrap();
+        assert_eq!(replaced.state, api::SignInEndState::Alive);
+        assert!(
+            replaced
+                .reason
+                .unwrap()
+                .contains("the sign-in replacing it is of it too")
+        );
+        assert!(fake.revoked.lock().unwrap().is_empty());
+        // Of another workspace: ended.
+        let before = stored_value(&policy, &secret);
+        *fake.answer.lock().unwrap() = Answer::OtherTeam;
+        let done = hand_over(&logins, &fake, &start(&logins, "slack", &[])).await;
+        assert_eq!(done.replaced.unwrap().state, api::SignInEndState::Ended);
+        assert_eq!(*fake.revoked.lock().unwrap(), [before]);
+    }
+
+    #[tokio::test]
+    async fn signing_in_again_with_rotation_revokes_the_user_token_kept_of_the_one_replaced() {
+        let (logins, fake, policy) = logins(None).await;
+        *fake.answer.lock().unwrap() = Answer::Rotating;
+        let first = hand_over(&logins, &fake, &start(&logins, "slack", &[])).await;
+        assert!(first.rotating);
+        let done = hand_over(&logins, &fake, &start(&logins, "slack", &[])).await;
+        let replaced = done.replaced.unwrap();
+        assert_eq!(replaced.state, api::SignInEndState::Lapsing);
+        assert_eq!(*fake.revoked.lock().unwrap(), ["xoxe.xoxp-slack-code-1"]);
+        // The new one's is kept, and serves.
+        let secret = crate::slack::tests::secret();
+        let (user, _) = stored(&policy, "user:alice/slack").unwrap();
+        let token = logins
+            .slack()
+            .user_token(&policy, &secret, &user)
+            .await
+            .unwrap();
+        assert_eq!(token.expose(), "xoxe.xoxp-slack-code-2");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_with_scopes_beyond_the_apps_says_which_and_how_to_sign_in() {
+        let (logins, fake, policy) = logins(None).await;
+        let login = start(&logins, "slack", &["search:read"]);
+        let code = fake.code_for("search:read,files:write");
+        let failed = logins
+            .code(&login.id, &alice(), code, &query(&login)["state"])
+            .await
+            .unwrap();
+        assert_eq!(failed.state, api::SlackLoginState::Failed);
+        let reason = failed.reason.unwrap();
+        assert!(
+            reason.starts_with(
+                "Slack gave the sign-in files:write besides, beyond the app's scopes (search:read, users:read, chat:write)"
+            ),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Add it to the app's scopes, or sign in again"),
+            "{reason}"
+        );
+        assert_eq!(*fake.revoked.lock().unwrap(), ["xoxp-slack-code-1"]);
+        assert!(stored(&policy, "user:alice/slack").is_none());
+        // Within the app's, more than asked for is kept, and said.
+        let login = start(&logins, "slack", &["search:read"]);
+        let code = fake.code_for("search:read,users:read");
+        let done = logins
+            .code(&login.id, &alice(), code, &query(&login)["state"])
+            .await
+            .unwrap();
+        assert_eq!(done.state, api::SlackLoginState::Done, "{done:?}");
+        assert_eq!(done.scopes, ["search:read", "users:read"]);
+        assert_eq!(done.extra, ["users:read"]);
     }
 
     #[test]

@@ -448,13 +448,20 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
                     },
                 )
                 .await?;
-            Ok(format!(
-                "stored {}/{} ({}, {})\n",
+            let done = format!(
+                "stored {}/{} ({}, {})",
                 stored.owner,
                 stored.name,
                 stored.kind,
                 handed_out(stored.readable)
-            ))
+            );
+            Ok(match &stored.replaced {
+                Some(end) => format!(
+                    "{done}; the Slack sign-in it replaced {}\n",
+                    slack_ending(end)
+                ),
+                None => format!("{done}\n"),
+            })
         }
         SecretCommand::Conceal { name, owner } => {
             let owner = owner_or_me(&client, owner).await?;
@@ -866,13 +873,23 @@ fn forgot(deleted: &api::DeletedSecret) -> String {
             "forgot {id} and the tokens ProxyBox kept of it; {}\n",
             end.reason.as_deref().unwrap_or("for no reason given")
         ),
-        // With token rotation, what lasts is said as ProxyBox says it.
-        (Some(end), Some("slack-user")) if end.state == api::SignInEndState::Lapsing => format!(
-            "forgot {id}; {}\n",
-            end.reason.as_deref().unwrap_or("for no reason given")
-        ),
+        (Some(end), Some("slack-user")) => {
+            format!("forgot {id}; the sign-in {}\n", slack_ending(end))
+        }
         (Some(end), _) => format!("forgot {id}; the sign-in {}\n", ending(end)),
         (None, _) => format!("forgot {id}\n"),
+    }
+}
+
+/// How ending a Slack sign-in went, after "the sign-in": what ProxyBox says of it, which for
+/// one with token rotation is what lasts, and for one ended, what may go with it.
+pub(crate) fn slack_ending(end: &api::SignInEnd) -> String {
+    let reason = end.reason.as_deref().unwrap_or("for no reason given");
+    match (end.state, &end.reason) {
+        (api::SignInEndState::Ended, None) => "is ended on Slack".to_owned(),
+        (api::SignInEndState::Ended, Some(reason)) => format!("is ended on Slack; {reason}"),
+        (api::SignInEndState::Lapsing, _) => format!("is forgotten: {reason}"),
+        (api::SignInEndState::Alive, _) => format!("is not ended on Slack: {reason}"),
     }
 }
 
@@ -950,6 +967,7 @@ mod tests {
                 updated_by: "alice".into(),
                 readable: true,
                 public_key: None,
+                replaced: None,
             },
             api::OwnedSecret {
                 owner: "group:ops".into(),
@@ -960,6 +978,7 @@ mod tests {
                 updated_by: "carol".into(),
                 readable: false,
                 public_key: None,
+                replaced: None,
             },
         ];
         assert_eq!(
@@ -1165,7 +1184,21 @@ mod tests {
                 api::SignInEndState::Lapsing,
                 Some("the refresh token is forgotten, and a user token lapses within 12 hours")
             )),
-            "forgot user:alice/slack; the refresh token is forgotten, and a user token lapses within 12 hours\n"
+            "forgot user:alice/slack; the sign-in is forgotten: the refresh token is forgotten, and a user token lapses within 12 hours\n"
+        );
+        assert_eq!(
+            forgot(&slack(
+                api::SignInEndState::Ended,
+                Some("user:alice/slack-old may stop working")
+            )),
+            "forgot user:alice/slack; the sign-in is ended on Slack; user:alice/slack-old may stop working\n"
+        );
+        assert_eq!(
+            forgot(&slack(
+                api::SignInEndState::Alive,
+                Some("user:alice/slack-too holds the same user token")
+            )),
+            "forgot user:alice/slack; the sign-in is not ended on Slack: user:alice/slack-too holds the same user token\n"
         );
         // A Google sign-in says Google.
         assert_eq!(

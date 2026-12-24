@@ -5,10 +5,9 @@
 //! own: no set lends it to an environment, and it is never handed out. Its `scopes` are user
 //! scopes (`search:read`), the most a sign-in asks for; a sign-in asks for no bot scope.
 //!
-//! Slack sends the browser back to an `https://` redirect URL, and the person pastes the
-//! address it ended up at. Slack takes a plain `http://localhost` redirect only for a sign-in
-//! with PKCE, from an app that has PKCE turned on, and ProxyBox's sign-in is the app's own,
-//! with the client secret, without PKCE.
+//! ProxyBox requires an `https://` redirect URL: Slack sends the browser back there, and the
+//! person pastes the address it ended up at. The sign-in is the app's own, with the client
+//! secret, without PKCE; nothing waits on the person's machine.
 //!
 //! The `slack-user` kind: a person signed in through such an app. The value is the user token
 //! Slack gave, which lasts until it is revoked; or, where the app has token rotation turned
@@ -259,8 +258,8 @@ fn parse_scope(text: &str) -> Result<String, SlackError> {
     Ok(scope.to_owned())
 }
 
-/// A redirect URL the person pastes from: `https://<host>/<path>`, which Slack takes from
-/// every app.
+/// A redirect URL the person pastes from: `https://<host>/<path>`, the only kind ProxyBox
+/// takes.
 fn parse_redirect_uri(text: &str) -> Result<String, SlackError> {
     let uri = text.trim();
     let refused = |why: &str| SlackError::RedirectUri {
@@ -269,7 +268,7 @@ fn parse_redirect_uri(text: &str) -> Result<String, SlackError> {
     };
     let Some(rest) = uri.strip_prefix("https://") else {
         return Err(refused(
-            "Slack sends the browser back over HTTPS, and to plain http://localhost only for a sign-in with PKCE, which ProxyBox's does not use",
+            "ProxyBox requires an https:// redirect URL, from which the person pastes the address the browser ends up at; nothing waits on the person's machine",
         ));
     };
     let (host, _) = rest.split_once('/').ok_or_else(|| refused("no path"))?;
@@ -379,7 +378,12 @@ mod tests {
             redirect_uri: Some("http://localhost:8765/callback".into()),
             ..config()
         });
-        assert!(loopback.to_string().contains("PKCE"), "{loopback}");
+        assert!(
+            loopback
+                .to_string()
+                .contains("ProxyBox requires an https://"),
+            "{loopback}"
+        );
         for team in ["acme", "U0123ABCDE", "T", "t0123abcde", "T0123-ABC"] {
             assert_eq!(
                 refused(SlackOauthAppConfig {

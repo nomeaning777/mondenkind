@@ -302,6 +302,7 @@ fn owned_view(secret: mondenkind_store::OwnedSecret) -> api::OwnedSecret {
         description: secret.spec.description,
         updated_at: secret.updated_at,
         updated_by: secret.updated_by.to_string(),
+        replaced: None,
     }
 }
 
@@ -312,7 +313,11 @@ const VALUE_LIMIT: usize = 64 * 1024;
 /// same name. Environments then holding a set that names it use it. Whether they may read
 /// its value is said here, with the value, and nowhere else.
 async fn store_owned_secret(
-    State(UserApiState { policy, .. }): State<UserApiState>,
+    State(UserApiState {
+        policy,
+        slack_logins,
+        ..
+    }): State<UserApiState>,
     person: Person,
     Path((owner, name)): Path<(String, String)>,
     Json(body): Json<api::StoreSecret>,
@@ -365,28 +370,45 @@ async fn store_owned_secret(
             kind.name()
         )));
     }
-    let mut policy = write(&policy);
-    let (owner, name) = kept(&policy, &person, &owner, &name)?;
-    let secret_ref = mondenkind_core::SecretRef::new(owner.clone(), name.clone());
-    let (nonce, sealed) = vault.seal(&secret_ref, value);
-    let secret = mondenkind_store::OwnedSecret {
-        owner,
-        name,
-        spec: mondenkind_store::SecretSpec {
-            kind,
-            source: mondenkind_store::SecretSource::Stored { nonce, sealed },
-            description: body.description.clone(),
-            readable: body.readable,
-        },
-        updated_at: Timestamp::now(),
-        updated_by: person.user.clone(),
+    let (secret, secret_ref, replaced) = {
+        let mut policy = write(&policy);
+        let (owner, name) = kept(&policy, &person, &owner, &name)?;
+        let secret_ref = mondenkind_core::SecretRef::new(owner.clone(), name.clone());
+        let (nonce, sealed) = vault.seal(&secret_ref, value);
+        let secret = mondenkind_store::OwnedSecret {
+            owner,
+            name,
+            spec: mondenkind_store::SecretSpec {
+                kind,
+                source: mondenkind_store::SecretSource::Stored { nonce, sealed },
+                description: body.description.clone(),
+                readable: body.readable,
+            },
+            updated_at: Timestamp::now(),
+            updated_by: person.user.clone(),
+        };
+        // A Slack sign-in stored over is ended once the new value is stored, unless the new
+        // value is its token.
+        let before = crate::slack_login::sign_in_at(&policy, &secret_ref);
+        policy.put_owned_secret(secret.clone())?;
+        let slack = slack_logins.slack();
+        let replaced = before.map(|before| {
+            let kept = slack.forget(&secret_ref, &before.2);
+            crate::slack_login::ending(&policy, slack, &secret_ref, before, kept)
+        });
+        (secret, secret_ref, replaced)
     };
-    policy.put_owned_secret(secret.clone())?;
     info!(
         secret = %secret_ref, kind = secret.spec.kind.name(), readable = secret.spec.readable,
         by = %person.user, login = %person.login, device = %person.device, "owner's secret stored"
     );
-    Ok(Json(owned_view(secret)))
+    let mut view = owned_view(secret);
+    if let Some(replaced) = replaced {
+        view.replaced = slack_logins
+            .end(replaced, crate::slack_login::Why::Replaced)
+            .await;
+    }
+    Ok(Json(view))
 }
 
 /// Makes an SSH key for `owner`, as `person`, and keeps it as their secret: the private key
@@ -576,10 +598,11 @@ async fn delete_owned_secret(
                 format!("{owner} stored no secret {name}"),
             ));
         }
-        // Read once it is gone: another sign-in of the person's left with the same user token.
-        let slack = slack.map(|(user, value)| {
-            let shared = crate::slack_login::shared_with(&policy, &owner, &user);
-            (user, value, shared)
+        // Its kept user token goes under the lock it went under, so that none of a sign-in
+        // stored there since goes with it; what else holds its token is read once it is gone.
+        let slack = slack.map(|before| {
+            let kept = slack_logins.slack().forget(&secret, &before.2);
+            crate::slack_login::ending(&policy, slack_logins.slack(), &secret, before, kept)
         });
         break (signed_in, google, slack, kind);
     };
@@ -587,7 +610,6 @@ async fn delete_owned_secret(
     drop(held);
     // Gone from the policy, a sign-in or an App makes no token any more; what is kept goes.
     pagerduty_logins.pagerduty().forget(&secret);
-    let slack_kept = slack_logins.slack().forget(&secret);
     info!(%secret, by = %person.user, "owner's secret deleted");
     let (sign_in, kind) = match (signed_in, google, slack, kind) {
         (Some((user, refresh)), _, _, _) => (
@@ -598,12 +620,10 @@ async fn delete_owned_secret(
             Some(google_logins.end(&secret, refresh).await),
             Some("google-user"),
         ),
-        (None, None, Some((user, value, shared)), _) => (
-            Some(
-                slack_logins
-                    .end(&secret, &user, value, slack_kept, shared)
-                    .await,
-            ),
+        (None, None, Some(ending), _) => (
+            slack_logins
+                .end(ending, crate::slack_login::Why::Removed)
+                .await,
             Some("slack-user"),
         ),
         (None, None, None, Some(mondenkind_store::SecretKind::PagerdutyUser(_))) => (
@@ -2669,6 +2689,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_distinct_values_under_two_names() {
+        use crate::slack::tests::{CLIENT_ID, CLIENT_SECRET, REDIRECT, fake_slack, stored_value};
+        use crate::slack_login::tests::consent;
+        crate::secrets::test_vault();
+        let (fake, base) = fake_slack().await;
+        let (router, policy) =
+            router_talking_to_slack(Arc::new(crate::slack::tests::test_slack(base))).await;
+        let app = json!({
+            "kind":"slack-oauth-app","value":CLIENT_SECRET,
+            "config":{"client_id":CLIENT_ID,"scopes":["search:read"],"redirect_uri":REDIRECT}
+        });
+        let (status, _) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/group:ops/slack-login",
+            Some(app),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for name in ["slack-old", "slack"] {
+            let request = json!({"app":"group:ops/slack-login","name":name});
+            let (_, started) =
+                call(&router, LAPTOP, "POST", "/v1/slack/logins", Some(request)).await;
+            let started: api::SlackLogin = serde_json::from_value(started).unwrap();
+            let (code, state) = consent(&fake, &started);
+            let path = format!("/v1/slack/logins/{}/code", started.id);
+            let (_, done) = call(
+                &router,
+                LAPTOP,
+                "POST",
+                &path,
+                Some(json!({"code":code,"state":state})),
+            )
+            .await;
+            assert_eq!(done["state"], "done");
+        }
+        let first = stored_value(&policy, &"user:alice/slack-old".parse().unwrap());
+        let second = stored_value(&policy, &"user:alice/slack".parse().unwrap());
+        assert!(first != second);
+        for name in ["slack", "slack-old"] {
+            let path = format!("/v1/secrets/user:alice/{name}");
+            let (status, _) = call(&router, LAPTOP, "DELETE", &path, None).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let revoked = fake.revoked.lock().unwrap();
+        assert!(revoked.contains(&second), "newer token did not get revoked");
+        assert!(revoked.contains(&first), "older token did not get revoked");
+    }
+
+    #[tokio::test]
+    async fn plain_put_over_slack() {
+        use crate::slack::tests::{fake_slack, secret, store, user};
+        crate::secrets::test_vault();
+        let (fake, base) = fake_slack().await;
+        let slack = Arc::new(crate::slack::tests::test_slack(base));
+        let (router, policy) = router_talking_to_slack(slack).await;
+        store(
+            &policy,
+            &secret(),
+            mondenkind_store::SecretKind::SlackUser(user(false)),
+            "xoxp-example",
+        );
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/user:alice/slack",
+            Some(json!({"value":"new"})),
+        )
+        .await;
+        assert!(
+            !status.is_success() || !fake.revoked.lock().unwrap().is_empty(),
+            "PUT silently replaced a slack sign-in"
+        );
+        // The answer says how ending it went; storing its very token ends nothing.
+        assert_eq!(json["replaced"]["state"], "ended", "{json}");
+        assert_eq!(*fake.revoked.lock().unwrap(), ["xoxp-example"]);
+        store(
+            &policy,
+            &secret(),
+            mondenkind_store::SecretKind::SlackUser(user(false)),
+            "xoxp-again",
+        );
+        let (status, json) = call(
+            &router,
+            LAPTOP,
+            "PUT",
+            "/v1/secrets/user:alice/slack",
+            Some(json!({"value":"xoxp-again"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(json.get("replaced").is_none(), "{json}");
+        assert_eq!(*fake.revoked.lock().unwrap(), ["xoxp-example"]);
+    }
+
+    #[tokio::test]
     async fn people_sign_in_to_slack_through_apps_they_or_their_groups_keep() {
         use crate::slack::tests::{CLIENT_ID, CLIENT_SECRET, REDIRECT, fake_slack};
         use crate::slack_login::tests::consent;
@@ -2696,7 +2814,7 @@ mod tests {
             ),
             (
                 app(json!({ "redirect_uri": "http://127.0.0.1:8765/callback" })),
-                "PKCE",
+                "ProxyBox requires an https://",
             ),
             (app(json!({ "client_id": "xoxb-1" })), "client ID"),
             (app(json!({ "team": "acme" })), "workspace's ID"),

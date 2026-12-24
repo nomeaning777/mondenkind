@@ -1,9 +1,8 @@
 //! `mondenkind user slack login`: signing in to Slack through a `slack-oauth-app`.
 //!
 //! ProxyBox starts the sign-in and gives the address to sign in at, and the app's redirect URL,
-//! an `https://` one: Slack sends the browser back to a plain `http://` address only for a
-//! sign-in with PKCE, which ProxyBox's does not use. So nothing waits here: the browser goes
-//! to Slack, Slack sends it back to that URL with a code, and the address it ended up at is
+//! which ProxyBox requires to be an `https://` one. So nothing waits here: the browser goes to
+//! Slack, Slack sends it back to that URL with a code, and the address it ended up at is
 //! pasted. The code goes to ProxyBox, which trades it for the person's user token and keeps
 //! the sign-in. No token passes through here.
 
@@ -62,6 +61,9 @@ pub async fn login(
             done.missing.join(", ")
         );
     }
+    if let Some(note) = more_than_asked(&done) {
+        eprintln!("mondenkind: {note}");
+    }
     if json {
         return Ok(format!(
             "{}\n",
@@ -101,18 +103,37 @@ async fn finish(
     }
 }
 
-/// Who signed in, and where it is kept.
+/// What the sign-in may do, when Slack gave more than was asked: what the person allowed the
+/// app before, which Slack keeps.
+fn more_than_asked(login: &api::SlackLogin) -> Option<String> {
+    (!login.extra.is_empty()).then(|| {
+        format!(
+            "Slack gave {} besides, which the person allowed the app before and Slack keeps; the sign-in may do {}",
+            login.extra.join(", "),
+            login.scopes.join(", ")
+        )
+    })
+}
+
+/// Who signed in, where it is kept, and how ending the sign-in it replaced went.
 fn signed_in(login: &api::SlackLogin) -> String {
     let rotating = if login.rotating {
         " (with token rotation: ProxyBox renews the user token every 12 hours)"
     } else {
         ""
     };
-    format!(
-        "signed in as {}; stored {}{rotating}\n",
+    let done = format!(
+        "signed in as {}; stored {}{rotating}",
         login.account.as_deref().unwrap_or("?"),
         login.secret
-    )
+    );
+    match &login.replaced {
+        Some(end) => format!(
+            "{done}; the sign-in it replaced {}\n",
+            crate::user::slack_ending(end)
+        ),
+        None => format!("{done}\n"),
+    }
 }
 
 #[cfg(test)]
@@ -130,8 +151,10 @@ mod tests {
             account: Some("U0123ABCDE on Acme".into()),
             scopes: vec!["search:read".into()],
             missing: vec![],
+            extra: vec![],
             rotating,
             reason: None,
+            replaced: None,
         }
     }
 
@@ -142,6 +165,26 @@ mod tests {
             "signed in as U0123ABCDE on Acme; stored user:alice/slack\n"
         );
         assert!(signed_in(&login(true)).contains("every 12 hours"));
+        assert_eq!(more_than_asked(&login(false)), None);
+        // More than asked for: what it may do is said.
+        let broader = api::SlackLogin {
+            scopes: vec!["search:read".into(), "files:read".into()],
+            extra: vec!["files:read".into()],
+            replaced: Some(api::SignInEnd {
+                state: api::SignInEndState::Ended,
+                reason: None,
+                service: api::SignInService::Slack,
+            }),
+            ..login(false)
+        };
+        assert_eq!(
+            more_than_asked(&broader).unwrap(),
+            "Slack gave files:read besides, which the person allowed the app before and Slack keeps; the sign-in may do search:read, files:read"
+        );
+        assert_eq!(
+            signed_in(&broader),
+            "signed in as U0123ABCDE on Acme; stored user:alice/slack; the sign-in it replaced is ended on Slack\n"
+        );
     }
 
     #[test]

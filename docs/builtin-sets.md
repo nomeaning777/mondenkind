@@ -218,9 +218,11 @@ permission_sets = ["builtin:pagerduty"] # sre's App, as the App
 ## Slack
 
 `builtin:slack` opens Slack's Web API (`slack.com`, `/api/**`), and on `files.slack.com`
-fetching the files people shared (`/files-pri/**`) and uploading (`/upload/v1/**`). It has
-ProxyBox put the owner's secret `slack` into the requests that carry the placeholder, as
-`Authorization: Bearer <token>`. Tools get the placeholder as `SLACK_TOKEN`:
+fetching the files people shared and their thumbnails (`/files-pri/**`, `/files-tmb/**`) and
+uploading (`/upload/v1/**`). It has ProxyBox put the owner's secret `slack` into the requests
+to the Web API and the fetches of files that carry the placeholder, as `Authorization: Bearer
+<token>`, there alone, whatever another set opens on the hosts; uploads go without it. Tools
+get the placeholder as `SLACK_TOKEN`:
 
 ```toml
 [users.alice]
