@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.8.0](https://github.com/nomeaning777/mondenkind/compare/v0.7.0...v0.8.0) (2026-12-24)
+
+
+### Features
+
+* a repository brings permission sets for its own local environment, used once trusted ([#87](https://github.com/nomeaning777/mondenkind/issues/87)) ([b8391d0](https://github.com/nomeaning777/mondenkind/commit/b8391d03f500e8c4ede01438cd244ff1ca9322f7))
+* **cli:** every local environment runs a script of its owner's, `provision` ([#84](https://github.com/nomeaning777/mondenkind/issues/84)) ([3b8dd4c](https://github.com/nomeaning777/mondenkind/commit/3b8dd4cc7386818441da121816f390bc89e95f64))
+* the default image of `mondenkind local` has mise, and `[tools]` puts more into it ([#86](https://github.com/nomeaning777/mondenkind/issues/86)) ([115d11f](https://github.com/nomeaning777/mondenkind/commit/115d11fa9564df3984fb5f6eaa06d77867f19d33))
+
+
+### Bug Fixes
+
+* the definitions grant a server on a private network by its address ([#89](https://github.com/nomeaning777/mondenkind/issues/89)) ([cbd99b1](https://github.com/nomeaning777/mondenkind/commit/cbd99b184879e9ea280e295cb2eadb41e88f2c83))
+
 ## [0.7.0](https://github.com/nomeaning777/mondenkind/compare/v0.6.0...v0.7.0) (2026-12-23)
 
 
