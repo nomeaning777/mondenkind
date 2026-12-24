@@ -42,6 +42,8 @@ pub mod resolve;
 pub mod secrets;
 pub mod service_accounts;
 pub mod skills;
+pub mod slack;
+pub mod slack_login;
 pub mod ssh;
 pub mod state;
 pub mod supplies;

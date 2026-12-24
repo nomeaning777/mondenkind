@@ -190,6 +190,17 @@ pagerduty login`), not you; tell them. A `401` from PagerDuty is passed
 on as it came: try once more a little later, as ProxyBox gets a new token for the next
 request. The Events API (`events.pagerduty.com`) takes a routing key, not this token.
 
+Slack's Web API (`builtin:slack`): ProxyBox puts the owner's token, most often their own user
+token from signing in, into requests to `slack.com/api/` and into fetches of shared files and
+their thumbnails from `files.slack.com`, and `mondenkind env` sets
+`SLACK_TOKEN=mondenkind-injected`. Send it as `Authorization: Bearer $SLACK_TOKEN`, never in a
+form's `token` field, where ProxyBox does not replace it. Upload to the address
+`files.getUploadURLExternal` gives without it: an upload that carries it is refused. Whatever is
+done with it is done as that person in Slack: post only what the task asks for. A `502` that
+says to sign in again is for the user to do on their own device (`mondenkind user slack
+login`), not you; tell them. An answer `{"ok": false, "error": "token_revoked"}` (or
+`invalid_auth`) means the same.
+
 A set you request may carry secrets (the listing names them); you can also ask for one
 directly with `--secret NAME`, where a bare name means the environment owner's. When two
 groups provide a secret of the same name, use the full name shown by `secret list`, such as

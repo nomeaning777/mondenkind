@@ -181,7 +181,7 @@ async fn proxybox_with(prepare: impl FnOnce(&Store)) -> World {
         nodes: None,
         jwt: None,
         github_logins: Arc::new(crate::github_login::Logins::new(policy.clone(), github)),
-        // Nothing listens there: no test here reaches Google, nor PagerDuty.
+        // Nothing listens there: no test here reaches Google, PagerDuty or Slack.
         google_logins: Arc::new(crate::google_login::Logins::new(
             policy.clone(),
             Arc::new(crate::google::tests::test_google(
@@ -191,6 +191,12 @@ async fn proxybox_with(prepare: impl FnOnce(&Store)) -> World {
         pagerduty_logins: Arc::new(crate::pagerduty_login::Logins::new(
             policy.clone(),
             Arc::new(crate::pagerduty::tests::test_pagerduty(
+                "http://127.0.0.1:9".to_owned(),
+            )),
+        )),
+        slack_logins: Arc::new(crate::slack_login::Logins::new(
+            policy.clone(),
+            Arc::new(crate::slack::tests::test_slack(
                 "http://127.0.0.1:9".to_owned(),
             )),
         )),

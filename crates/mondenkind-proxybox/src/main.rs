@@ -235,6 +235,8 @@ enum Error {
     Google(#[from] mondenkind_proxybox::google::GoogleError),
     #[error("PagerDuty client: {0}")]
     Pagerduty(#[from] mondenkind_proxybox::pagerduty::PagerdutyError),
+    #[error("Slack sign-in client: {0}")]
+    SlackSignIn(#[from] mondenkind_proxybox::slack::SlackError),
     #[error("MCP relay: {0}")]
     Mcp(#[from] mondenkind_proxybox::mcp::RelayError),
     #[error("cannot set up the Warpgate client: {0}")]
@@ -968,6 +970,7 @@ async fn run(
     let pagerduty = Arc::new(mondenkind_proxybox::pagerduty::Pagerduty::new(
         origins.clone(),
     )?);
+    let slack = Arc::new(mondenkind_proxybox::slack::Slack::new(origins.clone())?);
     // Asks the cluster ProxyBox runs in for the first token it wants, and not before.
     let service_accounts =
         Arc::new(mondenkind_proxybox::service_accounts::ServiceAccounts::in_cluster());
@@ -996,6 +999,7 @@ async fn run(
         handler
             .with_google(google.clone())
             .with_pagerduty(pagerduty.clone())
+            .with_slack(slack.clone())
             .with_service_accounts(service_accounts.clone())
             .with_cloudsql(cloudsql.clone())
             .with_tls(tls, github.clone())
@@ -1159,6 +1163,7 @@ async fn run(
             .with_env_log(env_log.clone())
             .with_google(google.clone())
             .with_pagerduty(pagerduty.clone())
+            .with_slack(slack.clone())
             .with_service_accounts(service_accounts.clone());
             match &jwt {
                 Some(jwt) => injector.with_jwt(jwt.clone()),
@@ -1335,6 +1340,10 @@ async fn run(
                 pagerduty_logins: Arc::new(mondenkind_proxybox::pagerduty_login::Logins::new(
                     policy.clone(),
                     pagerduty.clone(),
+                )),
+                slack_logins: Arc::new(mondenkind_proxybox::slack_login::Logins::new(
+                    policy.clone(),
+                    slack.clone(),
                 )),
                 environment_names: environment_names.clone(),
                 egresses: egresses.clone(),

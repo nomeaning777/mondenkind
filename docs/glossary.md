@@ -91,14 +91,16 @@ lent by no set), `github-user` (a person's **sign-in**, tokens acting as them mi
 it, narrowed the same way), `google-oauth-client` (a Google OAuth client people sign in
 through, lent by no set), `google-user` (a person's sign-in to Google, access tokens acting as
 them made from it), `pagerduty-app` (a PagerDuty Scoped OAuth App: its own tokens, narrowed by
-a scope to some of its permissions, and people sign in through it) and `pagerduty-user` (a
-person's sign-in to PagerDuty). Its value is in a file the definitions name, read only when
-used, or **stored by its owner** through the user API (`mondenkind user secret put`), sealed
-with ProxyBox's key. A secret is **injected**: put into requests to named hosts and headers
-by ProxyBox, so that the environment never sees it and tools get a **placeholder**
-(`mondenkind-injected`) instead. Only a secret marked **readable** is also **handed out**
-(`mondenkind secret get`, or to one command with `mondenkind secret exec`; recorded). An
-owner says so when storing a value, and can afterwards only take it back.
+a scope to some of its permissions, and people sign in through it), `pagerduty-user` (a
+person's sign-in to PagerDuty), `slack-oauth-app` (a Slack app people sign in through, lent by
+no set) and `slack-user` (a person's sign-in to Slack, their user token). Its value is in a
+file the definitions name, read only when used, or **stored by its owner** through the user
+API (`mondenkind user secret put`), sealed with ProxyBox's key. A secret is **injected**: put
+into requests to named hosts and headers by ProxyBox, so that the environment never sees it
+and tools get a **placeholder** (`mondenkind-injected`) instead. Only a secret marked
+**readable** is also **handed out** (`mondenkind secret get`, or to one command with
+`mondenkind secret exec`; recorded). An owner says so when storing a value, and can
+afterwards only take it back.
 
 **Temporary secret** (`mondenkind request --temporary-secret`) — A secret an environment
 declares in a request, under a name beginning with `temporary-`, saying where ProxyBox puts
@@ -118,7 +120,9 @@ it, and ends it on GitHub or Google when it is removed or replaced (`docs/secret
 sign-in to PagerDuty (`mondenkind user pagerduty login`) goes through a `pagerduty-app` in
 the person's browser, and is kept as their `pagerduty-user`; PagerDuty cannot revoke a
 token, so removing it forgets what ProxyBox kept, and the tokens already given lapse within
-a day.
+a day. A sign-in to Slack (`mondenkind user slack login`) goes through a `slack-oauth-app` in
+the person's browser, and is kept as their `slack-user`: the user token Slack gave, or with
+token rotation the refresh token; removing it revokes the token on Slack.
 
 **Injection** — A rule of a set: this secret, on these hosts, in this header, in this
 format, optionally only on these paths. Hosts a secret is injected into are **intercepted**.
@@ -141,7 +145,7 @@ the token ProxyBox keeps in its state (`admin.token`).
 `gitconfig`, `secret`, `mcp`, `gcp`, `jwt`, `ssh`, `skill`, `ca`, `relay`, `watch`, `setup`. `mondenkind setup`
 makes a machine an environment from one bootstrap line. People run `mondenkind user` from
 their own devices, on the user API: the secrets they keep, the values of temporary secrets
-they give, signing in to GitHub, Google and PagerDuty, and revoking approvals.
+they give, signing in to GitHub, Google, PagerDuty and Slack, and revoking approvals.
 
 **Audit trail** — What ProxyBox keeps in its store of decisions (who, through what),
 definitions applied (what each set gained or lost), secrets read and put into requests, and
