@@ -17,16 +17,49 @@ pub fn is_public_address(address: IpAddr) -> bool {
     }
 }
 
-/// A `tcp` access that names an address which is not public, and so is not reached: to be
-/// refused where it is written, in definitions and in requests, rather than do nothing.
+/// An address a `tcp` access names that is not taken where it is written: refused there, in
+/// the definitions or in a request, rather than do nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{0} is not a public address, and only those are reached")]
-pub struct NotPublic(pub Ipv4Addr);
+pub enum AddressRefused {
+    /// Neither on the internet nor on a private network: this host, link-local addresses (a
+    /// cloud's metadata service among them), carrier-grade NAT, ProxyBox's own range and the
+    /// like. Nothing grants it.
+    #[error(
+        "{0} is neither a public address nor one on a private network (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16), and is never reached"
+    )]
+    NeverReached(Ipv4Addr),
+    /// On a private network, asked for: the definitions alone grant such an address.
+    #[error(
+        "{0} is on a private network, which only the definitions grant; it is not asked for, and the administrator is the one to grant it in a permission set"
+    )]
+    Private(Ipv4Addr),
+}
 
-/// Checks that the address `access` names, if it names one, is public.
-pub fn check_tcp_address(access: &mondenkind_core::TcpAccess) -> Result<(), NotPublic> {
+/// Checks the address a `tcp` access of the definitions names, if it names one: public, or
+/// on a private network, where the administrator is the one to say a server is reached.
+pub fn check_declared_tcp_address(
+    access: &mondenkind_core::TcpAccess,
+) -> Result<(), AddressRefused> {
     match access.address() {
-        Some(address) if !is_public_v4(address) => Err(NotPublic(address)),
+        Some(address)
+            if !is_public_v4(address) && !mondenkind_core::on_a_private_network(address) =>
+        {
+            Err(AddressRefused::NeverReached(address))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Checks the address a `tcp` access asked for names, if it names one: public alone. The
+/// environment's request, and its owner's approval, do not open a private network.
+pub fn check_requested_tcp_address(
+    access: &mondenkind_core::TcpAccess,
+) -> Result<(), AddressRefused> {
+    check_declared_tcp_address(access)?;
+    match access.address() {
+        Some(address) if mondenkind_core::on_a_private_network(address) => {
+            Err(AddressRefused::Private(address))
+        }
         _ => Ok(()),
     }
 }
@@ -126,21 +159,36 @@ mod tests {
         assert!(is_public_address(ip("::ffff:1.1.1.1")));
     }
     #[test]
-    fn a_tcp_access_names_no_private_address() {
-        let check = |host: &str| {
-            check_tcp_address(
-                &mondenkind_core::TcpAccess::from_parts(host, &["1337".to_owned()]).unwrap(),
+    fn a_tcp_access_names_a_public_address_or_in_the_definitions_a_private_one() {
+        let access = |host: &str| {
+            mondenkind_core::TcpAccess::from_parts(host, &["1337".to_owned()]).unwrap()
+        };
+        let both = |host: &str| {
+            (
+                check_declared_tcp_address(&access(host)),
+                check_requested_tcp_address(&access(host)),
             )
         };
-        assert_eq!(check("93.184.216.34"), Ok(()));
+        assert_eq!(both("93.184.216.34"), (Ok(()), Ok(())));
         // What a name resolves to is looked at when it is.
-        assert_eq!(check("db.example.net"), Ok(()));
-        for address in ["10.0.0.5", "127.0.0.1", "169.254.169.254", "198.18.0.1"] {
+        assert_eq!(both("db.example.net"), (Ok(()), Ok(())));
+        for address in ["10.0.0.5", "172.16.0.1", "192.168.10.5"] {
+            let ip = address.parse().unwrap();
             assert_eq!(
-                check(address),
-                Err(NotPublic(address.parse().unwrap())),
+                both(address),
+                (Ok(()), Err(AddressRefused::Private(ip))),
                 "{address}"
             );
+        }
+        for address in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "198.18.0.1",
+            "100.64.0.1",
+            "192.0.2.1",
+        ] {
+            let refused = Err(AddressRefused::NeverReached(address.parse().unwrap()));
+            assert_eq!(both(address), (refused, refused), "{address}");
         }
     }
 }

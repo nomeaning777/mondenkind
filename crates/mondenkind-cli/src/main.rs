@@ -2372,6 +2372,7 @@ mod tests {
             tcp_addresses: "198.18.0.0/16".into(),
             tcp_transparent_port: None,
             cloudsql_port: None,
+            private_tcp: Vec::new(),
         };
         // The user name on the forward proxy, or the egress's own port.
         let variables = egress_variables(&setup, &egress("jp", true, true, None)).unwrap();

@@ -994,9 +994,9 @@ fn reached_at(headers: &axum::http::HeaderMap) -> Result<(String, u16), ApiError
     ))
 }
 
-/// What the environment needs to set itself up: ProxyBox's listeners as reached, and the
-/// git hosts to rewrite (github.com, and the GitHub Enterprise Servers of the Apps its
-/// principals declare).
+/// What the environment needs to set itself up: ProxyBox's listeners as reached, the git
+/// hosts to rewrite (github.com, and the GitHub Enterprise Servers of the Apps its principals
+/// declare), and the addresses on private networks the definitions grant it over raw TCP.
 async fn setup(
     State(ApiState {
         policy,
@@ -1008,10 +1008,18 @@ async fn setup(
     headers: axum::http::HeaderMap,
 ) -> ApiResult<api::Setup> {
     let (host, api_port) = reached_at(&headers)?;
-    {
+    let private_tcp = {
         let policy = read(&policy);
-        identify(&policy, peer.ip())?;
-    }
+        let environment = identify(&policy, peer.ip())?;
+        policy
+            .private_tcp_addresses(environment, Timestamp::now())
+            .into_iter()
+            .map(|(address, ports)| api::PrivateTcp {
+                address,
+                ports: ports.parts(),
+            })
+            .collect()
+    };
     // A few megabytes per build, read at each machine's setup (at boot, mostly).
     let cli_sha256 = tokio::task::spawn_blocking(move || crate::dist::digests(&dist_dir))
         .await
@@ -1028,6 +1036,7 @@ async fn setup(
         tcp_addresses: listeners.tcp_addresses.clone(),
         tcp_transparent_port: listeners.tcp_transparent,
         cloudsql_port: listeners.cloudsql,
+        private_tcp,
     }))
 }
 
@@ -2464,7 +2473,7 @@ fn requested_item(
         api::RequestedItem::Permission(api::Permission::Tcp { domain, ports }) => {
             let access = mondenkind_core::TcpAccess::from_parts(domain, ports)
                 .map_err(|e| ApiError::invalid(format!("tcp {domain:?}: {e}")))?;
-            crate::check_tcp_address(&access)
+            crate::check_requested_tcp_address(&access)
                 .map_err(|e| ApiError::invalid(format!("tcp: {e}")))?;
             RequestedItem::Permission(Permission::Tcp(access))
         }
@@ -3129,6 +3138,66 @@ mod tests {
         let (status, body) = call(router, DEV_IP, "GET", "/v1/ca", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body, Value::String(authority.certificate_pem().to_owned()));
+    }
+
+    /// The setup lists the addresses on private networks that the definitions grant the
+    /// environment that asks, or let it ask for, so that its rules lead those to the relay;
+    /// another environment's are not its own to know.
+    #[tokio::test]
+    async fn setup_lists_the_private_addresses_the_definitions_grant_the_environment() {
+        let definitions = crate::definitions::DefinitionsFile::parse(
+            r#"
+[permission_sets.tool]
+tcp = [{ domain = "192.168.10.5", ports = [8888] }, { domain = "93.184.216.34", ports = [1337] }]
+
+[permission_sets.lab]
+tcp = [{ domain = "10.1.2.3", ports = [22, "6000-6010"] }]
+
+[permission_sets.theirs]
+tcp = [{ domain = "172.16.0.9", ports = [5432] }]
+
+[users.alice]
+permission_sets = ["tool"]
+requestable_permission_sets = ["lab"]
+
+[users.bob]
+permission_sets = ["theirs"]
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["10.0.0.5/32"]
+"#,
+        )
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+        let policy =
+            crate::state::shared_in_memory_with(definitions.policy().unwrap(), definitions);
+        let mut request = Request::builder()
+            .method("GET")
+            .uri("/v1/setup")
+            .header("host", "10.43.0.53:8080")
+            .body(Body::empty())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((DEV_IP, 40000))));
+        let response = environment_router(state(&policy))
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let json: Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            json["private_tcp"],
+            json!([
+                {"address": "10.1.2.3", "ports": ["22", "6000-6010"]},
+                {"address": "192.168.10.5", "ports": ["8888"]},
+            ]),
+            "{json}"
+        );
     }
 
     #[tokio::test]
@@ -8627,10 +8696,21 @@ func main() {
         assert_eq!(status, StatusCode::OK, "{json}");
         assert!(!allowed());
 
-        // What could never be reached is not put to the approver.
+        // What could never be reached is not put to the approver, and neither is an address
+        // on a private network, which the definitions alone grant.
         for (host, why) in [
-            ("10.0.0.7", "10.0.0.7 is not a public address"),
-            ("127.0.0.1", "127.0.0.1 is not a public address"),
+            (
+                "10.0.0.7",
+                "10.0.0.7 is on a private network, which only the definitions grant",
+            ),
+            (
+                "192.168.10.5",
+                "192.168.10.5 is on a private network, which only the definitions grant",
+            ),
+            (
+                "127.0.0.1",
+                "127.0.0.1 is neither a public address nor one on a private network",
+            ),
             ("2606:4700::1111", "an IPv6 address cannot be granted"),
         ] {
             let (status, json) = env(

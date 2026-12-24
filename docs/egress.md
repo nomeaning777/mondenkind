@@ -55,6 +55,9 @@ What does not change:
 - **Names on the tailnet** (under its split DNS suffixes) are reached from the
   environment's own tailnet node as before (`docs/tailscale.md`), whatever its egress.
 - **Other environments** are reached as before (`docs/environments.md`).
+- **An address on a private network** that a `tcp` rule of the definitions names
+  (`docs/tcp.md`) is reached over the host's network as before: it is ProxyBox's network,
+  not the internet.
 - **A Cloud SQL instance's private address** (`docs/cloudsql.md`), one the Admin API says
   is `PRIVATE`, is reached over the host's network as before, whatever its range: it is the
   instance's VPC, not the internet. Its public address, one it says is `PRIMARY`, goes out

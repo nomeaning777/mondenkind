@@ -1932,7 +1932,10 @@ impl Policy {
 
     /// The grant that lets `environment` open a raw TCP connection to `address` on `port` now:
     /// a `tcp` grant for that very address. No grant for names answers here, whatever the
-    /// names resolve to.
+    /// names resolve to. An address on a private network takes a grant the definitions
+    /// declare ([`Grant::is_declared`]): the address asked for by itself grants nothing
+    /// there, approved or not, so that no request opens a private network that the
+    /// administrator did not.
     pub fn tcp_address_decision(
         &self,
         environment: &EnvironmentId,
@@ -1943,7 +1946,9 @@ impl Policy {
         let Some(environment) = self.environment(environment) else {
             return Decision::Deny(DenyReason::UnknownEnvironment);
         };
+        let declared_only = crate::on_a_private_network(address);
         self.effective_grants(environment, now)
+            .filter(|grant| !declared_only || grant.is_declared())
             .find(|grant| {
                 grant
                     .permission
@@ -1951,6 +1956,45 @@ impl Policy {
                     .is_some_and(|access| access.allows_address(address, port))
             })
             .map_or(Decision::Deny(DenyReason::NoMatchingGrant), Decision::Allow)
+    }
+
+    /// The addresses on private networks that the definitions grant `environment` over raw
+    /// TCP now, or let it ask for through a set, each with every port of it they name: where
+    /// an environment that is not behind ProxyBox leads connections to it, which decides on
+    /// each as ever ([`tcp_address_decision`](Self::tcp_address_decision)). An address asked
+    /// for by itself is none of them.
+    pub fn private_tcp_addresses(
+        &self,
+        environment: &IsolatedEnvironment,
+        now: Timestamp,
+    ) -> BTreeMap<Ipv4Addr, crate::Ports> {
+        let held: Vec<Permission> = self
+            .effective_grants(environment, now)
+            .filter(Grant::is_declared)
+            .map(|grant| grant.permission)
+            .collect();
+        let offered = self
+            .requestable_sets(environment)
+            .flat_map(|set| set.permissions.iter());
+        let mut parts: BTreeMap<Ipv4Addr, Vec<String>> = BTreeMap::new();
+        for access in held.iter().chain(offered).filter_map(Permission::tcp) {
+            if let Some(address) = access
+                .address()
+                .filter(|address| crate::on_a_private_network(*address))
+            {
+                parts
+                    .entry(address)
+                    .or_default()
+                    .extend(access.ports.parts());
+            }
+        }
+        parts
+            .into_iter()
+            .map(|(address, parts)| {
+                let ports = crate::Ports::parse(&parts).expect("the parts of ports that parsed");
+                (address, ports)
+            })
+            .collect()
     }
 
     /// The grant under which `environment` may look the environment `other` up by name now:
@@ -4486,6 +4530,146 @@ mod tests {
         assert!(allowed(&policy, asked, 31337, now()));
         assert!(!allowed(&policy, asked, 1337, now()));
         assert!(!allowed(&policy, asked, 31337, end));
+    }
+
+    /// An address on a private network is granted by the definitions alone: by a set held,
+    /// or by one asked for and approved, as the set says it. The address asked for by
+    /// itself grants nothing, approved or not: the environment's request and its owner's
+    /// approval do not open a private network, which the administrator's definitions
+    /// alone do.
+    #[test]
+    fn an_address_on_a_private_network_is_granted_by_the_definitions_alone() {
+        let tcp = |host: &str| {
+            Permission::Tcp(crate::TcpAccess::from_parts(host, &["8888".to_owned()]).unwrap())
+        };
+        let (held, offered, asked) = (
+            Ipv4Addr::new(192, 168, 10, 5),
+            Ipv4Addr::new(10, 1, 2, 3),
+            Ipv4Addr::new(172, 16, 0, 9),
+        );
+        let sets = vec![
+            PermissionSet::new(set_id("tool"), vec![tcp("192.168.10.5")]),
+            PermissionSet::new(set_id("lab"), vec![tcp("10.1.2.3")]),
+        ];
+        let mut dev = IsolatedEnvironment::new(env_id("dev"), user("alice"));
+        dev.addresses.insert("10.0.0.5/32".parse().unwrap());
+        let mut policy = Policy::new(
+            sets,
+            BTreeMap::from([(
+                user("alice"),
+                Attachment {
+                    granted: vec![set_id("tool")],
+                    requestable: vec![set_id("lab")],
+                    selectable: Vec::new(),
+                },
+            )]),
+            vec![dev.clone()],
+        )
+        .unwrap();
+        let allowed = |policy: &Policy, address| {
+            policy
+                .tcp_address_decision(&dev.id, address, 8888, now())
+                .is_allowed()
+        };
+        assert!(allowed(&policy, held));
+        assert!(!allowed(&policy, offered));
+        assert!(!allowed(&policy, asked));
+
+        // The set that names it, asked for and approved.
+        policy
+            .submit_request(request(
+                "r1",
+                "dev",
+                vec![RequestedItem::Set(set_id("lab"))],
+            ))
+            .unwrap();
+        policy
+            .approve_request(&request_id("r1"), &alice(), now(), None)
+            .unwrap();
+        assert!(allowed(&policy, offered));
+
+        // The address by itself, as an older ProxyBox took it in a request.
+        policy
+            .submit_request(request(
+                "r2",
+                "dev",
+                vec![RequestedItem::Permission(tcp("172.16.0.9"))],
+            ))
+            .unwrap();
+        policy
+            .approve_request(&request_id("r2"), &alice(), now(), None)
+            .unwrap();
+        assert!(!allowed(&policy, asked));
+        // Where connections are to be led: what the sets name, held or offered, with their
+        // ports; not the address asked for by itself, nor public ones.
+        let listed: Vec<(Ipv4Addr, String)> = policy
+            .private_tcp_addresses(&dev, now())
+            .into_iter()
+            .map(|(address, ports)| (address, ports.to_string()))
+            .collect();
+        assert_eq!(
+            listed,
+            [(offered, "8888".to_owned()), (held, "8888".to_owned())]
+        );
+    }
+
+    #[test]
+    fn the_private_addresses_listed_are_those_of_the_sets_with_their_ports_merged() {
+        let tcp = |host: &str, ports: &[&str]| {
+            Permission::Tcp(
+                crate::TcpAccess::from_parts(
+                    host,
+                    &ports.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>(),
+                )
+                .unwrap(),
+            )
+        };
+        let sets = vec![
+            PermissionSet::new(
+                set_id("tool"),
+                vec![
+                    tcp("192.168.10.5", &["8888"]),
+                    tcp("93.184.216.34", &["1337"]),
+                    tcp("db.example.net", &["5432"]),
+                ],
+            ),
+            PermissionSet::new(set_id("more"), vec![tcp("192.168.10.5", &["22", "8889"])]),
+            PermissionSet::new(set_id("bobs"), vec![tcp("10.9.9.9", &["22"])]),
+        ];
+        let mut dev = IsolatedEnvironment::new(env_id("dev"), user("alice"));
+        dev.addresses.insert("10.0.0.5/32".parse().unwrap());
+        let policy = Policy::new(
+            sets,
+            BTreeMap::from([
+                (
+                    user("alice"),
+                    Attachment {
+                        granted: vec![set_id("tool")],
+                        requestable: vec![set_id("more")],
+                        selectable: Vec::new(),
+                    },
+                ),
+                (
+                    user("bob"),
+                    Attachment {
+                        granted: vec![set_id("bobs")],
+                        requestable: Vec::new(),
+                        selectable: Vec::new(),
+                    },
+                ),
+            ]),
+            vec![dev.clone()],
+        )
+        .unwrap();
+        let listed: Vec<(Ipv4Addr, String)> = policy
+            .private_tcp_addresses(&dev, now())
+            .into_iter()
+            .map(|(address, ports)| (address, ports.to_string()))
+            .collect();
+        assert_eq!(
+            listed,
+            [(Ipv4Addr::new(192, 168, 10, 5), "22,8888-8889".to_owned())]
+        );
     }
 
     /// `dev`, alice's: the set `staging` held, and `prod-db` (which gives `staging` too) and

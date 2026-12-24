@@ -252,7 +252,10 @@ and idempotently:
   forward proxy for it; ProxyBox knows the name the address stands for and decides on it and
   the port. Connections to any public address go the same way, on every port but 80 and 443,
   so that a server granted by its address (`tcp` again) is reached, and any other is refused
-  by ProxyBox, which notes it for `mondenkind env-log`. Private addresses are left alone.
+  by ProxyBox, which notes it for `mondenkind env-log`. Private addresses are left alone on
+  those ports, with two exceptions: an address that the definitions grant the VM, or let it
+  ask for, goes to the relay on the ports granted; and Cloud SQL's port goes there at any
+  address, where ProxyBox carries Cloud SQL.
   `docs/tcp.md` has the whole picture.
 - **git** has what the permission sets declare (`gitconfig`, such as SSH remotes rewritten
   to HTTPS, since HTTPS is what passes through ProxyBox and gets the tokens): the user's
