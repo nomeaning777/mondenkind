@@ -9,7 +9,7 @@ use jiff::SignedDuration;
 use mondenkind_core::{
     Attachment, DomainMatcher, EgressName, EnvironmentId, GroupId, IsolatedEnvironment,
     McpServerId, Permission, PermissionSet, PermissionSetId, Policy, PolicyError, Principal,
-    SecretName, UserId,
+    RequestRule, RequestRuleName, SecretName, UserId,
 };
 use rusqlite::{Connection, Transaction, params};
 
@@ -77,6 +77,8 @@ pub struct Definitions {
     /// Kubernetes namespaces whose workloads labelled as environments belong to a principal;
     /// the `kubernetes` subcommand makes environments of them.
     pub kubernetes_namespaces: BTreeMap<String, BTreeSet<Principal>>,
+    /// The request rules, in the order the definitions write them.
+    pub request_rules: Vec<RequestRule>,
 }
 
 /// An environment's node on the tailnet: how the environment is reached from there.
@@ -385,7 +387,8 @@ pub(crate) fn replace(
     definitions: &Definitions,
 ) -> Result<(), StoreError> {
     transaction.execute_batch(
-        "DELETE FROM kubernetes_principals;
+        "DELETE FROM request_rules;
+         DELETE FROM kubernetes_principals;
          DELETE FROM mcp_servers;
          DELETE FROM environment_forwards;
          DELETE FROM environment_nodes;
@@ -616,7 +619,75 @@ pub(crate) fn replace(
             )?;
         }
     }
+    for (position, rule) in definitions.request_rules.iter().enumerate() {
+        let hosts: Vec<String> = rule.hosts.iter().map(ToString::to_string).collect();
+        let owners: Option<Vec<String>> = rule
+            .owners
+            .as_ref()
+            .map(|owners| owners.iter().map(ToString::to_string).collect());
+        transaction.execute(
+            "INSERT INTO request_rules (name, position, hosts, inspector, mode, owners, max_body)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                rule.name.as_str(),
+                position as i64,
+                serde_json::to_string(&hosts).expect("plain data"),
+                rule.inspector.as_str(),
+                rule.mode.as_str(),
+                owners.map(|owners| serde_json::to_string(&owners).expect("plain data")),
+                rule.max_body as i64,
+            ],
+        )?;
+    }
     Ok(())
+}
+
+/// A request rule from its row.
+fn request_rule_from_row(
+    name: &str,
+    hosts: &str,
+    inspector: &str,
+    mode: &str,
+    owners: Option<&str>,
+    max_body: i64,
+) -> Result<RequestRule, StoreError> {
+    const TABLE: &str = "request_rules";
+    let bad = |what: String| corrupt(TABLE, format!("rule {name:?}: {what}"));
+    let hosts: Vec<String> =
+        serde_json::from_str(hosts).map_err(|e| bad(format!("hosts {hosts:?}: {e}")))?;
+    let hosts = hosts
+        .iter()
+        .map(|host| {
+            host.parse::<DomainMatcher>()
+                .map_err(|e| bad(format!("host {host:?}: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let owners = match owners {
+        None => None,
+        Some(text) => {
+            let owners: Vec<String> =
+                serde_json::from_str(text).map_err(|e| bad(format!("owners {text:?}: {e}")))?;
+            Some(
+                owners
+                    .iter()
+                    .map(|owner| {
+                        owner
+                            .parse::<Principal>()
+                            .map_err(|e| bad(format!("owner {owner:?}: {e}")))
+                    })
+                    .collect::<Result<BTreeSet<_>, _>>()?,
+            )
+        }
+    };
+    RequestRule::new(
+        id::<RequestRuleName>(TABLE, name)?,
+        hosts,
+        inspector.parse().map_err(|e| bad(format!("{e}")))?,
+        mode.parse().map_err(|e| bad(format!("{e}")))?,
+        owners,
+        u64::try_from(max_body).map_err(|_| bad(format!("max_body {max_body}")))?,
+    )
+    .map_err(|e| bad(e.to_string()))
 }
 
 // ---- reading ----
@@ -1068,6 +1139,34 @@ pub(crate) fn read(connection: &mut Connection) -> Result<Definitions, StoreErro
         }
     }
 
+    {
+        let mut statement = transaction.prepare(
+            "SELECT name, hosts, inspector, mode, owners, max_body FROM request_rules
+             ORDER BY position",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (name, hosts, inspector, mode, owners, max_body) = row?;
+            definitions.request_rules.push(request_rule_from_row(
+                &name,
+                &hosts,
+                &inspector,
+                &mode,
+                owners.as_deref(),
+                max_body,
+            )?);
+        }
+    }
+
     transaction.commit()?;
     Ok(definitions)
 }
@@ -1352,6 +1451,34 @@ mod tests {
                     )]),
                 ),
             ]),
+            // Out of the order of their names, which the order they are read in must not be.
+            request_rules: vec![
+                RequestRule::new(
+                    RequestRuleName::new("openai").unwrap(),
+                    vec![
+                        "api.openai.com".parse().unwrap(),
+                        "*.chatgpt.com".parse().unwrap(),
+                        "regex:chat(gpt)?\\.com".parse().unwrap(),
+                    ],
+                    mondenkind_core::Inspector::OpenAi,
+                    mondenkind_core::RuleMode::Observe,
+                    Some(BTreeSet::from([
+                        Principal::User(user("alice")),
+                        Principal::Group(mondenkind_core::GroupId::new("infra").unwrap()),
+                    ])),
+                    1024 * 1024,
+                )
+                .unwrap(),
+                RequestRule::new(
+                    RequestRuleName::new("anthropic").unwrap(),
+                    vec!["api.anthropic.com".parse().unwrap()],
+                    mondenkind_core::Inspector::Anthropic,
+                    mondenkind_core::RuleMode::Enforce,
+                    None,
+                    mondenkind_core::DEFAULT_MAX_BODY,
+                )
+                .unwrap(),
+            ],
             contacts: BTreeMap::from([(
                 user("alice"),
                 Contacts::from([("slack".to_owned(), "U0ALICE".to_owned())]),
@@ -1450,6 +1577,7 @@ mod tests {
         assert_eq!(read.nodes, written.nodes);
         assert_eq!(read.egress, written.egress);
         assert_eq!(read.kubernetes_namespaces, written.kubernetes_namespaces);
+        assert_eq!(read.request_rules, written.request_rules);
         assert_eq!(
             read.permission_sets[0].permissions[0].to_string(),
             "mcp context7 get-library-docs"

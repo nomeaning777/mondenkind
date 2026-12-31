@@ -976,11 +976,23 @@ async fn run(
     // What the forward proxy learns of Cloud SQL instances' addresses serves the transparent
     // listeners too, and the other way round.
     let cloudsql = Arc::new(mondenkind_proxybox::cloudsql::Addresses::new());
+    // Both proxies take the same turns for the bodies request rules judge, and keep their
+    // tunnels together, for those a rule comes to apply to to be cut.
+    let body_slots = Arc::new(mondenkind_proxybox::inspect::BodySlots::default());
+    let tunnels = Arc::new(mondenkind_proxybox::request_rules::Tunnels::default());
+    tokio::spawn(
+        mondenkind_proxybox::request_rules::cut_tunnels_as_rules_change(
+            policy.clone(),
+            tunnels.clone(),
+        ),
+    );
     let connect_handler = |tls| {
         let mut handler = PolicyConnectHandler::with_origins(policy.clone(), origins.clone())
             .with_environment_names(environment_names.clone())
             .with_upstreams(upstreams.clone())
-            .with_env_log(env_log.clone());
+            .with_env_log(env_log.clone())
+            .with_body_slots(body_slots.clone())
+            .with_tunnels(tunnels.clone());
         if let Some(nodes) = &environment_nodes {
             handler = handler.with_environment_nodes(nodes.clone());
         }

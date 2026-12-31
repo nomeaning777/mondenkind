@@ -2911,6 +2911,7 @@ mod tests {
                 ),
             ]),
             egress: BTreeMap::new(),
+            request_rules: Vec::new(),
         };
         let policy = definitions.policy().unwrap();
         (

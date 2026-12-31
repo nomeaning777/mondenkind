@@ -828,6 +828,60 @@ async fn exec_switches_to_websocket_or_spdy_with_the_owners_token_and_is_relayed
 }
 
 #[tokio::test]
+async fn a_switched_connection_is_cut_once_a_request_rule_comes_to_apply_to_its_host() {
+    use crate::service_accounts::ServiceAccounts;
+    use crate::service_accounts::tests::FakeIssuer;
+
+    let (cluster, ca) = crate::upstreams::tests::authority_file();
+    let origin = origin(&cluster, Some(exec_endpoint())).await;
+    let accounts = Arc::new(ServiceAccounts::new(Arc::new(FakeIssuer::new())));
+    let shared = Arc::new(Mutex::new(None));
+    let proxy = proxy_with(
+        &kube_with_account(),
+        upstreams(&ca, "upgrade = true\n"),
+        origin.address,
+        |handler, policy| {
+            let tunnels = Arc::new(crate::request_rules::Tunnels::default());
+            tokio::spawn(crate::request_rules::cut_tunnels_as_rules_change(
+                policy.clone(),
+                tunnels.clone(),
+            ));
+            *shared.lock().unwrap() = Some(policy);
+            handler
+                .with_service_accounts(accounts)
+                .with_tunnels(tunnels)
+        },
+    )
+    .await;
+    let policy = shared.lock().unwrap().take().unwrap();
+    let (head, mut stream) = exec(&proxy, "websocket").await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    stream.write_all(b"ls\n").await.unwrap();
+    let mut echoed = [0; 3];
+    timeout(IO, stream.read_exact(&mut echoed))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // A rule comes to look into the API server's requests: what was switched before is
+    // nothing it sees, and goes.
+    let ruled = format!(
+        "{}\n[[request_rules]]\nname = \"kube\"\nhosts = [\"{KUBE}\"]\ninspect = \"builtin:openai\"\nmode = \"observe\"\nowners = [\"user:alice\"]\n",
+        kube_with_account()
+    );
+    let definitions = crate::definitions::DefinitionsFile::parse(&ruled)
+        .unwrap()
+        .into_definitions()
+        .unwrap();
+    crate::state::write(&policy)
+        .replace_definitions(definitions, mondenkind_store::Via::AdminApi, None)
+        .unwrap();
+    let mut rest = Vec::new();
+    let ended = timeout(IO, stream.read_to_end(&mut rest)).await;
+    assert!(ended.is_ok(), "the switched connection was not cut");
+}
+
+#[tokio::test]
 async fn without_upgrade_a_request_to_switch_goes_on_as_an_ordinary_one() {
     let (cluster, ca) = crate::upstreams::tests::authority_file();
     let origin = origin(&cluster, Some(exec_endpoint())).await;

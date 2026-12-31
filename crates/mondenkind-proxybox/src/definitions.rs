@@ -134,6 +134,14 @@
 //! # every connection to the internet goes out through this egress, or fails; a set of the
 //! # environment's must give it (`egress`)
 //! egress = "jp"
+//!
+//! [[request_rules]]                # a check on top of the grants (docs/request-rules.md):
+//! name = "openai"                  # the requests to these hosts are looked into, whatever
+//! hosts = ["api.openai.com", "chatgpt.com", "*.chatgpt.com"]   # grants them, and those
+//! inspect = "builtin:openai"       # that have the service fetch on its own side refused
+//! mode = "observe"                 # off, observe (noted, let through) or enforce
+//! owners = ["user:alice"]          # the environments' owners; every one when left out
+//! max_body = "32MiB"               # the most of a body read; 32 MiB when left out
 //! ```
 //!
 //! A domain is matched exactly, unless it starts with `*.`, which also matches every name below
@@ -508,6 +516,33 @@ pub enum DefinitionsError {
         #[source]
         source: mondenkind_core::InjectionError,
     },
+    #[error("request rule name {0:?}: {1}")]
+    RequestRuleName(String, #[source] mondenkind_core::IdError),
+    #[error("request rule {0}: two rules have the name")]
+    DuplicateRequestRule(String),
+    #[error("request rule {rule}: {source}")]
+    RequestRule {
+        rule: String,
+        #[source]
+        source: mondenkind_core::RequestRuleError,
+    },
+    #[error("request rule {rule}: host {host:?}: {source}")]
+    RequestRuleHost {
+        rule: String,
+        host: String,
+        #[source]
+        source: DomainMatcherError,
+    },
+    #[error("request rule {rule}: owner {owner:?}: {reason}")]
+    RequestRuleOwner {
+        rule: String,
+        owner: String,
+        reason: &'static str,
+    },
+    #[error(
+        "request rule {rule}: max_body {value:?} is not a size: write bytes, or a number with B, KiB, MiB or GiB (\"32MiB\")"
+    )]
+    RequestRuleSize { rule: String, value: String },
     /// The definitions do not fit together: a reference to an unknown set, overlapping
     /// environment addresses, and so on.
     #[error(transparent)]
@@ -528,6 +563,36 @@ pub struct DefinitionsFile {
     pub groups: BTreeMap<String, GroupConfig>,
     #[serde(default)]
     pub environments: BTreeMap<String, EnvironmentConfig>,
+    /// Checks that requests to some hosts get beyond the grants, in the order written.
+    #[serde(default)]
+    pub request_rules: Vec<RequestRuleConfig>,
+}
+
+/// A request rule, as written (`[[request_rules]]`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestRuleConfig {
+    pub name: String,
+    /// Domain matchers, as `domains` takes them.
+    pub hosts: Vec<String>,
+    /// The built-in inspector: `builtin:openai`, `builtin:anthropic`.
+    pub inspect: String,
+    /// `off`, `observe` or `enforce`; to be written, so that nobody is surprised by either.
+    pub mode: String,
+    /// `user:<name>` and `group:<name>`; every environment when left out.
+    #[serde(default)]
+    pub owners: Option<Vec<String>>,
+    /// Bytes, or a size with a unit (`"32MiB"`).
+    #[serde(default)]
+    pub max_body: Option<SizeConfig>,
+}
+
+/// A size, in bytes or with a binary unit.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum SizeConfig {
+    Bytes(u64),
+    Text(String),
 }
 
 /// What a set kept from one version of the definitions to the next lets through more or
@@ -1383,6 +1448,7 @@ impl DefinitionsFile {
                 }
             }
         }
+        let request_rules = request_rules(self.request_rules, &attachments)?;
         let definitions = Definitions {
             permission_sets,
             attachments,
@@ -1396,6 +1462,7 @@ impl DefinitionsFile {
             nodes,
             kubernetes_namespaces,
             egress,
+            request_rules,
         };
         definitions.policy()?;
         definitions.check_scopes()?;
@@ -2424,6 +2491,104 @@ fn forwards(
         .collect()
 }
 
+/// The request rules as written, checked: names of their own, hosts as `domains` takes them,
+/// owners the definitions declare. `principals` are every user and group declared.
+fn request_rules(
+    written: Vec<RequestRuleConfig>,
+    principals: &BTreeMap<Principal, Attachment>,
+) -> Result<Vec<mondenkind_core::RequestRule>, DefinitionsError> {
+    let mut names = BTreeSet::new();
+    let mut rules = Vec::new();
+    for rule in written {
+        let name = mondenkind_core::RequestRuleName::new(&rule.name)
+            .map_err(|e| DefinitionsError::RequestRuleName(rule.name.clone(), e))?;
+        if !names.insert(name.clone()) {
+            return Err(DefinitionsError::DuplicateRequestRule(rule.name));
+        }
+        let of_rule = |source| DefinitionsError::RequestRule {
+            rule: rule.name.clone(),
+            source,
+        };
+        let hosts = rule
+            .hosts
+            .iter()
+            .map(|host| {
+                host.parse::<DomainMatcher>()
+                    .map_err(|source| DefinitionsError::RequestRuleHost {
+                        rule: rule.name.clone(),
+                        host: host.clone(),
+                        source,
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let owners = match &rule.owners {
+            None => None,
+            Some(owners) => Some(
+                owners
+                    .iter()
+                    .map(|owner| {
+                        let refused = |reason| DefinitionsError::RequestRuleOwner {
+                            rule: rule.name.clone(),
+                            owner: owner.clone(),
+                            reason,
+                        };
+                        let principal = principal(owner)
+                            .ok_or_else(|| refused("write user:<name> or group:<name>"))?;
+                        if !principals.contains_key(&principal) {
+                            return Err(refused("the definitions declare no such user or group"));
+                        }
+                        Ok(principal)
+                    })
+                    .collect::<Result<BTreeSet<_>, _>>()?,
+            ),
+        };
+        let max_body = match &rule.max_body {
+            None => mondenkind_core::DEFAULT_MAX_BODY,
+            Some(size) => size_in_bytes(size).ok_or_else(|| DefinitionsError::RequestRuleSize {
+                rule: rule.name.clone(),
+                value: match size {
+                    SizeConfig::Bytes(bytes) => bytes.to_string(),
+                    SizeConfig::Text(text) => text.clone(),
+                },
+            })?,
+        };
+        rules.push(
+            mondenkind_core::RequestRule::new(
+                name,
+                hosts,
+                rule.inspect.parse().map_err(of_rule)?,
+                rule.mode.parse().map_err(of_rule)?,
+                owners,
+                max_body,
+            )
+            .map_err(of_rule)?,
+        );
+    }
+    Ok(rules)
+}
+
+/// A size in bytes: a number of them, or a number with `B`, `KiB`, `MiB` or `GiB`, a space
+/// between the two or not.
+fn size_in_bytes(size: &SizeConfig) -> Option<u64> {
+    let text = match size {
+        SizeConfig::Bytes(bytes) => return Some(*bytes),
+        SizeConfig::Text(text) => text.trim(),
+    };
+    let digits = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let (number, unit) = text.split_at(digits);
+    let number: u64 = number.parse().ok()?;
+    let unit = match unit.trim_start() {
+        "" | "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        _ => return None,
+    };
+    number.checked_mul(unit)
+}
+
 /// Parses `user:<name>` or `group:<name>`, the form [`Principal`] displays as.
 fn principal(value: &str) -> Option<Principal> {
     let (kind, name) = value.split_once(':')?;
@@ -2599,6 +2764,110 @@ permission_sets = ["web"]
         match policy.check_domain(&env.id, &name(domain), Timestamp::now()) {
             Decision::Allow(grant) => Some(grant.provenance),
             Decision::Deny(_) => None,
+        }
+    }
+
+    #[test]
+    fn request_rules_are_read_in_order_and_checked() {
+        use mondenkind_core::{Inspector, RuleMode};
+
+        let rules = |rules: &str| {
+            definitions(&format!(
+                "[users.alice]\n[groups.infra]\nmembers = [\"alice\"]\n{rules}"
+            ))
+        };
+        let read = rules(
+            r#"
+[[request_rules]]
+name = "openai"
+hosts = ["api.openai.com", "*.chatgpt.com"]
+inspect = "builtin:openai"
+mode = "observe"
+owners = ["user:alice", "group:infra"]
+max_body = "16 MiB"
+
+[[request_rules]]
+name = "anthropic"
+hosts = ["api.anthropic.com"]
+inspect = "builtin:anthropic"
+mode = "enforce"
+max_body = 1048576
+"#,
+        )
+        .unwrap()
+        .request_rules;
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].name.as_str(), "openai");
+        assert_eq!(read[0].inspector, Inspector::OpenAi);
+        assert_eq!(read[0].mode, RuleMode::Observe);
+        assert_eq!(read[0].max_body, 16 << 20);
+        assert_eq!(read[0].owners.as_ref().map(BTreeSet::len), Some(2));
+        assert!(read[0].covers_host(&DomainName::parse("chatgpt.com").unwrap()));
+        assert!(read[0].covers_host(&DomainName::parse("ab.chatgpt.com").unwrap()));
+        assert!(!read[0].covers_host(&DomainName::parse("api.anthropic.com").unwrap()));
+        assert_eq!(read[1].inspector, Inspector::Anthropic);
+        assert_eq!(read[1].mode, RuleMode::Enforce);
+        assert_eq!(read[1].owners, None);
+        assert_eq!(read[1].max_body, 1 << 20);
+        // Left out, the most read of a body is 32 MiB.
+        let read = rules(
+            "[[request_rules]]\nname = \"r\"\nhosts = [\"api.openai.com\"]\ninspect = \"builtin:openai\"\nmode = \"off\"\n",
+        )
+        .unwrap()
+        .request_rules;
+        assert_eq!(read[0].max_body, 32 << 20);
+        assert_eq!(read[0].mode, RuleMode::Off);
+
+        for (written, expected) in [
+            (
+                "name = \"r\"\nhosts = [\"api.openai.com\"]\ninspect = \"builtin:openai\"\nmode = \"enforce\"\n[[request_rules]]\nname = \"r\"\nhosts = [\"api.openai.com\"]\ninspect = \"builtin:openai\"\nmode = \"enforce\"",
+                "two rules have the name",
+            ),
+            (
+                "name = \"r\"\nhosts = [\"api.openai.com\"]\ninspect = \"builtin:openai\"\nmode = \"enforce\"\nowners = [\"user:bob\"]",
+                "no such user or group",
+            ),
+            (
+                "name = \"r\"\nhosts = [\"api.openai.com\"]\ninspect = \"builtin:openai\"\nmode = \"enforce\"\nowners = [\"alice\"]",
+                "user:<name>",
+            ),
+            (
+                "name = \"r\"\nhosts = [\"api.openai.com\"]\ninspect = \"builtin:openai\"\nmode = \"enforce\"\nowners = []",
+                "owners",
+            ),
+            (
+                "name = \"r\"\nhosts = []\ninspect = \"builtin:openai\"\nmode = \"enforce\"",
+                "host",
+            ),
+            (
+                "name = \"r\"\nhosts = [\"api.openai.com\"]\ninspect = \"builtin:gemini\"\nmode = \"enforce\"",
+                "builtin:gemini",
+            ),
+            (
+                "name = \"r\"\nhosts = [\"api.openai.com\"]\ninspect = \"builtin:openai\"\nmode = \"strict\"",
+                "strict",
+            ),
+            (
+                "name = \"r\"\nhosts = [\"api.openai.com\"]\ninspect = \"builtin:openai\"\nmode = \"enforce\"\nmax_body = \"32MB\"",
+                "not a size",
+            ),
+            (
+                "name = \"r\"\nhosts = [\"api.openai.com\"]\ninspect = \"builtin:openai\"\nmode = \"enforce\"\nmax_body = \"1KiB\"",
+                "max_body",
+            ),
+            (
+                "name = \"r\"\nhosts = [\"api.openai.com\"]\ninspect = \"builtin:openai\"",
+                "mode",
+            ),
+            (
+                "name = \"Bad Name\"\nhosts = [\"api.openai.com\"]\ninspect = \"builtin:openai\"\nmode = \"enforce\"",
+                "Bad Name",
+            ),
+        ] {
+            let error = rules(&format!("[[request_rules]]\n{written}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{written}: {error}");
         }
     }
 
