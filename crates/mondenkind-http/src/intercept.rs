@@ -892,7 +892,9 @@ impl<H: ConnectHandler> Session<H> {
 /// The request body as it goes on: read whole and shown to the handler when it asked, else
 /// as it comes. One over the size the handler asked to see goes on unseen where the handler
 /// says so, the part read first. What the handler holds with the body
-/// ([`HeldWithBody`](crate::HeldWithBody)) is taken out of the request and goes with it.
+/// ([`HeldWithBody`](crate::HeldWithBody)) is taken out of the request and goes with it: until
+/// what was read of it is written and let go by the connection to the origin, and the rest
+/// has come.
 pub(crate) async fn request_body(
     requests: &dyn RequestHandler,
     peer: SocketAddr,
@@ -908,16 +910,81 @@ pub(crate) async fn request_body(
     match collect_up_to(body.boxed(), limit).await {
         Ok(bytes) => {
             requests.inspect_body(peer, host, parts, &bytes).await?;
-            Ok(holding(full(bytes), held))
+            Ok(in_frames(owned(bytes, held)))
         }
         Err(TooLarge::Over { read, rest }) => {
             requests.body_too_large(peer, host, parts, limit).await?;
+            let read = owned(read, held.clone());
             Ok(holding(prefixed(read, rest), held))
         }
         Err(TooLarge::Failed(error)) => Err(Rejection::new(
             http::StatusCode::BAD_REQUEST,
             format!("the request body could not be read: {error}"),
         )),
+    }
+}
+
+/// The most of a body read whole that goes in one frame. A connection takes a frame whole
+/// into its buffer, copied or not, and then no more than its buffer holds: the bytes of a
+/// body it holds beyond the frames are few.
+const FRAME: usize = 64 * 1024;
+
+/// `bytes` holding `held`: what any part of them still is anywhere, a frame in a
+/// connection's queue say, holds it, and it is let go with the last of them.
+fn owned(bytes: bytes::Bytes, held: Option<crate::HeldWithBody>) -> bytes::Bytes {
+    match held {
+        None => bytes,
+        Some(held) => bytes::Bytes::from_owner(Owned { bytes, _held: held }),
+    }
+}
+
+struct Owned {
+    bytes: bytes::Bytes,
+    _held: crate::HeldWithBody,
+}
+
+impl AsRef<[u8]> for Owned {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// `bytes` as a body, in frames of [`FRAME`] bytes at most, each a part of them.
+fn in_frames(bytes: bytes::Bytes) -> Body {
+    Frames { left: bytes }.boxed()
+}
+
+struct Frames {
+    left: bytes::Bytes,
+}
+
+impl Frames {
+    /// The next frame; the bytes left, once none are, are none of the ones split.
+    fn next(&mut self) -> Option<bytes::Bytes> {
+        (!self.left.is_empty()).then(|| {
+            let length = self.left.len().min(FRAME);
+            self.left.split_to(length)
+        })
+    }
+}
+
+impl hyper::body::Body for Frames {
+    type Data = bytes::Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        Poll::Ready(self.next().map(|data| Ok(hyper::body::Frame::data(data))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.left.is_empty()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(self.left.len() as u64)
     }
 }
 
@@ -963,17 +1030,17 @@ impl hyper::body::Body for Holding {
     }
 }
 
-/// `read`, then the rest of the body it was read from.
+/// `read`, in frames of [`FRAME`] bytes at most, then the rest of the body it was read from.
 fn prefixed(read: bytes::Bytes, rest: Body) -> Body {
     Prefixed {
-        read: Some(read),
+        read: Frames { left: read },
         rest,
     }
     .boxed()
 }
 
 struct Prefixed {
-    read: Option<bytes::Bytes>,
+    read: Frames,
     rest: Body,
 }
 
@@ -985,14 +1052,14 @@ impl hyper::body::Body for Prefixed {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-        if let Some(read) = self.read.take() {
+        if let Some(read) = self.read.next() {
             return Poll::Ready(Some(Ok(hyper::body::Frame::data(read))));
         }
         Pin::new(&mut self.rest).poll_frame(cx)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.read.is_none() && self.rest.is_end_stream()
+        self.read.left.is_empty() && self.rest.is_end_stream()
     }
 }
 
@@ -1173,6 +1240,93 @@ mod tests {
         let mut text = String::new();
         stream.read_to_string(&mut text).await.unwrap();
         assert_eq!(text, "hello world");
+    }
+
+    /// Counts itself let go.
+    struct Release(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Sends `body` over HTTP/1.1 to a peer that reads nothing for a while, then all of it:
+    /// how many times what was held with it had been let go before it read, and after.
+    async fn held_while_sent(
+        body: impl FnOnce(crate::HeldWithBody) -> Body,
+        length: usize,
+    ) -> (usize, usize, Vec<u8>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let released = Arc::new(AtomicUsize::new(0));
+        let body = body(crate::HeldWithBody(Arc::new(Release(released.clone()))));
+        let (near, mut far) = tokio::io::duplex(16 * 1024);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(near))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let request = Request::post("/")
+            .header(header::HOST, "origin.test")
+            .header(header::CONTENT_LENGTH, length)
+            .body(body)
+            .unwrap();
+        tokio::spawn(async move { sender.send_request(request).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before = released.load(Ordering::SeqCst);
+        let mut sent = Vec::new();
+        while !sent.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut byte = [0; 1];
+            far.read_exact(&mut byte).await.unwrap();
+            sent.push(byte[0]);
+        }
+        let mut body = vec![0; length];
+        far.read_exact(&mut body).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while released.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("what was held with the body was not let go once it was sent");
+        (before, released.load(Ordering::SeqCst), body)
+    }
+
+    #[tokio::test]
+    async fn what_is_held_with_a_body_lasts_until_the_body_is_sent() {
+        let large: bytes::Bytes = (0..4 * 1024 * 1024).map(|n| (n % 251) as u8).collect();
+        // Read whole: in frames, none of them larger than a connection is to take at once.
+        let read = large.clone();
+        let (before, after, sent) =
+            held_while_sent(|held| in_frames(owned(read, Some(held))), large.len()).await;
+        assert_eq!((before, after), (0, 1));
+        assert_eq!(sent, large);
+        let mut frames = Frames {
+            left: large.clone(),
+        };
+        let mut lengths = Vec::new();
+        while let Some(frame) = frames.next() {
+            lengths.push(frame.len());
+        }
+        assert_eq!(lengths.len(), large.len() / FRAME);
+        assert!(lengths.iter().all(|length| *length == FRAME));
+
+        // Over the size: what was read, then the rest as it comes.
+        let (read, rest) = (
+            large.slice(..3 * 1024 * 1024),
+            large.slice(3 * 1024 * 1024..),
+        );
+        let (before, after, sent) = held_while_sent(
+            |held| {
+                holding(
+                    prefixed(owned(read, Some(held.clone())), full(rest)),
+                    Some(held),
+                )
+            },
+            large.len(),
+        )
+        .await;
+        assert_eq!((before, after), (0, 1));
+        assert_eq!(sent, large);
     }
 
     #[test]
