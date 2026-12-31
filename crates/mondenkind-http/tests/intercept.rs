@@ -48,6 +48,8 @@ struct Checker {
     too_large: Mutex<Vec<usize>>,
     /// How many of the things it held with bodies were let go.
     released: Arc<AtomicUsize>,
+    /// The bodies of PATCHes shown to it, kept as a handler still looking at them would.
+    kept: Mutex<Vec<bytes::Bytes>>,
 }
 
 /// Counts itself let go.
@@ -103,11 +105,14 @@ impl RequestHandler for Checker {
         &self,
         _peer: SocketAddr,
         _host: &str,
-        _request: &http::request::Parts,
+        request: &http::request::Parts,
         body: &bytes::Bytes,
     ) -> Result<(), Rejection> {
         let text = String::from_utf8_lossy(body).into_owned();
         self.bodies.lock().unwrap().push(text.clone());
+        if request.method == http::Method::PATCH {
+            self.kept.lock().unwrap().push(body.clone());
+        }
         if text.contains("forbidden") {
             return Err(Rejection::new(StatusCode::FORBIDDEN, "that word"));
         }
@@ -405,6 +410,7 @@ async fn setup() -> Setup {
         upgrades: Mutex::new(Vec::new()),
         too_large: Mutex::new(Vec::new()),
         released: Arc::new(AtomicUsize::new(0)),
+        kept: Mutex::new(Vec::new()),
     });
     let interception = Interception {
         tls: proxy_ca.server_config().unwrap(),
@@ -870,14 +876,21 @@ async fn a_body_over_the_size_goes_on_unseen_where_the_handler_says_so() {
         *setup.checker.upgrades.lock().unwrap(),
         vec!["websocket".to_owned()]
     );
-    // What the handler held with each body is let go once the body has gone.
+    // What the handler held with each body is let go once the body has gone, and nothing
+    // of it is kept: the one over the size, that the handler did not look at.
     timeout(IO_TIMEOUT, async {
-        while setup.checker.released.load(Ordering::SeqCst) < 2 {
+        while setup.checker.released.load(Ordering::SeqCst) < 1 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("what was held with the bodies was not let go");
+    .expect("what was held with the body over the size was not let go");
+    // The one it looked at is held while the handler keeps what it was shown of it, as one
+    // still judging it would after the request is gone.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(setup.checker.released.load(Ordering::SeqCst), 1);
+    setup.checker.kept.lock().unwrap().clear();
+    assert_eq!(setup.checker.released.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

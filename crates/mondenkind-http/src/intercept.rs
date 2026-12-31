@@ -924,8 +924,8 @@ where
 /// as it comes. One over the size the handler asked to see goes on unseen where the handler
 /// says so, the part read first. What the handler holds with the body
 /// ([`HeldWithBody`](crate::HeldWithBody)) is taken out of the request and goes with it: until
-/// what was read of it is written and let go by the connection to the origin, and the rest
-/// has come.
+/// what was read of it is let go by the handler, that looked at it, and by the connection to
+/// the origin, that wrote it, and the rest has come.
 pub(crate) async fn request_body(
     requests: &dyn RequestHandler,
     peer: SocketAddr,
@@ -940,8 +940,11 @@ pub(crate) async fn request_body(
     };
     match collect_up_to(body.boxed(), limit).await {
         Ok(bytes) => {
+            // Held by the bytes from now on: by what the handler keeps of them too, while it
+            // looks at them, even once the request is gone.
+            let bytes = owned(bytes, held);
             requests.inspect_body(peer, host, parts, &bytes).await?;
-            Ok(in_frames(owned(bytes, held)))
+            Ok(in_frames(bytes))
         }
         Err(TooLarge::Over { read, rest }) => {
             requests.body_too_large(peer, host, parts, limit).await?;
