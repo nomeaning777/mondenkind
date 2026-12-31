@@ -869,17 +869,11 @@ impl<H: ConnectHandler> Session<H> {
                     return;
                 }
             };
-            let relayed = relay(TokioIo::new(client), TokioIo::new(origin), grace);
-            let outcome = match until {
-                None => relayed.await,
-                // Dropped, both sides close.
-                Some(until) => tokio::select! {
-                    outcome = relayed => outcome,
-                    () = until => {
-                        info!(%peer, %host, "switched connection ended by the handler");
-                        return;
-                    }
-                },
+            let Some(outcome) =
+                relay_until(TokioIo::new(client), TokioIo::new(origin), grace, until).await
+            else {
+                info!(%peer, %host, "switched connection ended by the handler");
+                return;
             };
             debug!(
                 %peer,
@@ -898,6 +892,31 @@ impl<H: ConnectHandler> Session<H> {
         );
         parts.headers.insert(header::UPGRADE, value(&chosen)?);
         Ok(Response::from_parts(parts, full(bytes::Bytes::new())))
+    }
+}
+
+/// Relays between `client` and `origin` as [`relay`] does, until `until` comes, if it does:
+/// then neither is written to again, and both are dropped, which closes them (None). The end
+/// is looked at first, each time either side has something: once it has come, nothing more
+/// goes either way.
+async fn relay_until<C, O>(
+    client: C,
+    origin: O,
+    grace: Duration,
+    until: Option<crate::SwitchedUntil>,
+) -> Option<crate::server::TunnelOutcome>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    O: AsyncRead + AsyncWrite + Unpin,
+{
+    let relayed = relay(client, origin, grace);
+    let Some(until) = until else {
+        return Some(relayed.await);
+    };
+    tokio::select! {
+        biased;
+        () = until => None,
+        outcome = relayed => Some(outcome),
     }
 }
 
@@ -1301,6 +1320,48 @@ mod tests {
         .await
         .expect("what was held with the body was not let go once it was sent");
         (before, released.load(Ordering::SeqCst), body)
+    }
+
+    #[tokio::test]
+    async fn once_a_switched_connection_is_to_end_nothing_more_goes() {
+        for _ in 0..100 {
+            let (client, mut client_far) = tokio::io::duplex(64);
+            let (origin, mut origin_far) = tokio::io::duplex(64);
+            // Bytes wait on both sides as the end comes.
+            tokio::io::AsyncWriteExt::write_all(&mut client_far, b"x")
+                .await
+                .unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut origin_far, b"y")
+                .await
+                .unwrap();
+            let ended: crate::SwitchedUntil = Box::pin(std::future::ready(()));
+            let outcome = relay_until(client, origin, Duration::from_secs(1), Some(ended)).await;
+            assert!(outcome.is_none());
+            let mut buf = [0; 1];
+            assert_eq!(origin_far.read(&mut buf).await.unwrap(), 0, "sent on");
+            assert_eq!(client_far.read(&mut buf).await.unwrap(), 0, "sent back");
+        }
+        // Until it comes, both ways.
+        let (client, mut client_far) = tokio::io::duplex(64);
+        let (origin, mut origin_far) = tokio::io::duplex(64);
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let until: crate::SwitchedUntil = Box::pin(async move {
+            let _ = ended.await;
+        });
+        let relayed = tokio::spawn(relay_until(
+            client,
+            origin,
+            Duration::from_secs(1),
+            Some(until),
+        ));
+        tokio::io::AsyncWriteExt::write_all(&mut client_far, b"ping")
+            .await
+            .unwrap();
+        let mut buf = [0; 4];
+        origin_far.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        end.send(()).unwrap();
+        assert!(relayed.await.unwrap().is_none());
     }
 
     #[tokio::test]

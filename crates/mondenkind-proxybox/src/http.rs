@@ -4295,7 +4295,9 @@ impl RequestHandler for PolicyRequestHandler {
     }
 
     /// Kept among the tunnels: cut when a request rule comes to apply to the host, and at
-    /// once if one does already, having come to since the switch was asked for.
+    /// once if one does already, having come to since the switch was asked for. One whose
+    /// environment is not known any more, or whose host is no name, cannot be kept, and is
+    /// ended at once: going on, it would be watched by nothing.
     fn switched_until(
         &self,
         peer: SocketAddr,
@@ -4303,10 +4305,11 @@ impl RequestHandler for PolicyRequestHandler {
         _request: &http::request::Parts,
         _protocol: &str,
     ) -> Option<mondenkind_http::SwitchedUntil> {
-        let environment = read(&self.policy)
-            .identify(peer.ip())
-            .map(|e| e.id.clone())?;
-        let name = DomainName::parse(host).ok()?;
+        let environment = read(&self.policy).identify(peer.ip()).map(|e| e.id.clone());
+        let (Some(environment), Ok(name)) = (environment, DomainName::parse(host)) else {
+            info!(%peer, %host, "ended a switched connection: its environment or host is not known");
+            return Some(Box::pin(std::future::ready(())));
+        };
         Some(self.tunnels.switched(&self.policy, environment, name))
     }
 }
