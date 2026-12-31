@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::uri::{PathAndQuery, Scheme};
-use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode, Uri, header};
+use http::{
+    HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri, header,
+};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -394,11 +396,13 @@ async fn forward<H: ConnectHandler>(
 /// Connects to `target` through the handler and sends `request` there; when the handler asks
 /// for the requests to be checked, this one is checked first.
 pub(crate) async fn forward_to<H: ConnectHandler>(
-    request: Request<Incoming>,
+    mut request: Request<Incoming>,
     target: Target,
     peer: SocketAddr,
     handler: Arc<H>,
 ) -> Result<Response<Body>, Rejection> {
+    // The host decided on is the one the request goes to, and the one the handler sees.
+    host_from_target(&mut request);
     match connect(&*handler, &target).await? {
         Connection::Tunnel(upstream) => {
             forward_over(request.map(BodyExt::boxed), target, peer, upstream).await
@@ -469,24 +473,13 @@ where
     });
 
     // The origin sees an origin-form request with the host it was addressed by.
-    let authority = request.uri().authority().cloned();
+    host_from_target(&mut request);
     let path = request
         .uri()
         .path_and_query()
         .cloned()
         .unwrap_or_else(|| PathAndQuery::from_static("/"));
     *request.uri_mut() = Uri::from(path);
-    if let Some(authority) = authority {
-        request
-            .headers_mut()
-            .entry(header::HOST)
-            .or_insert_with(|| {
-                authority
-                    .as_str()
-                    .parse()
-                    .expect("authority is a valid header")
-            });
-    }
     strip_hop_by_hop(request.headers_mut());
 
     let response = sender
@@ -497,6 +490,24 @@ where
     let (mut parts, body) = response.into_parts();
     strip_hop_by_hop(&mut parts.headers);
     Ok(Response::from_parts(parts, body.boxed()))
+}
+
+/// For a request in absolute form, `Host` as its URI says: the host and the port, never the
+/// user information, in place of whatever `Host` the client sent (RFC 9112 §3.2.2). The URI
+/// is what the proxy decided on and connects to; another `Host` would have the origin serve
+/// a host nobody decided on. A request in origin form keeps its `Host`, which it was decided
+/// by.
+fn host_from_target<B>(request: &mut Request<B>) {
+    let Some(authority) = request.uri().authority() else {
+        return;
+    };
+    let host = match authority.port() {
+        Some(port) => format!("{}:{}", authority.host(), port.as_str()),
+        None => authority.host().to_owned(),
+    };
+    let host =
+        HeaderValue::from_str(&host).expect("an authority's host and port are a valid header");
+    request.headers_mut().insert(header::HOST, host);
 }
 
 pub(crate) async fn connect<H: ConnectHandler>(
