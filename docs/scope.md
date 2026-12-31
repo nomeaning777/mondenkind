@@ -30,6 +30,21 @@ What an environment may do there is told by the claims its sets add, and the ser
 enforces them. A permission set the environment requests adds claims for a while, so a
 wider right, such as sending where it only reads, goes through the usual approval.
 
+## Checks that choose no credential
+
+ProxyBox also looks into what goes to some services without choosing a credential for them,
+when what it checks is where its own boundary is: what an environment reaches through the
+service. Request rules are this case ([request-rules.md](request-rules.md)): an AI service
+can fetch pages and call servers on its own side when a request asks, and ProxyBox refuses
+those requests to keep an environment to what its grants reach.
+
+What each service's API looks like is then ProxyBox's to know, in a built-in inspector
+(`builtin:openai`, `builtin:anthropic`) kept with its tests, rather than in conditions the
+definitions would write. A tool can be declared in several places in one body, and a
+condition written wrong would be a way around the check. The price is that ProxyBox must be
+updated when an API or its clients change. Such a check only refuses, on top of the grants;
+what a service lets a caller do once there is still the service's to enforce, as above.
+
 ## Two ends that need neither
 
 - **A credential that fits in a request header** is a secret ([secrets.md](secrets.md)).

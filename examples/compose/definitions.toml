@@ -230,3 +230,12 @@ description = "an Anthropic API key"
 [environments.sandbox]
 owner = "user:alice"
 addresses = ["10.90.0.10/32"]
+
+# The requests to the Claude API are looked into (docs/request-rules.md): what would have
+# Anthropic fetch pages or call servers on its own side, its web_fetch tool say, is noted in
+# ProxyBox's log while the rule observes, and refused once it enforces.
+[[request_rules]]
+name = "anthropic"
+hosts = ["api.anthropic.com"]
+inspect = "builtin:anthropic"
+mode = "observe"

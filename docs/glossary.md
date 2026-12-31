@@ -59,7 +59,8 @@ also be requested, and approved without expiry.
 **Grant** — A permission in force for an environment, with its **provenance**: static, from
 a granted set through a principal or a set chosen for the environment; or approved, from a
 permission request, until it expires. Decisions are allow-only: a thing is allowed when any grant covers it, refused
-otherwise, and nothing denies.
+otherwise, and nothing denies. What a grant allows may still be held to checks on top of it,
+which only refuse: the pinning of Google's credentials, and request rules.
 
 **Permission request** (`mondenkind request`) — What an environment asks for when a grant is
 missing: requestable sets, single permissions, secrets, GCP roles, MCP tools, for a
@@ -125,8 +126,16 @@ format, optionally only on these paths. Hosts a secret is injected into are **in
 
 **Interception** — ProxyBox opening a TLS connection to look at the requests inside, with a
 certificate from its own **CA**, which the environment trusts (`mondenkind ca install`).
-Hosts allowed only in part (`http`), hosts with injection and Google's pinned hosts are
-intercepted; hosts allowed whole (`domains`) are tunnelled untouched.
+Hosts allowed only in part (`http`), hosts with injection, Google's pinned hosts and the
+hosts of request rules are intercepted; other hosts allowed whole (`domains`) are tunnelled
+untouched.
+
+**Request rule** (`[[request_rules]]`) — A check of the definitions on top of the grants, for
+the environments of some owners and some hosts: one of ProxyBox's built-in inspectors
+(`builtin:openai`, `builtin:anthropic`) looks into the requests and refuses those that would
+have an AI service fetch pages or call servers on its own side, which ProxyBox would not see.
+It **observes** (notes what it would refuse and lets it through) or **enforces** (refuses
+it); it never allows anything (`docs/request-rules.md`).
 
 **Access mode** — How a connection to a host is handled: refused, tunnelled whole, or
 intercepted, as the grants decide.

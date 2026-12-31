@@ -126,6 +126,17 @@ after a server has been approved, and note that a running agent sees new servers
 it restarts or reloads them. A tool that is not allowed answers with a JSON-RPC error; ask
 for it with `mondenkind request --mcp <name>:<tool>` if you need it.
 
+Requests to an AI service's API (OpenAI's, the Claude API, ChatGPT's backend) may be held to a
+**request rule**, which refuses what would have the service fetch pages or call servers on its
+own side: `env-log` says `request rule <name>: ...`, and the advice starts with `not a matter
+of permission`. Do not ask for access: no permission changes it. Do what the advice says:
+fetch pages from the environment rather than with the service's own fetch tool, give images
+and files as data rather than by URL, keep OpenAI's web search to its cache
+(`external_web_access = false`; Codex's `web_search = "cached"`), and call MCP servers through
+`mondenkind mcp` rather than have the service call them. A `426` to a WebSocket means to send
+the requests over HTTPS, which Codex does by itself. When what you need is refused as a feature
+(Codex's Apps, cloud tasks, remote control, voice), tell the user.
+
 GCP works through workload identity federation, by **roles**: `mondenkind gcp roles` lists the
 roles you hold; `mondenkind gcp adc --role <role> --impersonate <service account>` writes the
 ADC file that Google's libraries read with no setting, and `gcloud auth login --cred-file=<that
