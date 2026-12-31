@@ -213,17 +213,22 @@ rule refuses is there as refused alone.
 A body that is judged is read whole, and kept in memory until the connection to the service
 has sent it. So many are read at once and no more, shared by the forward proxy and the
 transparent listeners: 32 bodies of 1 MiB or less, and one larger at a time. A body that does
-not say its length takes the turn of a large one.
+not say its length takes the turn of a large one. A body holds its turn as long as it is in
+memory: until it is sent, and until it is judged, even when the client has gone away
+meanwhile.
 
 A compressed body takes its turn by the length it came with. Decompressed, it is not kept
 whole, but what reading it takes grows with it: a zstd frame's window, up to 32 MiB, and the
-tools it declares. Once more than 1 MiB comes of decompressing one that took a small turn, it
-takes the large one's turn as well while it is judged, as a large body would.
+tools it declares. One that took a small turn takes the large one's turn as well while it is
+judged, as a large body would: once more than 1 MiB comes of decompressing it, or, in zstd,
+before a frame whose window is over 1 MiB is decoded. At most 16 such bodies, half the small
+turns, wait for the large turn at a time, so that the others are left to bodies that need no
+more; one beyond them is as one whose turn did not come.
 
-A request a rule that enforces is to judge waits up to 60 seconds for its turn, and is refused
-with `503` when none comes: a long conversation, or one with many images, may wait, and while
-large ones keep coming some fail. One that rules only observe goes on unjudged when no turn is
-free, and is noted.
+A request a rule that enforces is to judge waits up to 60 seconds for its turns, all of them
+together, however many rules judge it, and is refused with `503` when they do not come: a long
+conversation, or one with many images, may wait, and while large ones keep coming some fail.
+One that rules only observe goes on unjudged when no turn is free, and is noted.
 
 ## The clients
 
