@@ -412,7 +412,7 @@ impl Checks<'_> {
         let coding = Coding::of(&request.headers);
         // A body that came small takes a large one's turn as well when decompressing it takes
         // more: waited for when a rule enforces, as the first was, within the time left of
-        // the request's; once, and held for every judgement of it.
+        // the request's; once, for every judgement of it, held or not come.
         let enforced = rules.iter().any(|(rule, _)| rule.mode == RuleMode::Enforce);
         let larger = small.then(|| Larger {
             turns: self.slots.larger(),
@@ -524,8 +524,9 @@ struct Larger {
     turns: inspect::LargerTurns,
     /// Until when it is waited for; not at all, observing alone.
     until: Option<tokio::time::Instant>,
-    /// Once taken, held until the last judgement is done with it.
-    taken: Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
+    /// Asked for once, for every judgement: once taken, held until the last is done with
+    /// it; once it did not come, not asked for again.
+    taken: Arc<std::sync::OnceLock<Option<tokio::sync::OwnedSemaphorePermit>>>,
 }
 
 /// Judges a body on a blocking thread: its parse is as slow as it is long. `larger` gives the
@@ -543,11 +544,10 @@ async fn judge(
             let Some(larger) = &larger else {
                 return true;
             };
-            let mut taken = larger.taken.lock().unwrap_or_else(|p| p.into_inner());
-            if taken.is_none() {
-                *taken = larger.turns.take(larger.until);
-            }
-            taken.is_some()
+            larger
+                .taken
+                .get_or_init(|| larger.turns.take(larger.until))
+                .is_some()
         })
     })
     .await

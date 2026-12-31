@@ -594,6 +594,12 @@ impl BodySlots {
         self.waiting.available_permits()
     }
 
+    /// A place among the bodies that wait for a large turn, taken as one of them would.
+    #[cfg(test)]
+    pub(crate) fn place_to_wait(&self) -> Option<OwnedSemaphorePermit> {
+        self.waiting.clone().try_acquire_owned().ok()
+    }
+
     /// Whether a body of `length` bytes, if known, takes a small turn.
     pub fn is_small(length: Option<u64>) -> bool {
         length.is_some_and(|length| length <= SMALL_BODY)

@@ -764,8 +764,9 @@ async fn few_bodies_wait_for_a_large_turn_and_the_small_turns_are_left_to_others
     }
 }
 
-#[tokio::test]
-async fn a_request_waits_for_its_turns_once_however_many_rules_judge_it() {
+/// Two rules that enforce for Anthropic's host, each reading bodies as far as a limit of its
+/// own: the body is judged twice.
+fn two_anthropic_rules() -> SharedPolicy {
     let definitions = DefinitionsFile::parse(
         r#"
 [permission_sets.ai]
@@ -791,7 +792,12 @@ max_body = "8MiB"
     .unwrap()
     .into_definitions()
     .unwrap();
-    let policy = shared_in_memory_with(definitions.policy().unwrap(), definitions);
+    shared_in_memory_with(definitions.policy().unwrap(), definitions)
+}
+
+#[tokio::test]
+async fn a_request_waits_for_its_turns_once_however_many_rules_judge_it() {
+    let policy = two_anthropic_rules();
     let log = Arc::new(EnvLog::new());
     let wait = Duration::from_secs(1);
     let slots = Arc::new(BodySlots::new(4, 1, wait));
@@ -813,6 +819,39 @@ max_body = "8MiB"
     drop(held);
     send_messages(&handler, &gzipped, true).await.unwrap();
     assert!(slots.now(None).is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_the_large_turn_did_not_come_for_does_not_wait_for_it_again() {
+    let policy = two_anthropic_rules();
+    let log = Arc::new(EnvLog::new());
+    let wait = Duration::from_secs(5);
+    // Two small turns: one body of them may wait for the large turn, and one does.
+    let slots = Arc::new(BodySlots::new(2, 1, wait));
+    let handler = requests(&policy, &log).with_body_slots(slots.clone());
+    let gzipped = gzipped_large_messages();
+    let _held = slots.now(None).unwrap();
+    let place = slots.place_to_wait().unwrap();
+
+    // The first rule finds no turn, and no place to wait for one: the request is refused.
+    // The place comes free before the second rule judges the body; it does not wait in it.
+    let started = std::time::Instant::now();
+    let sent = tokio::spawn({
+        let (handler, gzipped) = (handler.clone(), gzipped.clone());
+        async move { send_messages(&handler, &gzipped, true).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while refused(&log).is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the first rule did not refuse the request");
+    drop(place);
+    assert_eq!(sent.await.unwrap(), Err(StatusCode::SERVICE_UNAVAILABLE));
+    let waited = started.elapsed();
+    assert!(waited < wait / 2, "{waited:?}");
+    assert_eq!(slots.free_to_wait(), 1);
 }
 
 #[tokio::test]
