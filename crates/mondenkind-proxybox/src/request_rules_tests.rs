@@ -187,6 +187,152 @@ fn refused(log: &EnvLog) -> Vec<crate::env_log::Entry> {
         .collect()
 }
 
+/// How many requests to `host` the environment's log has as allowed.
+fn allowed(log: &EnvLog, host: &str) -> u64 {
+    log.entries(&dev(), None)
+        .into_iter()
+        .filter(|entry| entry.outcome == Outcome::Allowed && entry.target.starts_with(host))
+        .map(|entry| entry.count)
+        .sum()
+}
+
+#[tokio::test]
+async fn a_request_whose_body_is_refused_is_noted_as_refused_alone() {
+    let policy = policy("observe");
+    let log = Arc::new(EnvLog::new());
+    let handler = requests(&policy, &log);
+    let dev_peer = peer(DEV);
+    let body = |json: &'static [u8]| Bytes::from_static(json);
+
+    // Refused for its body: not allowed as well.
+    let mut request = parts("POST", "/v1/responses", &[("content-length", "40")]);
+    handler
+        .inspect(dev_peer, "api.openai.com", &mut request)
+        .await
+        .unwrap();
+    assert_eq!(allowed(&log, "api.openai.com"), 0);
+    handler
+        .inspect_body(
+            dev_peer,
+            "api.openai.com",
+            &request,
+            &body(br#"{"tools":[{"type":"web_search"}]}"#),
+        )
+        .await
+        .unwrap_err();
+    handler
+        .body_too_large(dev_peer, "api.openai.com", &request, 64 << 10)
+        .await
+        .unwrap_err();
+    assert_eq!(allowed(&log, "api.openai.com"), 0);
+    assert_eq!(refused(&log).len(), 2, "{:?}", refused(&log));
+
+    // Allowed once its body passes; a request whose body is not read, as it is let through.
+    handler
+        .inspect_body(
+            dev_peer,
+            "api.openai.com",
+            &request,
+            &body(br#"{"tools":[{"type":"function","name":"f"}]}"#),
+        )
+        .await
+        .unwrap();
+    assert_eq!(allowed(&log, "api.openai.com"), 1);
+    let mut head = parts("GET", "/v1/models", &[]);
+    handler
+        .inspect(dev_peer, "api.openai.com", &mut head)
+        .await
+        .unwrap();
+    assert_eq!(allowed(&log, "api.openai.com"), 2);
+    // An observing rule's body over its limit goes on unseen: allowed.
+    let mut request = parts("POST", "/v1/messages", &[]);
+    handler
+        .inspect(dev_peer, "api.anthropic.com", &mut request)
+        .await
+        .unwrap();
+    assert_eq!(allowed(&log, "api.anthropic.com"), 0);
+    handler
+        .body_too_large(dev_peer, "api.anthropic.com", &request, 32 << 20)
+        .await
+        .unwrap();
+    assert_eq!(allowed(&log, "api.anthropic.com"), 1);
+}
+
+#[tokio::test]
+async fn nothing_of_a_body_is_recorded_but_the_names_of_its_tool_types() {
+    let policy = policy("observe");
+    let log = Arc::new(EnvLog::new());
+    let handler = requests(&policy, &log);
+    let dev_peer = peer(DEV);
+    let secret = "sk-secret-value";
+    for (host, path, json) in [
+        // Enforced: the answer, the environment's log, ProxyBox's log.
+        (
+            "api.openai.com",
+            "/v1/responses",
+            format!(r#"{{"tools":"{secret}"}}"#),
+        ),
+        (
+            "api.openai.com",
+            "/v1/responses",
+            format!(r#"{{"tools":[{{"type":"{secret} tool"}}]}}"#),
+        ),
+        (
+            "api.openai.com",
+            "/v1/chat/completions",
+            format!(r#"{{"model":"{secret}:search","messages":[]}}"#),
+        ),
+        // Observed: the audit trail.
+        (
+            "api.anthropic.com",
+            "/v1/messages",
+            format!(r#"{{"system":["{secret}"]}}"#),
+        ),
+        (
+            "api.anthropic.com",
+            "/v1/messages",
+            format!(r#"{{"tools":[{{"type":"web_fetch_{secret}!"}}]}}"#),
+        ),
+    ] {
+        let mut request = parts("POST", path, &[]);
+        handler.inspect(dev_peer, host, &mut request).await.unwrap();
+        let judged = handler
+            .inspect_body(dev_peer, host, &request, &Bytes::from(json.clone()))
+            .await;
+        if let Err(rejection) = judged {
+            assert!(
+                !rejection.reason.contains("secret"),
+                "{json}: {}",
+                rejection.reason
+            );
+        }
+    }
+    for entry in log.entries(&dev(), None) {
+        assert!(!format!("{entry:?}").contains("secret"), "{entry:?}");
+    }
+    let (audit, store) = {
+        let policy = read(&policy);
+        (policy.audit().clone(), policy.store().clone())
+    };
+    audit.flush().unwrap();
+    let events = store
+        .audit_since(Timestamp::now() - jiff::SignedDuration::from_hours(1), None)
+        .unwrap();
+    let observed: Vec<_> = events
+        .iter()
+        .filter(|event| event.kind == "request_rule.observed")
+        .collect();
+    assert_eq!(observed.len(), 2, "{observed:?}");
+    for event in &observed {
+        assert!(!format!("{event:?}").contains("secret"), "{event:?}");
+    }
+    assert!(
+        observed.iter().any(|event| event.detail["reason"]
+            == "(a type ProxyBox does not show) has Anthropic fetch pages itself"),
+        "{observed:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_rule_has_the_connections_it_covers_looked_into_whatever_grants_them() {
     let policy = policy("observe");

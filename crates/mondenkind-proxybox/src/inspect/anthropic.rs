@@ -10,7 +10,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::parse::{Many, ToolKinds, kind_is_odd, kind_of};
+use super::parse::{Many, Strict, ToolKinds, UNSHOWN_TYPE, kind_is_odd, kind_of, shown_name};
 use super::{BodyKind, Finding, Judged, Route};
 
 type Entry = (&'static [&'static str], &'static str, Route);
@@ -106,11 +106,12 @@ pub fn route(host: &str, method: &str, path: &str) -> Route {
 // ---- the body ----
 
 /// What a Messages body is read for: the tools it declares, in `tools` and in the messages,
-/// the MCP servers it names, the content it gives by URL, and a thread kept at Anthropic.
+/// the MCP servers it names, the content it gives by URL, and the state kept at Anthropic it
+/// takes up (a thread, a container).
 #[derive(Deserialize)]
 pub struct MessagesBody {
     #[serde(default)]
-    tools: Option<Vec<Value>>,
+    tools: Option<Vec<Strict>>,
     #[serde(default)]
     mcp_servers: Option<Vec<serde::de::IgnoredAny>>,
     #[serde(default)]
@@ -118,7 +119,11 @@ pub struct MessagesBody {
     #[serde(default)]
     messages: Many<Message>,
     #[serde(default)]
-    thread: Option<Value>,
+    thread: Option<Strict>,
+    /// The container code runs in: one kept at Anthropic, by its id (alone, or with skills),
+    /// or a new one, with the skills it is to have.
+    #[serde(default)]
+    container: Option<Strict>,
 }
 
 #[derive(Deserialize)]
@@ -142,7 +147,7 @@ struct Block {
     content: Many<Block>,
     /// What a `tool_addition` adds.
     #[serde(default)]
-    tool: Option<Value>,
+    tool: Option<Strict>,
     /// What a `compaction` adds and removes.
     #[serde(default)]
     tool_changes: Many<ToolChange>,
@@ -161,7 +166,7 @@ struct ToolChange {
     #[serde(rename = "type", default)]
     kind: Option<String>,
     #[serde(default)]
-    tool: Option<Value>,
+    tool: Option<Strict>,
 }
 
 /// Keeps the first finding.
@@ -187,7 +192,7 @@ pub fn judge_messages(body: MessagesBody) -> Judged {
             )),
         );
     }
-    if let Some(thread) = &body.thread
+    if let Some(Strict(thread)) = &body.thread
         && thread.get("type").and_then(Value::as_str) != Some("create")
         && !thread.is_null()
     {
@@ -199,7 +204,10 @@ pub fn judge_messages(body: MessagesBody) -> Judged {
             )),
         );
     }
-    for tool in body.tools.iter().flatten() {
+    if let Some(Strict(container)) = &body.container {
+        note(&mut finding, judge_container(container));
+    }
+    for Strict(tool) in body.tools.iter().flatten() {
         note(&mut finding, judge_tool(tool, &mut judged.tools));
     }
     for block in &body.system.0 {
@@ -212,6 +220,28 @@ pub fn judge_messages(body: MessagesBody) -> Judged {
     }
     judged.finding = finding;
     judged
+}
+
+/// A container kept at Anthropic is one the request does not show: what it was made with
+/// and what it holds. A new one, with the skills it is given, is the request's own.
+fn judge_container(container: &Value) -> Option<Finding> {
+    let kept = match container {
+        Value::Null => false,
+        Value::String(_) => true,
+        Value::Object(container) => container.get("id").is_some_and(|id| !id.is_null()),
+        _ => {
+            return Some(Finding::new(
+                "a container in a form ProxyBox does not read",
+                "not a matter of permission: give the container as the API documents it",
+            ));
+        }
+    };
+    kept.then(|| {
+        Finding::new(
+            "the request takes up a container kept at Anthropic (`container` by its id), which ProxyBox cannot see into from the request",
+            "not a matter of permission: leave the container's id out, for a new container each time (its skills may stay)",
+        )
+    })
 }
 
 fn judge_block(block: &Block, kinds: &mut ToolKinds) -> Option<Finding> {
@@ -238,11 +268,17 @@ fn judge_block(block: &Block, kinds: &mut ToolKinds) -> Option<Finding> {
         note(&mut finding, judge_block(inner, kinds));
     }
     if block.kind.as_deref() == Some("tool_addition") {
-        note(&mut finding, judge_addition(block.tool.as_ref(), kinds));
+        note(
+            &mut finding,
+            judge_addition(block.tool.as_ref().map(|Strict(tool)| tool), kinds),
+        );
     }
     for change in &block.tool_changes.0 {
         if change.kind.as_deref() == Some("tool_addition") {
-            note(&mut finding, judge_addition(change.tool.as_ref(), kinds));
+            note(
+                &mut finding,
+                judge_addition(change.tool.as_ref().map(|Strict(tool)| tool), kinds),
+            );
         }
     }
     finding
@@ -312,9 +348,10 @@ fn judge_tool(tool: &Value, kinds: &mut ToolKinds) -> Option<Finding> {
     if LET_THROUGH.contains(&kind) {
         return None;
     }
+    let shown = shown_name(kind, UNSHOWN_TYPE);
     Some(if kind.starts_with("web_fetch_") {
         Finding::new(
-            format!("{kind} has Anthropic fetch pages itself"),
+            format!("{shown} has Anthropic fetch pages itself"),
             "not a matter of permission: fetch pages from the environment, where ProxyBox decides on them (Claude Code's WebFetch does), or leave the tool out",
         )
     } else if kind == "mcp_toolset" {
@@ -324,7 +361,7 @@ fn judge_tool(tool: &Value, kinds: &mut ToolKinds) -> Option<Finding> {
         )
     } else {
         Finding::new(
-            format!("the tool type {kind} is not among those the rule lets through"),
+            format!("the tool type {shown} is not among those the rule lets through"),
             "not a matter of permission: leave the tool out; if it is needed, tell the user, whose administrator would have ProxyBox's list of tools extended",
         )
     })
@@ -442,6 +479,19 @@ mod tests {
             ),
             (r#"{"tools":[{"type":"teleport_20990101"}]}"#, "teleport"),
             (r#"{"tools":["web_fetch"]}"#, "does not read"),
+            (
+                r#"{"tools":[{"type":"web_fetch_ sk-secret"}]}"#,
+                "(a type ProxyBox does not show) has Anthropic fetch pages itself",
+            ),
+            (
+                r#"{"tools":[{"type":"code_execution_20250825","name":"c"}],"container":"container_011"}"#,
+                "a container kept at Anthropic",
+            ),
+            (
+                r#"{"container":{"id":"container_011","skills":[{"type":"anthropic","skill_id":"pptx"}]}}"#,
+                "a container kept at Anthropic",
+            ),
+            (r#"{"container":7}"#, "does not read"),
         ] {
             let reason = refused(json);
             assert!(reason.contains(says), "{json}: {reason}");
@@ -452,6 +502,8 @@ mod tests {
     fn what_stays_on_anthropic_side_without_reaching_out_goes_through() {
         for json in [
             r#"{"tools":[{"type":"code_execution_20250825","name":"code_execution"}],"container":{"skills":[{"type":"anthropic","skill_id":"pptx"}]}}"#,
+            r#"{"container":null}"#,
+            r#"{"container":{"id":null,"skills":[]}}"#,
             r#"{"tools":[{"type":"tool_search_tool_regex_20251119","name":"s"},{"type":"memory_20250818","name":"memory"}]}"#,
             r#"{"mcp_servers":[],"thread":{"type":"create"}}"#,
             r#"{"messages":[{"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_reference","tool_name":"Bash"}}]}]}"#,

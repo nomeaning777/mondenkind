@@ -226,7 +226,13 @@ impl Checks<'_> {
         // Neither a WebSocket nor what else a switch would carry is looked into: refused,
         // observing too, the way clients take for going on over HTTP.
         if let Some(UpgradeAsked(protocols)) = request.extensions.get::<UpgradeAsked>() {
-            let protocols = shown(protocols);
+            let protocols = protocols
+                .split(',')
+                .map(|protocol| {
+                    inspect::shown_name(protocol.trim(), "(a protocol ProxyBox does not show)")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
             info!(%environment, %name, method, path, protocols, rules = rules.names(), "rejected: a switch of protocols to a host request rules look into");
             self.env_log.record(
                 environment,
@@ -494,9 +500,7 @@ async fn judge(
         .await
         .unwrap_or_else(|error| {
             warn!(%error, "the inspection of a request body failed");
-            Err(inspect::Unreadable::NotJson(
-                "the inspection failed".to_owned(),
-            ))
+            Err(inspect::Unreadable::Failed)
         })
 }
 
@@ -511,17 +515,25 @@ fn too_large(rule: &RequestRule) -> Finding {
 }
 
 fn unreadable_finding(unreadable: &inspect::Unreadable) -> Finding {
+    use inspect::Unreadable;
     let advice = match unreadable {
-        inspect::Unreadable::Coding(_) => {
+        Unreadable::Coding(_) => {
             "not a matter of permission: send the body uncompressed, or compressed with gzip or zstd"
         }
-        inspect::Unreadable::TooLarge(_) => {
+        Unreadable::TooLarge(_) => {
             "not a matter of permission: send less in one request (fewer or smaller images and files, a shorter conversation); or tell the user, whose administrator may raise the rule's max_body"
         }
-        inspect::Unreadable::NotJson(_) => {
-            "not a matter of permission: send the body as the API documents it, as JSON"
+        Unreadable::Undecodable(_) => {
+            "not a matter of permission: send the body compressed as its Content-Encoding says, or uncompressed"
+        }
+        Unreadable::NotUtf8 | Unreadable::NotJson { .. } => {
+            "not a matter of permission: send the body as the API documents it, as JSON in UTF-8, each key once in an object"
+        }
+        Unreadable::Failed => {
+            "not a matter of permission: try again; tell the user if it goes on, whose administrator would look into ProxyBox's log"
         }
     };
+    // Its text is ProxyBox's own, and the place in the body: nothing of the body itself.
     Finding::new(unreadable.to_string(), advice)
 }
 

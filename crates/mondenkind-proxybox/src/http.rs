@@ -2342,10 +2342,14 @@ enum Writer {
 }
 
 /// A request's uses, held back from the audit trail until the body the pinning watches is
-/// judged too: a request refused for its body is not counted as having gone.
+/// judged too: a request refused for its body is not counted as having gone. Where request
+/// rules judge the body, its being allowed is held back from the environment's log too: a
+/// request they refuse is noted as refused alone.
 #[derive(Clone)]
 struct Uncounted {
     used: Vec<String>,
+    /// Whether it was noted as allowed already.
+    logged: bool,
 }
 
 /// The reason given where `Authorization` is not to take what ProxyBox would put in.
@@ -2758,6 +2762,21 @@ impl PolicyRequestHandler {
             } else {
                 audit.secret_injected(environment, what, &host);
             }
+        }
+    }
+
+    /// A request whose body was looked at goes on: what went into it counted, and, where
+    /// request rules judged its body, it is noted as allowed in the environment's log.
+    fn went(&self, environment: &EnvironmentId, name: &DomainName, request: &http::request::Parts) {
+        let Some(uncounted) = request.extensions.get::<Uncounted>() else {
+            return;
+        };
+        self.count_used(environment, name, &uncounted.used);
+        if !uncounted.logged {
+            self.env_log.record(
+                environment,
+                Event::allowed(What::Http, Subject::host(name.clone(), None)),
+            );
         }
     }
 
@@ -3923,18 +3942,23 @@ impl RequestHandler for PolicyRequestHandler {
                         }
                     }
                 };
-                // Counted once it is to go: after its body is judged, where it is to be.
+                // Counted once it is to go: after its body is judged, where it is to be; and
+                // noted as allowed then, where request rules judge it.
+                let logged = ruled_body.is_none();
                 if inspection.request_body.is_some() {
                     request.extensions.insert(Uncounted {
                         used: injected.clone(),
+                        logged,
                     });
                 } else {
                     self.count_used(&access.environment, &access.name, &injected);
                 }
-                self.env_log.record(
-                    &access.environment,
-                    Event::allowed(What::Http, Subject::host(access.name.clone(), None)),
-                );
+                if logged {
+                    self.env_log.record(
+                        &access.environment,
+                        Event::allowed(What::Http, Subject::host(access.name.clone(), None)),
+                    );
+                }
                 info!(
                     environment = %access.environment,
                     %peer,
@@ -4009,9 +4033,7 @@ impl RequestHandler for PolicyRequestHandler {
                 ));
             }
             None if ruled => {
-                if let Some(uncounted) = request.extensions.get::<Uncounted>() {
-                    self.count_used(&environment, &name, &uncounted.used);
-                }
+                self.went(&environment, &name, request);
                 return Ok(());
             }
             _ => {}
@@ -4033,9 +4055,7 @@ impl RequestHandler for PolicyRequestHandler {
                 refusal,
             )
         })?;
-        if let Some(uncounted) = request.extensions.get::<Uncounted>() {
-            self.count_used(&environment, &name, &uncounted.used);
-        }
+        self.went(&environment, &name, request);
         Ok(())
     }
 
@@ -4071,9 +4091,7 @@ impl RequestHandler for PolicyRequestHandler {
                 format!("the request body is looked at and must be under {limit} bytes"),
             ));
         }
-        if let Some(uncounted) = request.extensions.get::<Uncounted>() {
-            self.count_used(&environment, &name, &uncounted.used);
-        }
+        self.went(&environment, &name, request);
         Ok(())
     }
 

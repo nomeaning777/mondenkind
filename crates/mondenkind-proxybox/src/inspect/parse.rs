@@ -8,6 +8,7 @@ use std::marker::PhantomData;
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::Value;
 
 /// Zero or more `T`: where an API takes one, a list of them, or text. Text is skipped unread,
 /// one `T` is a list of one, and `null` is none.
@@ -138,6 +139,89 @@ impl<'de> Deserialize<'de> for UrlField {
     }
 }
 
+/// A part of a body read whole, as it is judged (a tool's definition, a container): every key
+/// of every object in it once. JSON leaves an object whose key comes twice to each parser,
+/// one of which takes the first value and another the last (RFC 8259 §4); ProxyBox would
+/// judge one and the service act on the other, so such a body is not read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Strict(pub Value);
+
+/// The error a key twice in one object is, told from others by its text.
+pub const DUPLICATE_KEY: &str = "duplicate key";
+
+impl<'de> Deserialize<'de> for Strict {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrictVisitor;
+
+        impl<'de> Visitor<'de> for StrictVisitor {
+            type Value = Strict;
+
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Strict, E> {
+                Ok(Strict(Value::Bool(value)))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Strict, E> {
+                Ok(Strict(Value::from(value)))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Strict, E> {
+                Ok(Strict(Value::from(value)))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Strict, E> {
+                Ok(Strict(Value::from(value)))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Strict, E> {
+                Ok(Strict(Value::String(value.to_owned())))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Strict, E> {
+                Ok(Strict(Value::String(value)))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Strict, E> {
+                Ok(Strict(Value::Null))
+            }
+
+            fn visit_none<E: de::Error>(self) -> Result<Strict, E> {
+                Ok(Strict(Value::Null))
+            }
+
+            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Strict, D::Error> {
+                Strict::deserialize(d)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Strict, A::Error> {
+                let mut all = Vec::new();
+                while let Some(Strict(one)) = seq.next_element()? {
+                    all.push(one);
+                }
+                Ok(Strict(Value::Array(all)))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Strict, A::Error> {
+                let mut object = serde_json::Map::new();
+                // The keys as the service reads them: escapes undone.
+                while let Some(Key(key)) = map.next_key()? {
+                    if object.contains_key(&key) {
+                        return Err(de::Error::custom(DUPLICATE_KEY));
+                    }
+                    let Strict(value) = map.next_value()?;
+                    object.insert(key, value);
+                }
+                Ok(Strict(Value::Object(object)))
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
 /// An object's key, as text.
 struct Key(String);
 
@@ -146,6 +230,20 @@ impl<'de> Deserialize<'de> for Key {
         String::deserialize(deserializer).map(Key)
     }
 }
+
+/// A name from a request (a tool's type, a model, a coding) as it may be written in records
+/// and answers: as it is when it is a name as the APIs give them, 1 to 64 letters, digits,
+/// `_`, `-` and `.`; `instead` otherwise, so that nothing else a request holds is written.
+pub fn shown_name<'a>(name: &'a str, instead: &'a str) -> &'a str {
+    let named = (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if named { name } else { instead }
+}
+
+/// What a tool's type that is not shown is written as.
+pub const UNSHOWN_TYPE: &str = "(a type ProxyBox does not show)";
 
 /// The kinds of tools a body declares, each once: what the record says of it. Tools of the
 /// user's own, which have no kind, are `function`/`custom` as their API calls them.
@@ -158,9 +256,7 @@ const KINDS_KEPT: usize = 32;
 impl ToolKinds {
     pub fn add(&mut self, kind: &str) {
         if self.0.len() < KINDS_KEPT {
-            // A kind is short, as the APIs name them; what is not is cut for the record.
-            let kind: String = kind.chars().take(64).collect();
-            self.0.insert(kind);
+            self.0.insert(shown_name(kind, UNSHOWN_TYPE).to_owned());
         }
     }
 
@@ -260,5 +356,49 @@ mod tests {
             kinds.add(&format!("k{n}"));
         }
         assert_eq!(kinds.0.len(), KINDS_KEPT);
+    }
+
+    #[test]
+    fn names_are_shown_only_as_the_apis_give_them() {
+        for name in ["web_search_20250305", "gpt-5.5", "a", &"x".repeat(64)] {
+            assert_eq!(shown_name(name, "-"), name);
+        }
+        for name in [
+            "",
+            &"x".repeat(65),
+            "has space",
+            "line\nbreak",
+            "ünïcode",
+            "a,b",
+            "sk-proj/secret:1",
+        ] {
+            assert_eq!(shown_name(name, "-"), "-", "{name}");
+        }
+        let mut kinds = ToolKinds::default();
+        kinds.add("custom");
+        kinds.add("my secret tool");
+        assert_eq!(kinds.to_string(), format!("{UNSHOWN_TYPE},custom"));
+    }
+
+    #[test]
+    fn strict_values_take_each_key_once() {
+        let read = |json: &str| serde_json::from_str::<Strict>(json);
+        assert_eq!(
+            read(r#"{"a":[1,-2,3.5,"x",null,true,{"b":{}}]}"#)
+                .unwrap()
+                .0,
+            serde_json::json!({"a":[1,-2,3.5,"x",null,true,{"b":{}}]})
+        );
+        for json in [
+            r#"{"type":"custom","type":"web_fetch_20250910"}"#,
+            r#"{"type":"custom","t\u0079pe":"web_fetch_20250910"}"#,
+            r#"{"tools":[{"a":1,"b":2,"a":3}]}"#,
+        ] {
+            let error = read(json).unwrap_err();
+            assert!(
+                error.to_string().starts_with(DUPLICATE_KEY),
+                "{json}: {error}"
+            );
+        }
     }
 }

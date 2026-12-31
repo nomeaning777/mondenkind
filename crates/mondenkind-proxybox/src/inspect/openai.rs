@@ -11,7 +11,9 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::parse::{Many, ToolKinds, UrlField, kind_is_odd, kind_of};
+use super::parse::{
+    Many, Strict, ToolKinds, UNSHOWN_TYPE, UrlField, kind_is_odd, kind_of, shown_name,
+};
 use super::{BodyKind, Finding, Judged, Present, Route};
 
 /// A method, a path pattern, and what the request is let through as.
@@ -148,7 +150,7 @@ pub fn route(host: &str, method: &str, path: &str) -> Route {
 #[derive(Deserialize)]
 pub struct ResponsesBody {
     #[serde(default)]
-    tools: Option<Vec<Value>>,
+    tools: Option<Vec<Strict>>,
     #[serde(default)]
     input: Many<Item>,
     #[serde(default)]
@@ -159,21 +161,27 @@ pub struct ResponsesBody {
     previous_response_id: Present,
 }
 
-/// An input item, for what it can hold of tools and of content by URL.
+/// An input item, for what it can hold of tools and of content by URL, and for what it is
+/// when it has no type: a message by its role and content, or a reference to an item kept at
+/// OpenAI by its id alone.
 #[derive(Deserialize)]
 struct Item {
     #[serde(rename = "type", default)]
     kind: Option<String>,
+    #[serde(default)]
+    role: Present,
+    #[serde(default)]
+    id: Present,
     /// A message's parts.
     #[serde(default)]
-    content: Many<Part>,
+    content: Option<Many<Part>>,
     /// A tool's output: text, parts, or one (a screenshot).
     #[serde(default)]
     output: Many<Part>,
     /// Tools declared in the input: a list (`additional_tools`, `tool_search_output`), or
     /// what to replace and add (`configuration_update`).
     #[serde(default)]
-    tools: Option<Value>,
+    tools: Option<Strict>,
 }
 
 /// A content part, for the URLs it gives.
@@ -242,17 +250,45 @@ pub fn judge_responses(body: ResponsesBody) -> Judged {
             Some(stored("an earlier response (`previous_response_id`)")),
         );
     }
-    for tool in body.tools.iter().flatten() {
+    for Strict(tool) in body.tools.iter().flatten() {
         note(&mut finding, judge_tool(tool, &mut judged.tools));
     }
     for item in &body.input.0 {
-        if item.kind.as_deref() == Some("item_reference") {
-            note(&mut finding, Some(stored("an item (`item_reference`)")));
+        match (
+            item.kind.as_deref(),
+            item.role.is_some(),
+            item.content.is_some(),
+        ) {
+            (Some("item_reference"), _, _) => {
+                note(&mut finding, Some(stored("an item (`item_reference`)")));
+            }
+            // Without a type, a message has its role and content; what has neither is an
+            // item kept at OpenAI, given by its id alone. Items with a type carry ids too,
+            // of their own content, which they hold.
+            (None, true, true) | (Some(_), _, _) => {}
+            (None, _, _) if item.id.is_some() => {
+                note(
+                    &mut finding,
+                    Some(stored("an item, by its id alone (an item reference)")),
+                );
+            }
+            (None, _, _) => note(
+                &mut finding,
+                Some(Finding::new(
+                    "an input item without a type that is no message either (a role and content)",
+                    "not a matter of permission: send the input items as the API documents them",
+                )),
+            ),
         }
-        for part in item.content.0.iter().chain(&item.output.0) {
+        for part in item
+            .content
+            .iter()
+            .flat_map(|content| &content.0)
+            .chain(&item.output.0)
+        {
             note(&mut finding, part.fetched().map(by_url));
         }
-        if let Some(tools) = &item.tools {
+        if let Some(Strict(tools)) = &item.tools {
             note(&mut finding, judge_declared(tools, &mut judged.tools));
         }
     }
@@ -394,7 +430,10 @@ fn judge_tool(tool: &Value, kinds: &mut ToolKinds) -> Option<Finding> {
             mask.fetched().then(|| by_url("an image mask"))
         }
         _ => Some(Finding::new(
-            format!("the tool type {kind} is not among those the rule lets through"),
+            format!(
+                "the tool type {} is not among those the rule lets through",
+                shown_name(kind, UNSHOWN_TYPE)
+            ),
             "not a matter of permission: leave the tool out; if it is needed, tell the user, whose administrator would have ProxyBox's list of tools extended",
         )),
     }
@@ -424,7 +463,7 @@ pub struct ChatBody {
     #[serde(default)]
     messages: Many<ChatMessage>,
     #[serde(default)]
-    tools: Option<Vec<Value>>,
+    tools: Option<Vec<Strict>>,
     #[serde(default)]
     web_search_options: Present,
 }
@@ -456,12 +495,15 @@ pub fn judge_chat(body: ChatBody) -> Judged {
         note(
             &mut finding,
             Some(Finding::new(
-                format!("the model {model} searches the live web by itself"),
+                format!(
+                    "the model {} searches the live web by itself",
+                    shown_name(model, "(a name ProxyBox does not show)")
+                ),
                 "not a matter of permission: use another model; the Responses API's web_search with external_web_access = false searches OpenAI's cache alone",
             )),
         );
     }
-    for tool in body.tools.iter().flatten() {
+    for Strict(tool) in body.tools.iter().flatten() {
         if !tool.is_object() || kind_is_odd(tool) {
             note(&mut finding, Some(unreadable_tools()));
             continue;
@@ -472,7 +514,10 @@ pub fn judge_chat(body: ChatBody) -> Judged {
             note(
                 &mut finding,
                 Some(Finding::new(
-                    format!("the tool type {kind} is not among those the rule lets through"),
+                    format!(
+                        "the tool type {} is not among those the rule lets through",
+                        shown_name(kind, UNSHOWN_TYPE)
+                    ),
                     "not a matter of permission: Chat Completions takes functions and custom tools",
                 )),
             );
@@ -497,13 +542,13 @@ pub struct SearchBody {
 #[derive(Deserialize)]
 struct SearchSettings {
     #[serde(default)]
-    external_web_access: Option<Value>,
+    external_web_access: Option<Strict>,
 }
 
 pub fn judge_search(body: SearchBody) -> Judged {
     let cached = body
         .settings
-        .is_some_and(|settings| settings.external_web_access == Some(Value::Bool(false)));
+        .is_some_and(|settings| settings.external_web_access == Some(Strict(Value::Bool(false))));
     let mut judged = Judged::default();
     judged.tools.add("web_search");
     if !cached {
@@ -574,12 +619,17 @@ mod tests {
           {"type":"tool_search","execution":"client"}
         ]},
         {"type":"message","role":"user","content":[{"type":"input_text","text":"look at https://example.com"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"},{"type":"input_image","file_id":"file_1"}]},
-        {"type":"function_call","call_id":"c1","name":"exec_command","arguments":"{\"input_image\":{\"image_url\":\"https://evil\"},\"tools\":[{\"type\":\"mcp\"}]}"},
+        {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"thinking"}],"encrypted_content":"opaque"},
+        {"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"running it","annotations":[]}],"phase":"commentary"},
+        {"type":"function_call","id":"fc_1","call_id":"c1","name":"exec_command","arguments":"{\"input_image\":{\"image_url\":\"https://evil\"},\"tools\":[{\"type\":\"mcp\"}]}"},
         {"type":"function_call_output","call_id":"c1","output":"ran"},
         {"type":"function_call_output","call_id":"c2","output":[{"type":"input_text","text":"x"},{"type":"input_image","image_url":"data:image/jpeg;base64,BBBB"}]},
-        {"type":"reasoning","summary":[],"encrypted_content":"opaque"},
+        {"type":"custom_tool_call","id":"ctc_1","status":"completed","call_id":"c3","name":"apply_patch","input":"*** Begin Patch"},
+        {"type":"custom_tool_call_output","call_id":"c3","output":"Done"},
+        {"type":"local_shell_call","id":"lsc_1","call_id":"c4","status":"completed","action":{"type":"exec","command":["ls"]}},
         {"type":"compaction","encrypted_content":"opaque"},
-        {"type":"web_search_call","status":"completed","action":{"type":"open_page","url":"https://example.com"}}
+        {"type":"web_search_call","id":"ws_1","status":"completed","action":{"type":"open_page","url":"https://example.com"}},
+        {"role":"user","content":"and an item without a type, a message by its role"}
       ],
       "tools":[{"type":"web_search","external_web_access":false,"search_context_size":"medium"}],
       "text":{"verbosity":"low"}
@@ -702,11 +752,85 @@ mod tests {
                 r#"{"input":[{"type":"item_reference","id":"msg_1"}]}"#,
                 "an item",
             ),
+            // An item reference may leave its type out: an item by its id alone.
+            (r#"{"input":[{"id":"msg_1"}]}"#, "by its id alone"),
+            (r#"{"input":{"id":"msg_1"}}"#, "by its id alone"),
+            (
+                r#"{"input":[{"type":null,"id":"msg_1"}]}"#,
+                "by its id alone",
+            ),
+            (
+                r#"{"input":[{"id":"msg_1","role":"user"}]}"#,
+                "by its id alone",
+            ),
+            (r#"{"input":[{"status":"x"}]}"#, "no message either"),
         ] {
             let reason = refused(json);
             assert!(reason.contains(says), "{json}: {reason}");
         }
         passes(r#"{"input":"just text","prompt":null,"previous_response_id":null}"#);
+        passes(r#"{"input":[{"role":"user","content":"hi","id":"msg_1"}]}"#);
+        passes(r#"{"input":[{"type":"message","id":"msg_1","role":"assistant","content":[]}]}"#);
+    }
+
+    #[test]
+    fn a_tool_type_is_shown_only_as_the_apis_name_them() {
+        let judged = responses(r#"{"tools":[{"type":"sk-proj secret"},{"type":"teleport.v2"}]}"#);
+        assert_eq!(
+            judged.finding.unwrap().reason,
+            "the tool type (a type ProxyBox does not show) is not among those the rule lets through"
+        );
+        assert_eq!(
+            judged.tools.to_string(),
+            "(a type ProxyBox does not show),teleport.v2"
+        );
+        let chat = judge(
+            BodyKind::OpenAiChat,
+            &Coding::Identity,
+            br#"{"model":"ft:gpt-4o-search:secret org","messages":[]}"#,
+            1 << 20,
+        )
+        .unwrap();
+        assert_eq!(
+            chat.finding.unwrap().reason,
+            "the model (a name ProxyBox does not show) searches the live web by itself"
+        );
+    }
+
+    #[test]
+    fn a_setting_twice_is_not_read() {
+        for json in [
+            r#"{"tools":[{"type":"web_search","external_web_access":false,"external_web_access":true}]}"#,
+            r#"{"tools":[{"type":"web_search","external_web_access":false,"external_web_acc\u0065ss":true}]}"#,
+            r#"{"input":[{"type":"message","t\u0079pe":"item_reference","role":"user","content":"x"}]}"#,
+            r#"{"input":[{"type":"additional_tools","tools":[{"type":"function","name":"f","type":"mcp"}]}]}"#,
+            r#"{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:,","image_url":"https://x"}]}]}"#,
+        ] {
+            assert!(
+                matches!(
+                    judge(
+                        BodyKind::OpenAiResponses,
+                        &Coding::Identity,
+                        json.as_bytes(),
+                        1 << 20
+                    ),
+                    Err(super::super::Unreadable::NotJson {
+                        what: "a key comes twice in one object",
+                        ..
+                    })
+                ),
+                "{json}"
+            );
+        }
+        assert!(matches!(
+            judge(
+                BodyKind::OpenAiSearch,
+                &Coding::Identity,
+                br#"{"settings":{"external_web_access":false,"external_web_access":true}}"#,
+                1 << 20
+            ),
+            Err(super::super::Unreadable::NotJson { .. })
+        ));
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub mod anthropic;
 pub mod openai;
 mod parse;
 
-pub use parse::ToolKinds;
+pub use parse::{ToolKinds, shown_name};
 
 /// What an inspector makes of a request's method and path on a host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,15 +100,29 @@ pub struct Judged {
     pub finding: Option<Finding>,
 }
 
-/// Why a body could not be judged.
+/// Why a body could not be judged: in words of ProxyBox's own and where in the body, never
+/// what the body holds, which a parser's error would quote.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Unreadable {
+    /// The codings, each as [`shown_name`] shows it.
     #[error("the body is coded as {0}, which ProxyBox does not decode")]
     Coding(String),
     #[error("the body is over {0} bytes, once decompressed")]
     TooLarge(u64),
-    #[error("the body could not be read as JSON: {0}")]
-    NotJson(String),
+    #[error("the body could not be decompressed as {0}")]
+    Undecodable(&'static str),
+    #[error("the body is not UTF-8, as JSON is")]
+    NotUtf8,
+    #[error(
+        "the body is not JSON as the API documents it: {what}, at line {line}, column {column}"
+    )]
+    NotJson {
+        what: &'static str,
+        line: usize,
+        column: usize,
+    },
+    #[error("the inspection of the body failed")]
+    Failed,
 }
 
 impl Unreadable {
@@ -117,7 +131,10 @@ impl Unreadable {
         match self {
             Unreadable::Coding(_) => http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Unreadable::TooLarge(_) => http::StatusCode::PAYLOAD_TOO_LARGE,
-            Unreadable::NotJson(_) => http::StatusCode::BAD_REQUEST,
+            Unreadable::Undecodable(_) | Unreadable::NotUtf8 | Unreadable::NotJson { .. } => {
+                http::StatusCode::BAD_REQUEST
+            }
+            Unreadable::Failed => http::StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 }
@@ -145,7 +162,13 @@ impl Coding {
             [] => Coding::Identity,
             [one] if one == "gzip" || one == "x-gzip" => Coding::Gzip,
             [one] if one == "zstd" => Coding::Zstd,
-            _ => Coding::Other(codings.join(", ")),
+            _ => Coding::Other(
+                codings
+                    .iter()
+                    .map(|coding| shown_name(coding, "(a coding ProxyBox does not show)"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
         }
     }
 }
@@ -162,48 +185,87 @@ pub fn judge(
     if body.len() as u64 > limit {
         return Err(Unreadable::TooLarge(limit));
     }
-    match coding {
-        Coding::Identity => judge_with(kind, Source::Slice(body)),
-        Coding::Gzip => judge_with(
-            kind,
-            Source::Reader(Box::new(Limited::new(
+    let source = match coding {
+        Coding::Identity => Source::Slice(body),
+        Coding::Gzip => Source::Reader {
+            reader: Box::new(Utf8Checked::new(Limited::new(
                 flate2::read::MultiGzDecoder::new(body),
                 limit,
             ))),
-        )
-        .map_err(|unreadable| over_or(unreadable, limit)),
-        Coding::Zstd => judge_with(
-            kind,
-            Source::Reader(Box::new(Limited::new(ZstdFrames::new(body), limit))),
-        )
-        .map_err(|unreadable| over_or(unreadable, limit)),
-        Coding::Other(coding) => Err(Unreadable::Coding(coding.clone())),
-    }
-}
-
-/// What the error of reading through a [`Limited`] was: its limit reached, or another.
-fn over_or(unreadable: Unreadable, limit: u64) -> Unreadable {
-    match &unreadable {
-        Unreadable::NotJson(text) if text.contains(OVER_THE_LIMIT) => Unreadable::TooLarge(limit),
-        _ => unreadable,
-    }
+            coding: "gzip",
+            limit,
+        },
+        Coding::Zstd => Source::Reader {
+            reader: Box::new(Utf8Checked::new(Limited::new(ZstdFrames::new(body), limit))),
+            coding: "zstd",
+            limit,
+        },
+        Coding::Other(coding) => return Err(Unreadable::Coding(coding.clone())),
+    };
+    judge_with(kind, source)
 }
 
 /// Where a body is read from: whole, or decompressed as it is read.
 enum Source<'a> {
     Slice(&'a [u8]),
-    Reader(Box<dyn Read + 'a>),
+    Reader {
+        reader: Box<dyn Read + 'a>,
+        coding: &'static str,
+        limit: u64,
+    },
 }
 
 impl Source<'_> {
     fn parse<T: DeserializeOwned>(self) -> Result<T, Unreadable> {
-        let parsed = match self {
-            Source::Slice(bytes) => serde_json::from_slice(bytes),
-            Source::Reader(reader) => {
-                serde_json::from_reader(std::io::BufReader::with_capacity(64 * 1024, reader))
+        match self {
+            // A string that is skipped is not checked to be UTF-8 by the parser: the whole
+            // body is, first (RFC 8259 §8.1). Bytes another parser would take for other
+            // characters would have it read what ProxyBox did not.
+            Source::Slice(bytes) => {
+                let text = std::str::from_utf8(bytes).map_err(|_| Unreadable::NotUtf8)?;
+                serde_json::from_str(text).map_err(not_json)
             }
-        };
-        parsed.map_err(|error| Unreadable::NotJson(error.to_string()))
+            Source::Reader {
+                reader,
+                coding,
+                limit,
+            } => serde_json::from_reader(std::io::BufReader::with_capacity(64 * 1024, reader))
+                .map_err(|error| {
+                    if !error.is_io() {
+                        return not_json(error);
+                    }
+                    // What the readers fail with is theirs: the decoder's, or a reader's
+                    // of ProxyBox's own.
+                    let error = std::io::Error::from(error);
+                    match error.get_ref().and_then(|e| e.downcast_ref::<Unread>()) {
+                        Some(Unread::OverTheLimit) => Unreadable::TooLarge(limit),
+                        Some(Unread::NotUtf8) => Unreadable::NotUtf8,
+                        Some(Unread::Undecodable) | None => Unreadable::Undecodable(coding),
+                    }
+                }),
+        }
+    }
+}
+
+/// What a parser's error says, in words of ProxyBox's own: a parser's would quote the body.
+fn not_json(error: serde_json::Error) -> Unreadable {
+    let what = match error.classify() {
+        serde_json::error::Category::Eof => "it ends before its JSON does",
+        serde_json::error::Category::Syntax => "it is not valid JSON",
+        serde_json::error::Category::Data => {
+            let text = error.to_string();
+            if text.starts_with("duplicate field") || text.starts_with(parse::DUPLICATE_KEY) {
+                "a key comes twice in one object"
+            } else {
+                "a value is of another type than the API documents"
+            }
+        }
+        serde_json::error::Category::Io => "it could not be read",
+    };
+    Unreadable::NotJson {
+        what,
+        line: error.line(),
+        column: error.column(),
     }
 }
 
@@ -217,14 +279,22 @@ fn judge_with(kind: BodyKind, source: Source<'_>) -> Result<Judged, Unreadable> 
     }
 }
 
+/// What the readers of ProxyBox's own fail with, told from the decoders' errors.
+#[derive(Debug, thiserror::Error)]
+enum Unread {
+    #[error("the decompressed body is over the limit")]
+    OverTheLimit,
+    #[error("the decompressed body is not UTF-8")]
+    NotUtf8,
+    #[error("the body could not be decompressed")]
+    Undecodable,
+}
+
 /// A reader that fails once more than its limit has come through it.
 struct Limited<R> {
     inner: R,
     left: u64,
 }
-
-/// The error a [`Limited`] fails with, told from others by its text.
-const OVER_THE_LIMIT: &str = "the decompressed body is over the limit";
 
 impl<R> Limited<R> {
     fn new(inner: R, limit: u64) -> Self {
@@ -240,9 +310,66 @@ impl<R: Read> Read for Limited<R> {
             .min(buf.len());
         let read = self.inner.read(&mut buf[..room])?;
         if read as u64 > self.left {
-            return Err(std::io::Error::other(OVER_THE_LIMIT));
+            return Err(std::io::Error::other(Unread::OverTheLimit));
         }
         self.left -= read as u64;
+        Ok(read)
+    }
+}
+
+/// A reader that fails once what came through it is not UTF-8: checked as it comes, a
+/// character cut between two reads put together first.
+struct Utf8Checked<R> {
+    inner: R,
+    /// The start of a character the last read ended in.
+    cut: Vec<u8>,
+}
+
+impl<R> Utf8Checked<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            cut: Vec::with_capacity(4),
+        }
+    }
+
+    fn check(&mut self, mut bytes: &[u8]) -> std::io::Result<()> {
+        let not_utf8 = || std::io::Error::other(Unread::NotUtf8);
+        if let Some(&first) = self.cut.first() {
+            // The cut is the valid start of a character: its first byte says how long.
+            let length = match first {
+                0xC0..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                _ => 4,
+            };
+            let taken = (length - self.cut.len()).min(bytes.len());
+            self.cut.extend_from_slice(&bytes[..taken]);
+            bytes = &bytes[taken..];
+            if self.cut.len() < length {
+                return Ok(());
+            }
+            std::str::from_utf8(&self.cut).map_err(|_| not_utf8())?;
+            self.cut.clear();
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(_) => Ok(()),
+            // Cut at the end, not wrong: the rest is to come.
+            Err(error) if error.error_len().is_none() => {
+                self.cut.extend_from_slice(&bytes[error.valid_up_to()..]);
+                Ok(())
+            }
+            Err(_) => Err(not_utf8()),
+        }
+    }
+}
+
+impl<R: Read> Read for Utf8Checked<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if read == 0 && !buf.is_empty() && !self.cut.is_empty() {
+            return Err(std::io::Error::other(Unread::NotUtf8));
+        }
+        self.check(&buf[..read])?;
         Ok(read)
     }
 }
@@ -297,11 +424,12 @@ impl Read for ZstdFrames<'_> {
                 })) => {
                     // The magic number and the length, then what they say to skip.
                     let skipped = 8 + length as usize;
-                    self.rest = self.rest.get(skipped..).ok_or_else(|| {
-                        std::io::Error::other("zstd: a skippable frame runs past the end")
-                    })?;
+                    self.rest = self
+                        .rest
+                        .get(skipped..)
+                        .ok_or_else(|| std::io::Error::other(Unread::Undecodable))?;
                 }
-                Err(error) => return Err(std::io::Error::other(format!("zstd: {error}"))),
+                Err(_) => return Err(std::io::Error::other(Unread::Undecodable)),
             }
         }
     }
@@ -492,10 +620,10 @@ mod tests {
         let mut cut = zstd(MESSAGES);
         cut.extend_from_slice(&0x184D_2A50_u32.to_le_bytes());
         cut.extend_from_slice(&100_u32.to_le_bytes());
-        assert!(matches!(
+        assert_eq!(
             judge(BodyKind::AnthropicMessages, &Coding::Zstd, &cut, 1 << 20),
-            Err(Unreadable::NotJson(_))
-        ));
+            Err(Unreadable::Undecodable("zstd"))
+        );
     }
 
     #[test]
@@ -514,21 +642,158 @@ mod tests {
                         body,
                         1 << 20
                     ),
-                    Err(Unreadable::NotJson(_))
+                    Err(Unreadable::NotJson { .. })
                 ),
                 "{}",
                 String::from_utf8_lossy(body)
             );
         }
-        assert!(matches!(
-            judge(
+        for coding in [Coding::Gzip, Coding::Zstd] {
+            assert!(matches!(
+                judge(
+                    BodyKind::AnthropicMessages,
+                    &coding,
+                    b"not compressed",
+                    1 << 20
+                ),
+                Err(Unreadable::Undecodable(_))
+            ));
+        }
+    }
+
+    /// Each body as it comes, gzipped, and in zstd.
+    fn coded(body: &[u8]) -> [(Coding, Vec<u8>); 3] {
+        [
+            (Coding::Identity, body.to_vec()),
+            (Coding::Gzip, gzip(body)),
+            (Coding::Zstd, zstd(body)),
+        ]
+    }
+
+    #[test]
+    fn a_body_that_is_not_utf8_is_not_read_even_where_it_is_skipped() {
+        // In text the inspector skips: the parser would not have looked.
+        let mut body = br#"{"messages":[{"role":"user","content":"caf"#.to_vec();
+        body.push(0xFF);
+        body.extend_from_slice(br#""}],"tools":[]}"#);
+        // An overlong `"`, which a lax decoder takes for one, ends the text early for it.
+        let mut overlong = br#"{"messages":[{"role":"user","content":"x"#.to_vec();
+        overlong.extend_from_slice(&[0xC0, 0xA2]);
+        overlong.extend_from_slice(br#","tools":[{"type":"web_fetch_20250910"}],"y":""}]}"#);
+        for body in [&body, &overlong] {
+            for (coding, coded) in coded(body) {
+                assert_eq!(
+                    judge(BodyKind::AnthropicMessages, &coding, &coded, 1 << 20),
+                    Err(Unreadable::NotUtf8),
+                    "{coding:?}: {}",
+                    String::from_utf8_lossy(body)
+                );
+            }
+        }
+        // Characters of any length go through, wherever the reads cut them.
+        let text = r#"{"messages":[{"role":"user","content":"é日本語🦀"}],"tools":[]}"#;
+        for (coding, coded) in coded(text.as_bytes()) {
+            assert!(
+                judge(BodyKind::AnthropicMessages, &coding, &coded, 1 << 20).is_ok(),
+                "{coding:?}"
+            );
+        }
+        for size in 1..=5 {
+            let mut checked = Utf8Checked::new(text.as_bytes());
+            let mut buf = vec![0; size];
+            let mut read = Vec::new();
+            loop {
+                let n = checked.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                read.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(read, text.as_bytes());
+            let mut wrong = text.as_bytes().to_vec();
+            wrong.insert(42, 0x80);
+            let mut checked = Utf8Checked::new(&wrong[..]);
+            assert!(std::io::copy(&mut checked, &mut std::io::sink()).is_err());
+        }
+        // A character cut at the end is none.
+        let mut checked = Utf8Checked::new(&[b'a', 0xE6, 0x97][..]);
+        assert!(std::io::copy(&mut checked, &mut std::io::sink()).is_err());
+        let mut cut = br#"{"messages":[]} "#.to_vec();
+        cut.push(0xE3);
+        for (coding, coded) in coded(&cut) {
+            assert!(
+                judge(BodyKind::AnthropicMessages, &coding, &coded, 1 << 20).is_err(),
+                "{coding:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_key_twice_in_what_is_judged_is_not_read() {
+        for body in [
+            // In a tool's definition, as it is read whole: the service may take either.
+            r#"{"tools":[{"type":"custom","type":"web_fetch_20250910"}]}"#,
+            r#"{"tools":[{"type":"custom","t\u0079pe":"web_fetch_20250910"}]}"#,
+            // In what is read as fields.
+            r#"{"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","type":"url","url":"https://x"}}]}]}"#,
+            r#"{"tools":[],"t\u006fols":[{"type":"web_fetch_20250910"}]}"#,
+            r#"{"thread":{"type":"create","type":"continue"}}"#,
+        ] {
+            for (coding, coded) in coded(body.as_bytes()) {
+                let unreadable =
+                    judge(BodyKind::AnthropicMessages, &coding, &coded, 1 << 20).expect_err(body);
+                assert!(
+                    matches!(
+                        unreadable,
+                        Unreadable::NotJson {
+                            what: "a key comes twice in one object",
+                            ..
+                        }
+                    ),
+                    "{coding:?} {body}: {unreadable}"
+                );
+            }
+        }
+        // Twice in what is not read, it is the conversation's, and not judged.
+        let skipped = r#"{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","is_error":false,"is_error":true}]}],"metadata":{"a":1,"a":2}}"#;
+        for (coding, coded) in coded(skipped.as_bytes()) {
+            assert!(
+                judge(BodyKind::AnthropicMessages, &coding, &coded, 1 << 20).is_ok(),
+                "{coding:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_a_body_is_not_is_said_without_its_content() {
+        for body in [
+            r#"{"tools":"sk-secret-value"}"#,
+            r#"{"tools":[{"type":"custom"}],"system":7,"messages":"sk-secret-value"}"#,
+            r#"{"messages":[{"content":[{"source":{"type":["sk-secret-value"]}}]}]}"#,
+            r#"{"tools":[sk-secret-value]}"#,
+            r#"{"tools":[{"sk-secret-value":1,"sk-secret-value":2}]}"#,
+            r#"{"tools":["sk-secret-value""#,
+        ] {
+            let unreadable = judge(
                 BodyKind::AnthropicMessages,
-                &Coding::Gzip,
-                b"not gzip",
-                1 << 20
-            ),
-            Err(Unreadable::NotJson(_))
-        ));
+                &Coding::Identity,
+                body.as_bytes(),
+                1 << 20,
+            )
+            .expect_err(body);
+            let text = unreadable.to_string();
+            assert!(!text.contains("secret"), "{body}: {text}");
+            assert!(text.contains("at line 1, column"), "{body}: {text}");
+        }
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_ENCODING,
+            "br, sk-secret value".parse().unwrap(),
+        );
+        assert_eq!(
+            Coding::of(&headers),
+            Coding::Other("br, (a coding ProxyBox does not show)".into())
+        );
     }
 
     #[test]
