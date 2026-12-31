@@ -610,8 +610,9 @@ pub(crate) fn observed(
     );
 }
 
-/// The tunnels open to hosts, the bytes of which nobody looks at: each until it ends, to be
-/// cut when a request rule comes to apply to it.
+/// The tunnels open to hosts, the bytes of which nobody looks at, and the connections
+/// switched to another protocol on hosts looked into, which nobody looks at either from then
+/// on: each until it ends, to be cut when a request rule comes to apply to it.
 #[derive(Debug, Default)]
 pub struct Tunnels {
     open: Mutex<HashMap<u64, Open>>,
@@ -622,17 +623,29 @@ pub struct Tunnels {
 struct Open {
     environment: EnvironmentId,
     name: DomainName,
-    /// Whether rules applied to it already when it was opened: observing ones, which let it
-    /// through unseen (it came by address, or over raw TCP).
+    /// Whether rules applied to it already when it was decided on: observing ones, which let
+    /// it through unseen (it came by address, or over raw TCP).
     ruled: bool,
     cut: Arc<Cut>,
 }
+
+/// Whether one that was decided on with no rules or rules that observe (`ruled`) is to be
+/// cut under `rules`: when one of them enforces, or when they observe and it was not decided
+/// on under them, and so is not noted as theirs.
+fn cuts(rules: &Applying, ruled: bool) -> bool {
+    rules.enforced() || (!ruled && !rules.is_empty())
+}
+
+/// The one waiting on a cut: reading, writing, or waiting for it alone.
+const READING: usize = 0;
+const WRITING: usize = 1;
+const WAITING: usize = 2;
 
 /// Whether a tunnel was cut, and who waits on it.
 #[derive(Debug, Default)]
 struct Cut {
     done: AtomicBool,
-    wakers: Mutex<[Option<Waker>; 2]>,
+    wakers: Mutex<[Option<Waker>; 3]>,
 }
 
 impl Cut {
@@ -644,8 +657,8 @@ impl Cut {
         }
     }
 
-    /// Whether it was cut; if not, `cx` is woken when it is. `side` is 0 for reading, 1 for
-    /// writing.
+    /// Whether it was cut; if not, `cx` is woken when it is. `side` is who waits:
+    /// [`READING`], [`WRITING`] or [`WAITING`].
     fn is_cut(&self, side: usize, cx: &Context<'_>) -> bool {
         if self.done.load(Ordering::SeqCst) {
             return true;
@@ -662,14 +675,65 @@ impl Cut {
 
 impl Tunnels {
     /// `stream`, a tunnel of `environment`'s to `name`, kept among the open ones until it
-    /// is dropped. `ruled` says whether rules applied to it already.
+    /// is dropped; `ruled` says whether rules applied to it already when it was decided on.
+    /// None when the rules of `policy` changed since in a way that would cut it: refused, for
+    /// the client to connect again and have it decided under them.
     pub fn open<S>(
         self: &Arc<Self>,
+        policy: &SharedPolicy,
         environment: EnvironmentId,
         name: DomainName,
         ruled: bool,
         stream: S,
-    ) -> Severable<S> {
+    ) -> Option<Severable<S>> {
+        let kept = self.keep(policy, environment, name, ruled)?;
+        Some(Severable {
+            inner: stream,
+            kept,
+        })
+    }
+
+    /// A connection of `environment`'s to `name` switched to another protocol, kept among
+    /// the open ones until what it gives is dropped, which resolves once it is to be cut.
+    /// No rule applied to it when its switch was asked for (they refuse switches), so any
+    /// that applies to it now, or comes to, cuts it.
+    pub fn switched(
+        self: &Arc<Self>,
+        policy: &SharedPolicy,
+        environment: EnvironmentId,
+        name: DomainName,
+    ) -> mondenkind_http::SwitchedUntil {
+        let kept = self.keep(policy, environment, name, false);
+        Box::pin(async move {
+            if let Some(kept) = kept {
+                std::future::poll_fn(|cx| {
+                    if kept.cut.is_cut(WAITING, cx) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
+        })
+    }
+
+    /// Keeps one among the open ones, unless the rules of `policy` would cut it now: decided
+    /// and kept under the same hold of the policy, so that rules changed after are cut by
+    /// [`cut_tunnels_as_rules_change`], which looks at the open ones once the change is made.
+    fn keep(
+        self: &Arc<Self>,
+        policy: &SharedPolicy,
+        environment: EnvironmentId,
+        name: DomainName,
+        ruled: bool,
+    ) -> Option<Kept> {
+        let policy = read(policy);
+        let rules = Applying::of(&policy, &environment, &name);
+        if cuts(&rules, ruled) {
+            info!(%environment, %name, rules = rules.names(), "refused a tunnel: the request rules changed while it was made");
+            return None;
+        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let cut = Arc::new(Cut::default());
         self.lock().insert(
@@ -681,12 +745,12 @@ impl Tunnels {
                 cut: cut.clone(),
             },
         );
-        Severable {
-            inner: stream,
+        drop(policy);
+        Some(Kept {
             cut,
             tunnels: Arc::downgrade(self),
             id,
-        }
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Open>> {
@@ -713,7 +777,7 @@ impl Tunnels {
                 continue;
             }
             let rules = Applying::of(policy, &tunnel.environment, &tunnel.name);
-            if rules.enforced() || (!tunnel.ruled && !rules.is_empty()) {
+            if cuts(&rules, tunnel.ruled) {
                 info!(environment = %tunnel.environment, name = %tunnel.name, rules = rules.names(), "cut a tunnel: a request rule applies to it now");
                 tunnel.cut.cut();
                 cut += 1;
@@ -734,21 +798,26 @@ pub async fn cut_tunnels_as_rules_change(policy: SharedPolicy, tunnels: Arc<Tunn
     }
 }
 
-/// A tunnel's stream, which fails once the tunnel is cut, and leaves the open ones when it
-/// is dropped.
-pub struct Severable<S> {
-    inner: S,
+/// One among the open ones, until it is dropped.
+struct Kept {
     cut: Arc<Cut>,
     tunnels: Weak<Tunnels>,
     id: u64,
 }
 
-impl<S> Drop for Severable<S> {
+impl Drop for Kept {
     fn drop(&mut self) {
         if let Some(tunnels) = self.tunnels.upgrade() {
             tunnels.lock().remove(&self.id);
         }
     }
+}
+
+/// A tunnel's stream, which fails once the tunnel is cut, and leaves the open ones when it
+/// is dropped.
+pub struct Severable<S> {
+    inner: S,
+    kept: Kept,
 }
 
 fn cut_error() -> std::io::Error {
@@ -764,7 +833,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Severable<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        if self.cut.is_cut(0, cx) {
+        if self.kept.cut.is_cut(READING, cx) {
             return Poll::Ready(Err(cut_error()));
         }
         Pin::new(&mut self.inner).poll_read(cx, buf)
@@ -777,14 +846,14 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Severable<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        if self.cut.is_cut(1, cx) {
+        if self.kept.cut.is_cut(WRITING, cx) {
             return Poll::Ready(Err(cut_error()));
         }
         Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        if self.cut.is_cut(1, cx) {
+        if self.kept.cut.is_cut(WRITING, cx) {
             return Poll::Ready(Err(cut_error()));
         }
         Pin::new(&mut self.inner).poll_flush(cx)

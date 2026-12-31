@@ -858,6 +858,7 @@ impl<H: ConnectHandler> Session<H> {
         requests
             .upgraded(self.peer, &self.host, sent, &chosen)
             .await;
+        let until = requests.switched_until(self.peer, &self.host, sent, &chosen);
         info!(peer = %self.peer, host = %self.host, protocol = %chosen, "switched protocols; relaying");
         let (peer, host, grace) = (self.peer, self.host.clone(), self.grace);
         tokio::spawn(async move {
@@ -868,7 +869,18 @@ impl<H: ConnectHandler> Session<H> {
                     return;
                 }
             };
-            let outcome = relay(TokioIo::new(client), TokioIo::new(origin), grace).await;
+            let relayed = relay(TokioIo::new(client), TokioIo::new(origin), grace);
+            let outcome = match until {
+                None => relayed.await,
+                // Dropped, both sides close.
+                Some(until) => tokio::select! {
+                    outcome = relayed => outcome,
+                    () = until => {
+                        info!(%peer, %host, "switched connection ended by the handler");
+                        return;
+                    }
+                },
+            };
             debug!(
                 %peer,
                 %host,

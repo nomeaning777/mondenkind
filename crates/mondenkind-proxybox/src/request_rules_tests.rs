@@ -733,6 +733,129 @@ async fn tunnels_are_cut_once_a_rule_comes_to_apply_to_them() {
     assert_eq!(handler.tunnels().len(), 1);
 }
 
+/// Connects to the listener, the definitions replaced first: as they would be while a
+/// tunnel decided on under the old ones is being made.
+struct ReplacingDial {
+    to: SocketAddr,
+    policy: SharedPolicy,
+    definitions: std::sync::Mutex<Option<Definitions>>,
+}
+
+impl Dial for ReplacingDial {
+    fn dial(
+        &self,
+        _address: SocketAddr,
+    ) -> impl Future<Output = std::io::Result<TcpStream>> + Send {
+        if let Some(definitions) = self.definitions.lock().unwrap().take() {
+            write(&self.policy)
+                .replace_definitions(definitions, Via::AdminApi, None)
+                .unwrap();
+        }
+        TcpStream::connect(self.to)
+    }
+}
+
+#[tokio::test]
+async fn a_tunnel_whose_rules_change_while_it_is_made_is_refused_for_the_client_to_connect_again() {
+    let policy = policy("off");
+    let log = Arc::new(EnvLog::new());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let resolver = FakeResolver::new([(
+        RecordType::A,
+        Ok(answer(vec![a("api.anthropic.com.", PUBLIC)])),
+    )]);
+    let handler = PolicyConnectHandler::with_dial(
+        policy.clone(),
+        resolver,
+        ReplacingDial {
+            to: listener.local_addr().unwrap(),
+            policy: policy.clone(),
+            definitions: std::sync::Mutex::new(Some(definitions("observe"))),
+        },
+    )
+    .with_env_log(log.clone());
+    // Decided on with no rule, as a tunnel; by the time it is open, a rule observes the host.
+    let rejection = handler
+        .connect(target(DEV, "api.anthropic.com", 443))
+        .await
+        .unwrap_err();
+    assert_eq!(rejection.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        rejection.reason.contains("connect again"),
+        "{}",
+        rejection.reason
+    );
+    assert!(handler.tunnels().is_empty());
+    // Connecting again, it is decided under the rule: let through unseen, and noted.
+    let tunnel = handler
+        .connect(target(DEV, "api.anthropic.com", 443))
+        .await
+        .unwrap();
+    assert!(matches!(tunnel, Connection::Tunnel(_)), "{tunnel:?}");
+    assert_eq!(observed(&policy, "anthropic", "api.anthropic.com"), 1);
+    assert_eq!(handler.tunnels().len(), 1);
+}
+
+#[tokio::test]
+async fn tunnels_are_kept_as_the_rules_they_were_decided_under_say() {
+    let tunnels = Arc::new(crate::request_rules::Tunnels::default());
+    let name = |host: &str| mondenkind_core::DomainName::parse(host).unwrap();
+    let other = EnvironmentId::new("other").unwrap();
+    let stream = || tokio::io::duplex(8).0;
+
+    // The rule observes alice's: one decided on as unseen by it is kept, one decided on
+    // without it is not; bob's has no rule.
+    let policy = policy("observe");
+    let open = |environment: &EnvironmentId, ruled| {
+        tunnels
+            .open(
+                &policy,
+                environment.clone(),
+                name("api.anthropic.com"),
+                ruled,
+                stream(),
+            )
+            .is_some()
+    };
+    assert!(open(&dev(), true));
+    assert!(!open(&dev(), false));
+    assert!(open(&other, false));
+    // Enforcing, it keeps none of alice's.
+    write(&policy)
+        .replace_definitions(definitions("enforce"), Via::AdminApi, None)
+        .unwrap();
+    assert!(!open(&dev(), true));
+    assert!(tunnels.is_empty());
+
+    // A switched connection no rule applies to lasts until one does.
+    let policy = self::policy("off");
+    let mut switched = tunnels.switched(&policy, dev(), name("api.anthropic.com"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut switched)
+            .await
+            .is_err()
+    );
+    assert_eq!(tunnels.len(), 1);
+    write(&policy)
+        .replace_definitions(definitions("observe"), Via::AdminApi, None)
+        .unwrap();
+    assert_eq!(tunnels.cut_ruled(&read(&policy)), 1);
+    tokio::time::timeout(Duration::from_secs(1), &mut switched)
+        .await
+        .expect("the switched connection was not cut");
+    drop(switched);
+    assert!(tunnels.is_empty());
+    // One a rule applies to already, having come to since the switch was asked for, ends
+    // at once.
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        tunnels.switched(&policy, dev(), name("api.anthropic.com")),
+    )
+    .await
+    .expect("the switched connection was not cut at once");
+    assert!(tunnels.is_empty());
+}
+
 #[test]
 fn rules_apply_by_owner_and_host_and_not_when_off() {
     let policy = policy("off");

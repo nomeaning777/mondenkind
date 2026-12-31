@@ -354,6 +354,9 @@ struct Authorized {
     access: Access,
     interception: Option<Interception>,
     road: Road,
+    /// Whether request rules applied to it as it was decided on: observing ones, which let a
+    /// tunnel through unseen.
+    ruled: bool,
 }
 
 /// Which way an allowed connection goes on.
@@ -498,9 +501,10 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         self
     }
 
-    /// Keeps the tunnels it opens among `tunnels`, shared with the other handlers, for them
-    /// to be cut when a request rule comes to apply to them
-    /// ([`request_rules::cut_tunnels_as_rules_change`]).
+    /// Keeps the tunnels it opens, and the connections it switches to another protocol,
+    /// among `tunnels`, shared with the other handlers, for them to be cut when a request
+    /// rule comes to apply to them ([`request_rules::cut_tunnels_as_rules_change`]). Before
+    /// [`with_tls`](Self::with_tls).
     pub fn with_tunnels(mut self, tunnels: Arc<Tunnels>) -> Self {
         self.tunnels = tunnels;
         self
@@ -720,6 +724,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             service_accounts: self.service_accounts.clone(),
             cloudsql: self.cloudsql.clone(),
             body_slots: self.body_slots.clone(),
+            tunnels: self.tunnels.clone(),
         });
         self.requests = Some(requests.clone());
         self.interception = Some(Interception {
@@ -803,6 +808,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                     "allowed"
                 );
                 Ok(Authorized {
+                    ruled: false,
                     access,
                     interception: None,
                     road: Road::Host,
@@ -832,6 +838,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 Some(interception) => {
                     debug!(environment = %access.environment, %peer, name = %access.name, "allowed with limits; intercepting");
                     Ok(Authorized {
+                        ruled: false,
                         access,
                         interception: Some(interception.clone()),
                         road: Road::Host,
@@ -879,6 +886,27 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         Applying::of(&read(&self.policy), environment, name)
     }
 
+    /// A tunnel decided on under request rules that changed before it was open: refused, for
+    /// the client to connect again, and have it decided under those that apply now.
+    fn rules_changed(&self, access: &Access, port: u16) -> Rejection {
+        self.env_log.record(
+            &access.environment,
+            Event::failed(
+                What::Connect,
+                Subject::host(access.name.clone(), Some(port)),
+                "the request rules changed while the connection was made",
+            )
+            .advice("not a matter of permission: connect again"),
+        );
+        Rejection::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "the request rules for {} changed while the connection was made; connect again (ProxyBox)",
+                access.name
+            ),
+        )
+    }
+
     /// A connection a grant lets through as a tunnel, to a host `rules` apply to: looked
     /// into, by name, whatever the grant. Where it cannot be (it came by address, or
     /// interception is not configured), refused when a rule enforces, and let through
@@ -895,6 +923,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             Some(interception) if !by_address => {
                 debug!(environment = %access.environment, %peer, name = %access.name, rules = rules.names(), "allowed; intercepting for request rules");
                 return Ok(Authorized {
+                    ruled: false,
                     access,
                     interception: Some(interception.clone()),
                     road: Road::Host,
@@ -913,6 +942,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         self.uninspected(&access, target.port, "a tunnel", rules, reason, &advice)?;
         debug!(environment = %access.environment, %peer, name = %access.name, rules = rules.names(), "allowed: a tunnel, unseen by the observing request rules");
         Ok(Authorized {
+            ruled: !rules.is_empty(),
             access,
             interception: None,
             road: Road::Host,
@@ -1042,6 +1072,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         };
         debug!(environment = %access.environment, %peer, %name, upstream = %upstream.key, address = %upstream.address, "allowed: an upstream; intercepting");
         Ok(Authorized {
+            ruled: false,
             access,
             interception: Some(interception.clone()),
             road: Road::Upstream(upstream),
@@ -1097,6 +1128,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
         };
         debug!(%environment, %peer, %address, port, provenance = ?grant.provenance, "allowed: raw tcp to an address");
         Some(Authorized {
+            ruled: false,
             access: Access {
                 environment,
                 // For ProxyBox's own log; the road has the address, and nothing is resolved.
@@ -1160,6 +1192,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                     "allowed: cloud sql"
                 );
                 Ok(Authorized {
+                    ruled: false,
                     access: Access {
                         environment,
                         name: cloudsql_name(),
@@ -1221,6 +1254,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 self.uninspected(&access, target.port, &what, &rules, "not inspected: raw TCP, which a tcp grant lets through unseen", "reach the host over HTTPS on port 443, by name, where the rule looks into the requests; a tcp grant does not get past a request rule")?;
                 debug!(environment = %access.environment, %peer, name = %access.name, port = target.port, rules = rules.names(), "allowed: raw tcp, unseen by the observing request rules");
                 Ok(Authorized {
+                    ruled: !rules.is_empty(),
                     access,
                     interception: None,
                     road: Road::Host,
@@ -1236,6 +1270,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                     "allowed: raw tcp"
                 );
                 Ok(Authorized {
+                    ruled: false,
                     access,
                     interception: None,
                     road: Road::Host,
@@ -1525,6 +1560,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                     "allowed: into another environment"
                 );
                 return Ok(Authorized {
+                    ruled: false,
                     access: Access {
                         environment: asking,
                         name,
@@ -1921,6 +1957,7 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             access,
             interception,
             road,
+            ruled,
         } = self.authorize(&target)?;
         let road = self.onto_the_tailnet(road, &access, target.port).await?;
         let chosen = chosen_egress(&target)?;
@@ -1988,17 +2025,20 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             None => match self.dial_on(&road, &access.name, target.port).await {
                 Ok(stream) => {
                     debug!(environment = %access.environment, name = %access.name, "tunnel connected");
-                    // A tunnel to a host is cut when a request rule comes to apply to it.
+                    // A tunnel to a host is cut when a request rule comes to apply to it; one
+                    // whose rules changed while it was made, refused, to be decided again.
                     let stream = match &road {
                         Road::Host | Road::Egress { .. } | Road::Tailnet(_) => {
-                            let ruled =
-                                !self.rules_for(&access.environment, &access.name).is_empty();
-                            upstream_stream(self.tunnels.open(
+                            match self.tunnels.open(
+                                &self.policy,
                                 access.environment.clone(),
                                 access.name.clone(),
                                 ruled,
                                 stream,
-                            ))
+                            ) {
+                                Some(stream) => upstream_stream(stream),
+                                None => return Err(self.rules_changed(&access, target.port)),
+                            }
                         }
                         _ => stream,
                     };
@@ -2251,6 +2291,16 @@ impl RequestHandler for ThroughEgress {
     ) {
         self.inner.upgraded(peer, host, request, protocol).await;
     }
+
+    fn switched_until(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        protocol: &str,
+    ) -> Option<mondenkind_http::SwitchedUntil> {
+        self.inner.switched_until(peer, host, request, protocol)
+    }
 }
 
 /// Checks each request of an intercepted connection against the policy, and puts the secrets
@@ -2282,6 +2332,9 @@ pub struct PolicyRequestHandler {
     cloudsql: Arc<crate::cloudsql::Addresses>,
     /// The turns request bodies take in memory while request rules judge them.
     body_slots: Arc<BodySlots>,
+    /// Where connections switched to another protocol are kept, to be cut when a request
+    /// rule comes to apply to them.
+    tunnels: Arc<Tunnels>,
 }
 
 /// Put into a request's extensions when the pinning of Google's credentials looks at its
@@ -2456,12 +2509,20 @@ impl PolicyRequestHandler {
             service_accounts: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
             body_slots: Arc::new(BodySlots::default()),
+            tunnels: Arc::new(Tunnels::default()),
         }
     }
 
     /// Has request bodies that request rules judge take their turns among `slots`.
     pub fn with_body_slots(mut self, slots: Arc<BodySlots>) -> Self {
         self.body_slots = slots;
+        self
+    }
+
+    /// Keeps the connections it has switched to another protocol among `tunnels`, to be cut
+    /// when a request rule comes to apply to them.
+    pub fn with_tunnels(mut self, tunnels: Arc<Tunnels>) -> Self {
+        self.tunnels = tunnels;
         self
     }
 
@@ -4232,6 +4293,22 @@ impl RequestHandler for PolicyRequestHandler {
             Event::allowed(What::Upgrade, Subject::host(name, None)),
         );
     }
+
+    /// Kept among the tunnels: cut when a request rule comes to apply to the host, and at
+    /// once if one does already, having come to since the switch was asked for.
+    fn switched_until(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        _request: &http::request::Parts,
+        _protocol: &str,
+    ) -> Option<mondenkind_http::SwitchedUntil> {
+        let environment = read(&self.policy)
+            .identify(peer.ip())
+            .map(|e| e.id.clone())?;
+        let name = DomainName::parse(host).ok()?;
+        Some(self.tunnels.switched(&self.policy, environment, name))
+    }
 }
 
 impl PolicyRequestHandler {
@@ -4764,6 +4841,7 @@ mod tests {
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
             body_slots: Arc::new(BodySlots::default()),
+            tunnels: Arc::new(Tunnels::default()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -5826,6 +5904,7 @@ addresses = ["{DEV_IP}/32"]
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
             body_slots: Arc::new(BodySlots::default()),
+            tunnels: Arc::new(Tunnels::default()),
         };
         let graphql = |credential: &str| {
             let mut request = parts("POST", "/graphql");
@@ -6195,6 +6274,7 @@ additional_groups = ["docs"]
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
             body_slots: Arc::new(BodySlots::default()),
+            tunnels: Arc::new(Tunnels::default()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -6510,6 +6590,7 @@ additional_groups = ["docs"]
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
             body_slots: Arc::new(BodySlots::default()),
+            tunnels: Arc::new(Tunnels::default()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -6707,6 +6788,7 @@ additional_groups = ["docs"]
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
             body_slots: Arc::new(BodySlots::default()),
+            tunnels: Arc::new(Tunnels::default()),
         };
         (handler, fake)
     }
@@ -6830,6 +6912,7 @@ additional_groups = ["docs"]
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
             body_slots: Arc::new(BodySlots::default()),
+            tunnels: Arc::new(Tunnels::default()),
         };
         (handler, fake)
     }
@@ -7181,6 +7264,7 @@ additional_groups = ["docs"]
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
             body_slots: Arc::new(BodySlots::default()),
+            tunnels: Arc::new(Tunnels::default()),
         };
         let mut bare = exchange(None);
         assert_eq!(
@@ -8156,6 +8240,7 @@ members = ["alice"]
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
             body_slots: Arc::new(BodySlots::default()),
+            tunnels: Arc::new(Tunnels::default()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -8237,6 +8322,7 @@ members = ["alice"]
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
             body_slots: Arc::new(BodySlots::default()),
+            tunnels: Arc::new(Tunnels::default()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -8290,6 +8376,7 @@ members = ["alice"]
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
             body_slots: Arc::new(BodySlots::default()),
+            tunnels: Arc::new(Tunnels::default()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         handler

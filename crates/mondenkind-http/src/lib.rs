@@ -241,7 +241,25 @@ pub trait RequestHandler: Send + Sync + 'static {
     ) {
         let _ = (peer, host, request, protocol);
     }
+
+    /// What ends a connection switched to `protocol` (see [`upgraded`](Self::upgraded))
+    /// before either side does: once it resolves, the relay stops and both sides are closed.
+    /// Asked as the switch is made, before the client hears of it. Nothing ends it, unless
+    /// the handler says otherwise.
+    fn switched_until(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        protocol: &str,
+    ) -> Option<SwitchedUntil> {
+        let _ = (peer, host, request, protocol);
+        None
+    }
 }
+
+/// What ends a switched connection: see [`RequestHandler::switched_until`].
+pub type SwitchedUntil = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 /// What it takes to look inside a connection: the certificates to present, who checks the
 /// requests, and which way the proxy's own connections for them go.
