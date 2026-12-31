@@ -595,12 +595,18 @@ impl<H: ConnectHandler> Session<H> {
     async fn forward(&self, mut request: Request<Incoming>) -> Result<Response<Body>, Rejection> {
         // A switch of protocols, where it is relayed: what it asks for is read before the
         // hop-by-hop headers go, and the client's side of it taken.
-        let upgrade = if self.interception.upgrade {
-            upgrade_asked(&request).map(|protocols| (protocols, hyper::upgrade::on(&mut request)))
-        } else {
-            None
+        let asked = upgrade_asked(&request);
+        let upgrade = match &asked {
+            Some(protocols) if self.interception.upgrade => {
+                Some((protocols.clone(), hyper::upgrade::on(&mut request)))
+            }
+            _ => None,
         };
         let (mut parts, body) = request.into_parts();
+        // The handler hears of the switch asked for, whether or not it is relayed.
+        if let Some(protocols) = asked {
+            parts.extensions.insert(crate::UpgradeAsked(protocols));
+        }
         // The request must be for the host the client named in TLS and that was checked: the
         // Host header over HTTP/1.1, `:authority` over HTTP/2.
         let named = host_header(&parts.headers)
@@ -627,7 +633,7 @@ impl<H: ConnectHandler> Session<H> {
             &*self.interception.requests,
             self.peer,
             &self.host,
-            &parts,
+            &mut parts,
             body,
             inspection,
         )
@@ -693,7 +699,7 @@ impl<H: ConnectHandler> Session<H> {
 /// The protocols a request may switch to, of those relayed: what its `Upgrade` header asks
 /// for, when `Connection` says so too, over HTTP/1.1. A switch to anything else, HTTP/2 in the
 /// clear (`h2c`) say, would carry requests nobody looks at.
-fn upgrade_asked<B>(request: &Request<B>) -> Option<String> {
+pub(crate) fn upgrade_asked<B>(request: &Request<B>) -> Option<String> {
     if request.version() != http::Version::HTTP_11 {
         return None;
     }
@@ -884,32 +890,110 @@ impl<H: ConnectHandler> Session<H> {
 }
 
 /// The request body as it goes on: read whole and shown to the handler when it asked, else
-/// as it comes.
+/// as it comes. One over the size the handler asked to see goes on unseen where the handler
+/// says so, the part read first. What the handler holds with the body
+/// ([`HeldWithBody`](crate::HeldWithBody)) is taken out of the request and goes with it.
 pub(crate) async fn request_body(
     requests: &dyn RequestHandler,
     peer: SocketAddr,
     host: &str,
-    parts: &http::request::Parts,
+    parts: &mut http::request::Parts,
     body: Incoming,
     inspection: Inspection,
 ) -> Result<Body, Rejection> {
+    let held = parts.extensions.remove::<crate::HeldWithBody>();
     let Some(limit) = inspection.request_body else {
-        return Ok(body.boxed());
+        return Ok(holding(body.boxed(), held));
     };
-    let bytes = collect_up_to(body.boxed(), limit)
-        .await
-        .map_err(|too_large| match too_large {
-            TooLarge::Failed(error) => Rejection::new(
-                http::StatusCode::BAD_REQUEST,
-                format!("the request body could not be read: {error}"),
-            ),
-            TooLarge::Over => Rejection::new(
-                http::StatusCode::PAYLOAD_TOO_LARGE,
-                format!("the request body is looked at and must be under {limit} bytes"),
-            ),
-        })?;
-    requests.inspect_body(peer, host, parts, &bytes).await?;
-    Ok(full(bytes))
+    match collect_up_to(body.boxed(), limit).await {
+        Ok(bytes) => {
+            requests.inspect_body(peer, host, parts, &bytes).await?;
+            Ok(holding(full(bytes), held))
+        }
+        Err(TooLarge::Over { read, rest }) => {
+            requests.body_too_large(peer, host, parts, limit).await?;
+            Ok(holding(prefixed(read, rest), held))
+        }
+        Err(TooLarge::Failed(error)) => Err(Rejection::new(
+            http::StatusCode::BAD_REQUEST,
+            format!("the request body could not be read: {error}"),
+        )),
+    }
+}
+
+/// `body`, holding `held` until it has ended, or failed, or is dropped unread.
+fn holding(body: Body, held: Option<crate::HeldWithBody>) -> Body {
+    match held {
+        None => body,
+        Some(held) => Holding {
+            inner: body,
+            held: Some(held),
+        }
+        .boxed(),
+    }
+}
+
+/// A body that holds something of the handler's while it lasts.
+struct Holding {
+    inner: Body,
+    held: Option<crate::HeldWithBody>,
+}
+
+impl hyper::body::Body for Holding {
+    type Data = bytes::Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
+            self.held = None;
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// `read`, then the rest of the body it was read from.
+fn prefixed(read: bytes::Bytes, rest: Body) -> Body {
+    Prefixed {
+        read: Some(read),
+        rest,
+    }
+    .boxed()
+}
+
+struct Prefixed {
+    read: Option<bytes::Bytes>,
+    rest: Body,
+}
+
+impl hyper::body::Body for Prefixed {
+    type Data = bytes::Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        if let Some(read) = self.read.take() {
+            return Poll::Ready(Some(Ok(hyper::body::Frame::data(read))));
+        }
+        Pin::new(&mut self.rest).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.read.is_none() && self.rest.is_end_stream()
+    }
 }
 
 /// When the handler is to read the response body: asks the origin for it without a content
@@ -958,7 +1042,7 @@ pub(crate) async fn response_body(
                 http::StatusCode::BAD_GATEWAY,
                 format!("the answer could not be read: {error}"),
             ),
-            TooLarge::Over => Rejection::new(
+            TooLarge::Over { .. } => Rejection::new(
                 http::StatusCode::BAD_GATEWAY,
                 format!("the answer is looked at and must be under {limit} bytes"),
             ),
@@ -980,7 +1064,11 @@ pub(crate) async fn response_body(
 }
 
 enum TooLarge {
-    Over,
+    /// Over the limit: what was read, the frame that went over included, and the rest.
+    Over {
+        read: bytes::Bytes,
+        rest: Body,
+    },
     Failed(hyper::Error),
 }
 
@@ -990,10 +1078,13 @@ async fn collect_up_to(mut body: Body, limit: usize) -> Result<bytes::Bytes, Too
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(TooLarge::Failed)?;
         if let Ok(data) = frame.into_data() {
-            if collected.len() + data.len() > limit {
-                return Err(TooLarge::Over);
-            }
             collected.extend_from_slice(&data);
+            if collected.len() > limit {
+                return Err(TooLarge::Over {
+                    read: collected.freeze(),
+                    rest: body,
+                });
+            }
         }
     }
     Ok(collected.freeze())

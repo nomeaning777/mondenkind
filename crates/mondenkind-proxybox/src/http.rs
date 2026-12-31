@@ -39,9 +39,11 @@ use mondenkind_dns::ResponseCode;
 use crate::env_log::{EnvLog, Event, Subject, What};
 use crate::environment_names::{EnvironmentNames, Named};
 use crate::gcp::{Gcp, Pinning};
+use crate::inspect::BodySlots;
 use crate::jwt::Jwt;
 use crate::pagerduty::Pagerduty;
 use crate::private_names::PrivateNames;
+use crate::request_rules::{self, Applying, Tunnels};
 use crate::resolve::{ResolveError, resolve_public};
 use crate::secrets;
 use crate::service_accounts::ServiceAccounts;
@@ -143,6 +145,11 @@ pub struct PolicyConnectHandler<R, D = TcpDial> {
     /// The addresses of Cloud SQL instances, learnt from the Admin API: a connection to the
     /// server side proxy's port of one is a connection to its instance.
     cloudsql: Arc<crate::cloudsql::Addresses>,
+    /// The turns request bodies take in memory while request rules judge them, shared by
+    /// the proxies.
+    body_slots: Arc<BodySlots>,
+    /// The tunnels open to hosts, cut when a request rule comes to apply to them.
+    tunnels: Arc<Tunnels>,
 }
 
 /// How origins are reached by name: the safeguarded resolver and the host's network for
@@ -479,7 +486,29 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             requests: None,
             upstreams: Arc::new(Upstreams::none()),
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
+            body_slots: Arc::new(BodySlots::default()),
+            tunnels: Arc::new(Tunnels::default()),
         }
+    }
+
+    /// Has request bodies that request rules judge take their turns among `slots`, shared
+    /// with the other handlers. Before [`with_tls`](Self::with_tls).
+    pub fn with_body_slots(mut self, slots: Arc<BodySlots>) -> Self {
+        self.body_slots = slots;
+        self
+    }
+
+    /// Keeps the tunnels it opens among `tunnels`, shared with the other handlers, for them
+    /// to be cut when a request rule comes to apply to them
+    /// ([`request_rules::cut_tunnels_as_rules_change`]).
+    pub fn with_tunnels(mut self, tunnels: Arc<Tunnels>) -> Self {
+        self.tunnels = tunnels;
+        self
+    }
+
+    /// The tunnels it opens.
+    pub fn tunnels(&self) -> &Arc<Tunnels> {
+        &self.tunnels
     }
 
     /// Has the environments reach `upstreams` under their names, where their grants say so.
@@ -690,6 +719,7 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             pagerduty: self.pagerduty.clone(),
             service_accounts: self.service_accounts.clone(),
             cloudsql: self.cloudsql.clone(),
+            body_slots: self.body_slots.clone(),
         });
         self.requests = Some(requests.clone());
         self.interception = Some(Interception {
@@ -758,6 +788,12 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
             TargetKind::Tunnel => {}
         }
         match authorize_connection(&self.policy, peer.ip(), host) {
+            Ok(ConnectionMode::Tunnel(access))
+                if !self.rules_for(&access.environment, &access.name).is_empty() =>
+            {
+                let rules = self.rules_for(&access.environment, &access.name);
+                self.authorize_ruled(target, by_address, access, &rules)
+            }
             Ok(ConnectionMode::Tunnel(access)) => {
                 debug!(
                     environment = %access.environment,
@@ -836,6 +872,95 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
                 Err(refused(denied))
             }
         }
+    }
+
+    /// The request rules that apply to `environment`'s connections to `name`.
+    fn rules_for(&self, environment: &EnvironmentId, name: &DomainName) -> Applying {
+        Applying::of(&read(&self.policy), environment, name)
+    }
+
+    /// A connection a grant lets through as a tunnel, to a host `rules` apply to: looked
+    /// into, by name, whatever the grant. Where it cannot be (it came by address, or
+    /// interception is not configured), refused when a rule enforces, and let through
+    /// unseen, noted, when the rules observe.
+    fn authorize_ruled(
+        &self,
+        target: &Target,
+        by_address: bool,
+        access: Access,
+        rules: &Applying,
+    ) -> Result<Authorized, Rejection> {
+        let peer = target.peer;
+        let (reason, advice) = match &self.interception {
+            Some(interception) if !by_address => {
+                debug!(environment = %access.environment, %peer, name = %access.name, rules = rules.names(), "allowed; intercepting for request rules");
+                return Ok(Authorized {
+                    access,
+                    interception: Some(interception.clone()),
+                    road: Road::Host,
+                });
+            }
+            Some(_) => (
+                "not inspected: connected by address, and looking into the requests takes the name",
+                format!("connect to {} by name, not by address", access.name),
+            ),
+            None => (
+                "not inspected: interception is not configured",
+                "ProxyBox is not set up to look into this host's requests; tell the user"
+                    .to_owned(),
+            ),
+        };
+        self.uninspected(&access, target.port, "a tunnel", rules, reason, &advice)?;
+        debug!(environment = %access.environment, %peer, name = %access.name, rules = rules.names(), "allowed: a tunnel, unseen by the observing request rules");
+        Ok(Authorized {
+            access,
+            interception: None,
+            road: Road::Host,
+        })
+    }
+
+    /// A connection to a host `rules` apply to that goes on unseen, `what` it is: refused
+    /// when one of them enforces, with `advice`; noted for each, as observing rules note
+    /// what they would refuse, otherwise.
+    fn uninspected(
+        &self,
+        access: &Access,
+        port: u16,
+        what: &str,
+        rules: &Applying,
+        reason: &str,
+        advice: &str,
+    ) -> Result<(), Rejection> {
+        if rules.enforced() {
+            info!(environment = %access.environment, name = %access.name, port, rules = rules.names(), "rejected: {reason}");
+            self.env_log.record(
+                &access.environment,
+                Event::refused(
+                    What::Connect,
+                    Subject::host(access.name.clone(), Some(port)),
+                    format!("request rule {}: {reason}", rules.names()),
+                )
+                .advice(advice.to_owned()),
+            );
+            return Err(refused(format!(
+                "{what} to {} is not looked into, and request rule {} looks into what goes to it: {advice}",
+                access.name,
+                rules.names()
+            )));
+        }
+        for rule in rules.iter() {
+            request_rules::observed(
+                &self.policy,
+                &access.environment,
+                rule,
+                &access.name,
+                &format!("{what} on port {port}"),
+                reason,
+                None,
+                None,
+            );
+        }
+        Ok(())
     }
 
     /// A connection to a declared upstream: over HTTPS on port 443 alone, allowed as a
@@ -1090,6 +1215,17 @@ impl<R: Resolver, D: Dial> PolicyConnectHandler<R, D> {
     fn authorize_tcp(&self, target: &Target, host: &str) -> Result<Authorized, Rejection> {
         let peer = target.peer;
         match authorize_tcp(&self.policy, peer.ip(), host, target.port) {
+            Ok(access) if !self.rules_for(&access.environment, &access.name).is_empty() => {
+                let rules = self.rules_for(&access.environment, &access.name);
+                let what = format!("raw TCP to port {}", target.port);
+                self.uninspected(&access, target.port, &what, &rules, "not inspected: raw TCP, which a tcp grant lets through unseen", "reach the host over HTTPS on port 443, by name, where the rule looks into the requests; a tcp grant does not get past a request rule")?;
+                debug!(environment = %access.environment, %peer, name = %access.name, port = target.port, rules = rules.names(), "allowed: raw tcp, unseen by the observing request rules");
+                Ok(Authorized {
+                    access,
+                    interception: None,
+                    road: Road::Host,
+                })
+            }
             Ok(access) => {
                 debug!(
                     environment = %access.environment,
@@ -1852,6 +1988,20 @@ impl<R: Resolver, D: Dial> ConnectHandler for PolicyConnectHandler<R, D> {
             None => match self.dial_on(&road, &access.name, target.port).await {
                 Ok(stream) => {
                     debug!(environment = %access.environment, name = %access.name, "tunnel connected");
+                    // A tunnel to a host is cut when a request rule comes to apply to it.
+                    let stream = match &road {
+                        Road::Host | Road::Egress { .. } | Road::Tailnet(_) => {
+                            let ruled =
+                                !self.rules_for(&access.environment, &access.name).is_empty();
+                            upstream_stream(self.tunnels.open(
+                                access.environment.clone(),
+                                access.name.clone(),
+                                ruled,
+                                stream,
+                            ))
+                        }
+                        _ => stream,
+                    };
                     self.env_log
                         .record(&access.environment, Event::allowed(What::Connect, subject));
                     self.note_egress(&road, &access, target.port);
@@ -2039,9 +2189,19 @@ impl RequestHandler for ThroughEgress {
         peer: SocketAddr,
         host: &str,
         request: &http::request::Parts,
-        body: &[u8],
+        body: &bytes::Bytes,
     ) -> Result<(), Rejection> {
         self.inner.inspect_body(peer, host, request, body).await
+    }
+
+    async fn body_too_large(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        limit: usize,
+    ) -> Result<(), Rejection> {
+        self.inner.body_too_large(peer, host, request, limit).await
     }
 
     async fn answered(
@@ -2120,7 +2280,14 @@ pub struct PolicyRequestHandler {
     service_accounts: Option<Arc<ServiceAccounts>>,
     /// Where the addresses of Cloud SQL instances that the Admin API answers are learnt.
     cloudsql: Arc<crate::cloudsql::Addresses>,
+    /// The turns request bodies take in memory while request rules judge them.
+    body_slots: Arc<BodySlots>,
 }
+
+/// Put into a request's extensions when the pinning of Google's credentials looks at its
+/// body, up to this size: request rules may have it read further.
+#[derive(Clone, Copy, Debug)]
+struct PinnedBody(usize);
 
 /// The PagerDuty tokens put into a request, by secret: kept on the request, so that the
 /// answer finds which token PagerDuty refused.
@@ -2284,6 +2451,22 @@ impl PolicyRequestHandler {
             pagerduty: None,
             service_accounts: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
+            body_slots: Arc::new(BodySlots::default()),
+        }
+    }
+
+    /// Has request bodies that request rules judge take their turns among `slots`.
+    pub fn with_body_slots(mut self, slots: Arc<BodySlots>) -> Self {
+        self.body_slots = slots;
+        self
+    }
+
+    /// What applies request rules to its requests.
+    fn checks(&self) -> request_rules::Checks<'_> {
+        request_rules::Checks {
+            policy: &self.policy,
+            env_log: &self.env_log,
+            slots: &self.body_slots,
         }
     }
 
@@ -3642,6 +3825,16 @@ impl RequestHandler for PolicyRequestHandler {
             &path,
         ) {
             Ok(access) => {
+                // The request rules that apply to the host come on top of the grant: before
+                // anything is put into the request for it.
+                let rules = Applying::of(&read(&self.policy), &access.environment, &access.name);
+                let ruled_body = if rules.is_empty() {
+                    None
+                } else {
+                    self.checks()
+                        .head(&access.environment, &access.name, request, &rules)
+                        .await?
+                };
                 let now = Timestamp::now();
                 let pinned =
                     read(&self.policy).pins_gcp_credentials(&access.environment, &access.name, now);
@@ -3713,6 +3906,23 @@ impl RequestHandler for PolicyRequestHandler {
                 } else {
                     Inspection::none()
                 };
+                // The body is read as far as both the pinning and the rules look at it.
+                let inspection = match ruled_body {
+                    None => inspection,
+                    Some(ruled) => {
+                        if let Some(pinned) = inspection.request_body {
+                            request.extensions.insert(PinnedBody(pinned));
+                        }
+                        Inspection {
+                            request_body: Some(
+                                inspection
+                                    .request_body
+                                    .map_or(ruled, |pinned| pinned.max(ruled)),
+                            ),
+                            ..inspection
+                        }
+                    }
+                };
                 // Counted once it is to go: after its body is judged, where it is to be.
                 if inspection.request_body.is_some() {
                     request.extensions.insert(Uncounted {
@@ -3776,7 +3986,7 @@ impl RequestHandler for PolicyRequestHandler {
         peer: SocketAddr,
         host: &str,
         request: &http::request::Parts,
-        body: &[u8],
+        body: &bytes::Bytes,
     ) -> Result<(), Rejection> {
         let Some(environment) = read(&self.policy).identify(peer.ip()).map(|e| e.id.clone()) else {
             return Err(forbidden("unknown environment"));
@@ -3784,6 +3994,28 @@ impl RequestHandler for PolicyRequestHandler {
         let Ok(name) = DomainName::parse(host) else {
             return Ok(());
         };
+        // The rules' judgement, where they are to judge it...
+        self.checks()
+            .body(&environment, &name, request, body)
+            .await?;
+        // ...and the pinning's, where it looks at it: always, unless the rules alone had the
+        // body read, and within its own limit.
+        let ruled = request.extensions.get::<request_rules::Judging>().is_some();
+        match request.extensions.get::<PinnedBody>() {
+            Some(PinnedBody(limit)) if body.len() > *limit => {
+                return Err(Rejection::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("the request body is looked at and must be under {limit} bytes"),
+                ));
+            }
+            None if ruled => {
+                if let Some(uncounted) = request.extensions.get::<Uncounted>() {
+                    self.count_used(&environment, &name, &uncounted.used);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
         let now = Timestamp::now();
         // The pinning looks at two bodies: a request for a Cloud SQL certificate's, and
         // otherwise an exchange's at STS.
@@ -3801,6 +4033,44 @@ impl RequestHandler for PolicyRequestHandler {
                 refusal,
             )
         })?;
+        if let Some(uncounted) = request.extensions.get::<Uncounted>() {
+            self.count_used(&environment, &name, &uncounted.used);
+        }
+        Ok(())
+    }
+
+    /// A body over what is read of it: sent on unseen when only rules that observe were to
+    /// judge it; refused otherwise, as ever where the pinning looks at it.
+    async fn body_too_large(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        limit: usize,
+    ) -> Result<(), Rejection> {
+        let Some(environment) = read(&self.policy).identify(peer.ip()).map(|e| e.id.clone()) else {
+            return Err(forbidden("unknown environment"));
+        };
+        let refused = || {
+            Rejection::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("the request body is looked at and must be under {limit} bytes"),
+            )
+        };
+        let (Ok(name), true) = (
+            DomainName::parse(host),
+            request.extensions.get::<request_rules::Judging>().is_some(),
+        ) else {
+            return Err(refused());
+        };
+        self.checks()
+            .body_too_large(&environment, &name, request, limit)?;
+        if let Some(PinnedBody(limit)) = request.extensions.get::<PinnedBody>() {
+            return Err(Rejection::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("the request body is looked at and must be under {limit} bytes"),
+            ));
+        }
         if let Some(uncounted) = request.extensions.get::<Uncounted>() {
             self.count_used(&environment, &name, &uncounted.used);
         }
@@ -4396,6 +4666,7 @@ mod tests {
                 ),
             ]),
             egress: BTreeMap::new(),
+            request_rules: Vec::new(),
         };
         let policy = definitions.policy().unwrap();
         (
@@ -4474,6 +4745,7 @@ mod tests {
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
+            body_slots: Arc::new(BodySlots::default()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -5535,6 +5807,7 @@ addresses = ["{DEV_IP}/32"]
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
+            body_slots: Arc::new(BodySlots::default()),
         };
         let graphql = |credential: &str| {
             let mut request = parts("POST", "/graphql");
@@ -5903,6 +6176,7 @@ additional_groups = ["docs"]
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
+            body_slots: Arc::new(BodySlots::default()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -6194,6 +6468,7 @@ additional_groups = ["docs"]
             kubernetes_namespaces: BTreeMap::new(),
             secrets: BTreeMap::from([(alice, secrets)]),
             egress: BTreeMap::new(),
+            request_rules: Vec::new(),
         };
         let policy = definitions.policy().unwrap();
         crate::state::shared_in_memory_with(policy, definitions)
@@ -6216,6 +6491,7 @@ additional_groups = ["docs"]
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
+            body_slots: Arc::new(BodySlots::default()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -6412,6 +6688,7 @@ additional_groups = ["docs"]
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
+            body_slots: Arc::new(BodySlots::default()),
         };
         (handler, fake)
     }
@@ -6534,6 +6811,7 @@ additional_groups = ["docs"]
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
+            body_slots: Arc::new(BodySlots::default()),
         };
         (handler, fake)
     }
@@ -6579,7 +6857,9 @@ additional_groups = ["docs"]
                     peer,
                     crate::cloudsql::ADMIN_HOST,
                     &cert,
-                    br#"{"public_key": "k", "access_token": "ya29.login"}"#,
+                    &bytes::Bytes::copy_from_slice(
+                        br#"{"public_key": "k", "access_token": "ya29.login"}"#,
+                    ),
                 )
                 .await
                 .unwrap();
@@ -6588,7 +6868,9 @@ additional_groups = ["docs"]
                     peer,
                     crate::cloudsql::ADMIN_HOST,
                     &cert,
-                    br#"{"public_key": "k", "access_token": "ya29.elsewhere"}"#,
+                    &bytes::Bytes::copy_from_slice(
+                        br#"{"public_key": "k", "access_token": "ya29.elsewhere"}"#,
+                    ),
                 )
                 .await
                 .unwrap_err();
@@ -6880,6 +7162,7 @@ additional_groups = ["docs"]
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
+            body_slots: Arc::new(BodySlots::default()),
         };
         let mut bare = exchange(None);
         assert_eq!(
@@ -7339,7 +7622,7 @@ addresses = ["{DEV_IP}/32"]
                     peer,
                     "sts.googleapis.com",
                     &foreign,
-                    &form("eyJ.foreign.token")
+                    &bytes::Bytes::copy_from_slice(&form("eyJ.foreign.token"))
                 )
                 .await
                 .is_err()
@@ -7367,7 +7650,12 @@ addresses = ["{DEV_IP}/32"]
             .await
             .unwrap();
         handler
-            .inspect_body(peer, "sts.googleapis.com", &exchange, &form(&own))
+            .inspect_body(
+                peer,
+                "sts.googleapis.com",
+                &exchange,
+                &bytes::Bytes::copy_from_slice(&form(&own)),
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -7849,6 +8137,7 @@ members = ["alice"]
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
+            body_slots: Arc::new(BodySlots::default()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         let authorization = |request: &http::request::Parts| {
@@ -7929,6 +8218,7 @@ members = ["alice"]
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
+            body_slots: Arc::new(BodySlots::default()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
 
@@ -7981,6 +8271,7 @@ members = ["alice"]
             service_accounts: None,
             connection_of: None,
             cloudsql: Arc::new(crate::cloudsql::Addresses::new()),
+            body_slots: Arc::new(BodySlots::default()),
         };
         let peer = SocketAddr::from((DEV_IP, 40000));
         handler
@@ -9975,7 +10266,12 @@ members = ["alice"]
             br#"{"public_key": "k", "access_token": "ya29.login"}"#,
         ] {
             requests
-                .inspect_body(peer, crate::cloudsql::ADMIN_HOST, &cert, body)
+                .inspect_body(
+                    peer,
+                    crate::cloudsql::ADMIN_HOST,
+                    &cert,
+                    &bytes::Bytes::copy_from_slice(body),
+                )
                 .await
                 .unwrap();
         }
@@ -9984,7 +10280,9 @@ members = ["alice"]
                 peer,
                 crate::cloudsql::ADMIN_HOST,
                 &cert,
-                br#"{"public_key": "k", "access_token": "ya29.elsewhere"}"#,
+                &bytes::Bytes::copy_from_slice(
+                    br#"{"public_key": "k", "access_token": "ya29.elsewhere"}"#,
+                ),
             )
             .await
             .unwrap_err();
@@ -10027,7 +10325,9 @@ members = ["alice"]
                 peer,
                 crate::cloudsql::ADMIN_HOST,
                 &ephemeral,
-                br#"{"public_key": "k", "access_token": "ya29.login"}"#,
+                &bytes::Bytes::copy_from_slice(
+                    br#"{"public_key": "k", "access_token": "ya29.login"}"#,
+                ),
             )
             .await
             .unwrap();
@@ -10044,7 +10344,12 @@ members = ["alice"]
             (&escaped, br#"{"access_token": "ya29.elsewhere"}"#),
         ] {
             let refused = requests
-                .inspect_body(peer, crate::cloudsql::ADMIN_HOST, request, body)
+                .inspect_body(
+                    peer,
+                    crate::cloudsql::ADMIN_HOST,
+                    request,
+                    &bytes::Bytes::copy_from_slice(body),
+                )
                 .await
                 .unwrap_err();
             assert_eq!(refused.status, StatusCode::FORBIDDEN);

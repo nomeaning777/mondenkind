@@ -10,8 +10,9 @@ use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use mondenkind_http::{
-    ConnectHandler, Connection, HttpProxy, Inspection, Interception, OverTls, Rejection,
-    RequestHandler, Route, StatusCode, Target, TransparentProxy, UpstreamStream, upstream_stream,
+    ConnectHandler, Connection, HeldWithBody, HttpProxy, Inspection, Interception, OverTls,
+    Rejection, RequestHandler, Route, StatusCode, Target, TransparentProxy, UpgradeAsked,
+    UpstreamStream, upstream_stream,
 };
 use mondenkind_tls::Authority;
 use rustls::pki_types::pem::PemObject;
@@ -27,7 +28,8 @@ const ORIGIN_HOST: &str = "origin.test";
 /// HTTP/2 library lets a connection have before it ends it (100, over the connection's life).
 const PADDING_FRAMES: usize = 150;
 
-/// Refuses DELETE, adds a header to everything else, asks for the bodies of PUTs, and
+/// Refuses DELETE, adds a header to everything else, asks for the bodies of PUTs and of
+/// PATCHes (whose bodies over the size go on unseen, holding something of the checker's), and
 /// records what it saw.
 struct Checker {
     seen: Mutex<Vec<(String, String, String)>>,
@@ -40,6 +42,21 @@ struct Checker {
     answered: Mutex<Vec<(String, u16)>>,
     /// Whether each response shown to it was to a request marked [`OverTls`].
     over_tls: Mutex<Vec<bool>>,
+    /// The switches of protocols asked for, as it heard of them.
+    upgrades: Mutex<Vec<String>>,
+    /// The limits of the bodies over them that it let go on unseen.
+    too_large: Mutex<Vec<usize>>,
+    /// How many of the things it held with bodies were let go.
+    released: Arc<AtomicUsize>,
+}
+
+/// Counts itself let go.
+struct Release(Arc<AtomicUsize>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[async_trait::async_trait]
@@ -55,8 +72,20 @@ impl RequestHandler for Checker {
             request.method.to_string(),
             request.uri.path().to_owned(),
         ));
+        if let Some(UpgradeAsked(protocols)) = request.extensions.get::<UpgradeAsked>() {
+            self.upgrades.lock().unwrap().push(protocols.clone());
+        }
         if request.method == http::Method::DELETE {
             return Err(Rejection::new(StatusCode::FORBIDDEN, "no deleting"));
+        }
+        if request.method == http::Method::PATCH {
+            request
+                .extensions
+                .insert(HeldWithBody(Arc::new(Release(self.released.clone()))));
+            return Ok(Inspection {
+                request_body: Some(8),
+                response_body: None,
+            });
         }
         request
             .headers
@@ -75,13 +104,27 @@ impl RequestHandler for Checker {
         _peer: SocketAddr,
         _host: &str,
         _request: &http::request::Parts,
-        body: &[u8],
+        body: &bytes::Bytes,
     ) -> Result<(), Rejection> {
         let text = String::from_utf8_lossy(body).into_owned();
         self.bodies.lock().unwrap().push(text.clone());
         if text.contains("forbidden") {
             return Err(Rejection::new(StatusCode::FORBIDDEN, "that word"));
         }
+        Ok(())
+    }
+
+    async fn body_too_large(
+        &self,
+        _peer: SocketAddr,
+        _host: &str,
+        request: &http::request::Parts,
+        limit: usize,
+    ) -> Result<(), Rejection> {
+        if request.method != http::Method::PATCH {
+            return Err(Rejection::new(StatusCode::PAYLOAD_TOO_LARGE, "too large"));
+        }
+        self.too_large.lock().unwrap().push(limit);
         Ok(())
     }
 
@@ -359,6 +402,9 @@ async fn setup() -> Setup {
         unread: Mutex::new(Vec::new()),
         answered: Mutex::new(Vec::new()),
         over_tls: Mutex::new(Vec::new()),
+        upgrades: Mutex::new(Vec::new()),
+        too_large: Mutex::new(Vec::new()),
+        released: Arc::new(AtomicUsize::new(0)),
     });
     let interception = Interception {
         tls: proxy_ca.server_config().unwrap(),
@@ -760,6 +806,78 @@ async fn bodies_are_shown_to_the_handler_when_it_asks() {
     let unread = setup.checker.unread.lock().unwrap();
     assert_eq!(unread.len(), 1, "{unread:?}");
     assert!(unread[0].contains("gzip"), "{}", unread[0]);
+}
+
+#[tokio::test]
+async fn a_body_over_the_size_goes_on_unseen_where_the_handler_says_so() {
+    let setup = setup().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy_address = listener.local_addr().unwrap();
+    let proxy = HttpProxy::new(setup.handler(), setup.upstream_tls.clone());
+    tokio::spawn(async move { proxy.serve(listener).await.unwrap() });
+
+    let mut stream = TcpStream::connect(proxy_address).await.unwrap();
+    stream
+        .write_all(b"CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = Vec::new();
+    let mut byte = [0; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        timeout(IO_TIMEOUT, stream.read_exact(&mut byte))
+            .await
+            .expect("no CONNECT response")
+            .unwrap();
+        head.push(byte[0]);
+    }
+    let responses = https_over(
+        stream,
+        &setup.proxy_ca,
+        &[
+            // Within the size: shown, and sent on.
+            "PATCH /e HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 3\r\n\r\nabc",
+            // Over it: unseen, and sent on whole, what was read first included.
+            "PATCH /f HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 20\r\n\r\n12345678901234567890",
+            // A switch of protocols the interception does not relay: the handler hears of
+            // it, and the request goes on without it.
+            "GET /ws HTTP/1.1\r\nHost: origin.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nConnection: close\r\n\r\n",
+        ],
+    )
+    .await;
+
+    assert!(
+        responses[0].starts_with("HTTP/1.1 200 OK") && responses[0].contains("body=abc"),
+        "{}",
+        responses[0]
+    );
+    assert!(
+        responses[1].starts_with("HTTP/1.1 200 OK")
+            && responses[1].contains("body=12345678901234567890"),
+        "{}",
+        responses[1]
+    );
+    assert!(
+        responses[2].starts_with("HTTP/1.1 200 OK") && responses[2].contains("GET /ws"),
+        "{}",
+        responses[2]
+    );
+    assert_eq!(
+        *setup.checker.bodies.lock().unwrap(),
+        vec!["abc".to_owned()]
+    );
+    assert_eq!(*setup.checker.too_large.lock().unwrap(), vec![8]);
+    assert_eq!(
+        *setup.checker.upgrades.lock().unwrap(),
+        vec!["websocket".to_owned()]
+    );
+    // What the handler held with each body is let go once the body has gone.
+    timeout(IO_TIMEOUT, async {
+        while setup.checker.released.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("what was held with the bodies was not let go");
 }
 
 #[tokio::test]

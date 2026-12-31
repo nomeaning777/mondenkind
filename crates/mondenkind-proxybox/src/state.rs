@@ -895,6 +895,13 @@ pub fn record_definitions(
         "principals": after.attachments.len(),
         "environments": after.environments.len(),
         "changes": changes,
+        // Which request rules there are, and what each does: whether one began to enforce
+        // is to be seen here.
+        "request_rules": after
+            .request_rules
+            .iter()
+            .map(|rule| serde_json::json!({ "name": rule.name.as_str(), "mode": rule.mode.as_str() }))
+            .collect::<Vec<_>>(),
     }));
     if let Err(error) = store.record_audit(&event) {
         error!(%error, "could not put the definitions' application on the audit trail");
@@ -1115,6 +1122,7 @@ mod tests {
             kubernetes_namespaces: BTreeMap::new(),
             secrets: BTreeMap::new(),
             egress: BTreeMap::new(),
+            request_rules: Vec::new(),
         };
         definitions.contacts.insert(
             alice(),

@@ -28,6 +28,9 @@ base64 = "0.23.1"
 bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive"] }
 derive_more = { version = "2.1.1", default-features = false, features = ["as_ref", "display", "from"] }
+# Request bodies a request rule looks into, as clients compress them (gzip, zstd); pure Rust
+# both, decoding alone.
+flate2 = "1.1.11"
 form_urlencoded = "1.2.2"
 futures-util = { version = "0.3.32", default-features = false, features = ["sink", "std"] }
 hickory-proto = "0.26.3"
@@ -62,6 +65,7 @@ rusqlite = { version = "0.41.1", features = ["bundled"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std"] }
 rustls-native-certs = "0.8.5"
 rustls-pki-types = "1.15.1"
+ruzstd = "0.9.1"
 serde = { version = "1.0.229", features = ["derive"] }
 # preserve_order: documents ProxyBox and the CLI rewrite (relayed MCP messages, agents' files)
 # keep the order their keys were written in.

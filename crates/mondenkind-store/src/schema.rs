@@ -352,6 +352,18 @@ const MIGRATIONS: &[&str] = &[
      );",
     // 31: the tags an environment's node carries besides the common one, as a JSON array
     "ALTER TABLE environment_nodes ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';",
+    // 32: request rules, in the order the definitions write them: the hosts, as a JSON array
+    // of the matchers as written; the owners, as a JSON array of principals, or NULL for every
+    // environment
+    "CREATE TABLE request_rules (
+         name TEXT PRIMARY KEY,
+         position INTEGER NOT NULL UNIQUE,
+         hosts TEXT NOT NULL,
+         inspector TEXT NOT NULL,
+         mode TEXT NOT NULL CHECK (mode IN ('off', 'observe', 'enforce')),
+         owners TEXT,
+         max_body INTEGER NOT NULL
+     );",
 ];
 
 /// The schema version this build writes.

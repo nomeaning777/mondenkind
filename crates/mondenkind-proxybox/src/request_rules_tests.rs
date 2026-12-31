@@ -1,0 +1,683 @@
+//! Request rules as the proxies apply them: which connections are looked into because of a
+//! rule, what a rule makes of a request's head and body, enforcing and observing, the turns
+//! bodies take, and the tunnels cut when a rule comes to apply to them.
+
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use hickory_proto::rr::RecordType;
+use http::StatusCode;
+use jiff::Timestamp;
+use mondenkind_core::EnvironmentId;
+use mondenkind_http::{
+    ConnectHandler, Connection, HeldWithBody, RequestHandler, Target, TargetKind, UpgradeAsked,
+};
+use mondenkind_store::{Definitions, Via};
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::definitions::DefinitionsFile;
+use crate::env_log::{EnvLog, Outcome};
+use crate::http::{Dial, PolicyConnectHandler, PolicyRequestHandler};
+use crate::inspect::BodySlots;
+use crate::request_rules::Judging;
+use crate::resolve::tests::{FakeResolver, a, answer};
+use crate::state::{SharedPolicy, read, shared_in_memory_with, write};
+
+const DEV: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 5);
+const OTHER: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 6);
+const PUBLIC: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 34);
+
+/// alice owns `dev`, bob `other`; both reach the services' hosts by `domains` alone, and
+/// `db.example.net` over raw TCP. The rules are for alice's environments: OpenAI's hosts
+/// enforced, Anthropic's (and the database, `anthropic` says) as `anthropic_mode` says.
+fn written(anthropic_mode: &str) -> String {
+    format!(
+        r#"
+[permission_sets.ai]
+domains = ["api.openai.com", "chatgpt.com", "api.anthropic.com"]
+tcp = [{{ domain = "db.example.net", ports = [5432] }}]
+
+[users.alice]
+permission_sets = ["ai"]
+
+[users.bob]
+permission_sets = ["ai"]
+
+[environments.dev]
+owner = "user:alice"
+addresses = ["10.0.0.5/32"]
+
+[environments.other]
+owner = "user:bob"
+addresses = ["10.0.0.6/32"]
+
+[[request_rules]]
+name = "openai"
+hosts = ["api.openai.com", "chatgpt.com", "db.example.net"]
+inspect = "builtin:openai"
+mode = "enforce"
+owners = ["user:alice"]
+max_body = "64KiB"
+
+[[request_rules]]
+name = "anthropic"
+hosts = ["api.anthropic.com"]
+inspect = "builtin:anthropic"
+mode = "{anthropic_mode}"
+owners = ["user:alice"]
+"#
+    )
+}
+
+fn definitions(anthropic_mode: &str) -> Definitions {
+    DefinitionsFile::parse(&written(anthropic_mode))
+        .unwrap()
+        .into_definitions()
+        .unwrap()
+}
+
+fn policy(anthropic_mode: &str) -> SharedPolicy {
+    let definitions = definitions(anthropic_mode);
+    shared_in_memory_with(definitions.policy().unwrap(), definitions)
+}
+
+fn dev() -> EnvironmentId {
+    EnvironmentId::new("dev").unwrap()
+}
+
+fn peer(address: Ipv4Addr) -> SocketAddr {
+    SocketAddr::from((address, 40000))
+}
+
+fn target(peer_address: Ipv4Addr, host: &str, port: u16) -> Target {
+    Target {
+        peer: peer(peer_address),
+        host: host.to_owned(),
+        port,
+        kind: TargetKind::Tunnel,
+        egress: None,
+    }
+}
+
+fn parts(method: &str, path: &str, headers: &[(&str, &str)]) -> http::request::Parts {
+    let mut builder = http::Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(()).unwrap().into_parts().0
+}
+
+/// Every connection goes to the listener.
+struct ToListener(SocketAddr);
+
+impl Dial for ToListener {
+    fn dial(
+        &self,
+        _address: SocketAddr,
+    ) -> impl Future<Output = std::io::Result<TcpStream>> + Send {
+        TcpStream::connect(self.0)
+    }
+}
+
+/// A connect handler on `policy`, whose names resolve to a public address and whose
+/// connections go to the listener it gives; looking into connections when `tls` says so.
+async fn connect_handler(
+    policy: &SharedPolicy,
+    name: &str,
+    log: &Arc<EnvLog>,
+    tls: bool,
+) -> (PolicyConnectHandler<FakeResolver, ToListener>, TcpListener) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let resolver = FakeResolver::new([(
+        RecordType::A,
+        Ok(answer(vec![a(&format!("{name}."), PUBLIC)])),
+    )]);
+    let handler = PolicyConnectHandler::with_dial(
+        policy.clone(),
+        resolver,
+        ToListener(listener.local_addr().unwrap()),
+    )
+    .with_env_log(log.clone());
+    let handler = if tls {
+        let tls = Arc::new(mondenkind_tls::Authority::ephemeral().unwrap())
+            .server_config()
+            .unwrap();
+        handler.with_tls(tls, Arc::new(crate::github::tests::test_minter()))
+    } else {
+        handler
+    };
+    (handler, listener)
+}
+
+fn requests(policy: &SharedPolicy, log: &Arc<EnvLog>) -> PolicyRequestHandler {
+    PolicyRequestHandler::new(
+        policy.clone(),
+        Arc::new(crate::github::tests::test_minter()),
+    )
+    .with_env_log(log.clone())
+}
+
+/// How many times `rule` noted something it would refuse of a request to `host`.
+fn observed(policy: &SharedPolicy, rule: &str, host: &str) -> u64 {
+    let (audit, store) = {
+        let policy = read(policy);
+        (policy.audit().clone(), policy.store().clone())
+    };
+    audit.flush().unwrap();
+    store
+        .audit_since(Timestamp::now() - jiff::SignedDuration::from_hours(1), None)
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.kind == "request_rule.observed"
+                && event.subject.as_deref() == Some(rule)
+                && event.detail["host"] == host
+        })
+        .map(|event| event.count)
+        .sum()
+}
+
+fn refused(log: &EnvLog) -> Vec<crate::env_log::Entry> {
+    log.entries(&dev(), None)
+        .into_iter()
+        .filter(|entry| entry.outcome == Outcome::Refused)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_rule_has_the_connections_it_covers_looked_into_whatever_grants_them() {
+    let policy = policy("observe");
+    let log = Arc::new(EnvLog::new());
+
+    // Without interception, an enforcing rule's host is not reached at all...
+    let (handler, _listener) = connect_handler(&policy, "api.anthropic.com", &log, false).await;
+    let rejection = handler
+        .connect(target(DEV, "api.openai.com", 443))
+        .await
+        .unwrap_err();
+    assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+    assert!(
+        rejection.reason.contains("request rule openai"),
+        "{}",
+        rejection.reason
+    );
+    let entries = refused(&log);
+    assert!(
+        entries.iter().any(
+            |entry| entry.reason.contains("interception is not configured")
+                && entry.advice.is_some()
+        ),
+        "{entries:?}"
+    );
+    // ...and an observing one's is, unseen, and noted.
+    let connection = handler
+        .connect(target(DEV, "api.anthropic.com", 443))
+        .await
+        .unwrap();
+    assert!(
+        matches!(connection, Connection::Tunnel(_)),
+        "{connection:?}"
+    );
+    assert_eq!(observed(&policy, "anthropic", "api.anthropic.com"), 1);
+    // Nor does a tcp grant get past an enforcing rule.
+    let rejection = handler
+        .connect(target(DEV, "db.example.net", 5432))
+        .await
+        .unwrap_err();
+    assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+
+    // With interception, both are looked into, though `domains` grants them...
+    let (handler, _listener) = connect_handler(&policy, "api.anthropic.com", &log, true).await;
+    for host in ["api.openai.com", "chatgpt.com", "api.anthropic.com"] {
+        let connection = handler.connect(target(DEV, host, 443)).await.unwrap();
+        assert!(
+            matches!(connection, Connection::Intercept { .. }),
+            "{host}: {connection:?}"
+        );
+    }
+    // ...by name alone: an enforcing rule's host is not reached by address.
+    let mut by_address = target(DEV, &PUBLIC.to_string(), 443);
+    by_address.kind = TargetKind::Tunnel;
+    assert!(handler.connect(by_address).await.is_err());
+    // Another owner's environment is no rule's: tunnelled, as ever.
+    let connection = handler
+        .connect(target(OTHER, "api.anthropic.com", 443))
+        .await
+        .unwrap();
+    assert!(
+        matches!(connection, Connection::Tunnel(_)),
+        "{connection:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_enforcing_rule_refuses_switches_unlisted_paths_and_what_reaches_out() {
+    let policy = policy("observe");
+    let log = Arc::new(EnvLog::new());
+    let handler = requests(&policy, &log);
+    let dev_peer = peer(DEV);
+
+    // A WebSocket: 426, for Codex to go on over HTTPS.
+    let mut request = parts("GET", "/backend-api/codex/responses", &[]);
+    request
+        .extensions
+        .insert(UpgradeAsked("websocket".to_owned()));
+    let rejection = handler
+        .inspect(dev_peer, "chatgpt.com", &mut request)
+        .await
+        .unwrap_err();
+    assert_eq!(rejection.status, StatusCode::UPGRADE_REQUIRED);
+
+    // A path the inspector does not list, and a feature it refuses.
+    for (method, path) in [
+        ("GET", "/v1/files"),
+        ("GET", "/backend-api/wham/remote/control/server"),
+    ] {
+        let mut request = parts(method, path, &[]);
+        let host = if path.starts_with("/v1") {
+            "api.openai.com"
+        } else {
+            "chatgpt.com"
+        };
+        let rejection = handler
+            .inspect(dev_peer, host, &mut request)
+            .await
+            .unwrap_err();
+        assert_eq!(rejection.status, StatusCode::FORBIDDEN, "{path}");
+        assert!(
+            rejection.reason.contains("request rule openai"),
+            "{}",
+            rejection.reason
+        );
+    }
+    // A listed head goes through, its body unread.
+    let mut request = parts("GET", "/v1/models", &[]);
+    let inspection = handler
+        .inspect(dev_peer, "api.openai.com", &mut request)
+        .await
+        .unwrap();
+    assert_eq!(inspection.request_body, None);
+
+    // A body to judge is read, up to the rule's limit, with a turn held for it.
+    let mut request = parts(
+        "POST",
+        "/v1/responses",
+        &[("content-type", "application/json")],
+    );
+    let inspection = handler
+        .inspect(dev_peer, "api.openai.com", &mut request)
+        .await
+        .unwrap();
+    assert_eq!(inspection.request_body, Some(64 << 10));
+    assert!(request.extensions.get::<Judging>().is_some());
+    assert!(request.extensions.get::<HeldWithBody>().is_some());
+    handler
+        .inspect_body(
+            dev_peer,
+            "api.openai.com",
+            &request,
+            &Bytes::from_static(
+                br#"{"model":"m","input":"hi","tools":[{"type":"function","name":"f"},{"type":"web_search","external_web_access":false}]}"#,
+            ),
+        )
+        .await
+        .unwrap();
+    let rejection = handler
+        .inspect_body(
+            dev_peer,
+            "api.openai.com",
+            &request,
+            &Bytes::from_static(br#"{"model":"m","input":"hi","tools":[{"type":"web_search"}]}"#),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejection.status, StatusCode::FORBIDDEN);
+    assert!(
+        rejection.reason.contains("external_web_access"),
+        "{}",
+        rejection.reason
+    );
+    // What could not be judged is refused too.
+    let rejection = handler
+        .inspect_body(
+            dev_peer,
+            "api.openai.com",
+            &request,
+            &Bytes::from_static(b"{"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejection.status, StatusCode::BAD_REQUEST);
+    let rejection = handler
+        .body_too_large(dev_peer, "api.openai.com", &request, 64 << 10)
+        .await
+        .unwrap_err();
+    assert_eq!(rejection.status, StatusCode::PAYLOAD_TOO_LARGE);
+    // A body of unknown length takes the one turn for large ones: given back with it.
+    drop(request);
+    let mut coded = parts("POST", "/v1/responses", &[("content-encoding", "br")]);
+    handler
+        .inspect(dev_peer, "api.openai.com", &mut coded)
+        .await
+        .unwrap();
+    let rejection = handler
+        .inspect_body(
+            dev_peer,
+            "api.openai.com",
+            &coded,
+            &Bytes::from_static(b"x"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rejection.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    // A body said to be over the limit is refused before it is read.
+    let mut long = parts("POST", "/v1/responses", &[("content-length", "1000000")]);
+    let rejection = handler
+        .inspect(dev_peer, "api.openai.com", &mut long)
+        .await
+        .unwrap_err();
+    assert_eq!(rejection.status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Every refusal is in the environment's log, with what to do about it.
+    let entries = refused(&log);
+    assert!(entries.len() >= 6, "{entries:?}");
+    assert!(
+        entries.iter().all(|entry| entry.advice.is_some()),
+        "{entries:?}"
+    );
+
+    // Another owner's environment is no rule's.
+    let mut request = parts("GET", "/v1/files", &[]);
+    let inspection = handler
+        .inspect(peer(OTHER), "api.openai.com", &mut request)
+        .await
+        .unwrap();
+    assert_eq!(inspection.request_body, None);
+}
+
+#[tokio::test]
+async fn an_observing_rule_notes_what_it_would_refuse_and_lets_it_through() {
+    let policy = policy("observe");
+    let log = Arc::new(EnvLog::new());
+    let handler = requests(&policy, &log);
+    let dev_peer = peer(DEV);
+
+    // A switch is refused, observing too: the client goes on over HTTPS.
+    let mut request = parts("GET", "/v1/messages", &[]);
+    request
+        .extensions
+        .insert(UpgradeAsked("websocket".to_owned()));
+    assert_eq!(
+        handler
+            .inspect(dev_peer, "api.anthropic.com", &mut request)
+            .await
+            .unwrap_err()
+            .status,
+        StatusCode::UPGRADE_REQUIRED
+    );
+
+    // An unlisted path goes through, noted.
+    let mut request = parts("GET", "/v1/files", &[]);
+    handler
+        .inspect(dev_peer, "api.anthropic.com", &mut request)
+        .await
+        .unwrap();
+    assert_eq!(observed(&policy, "anthropic", "api.anthropic.com"), 1);
+
+    // So does a body with a tool that fetches pages, and one too large to read.
+    let mut request = parts("POST", "/v1/messages", &[]);
+    let inspection = handler
+        .inspect(dev_peer, "api.anthropic.com", &mut request)
+        .await
+        .unwrap();
+    assert_eq!(inspection.request_body, Some(32 << 20));
+    handler
+        .inspect_body(
+            dev_peer,
+            "api.anthropic.com",
+            &request,
+            &Bytes::from_static(
+                br#"{"model":"m","messages":[],"tools":[{"type":"web_fetch_20250910","name":"web_fetch"}]}"#,
+            ),
+        )
+        .await
+        .unwrap();
+    handler
+        .body_too_large(dev_peer, "api.anthropic.com", &request, 32 << 20)
+        .await
+        .unwrap();
+    assert_eq!(observed(&policy, "anthropic", "api.anthropic.com"), 3);
+    // Nothing was refused, so the environment's log has nothing refused.
+    assert!(
+        refused(&log)
+            .iter()
+            .all(|entry| entry.what == crate::env_log::What::Upgrade),
+        "{:?}",
+        refused(&log)
+    );
+}
+
+#[tokio::test]
+async fn bodies_wait_their_turn_enforced_and_go_unjudged_observed() {
+    let policy = policy("observe");
+    let log = Arc::new(EnvLog::new());
+    // No turn is ever free.
+    let handler = requests(&policy, &log).with_body_slots(Arc::new(BodySlots::new(
+        0,
+        0,
+        Duration::from_millis(20),
+    )));
+    let dev_peer = peer(DEV);
+
+    let mut request = parts("POST", "/v1/responses", &[("content-length", "10")]);
+    let rejection = handler
+        .inspect(dev_peer, "api.openai.com", &mut request)
+        .await
+        .unwrap_err();
+    assert_eq!(rejection.status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let mut request = parts("POST", "/v1/messages", &[("content-length", "10")]);
+    let inspection = handler
+        .inspect(dev_peer, "api.anthropic.com", &mut request)
+        .await
+        .unwrap();
+    assert_eq!(inspection.request_body, None);
+    assert!(request.extensions.get::<Judging>().is_none());
+    assert_eq!(observed(&policy, "anthropic", "api.anthropic.com"), 1);
+}
+
+#[tokio::test]
+async fn tunnels_are_cut_once_a_rule_comes_to_apply_to_them() {
+    let policy = policy("observe");
+    let log = Arc::new(EnvLog::new());
+    let (handler, listener) = connect_handler(&policy, "api.anthropic.com", &log, false).await;
+    tokio::spawn(crate::request_rules::cut_tunnels_as_rules_change(
+        policy.clone(),
+        handler.tunnels().clone(),
+    ));
+    let mut ruled = handler
+        .connect(target(DEV, "api.anthropic.com", 443))
+        .await
+        .unwrap()
+        .tunnel()
+        .unwrap();
+    let (_ruled_far, _) = listener.accept().await.unwrap();
+    let mut free = handler
+        .connect(target(OTHER, "api.anthropic.com", 443))
+        .await
+        .unwrap()
+        .tunnel()
+        .unwrap();
+    let (_free_far, _) = listener.accept().await.unwrap();
+    assert_eq!(handler.tunnels().len(), 2);
+
+    // The definitions change, and the rule enforces: alice's tunnel is cut, bob's not.
+    write(&policy)
+        .replace_definitions(definitions("enforce"), Via::AdminApi, None)
+        .unwrap();
+    let mut buf = [0; 1];
+    let read = tokio::time::timeout(Duration::from_secs(5), ruled.read(&mut buf))
+        .await
+        .expect("the tunnel was not cut");
+    assert!(read.is_err(), "{read:?}");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), free.read(&mut buf))
+            .await
+            .is_err(),
+        "bob's tunnel ended"
+    );
+    drop(ruled);
+    assert_eq!(handler.tunnels().len(), 1);
+}
+
+#[test]
+fn rules_apply_by_owner_and_host_and_not_when_off() {
+    let policy = policy("off");
+    let policy = read(&policy);
+    let applying = |environment: &str, host: &str| {
+        crate::request_rules::Applying::of(
+            &policy,
+            &EnvironmentId::new(environment).unwrap(),
+            &mondenkind_core::DomainName::parse(host).unwrap(),
+        )
+    };
+    assert_eq!(applying("dev", "api.openai.com").names(), "openai");
+    assert!(applying("dev", "api.openai.com").enforced());
+    assert!(applying("dev", "api.anthropic.com").is_empty());
+    assert!(applying("other", "api.openai.com").is_empty());
+    assert!(applying("dev", "example.com").is_empty());
+}
+
+/// Through ProxyBox's forward proxy, as Codex sends: a body compressed with zstd, judged
+/// as it goes, and what passes reaching the origin whole; a WebSocket refused with `426`.
+#[tokio::test]
+async fn through_the_proxy_a_compressed_body_is_judged_and_what_passes_goes_on_whole() {
+    use crate::upstream_tests::{Proxy, origin, send, through};
+    use http_body_util::Full;
+
+    let origin_ca = Arc::new(mondenkind_tls::Authority::ephemeral().unwrap());
+    let origin = origin(
+        &origin_ca,
+        Some(Arc::new(|request: http::Request<hyper::body::Incoming>| {
+            let coding = request
+                .headers()
+                .get(http::header::CONTENT_ENCODING)
+                .map(|value| value.to_str().unwrap().to_owned())
+                .unwrap_or_default();
+            let length = request
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .map(|value| value.to_str().unwrap().to_owned())
+                .unwrap_or_default();
+            http::Response::new(crate::upstream_tests::full(format!(
+                "origin {} coding={coding} length={length}",
+                request.uri().path()
+            )))
+        })),
+    )
+    .await;
+    let definitions = DefinitionsFile::parse(
+        r#"
+[permission_sets.ai]
+domains = ["api.openai.com"]
+[users.alice]
+permission_sets = ["ai"]
+[environments.dev]
+owner = "user:alice"
+addresses = ["127.0.0.1/32"]
+[[request_rules]]
+name = "openai"
+hosts = ["api.openai.com"]
+inspect = "builtin:openai"
+mode = "enforce"
+"#,
+    )
+    .unwrap()
+    .into_definitions()
+    .unwrap();
+    let policy = shared_in_memory_with(definitions.policy().unwrap(), definitions);
+    let resolver = FakeResolver::new([(
+        RecordType::A,
+        Ok(answer(vec![a("api.openai.com.", PUBLIC)])),
+    )]);
+    let authority = Arc::new(mondenkind_tls::Authority::ephemeral().unwrap());
+    let log = Arc::new(EnvLog::new());
+    let handler = PolicyConnectHandler::with_dial(policy, resolver, ToListener(origin.address))
+        .with_env_log(log.clone())
+        .with_tls(
+            authority.server_config().unwrap(),
+            Arc::new(crate::github::tests::test_minter()),
+        );
+    let upstream_tls =
+        mondenkind_http::tls_config_trusting(origin_ca.certificate_pem().as_bytes()).unwrap();
+    let http = mondenkind_http::HttpProxy::new(handler, upstream_tls);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { http.serve(listener).await });
+    let proxy = Proxy {
+        address,
+        authority,
+        dialed: Default::default(),
+        log: log.clone(),
+    };
+    let post = |body: &[u8]| {
+        let compressed =
+            ruzstd::encoding::compress_to_vec(body, ruzstd::encoding::CompressionLevel::Fastest);
+        http::Request::post("/v1/responses")
+            .header(http::header::HOST, "api.openai.com")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(http::header::CONTENT_ENCODING, "zstd")
+            .body(Full::new(Bytes::from(compressed)))
+            .unwrap()
+    };
+
+    // Searching OpenAI's cache alone passes, and reaches the origin as it was sent.
+    let cached = br#"{"model":"m","input":[{"role":"user","content":"hi"}],"tools":[{"type":"web_search","external_web_access":false}]}"#;
+    let request = post(cached);
+    let length = request
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .map(|value| value.to_str().unwrap().to_owned());
+    let stream = through(&proxy, "api.openai.com", &[b"http/1.1"])
+        .await
+        .unwrap();
+    let (status, body) = send(stream, request).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.starts_with("origin /v1/responses coding=zstd"),
+        "{body}"
+    );
+    if let Some(length) = length {
+        assert!(body.ends_with(&format!("length={length}")), "{body}");
+    }
+
+    // A live search does not.
+    let live = br#"{"model":"m","input":"hi","tools":[{"type":"web_search"}]}"#;
+    let stream = through(&proxy, "api.openai.com", &[b"http/1.1"])
+        .await
+        .unwrap();
+    let (status, body) = send(stream, post(live)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("external_web_access"), "{body}");
+
+    // Nor does a WebSocket: 426.
+    let stream = through(&proxy, "api.openai.com", &[b"http/1.1"])
+        .await
+        .unwrap();
+    let upgrade = http::Request::get("/v1/responses")
+        .header(http::header::HOST, "api.openai.com")
+        .header(http::header::CONNECTION, "Upgrade")
+        .header(http::header::UPGRADE, "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(Full::default())
+        .unwrap();
+    let (status, body) = send(stream, upgrade).await;
+    assert_eq!(status, StatusCode::UPGRADE_REQUIRED, "{body}");
+
+    let seen = origin.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+}

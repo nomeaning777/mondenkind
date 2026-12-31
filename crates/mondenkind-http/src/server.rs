@@ -404,7 +404,12 @@ pub(crate) async fn forward_to<H: ConnectHandler>(
             forward_over(request.map(BodyExt::boxed), target, peer, upstream).await
         }
         Connection::Intercept { interception } => {
+            let asked = crate::intercept::upgrade_asked(&request);
             let (mut parts, body) = request.into_parts();
+            // A switch asked for is not relayed in plain HTTP, but the handler hears of it.
+            if let Some(protocols) = asked {
+                parts.extensions.insert(crate::UpgradeAsked(protocols));
+            }
             // Before the handler looks, as over TLS (`intercept`): what it writes goes on.
             strip_hop_by_hop(&mut parts.headers);
             let inspection = interception
@@ -415,7 +420,7 @@ pub(crate) async fn forward_to<H: ConnectHandler>(
                 &*interception.requests,
                 peer,
                 &target.host,
-                &parts,
+                &mut parts,
                 body,
                 inspection,
             )
