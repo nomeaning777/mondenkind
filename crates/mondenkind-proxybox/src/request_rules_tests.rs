@@ -875,31 +875,44 @@ fn rules_apply_by_owner_and_host_and_not_when_off() {
 }
 
 /// Through ProxyBox's forward proxy, as Codex sends: a body compressed with zstd, judged
-/// as it goes, and what passes reaching the origin whole; a WebSocket refused with `426`.
+/// as it goes, and what passes reaching the origin whole, byte for byte as it was sent; a
+/// WebSocket refused with `426`.
 #[tokio::test]
 async fn through_the_proxy_a_compressed_body_is_judged_and_what_passes_goes_on_whole() {
     use crate::upstream_tests::{Proxy, origin, send, through};
-    use http_body_util::Full;
+    use http_body_util::{BodyExt, Full};
 
     let origin_ca = Arc::new(mondenkind_tls::Authority::ephemeral().unwrap());
+    // What the origin received of each body, read whole before it answers.
+    let received: Arc<std::sync::Mutex<Vec<Bytes>>> = Arc::default();
+    let store = received.clone();
     let origin = origin(
         &origin_ca,
-        Some(Arc::new(|request: http::Request<hyper::body::Incoming>| {
-            let coding = request
-                .headers()
-                .get(http::header::CONTENT_ENCODING)
-                .map(|value| value.to_str().unwrap().to_owned())
-                .unwrap_or_default();
-            let length = request
-                .headers()
-                .get(http::header::CONTENT_LENGTH)
-                .map(|value| value.to_str().unwrap().to_owned())
-                .unwrap_or_default();
-            http::Response::new(crate::upstream_tests::full(format!(
-                "origin {} coding={coding} length={length}",
-                request.uri().path()
-            )))
-        })),
+        Some(Arc::new(
+            move |request: http::Request<hyper::body::Incoming>| {
+                let (parts, body) = request.into_parts();
+                let coding = parts
+                    .headers
+                    .get(http::header::CONTENT_ENCODING)
+                    .map(|value| value.to_str().unwrap().to_owned())
+                    .unwrap_or_default();
+                let length = parts
+                    .headers
+                    .get(http::header::CONTENT_LENGTH)
+                    .map(|value| value.to_str().unwrap().to_owned())
+                    .unwrap_or_default();
+                let path = parts.uri.path().to_owned();
+                let store = store.clone();
+                let answer = futures_util::stream::once(async move {
+                    let bytes = body.collect().await.unwrap().to_bytes();
+                    store.lock().unwrap().push(bytes);
+                    Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(Bytes::from(
+                        format!("origin {path} coding={coding} length={length}"),
+                    )))
+                });
+                http::Response::new(http_body_util::StreamBody::new(answer).boxed())
+            },
+        )),
     )
     .await;
     let definitions = DefinitionsFile::parse(
@@ -946,20 +959,30 @@ mode = "enforce"
         dialed: Default::default(),
         log: log.clone(),
     };
-    let post = |body: &[u8]| {
-        let compressed =
-            ruzstd::encoding::compress_to_vec(body, ruzstd::encoding::CompressionLevel::Fastest);
+    let compress = |body: &[u8]| {
+        Bytes::from(ruzstd::encoding::compress_to_vec(
+            body,
+            ruzstd::encoding::CompressionLevel::Fastest,
+        ))
+    };
+    let post = |compressed: Bytes| {
         http::Request::post("/v1/responses")
             .header(http::header::HOST, "api.openai.com")
             .header(http::header::CONTENT_TYPE, "application/json")
             .header(http::header::CONTENT_ENCODING, "zstd")
-            .body(Full::new(Bytes::from(compressed)))
+            .body(Full::new(compressed))
             .unwrap()
     };
 
-    // Searching OpenAI's cache alone passes, and reaches the origin as it was sent.
-    let cached = br#"{"model":"m","input":[{"role":"user","content":"hi"}],"tools":[{"type":"web_search","external_web_access":false}]}"#;
-    let request = post(cached);
+    // Searching OpenAI's cache alone passes, and reaches the origin as it was sent: the
+    // compressed bytes, not what ProxyBox read of them. Long enough to go in many frames.
+    let cached = format!(
+        r#"{{"model":"m","input":[{{"role":"user","content":"{}"}}],"tools":[{{"type":"web_search","external_web_access":false}}]}}"#,
+        (0..60_000).map(|n| format!("{n:x} ")).collect::<String>()
+    );
+    let sent = compress(cached.as_bytes());
+    assert!(sent.len() > 64 << 10, "{}", sent.len());
+    let request = post(sent.clone());
     let length = request
         .headers()
         .get(http::header::CONTENT_LENGTH)
@@ -976,13 +999,14 @@ mode = "enforce"
     if let Some(length) = length {
         assert!(body.ends_with(&format!("length={length}")), "{body}");
     }
+    assert_eq!(*received.lock().unwrap(), [sent]);
 
     // A live search does not.
     let live = br#"{"model":"m","input":"hi","tools":[{"type":"web_search"}]}"#;
     let stream = through(&proxy, "api.openai.com", &[b"http/1.1"])
         .await
         .unwrap();
-    let (status, body) = send(stream, post(live)).await;
+    let (status, body) = send(stream, post(compress(live))).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(body.contains("external_web_access"), "{body}");
 
