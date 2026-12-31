@@ -9,6 +9,7 @@
 //! calls, their results as text, messages) is not judged: only the places the APIs give
 //! to tools and to content by URL are read, and the rest of a body is skipped unread.
 
+use std::cell::{Cell, RefCell};
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use std::time::Duration;
 use mondenkind_core::{DomainName, Inspector};
 use serde::de::{DeserializeOwned, IgnoredAny};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 
 pub mod anthropic;
 pub mod openai;
@@ -189,11 +191,12 @@ pub fn judge(
     judge_taking_turns(kind, coding, body, limit, &mut || true)
 }
 
-/// As [`judge`]; and when more than [`SMALL_BODY`] bytes come of decompressing the body,
-/// `larger` is asked, once, for the turn of a large body to read on with. What decompressing
-/// takes in memory grows with what comes of it (a zstd frame's window, up to 32 MiB, and the
-/// definitions of tools), though the body is not kept whole. Without that turn
-/// ([`Unreadable::NoTurn`]) the body is not read further.
+/// As [`judge`]; and `larger` is asked, once, for the turn of a large body to read on with,
+/// when decompressing the body would take more memory than a small body's turn is for:
+/// before a zstd frame whose window is larger than [`SMALL_BODY`] is decoded, or once more
+/// than that has come of decompressing it. What decompressing takes grows with what comes of
+/// it (the window, up to 32 MiB, and the definitions of tools), though the body is not kept
+/// whole. Without that turn ([`Unreadable::NoTurn`]) the body is not read further.
 pub fn judge_taking_turns(
     kind: BodyKind,
     coding: &Coding,
@@ -205,22 +208,23 @@ pub fn judge_taking_turns(
     if body.len() as u64 > limit {
         return Err(Unreadable::TooLarge(limit));
     }
+    let larger = Larger::new(larger);
     let source = match coding {
         Coding::Identity => Source::Slice(body),
         Coding::Gzip => Source::Reader {
             reader: Box::new(Utf8Checked::new(Limited::new(
                 flate2::read::MultiGzDecoder::new(body),
                 limit,
-                larger,
+                &larger,
             ))),
             coding: "gzip",
             limit,
         },
         Coding::Zstd => Source::Reader {
             reader: Box::new(Utf8Checked::new(Limited::new(
-                ZstdFrames::new(body),
+                ZstdFrames::new(body, &larger),
                 limit,
-                larger,
+                &larger,
             ))),
             coding: "zstd",
             limit,
@@ -318,23 +322,47 @@ enum Unread {
     NoTurn,
 }
 
+/// The turn of a large body for one body, asked for once, by whichever of its readers needs
+/// it first.
+struct Larger<'a> {
+    ask: RefCell<Option<&'a mut dyn FnMut() -> bool>>,
+    held: Cell<bool>,
+}
+
+impl<'a> Larger<'a> {
+    fn new(ask: &'a mut dyn FnMut() -> bool) -> Self {
+        Self {
+            ask: RefCell::new(Some(ask)),
+            held: Cell::new(false),
+        }
+    }
+
+    /// Whether the turn is held: asked for the first time, and as it was answered after.
+    fn take(&self) -> bool {
+        if let Some(ask) = self.ask.borrow_mut().take() {
+            self.held.set(ask());
+        }
+        self.held.get()
+    }
+}
+
 /// A reader that fails once more than its limit has come through it, or when, past
-/// [`SMALL_BODY`] bytes, `larger` gives no turn for a large body.
+/// [`SMALL_BODY`] bytes, no turn for a large body is given.
 struct Limited<'a, R> {
     inner: R,
     left: u64,
     /// What has come through it.
     read: u64,
-    larger: Option<&'a mut dyn FnMut() -> bool>,
+    larger: &'a Larger<'a>,
 }
 
 impl<'a, R> Limited<'a, R> {
-    fn new(inner: R, limit: u64, larger: &'a mut dyn FnMut() -> bool) -> Self {
+    fn new(inner: R, limit: u64, larger: &'a Larger<'a>) -> Self {
         Self {
             inner,
             left: limit,
             read: 0,
-            larger: Some(larger),
+            larger,
         }
     }
 }
@@ -351,10 +379,7 @@ impl<R: Read> Read for Limited<'_, R> {
         }
         self.left -= read as u64;
         self.read += read as u64;
-        if self.read > SMALL_BODY
-            && let Some(larger) = self.larger.take()
-            && !larger()
-        {
+        if self.read > SMALL_BODY && !self.larger.take() {
             return Err(std::io::Error::other(Unread::NoTurn));
         }
         Ok(read)
@@ -425,18 +450,49 @@ const ZSTD_MAX_WINDOW: u64 = 32 * 1024 * 1024;
 /// What a zstd body decompresses to: every frame in it, one after the other, skippable frames
 /// skipped, as a zstd decoder at the service reads it. Reading the first frame alone would
 /// judge a body by its start, and send the rest on unjudged.
+///
+/// A frame whose window is larger than a small body's takes the turn of a large one before
+/// it is decoded: its decoder comes to hold as much as the window, whatever comes out of it.
 struct ZstdFrames<'a> {
     rest: &'a [u8],
     frame: Option<ruzstd::decoding::StreamingDecoder<&'a [u8], ruzstd::decoding::FrameDecoder>>,
+    larger: &'a Larger<'a>,
 }
 
 impl<'a> ZstdFrames<'a> {
-    fn new(body: &'a [u8]) -> Self {
+    fn new(body: &'a [u8], larger: &'a Larger<'a>) -> Self {
         Self {
             rest: body,
             frame: None,
+            larger,
         }
     }
+}
+
+/// The window the zstd frame `frame` starts with asks for (RFC 8878 §3.1.1.1), read from its
+/// header before anything of it is decoded. None where no frame starts: a skippable frame,
+/// or what the decoder is to refuse.
+fn zstd_window(frame: &[u8]) -> Option<u64> {
+    let (magic, rest) = frame.split_first_chunk::<4>()?;
+    if u32::from_le_bytes(*magic) != 0xFD2F_B528 {
+        return None;
+    }
+    let (&descriptor, rest) = rest.split_first()?;
+    let single_segment = descriptor & 0x20 != 0;
+    if !single_segment {
+        let window = *rest.first()?;
+        let base = 1u64 << (10 + u64::from(window >> 3));
+        return Some(base + base / 8 * u64::from(window & 0x07));
+    }
+    // A single segment's window is its content, of the size the header gives after the
+    // dictionary's id.
+    let dictionary = [0, 1, 2, 4][usize::from(descriptor & 0x03)];
+    let size = [1, 2, 4, 8][usize::from(descriptor >> 6)];
+    let bytes = rest.get(dictionary..dictionary + size)?;
+    let mut value = [0; 8];
+    value[..size].copy_from_slice(bytes);
+    let value = u64::from_le_bytes(value);
+    Some(if size == 2 { value + 256 } else { value })
 }
 
 impl Read for ZstdFrames<'_> {
@@ -456,6 +512,11 @@ impl Read for ZstdFrames<'_> {
             }
             if self.rest.is_empty() {
                 return Ok(0);
+            }
+            if zstd_window(self.rest).is_some_and(|window| window > SMALL_BODY)
+                && !self.larger.take()
+            {
+                return Err(std::io::Error::other(Unread::NoTurn));
             }
             match ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
                 self.rest,
@@ -490,6 +551,9 @@ pub(crate) type Present = Option<IgnoredAny>;
 pub struct BodySlots {
     small: Arc<Semaphore>,
     large: Arc<Semaphore>,
+    /// How many bodies holding a small turn may wait for a large one besides: half the small
+    /// turns, the others left to the bodies that need no more.
+    waiting: Arc<Semaphore>,
     wait: Duration,
 }
 
@@ -514,8 +578,20 @@ impl BodySlots {
         Self {
             small: Arc::new(Semaphore::new(small)),
             large: Arc::new(Semaphore::new(large)),
+            waiting: Arc::new(Semaphore::new(small / 2)),
             wait,
         }
+    }
+
+    /// Until when a request that starts waiting now may wait for its turns, together.
+    pub fn deadline(&self) -> Instant {
+        Instant::now() + self.wait
+    }
+
+    /// How many more bodies holding a small turn may wait for a large one now.
+    #[cfg(test)]
+    pub(crate) fn free_to_wait(&self) -> usize {
+        self.waiting.available_permits()
     }
 
     /// Whether a body of `length` bytes, if known, takes a small turn.
@@ -535,15 +611,24 @@ impl BodySlots {
     pub fn larger(&self) -> LargerTurns {
         LargerTurns {
             large: self.large.clone(),
-            wait: self.wait,
+            waiting: self.waiting.clone(),
         }
     }
 
     /// A turn for a body of `length` bytes, if known, waiting for it no longer than the slots
     /// say; none when it did not come in time.
     pub async fn wait_for(&self, length: Option<u64>) -> Option<OwnedSemaphorePermit> {
+        self.wait_until(length, self.deadline()).await
+    }
+
+    /// As [`wait_for`](Self::wait_for), waiting until `deadline`.
+    pub async fn wait_until(
+        &self,
+        length: Option<u64>,
+        deadline: Instant,
+    ) -> Option<OwnedSemaphorePermit> {
         let slots = self.for_length(length).clone();
-        tokio::time::timeout(self.wait, slots.acquire_owned())
+        tokio::time::timeout_at(deadline, slots.acquire_owned())
             .await
             .ok()
             .and_then(Result::ok)
@@ -555,23 +640,26 @@ impl BodySlots {
     }
 }
 
-/// The turns of large bodies, taken from a blocking thread.
+/// The turns of large bodies, taken from a blocking thread by a body that holds a small one.
 #[derive(Clone)]
 pub struct LargerTurns {
     large: Arc<Semaphore>,
-    wait: Duration,
+    waiting: Arc<Semaphore>,
 }
 
 impl LargerTurns {
-    /// A turn, waited for as long as the slots say when `wait`, and otherwise if one is free
-    /// now. Blocks: for the blocking thread a body is judged on, within the runtime.
-    pub fn take(&self, wait: bool) -> Option<OwnedSemaphorePermit> {
-        if !wait {
-            return self.large.clone().try_acquire_owned().ok();
+    /// A turn: one free now, or, with `until`, one waited for until then, when fewer than
+    /// half the small turns wait already; none otherwise, as when none came in time. Blocks:
+    /// for the blocking thread a body is judged on, within the runtime.
+    pub fn take(&self, until: Option<Instant>) -> Option<OwnedSemaphorePermit> {
+        if let Ok(turn) = self.large.clone().try_acquire_owned() {
+            return Some(turn);
         }
+        let until = until?;
+        let _waiting = self.waiting.clone().try_acquire_owned().ok()?;
         let large = self.large.clone();
         tokio::runtime::Handle::current()
-            .block_on(async { tokio::time::timeout(self.wait, large.acquire_owned()).await })
+            .block_on(async { tokio::time::timeout_at(until, large.acquire_owned()).await })
             .ok()
             .and_then(Result::ok)
     }
@@ -927,6 +1015,91 @@ mod tests {
         }
     }
 
+    /// A zstd frame of one raw block holding `content`, whose header asks for a window of
+    /// `window` (its descriptor's byte).
+    fn zstd_frame(window: u8, content: &[u8]) -> Vec<u8> {
+        let mut frame = 0xFD2F_B528_u32.to_le_bytes().to_vec();
+        frame.extend_from_slice(&[0x00, window]);
+        let block = 1 | (u32::try_from(content.len()).unwrap() << 3);
+        frame.extend_from_slice(&block.to_le_bytes()[..3]);
+        frame.extend_from_slice(content);
+        frame
+    }
+
+    #[test]
+    fn a_zstd_window_is_read_from_the_frame_header() {
+        // A window descriptor: 2^(10 + exponent), and eighths of it besides.
+        assert_eq!(zstd_window(&zstd_frame(0x50, b"")), Some(1 << 20));
+        assert_eq!(zstd_window(&zstd_frame(0x58, b"")), Some(2 << 20));
+        assert_eq!(
+            zstd_window(&zstd_frame(0x53, b"")),
+            Some((1 << 20) / 8 * 11)
+        );
+        // A single segment's: its content's size, after a dictionary's id of 1 byte.
+        let mut single = 0xFD2F_B528_u32.to_le_bytes().to_vec();
+        single.extend_from_slice(&[0xA1, 7]);
+        single.extend_from_slice(&(3_u32 << 20).to_le_bytes());
+        assert_eq!(zstd_window(&single), Some(3 << 20));
+        // Of 2 bytes, 256 more than they say.
+        let mut two = 0xFD2F_B528_u32.to_le_bytes().to_vec();
+        two.extend_from_slice(&[0x60, 0x00, 0x01]);
+        assert_eq!(zstd_window(&two), Some(256 + 256));
+        // No frame, a skippable one, a header cut short.
+        assert_eq!(zstd_window(b"not zstd"), None);
+        assert_eq!(zstd_window(&0x184D_2A50_u32.to_le_bytes()), None);
+        assert_eq!(zstd_window(&single[..7]), None);
+        // What ruzstd writes is read as it reads it.
+        assert!(zstd_window(&zstd(MESSAGES)).is_some());
+    }
+
+    #[test]
+    fn a_zstd_frame_with_a_large_window_takes_a_large_turn_before_it_is_decoded() {
+        let content = br#"{"messages":[],"tools":[]}"#;
+        // A window of 8 MiB for a few bytes: the decoder would hold the window's worth before
+        // it gave any out, whatever the frame holds.
+        let large = zstd_frame(0x68, content);
+        assert_eq!(
+            judge_taking_turns(
+                BodyKind::AnthropicMessages,
+                &Coding::Zstd,
+                &large,
+                32 << 20,
+                &mut || false
+            ),
+            Err(Unreadable::NoTurn)
+        );
+        // Asked once for the body, however many such frames it has.
+        let (start, end) = content.split_at(10);
+        let mut two = zstd_frame(0x68, start);
+        two.extend_from_slice(&zstd_frame(0x68, end));
+        let mut asked = 0;
+        assert!(
+            judge_taking_turns(
+                BodyKind::AnthropicMessages,
+                &Coding::Zstd,
+                &two,
+                32 << 20,
+                &mut || {
+                    asked += 1;
+                    true
+                }
+            )
+            .is_ok()
+        );
+        assert_eq!(asked, 1);
+        // A window as large as a small body's is not asked for.
+        assert!(
+            judge_taking_turns(
+                BodyKind::AnthropicMessages,
+                &Coding::Zstd,
+                &zstd_frame(0x50, content),
+                32 << 20,
+                &mut || panic!("asked for a window of 1 MiB")
+            )
+            .is_ok()
+        );
+    }
+
     #[test]
     fn every_pattern_of_the_tables_is_valid() {
         for table in [openai::TABLES, anthropic::TABLES] {
@@ -954,5 +1127,40 @@ mod tests {
         assert!(slots.wait_for(None).await.is_none());
         drop(large);
         assert!(slots.wait_for(None).await.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn half_the_small_turns_at_most_wait_for_a_large_one() {
+        let slots = BodySlots::new(4, 1, Duration::from_secs(10));
+        let held = slots.now(None).unwrap();
+        let deadline = slots.deadline();
+        let take = |until: Option<Instant>| {
+            let turns = slots.larger();
+            tokio::task::spawn_blocking(move || turns.take(until).is_some())
+        };
+        let waiting = [take(Some(deadline)), take(Some(deadline))];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while slots.free_to_wait() > 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the two did not come to wait");
+        // A third has none, at once, as one that is not to wait.
+        let started = Instant::now();
+        assert!(!take(Some(deadline)).await.unwrap());
+        assert!(!take(None).await.unwrap());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // The two that wait have it in turn, once it is free.
+        drop(held);
+        for waited in waiting {
+            assert!(waited.await.unwrap());
+        }
+        assert_eq!(slots.free_to_wait(), 2);
+        // One whose time is up waits no more.
+        let _held = slots.now(None).unwrap();
+        let started = Instant::now();
+        assert!(!take(Some(Instant::now())).await.unwrap());
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

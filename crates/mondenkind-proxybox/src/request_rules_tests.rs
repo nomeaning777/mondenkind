@@ -689,6 +689,132 @@ async fn a_small_body_that_decompresses_large_takes_a_large_turn_too() {
     }
 }
 
+/// A small body, gzipped, that decompresses to more than a small body's turn is for.
+fn gzipped_large_messages() -> Bytes {
+    use std::io::Write;
+    let json = format!(
+        r#"{{"model":"m","messages":[{{"role":"user","content":"{}"}}],"tools":[]}}"#,
+        "a".repeat(2 * 1024 * 1024)
+    );
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(json.as_bytes()).unwrap();
+    Bytes::from(encoder.finish().unwrap())
+}
+
+/// A request to Anthropic's messages from alice's environment, of `body`, gzipped when
+/// `gzipped` says so: what the rules make of its head, then of its body.
+async fn send_messages(
+    handler: &PolicyRequestHandler,
+    body: &Bytes,
+    gzipped: bool,
+) -> Result<(), StatusCode> {
+    let length = body.len().to_string();
+    let mut headers = vec![("content-length", length.as_str())];
+    if gzipped {
+        headers.push(("content-encoding", "gzip"));
+    }
+    let mut request = parts("POST", "/v1/messages", &headers);
+    handler
+        .inspect(peer(DEV), "api.anthropic.com", &mut request)
+        .await
+        .map_err(|rejection| rejection.status)?;
+    handler
+        .inspect_body(peer(DEV), "api.anthropic.com", &request, body)
+        .await
+        .map_err(|rejection| rejection.status)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn few_bodies_wait_for_a_large_turn_and_the_small_turns_are_left_to_others() {
+    let gzipped = gzipped_large_messages();
+    let plain = Bytes::from_static(br#"{"model":"m","messages":[],"tools":[]}"#);
+    let policy = policy("enforce");
+    let log = Arc::new(EnvLog::new());
+    // Four small turns: two of the bodies holding them may wait for the large one.
+    let slots = Arc::new(BodySlots::new(4, 1, Duration::from_secs(10)));
+    let handler = requests(&policy, &log).with_body_slots(slots.clone());
+    let held = slots.now(None).unwrap();
+    let waiting: Vec<_> = (0..2)
+        .map(|_| {
+            let (handler, gzipped) = (handler.clone(), gzipped.clone());
+            tokio::spawn(async move { send_messages(&handler, &gzipped, true).await })
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while slots.free_to_wait() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the two did not come to wait");
+
+    // A third does not wait, and is refused as when the turn did not come; a body that needs
+    // no more than its small turn goes on.
+    let started = std::time::Instant::now();
+    assert_eq!(
+        send_messages(&handler, &gzipped, true).await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    send_messages(&handler, &plain, false).await.unwrap();
+    // The two that wait are judged once the turn is free.
+    drop(held);
+    for waited in waiting {
+        waited.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_request_waits_for_its_turns_once_however_many_rules_judge_it() {
+    let definitions = DefinitionsFile::parse(
+        r#"
+[permission_sets.ai]
+domains = ["api.anthropic.com"]
+[users.alice]
+permission_sets = ["ai"]
+[environments.dev]
+owner = "user:alice"
+addresses = ["10.0.0.5/32"]
+[[request_rules]]
+name = "anthropic"
+hosts = ["api.anthropic.com"]
+inspect = "builtin:anthropic"
+mode = "enforce"
+[[request_rules]]
+name = "anthropic-8mib"
+hosts = ["api.anthropic.com"]
+inspect = "builtin:anthropic"
+mode = "enforce"
+max_body = "8MiB"
+"#,
+    )
+    .unwrap()
+    .into_definitions()
+    .unwrap();
+    let policy = shared_in_memory_with(definitions.policy().unwrap(), definitions);
+    let log = Arc::new(EnvLog::new());
+    let wait = Duration::from_secs(1);
+    let slots = Arc::new(BodySlots::new(4, 1, wait));
+    let handler = requests(&policy, &log).with_body_slots(slots.clone());
+    let gzipped = gzipped_large_messages();
+
+    // Each rule reads the body as far as its own limit, and both need the large turn: the
+    // request waits for it as long as the slots say, not as long for each.
+    let held = slots.now(None).unwrap();
+    let started = std::time::Instant::now();
+    assert_eq!(
+        send_messages(&handler, &gzipped, true).await,
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    let waited = started.elapsed();
+    assert!(waited >= wait, "{waited:?}");
+    assert!(waited < wait * 3 / 2, "{waited:?}");
+    // Taken once, it is held for both, and given back after.
+    drop(held);
+    send_messages(&handler, &gzipped, true).await.unwrap();
+    assert!(slots.now(None).is_some());
+}
+
 #[tokio::test]
 async fn tunnels_are_cut_once_a_rule_comes_to_apply_to_them() {
     let policy = policy("observe");

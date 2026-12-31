@@ -82,11 +82,13 @@ fn names<'a>(rules: impl Iterator<Item = &'a RequestRule>) -> String {
 }
 
 /// Put into a request's extensions when rules are to judge its body: each with what it reads
-/// the body as, and whether the turn taken for it is a small body's.
+/// the body as, whether the turn taken for it is a small body's, and until when it may wait
+/// for its turns, all of them together.
 #[derive(Clone, Debug)]
 pub(crate) struct Judging {
     rules: Vec<(RequestRule, BodyKind)>,
     small: bool,
+    deadline: tokio::time::Instant,
 }
 
 /// What of a request is recorded and said when a rule refuses it, or would.
@@ -333,8 +335,9 @@ impl Checks<'_> {
         let enforced = judging
             .iter()
             .any(|(rule, _)| rule.mode == RuleMode::Enforce);
+        let deadline = self.slots.deadline();
         let turn = if enforced {
-            self.slots.wait_for(length).await
+            self.slots.wait_until(length, deadline).await
         } else {
             self.slots.now(length)
         };
@@ -378,6 +381,7 @@ impl Checks<'_> {
         request.extensions.insert(Judging {
             rules: judging,
             small: BodySlots::is_small(length),
+            deadline,
         });
         Ok(Some(usize::try_from(most).unwrap_or(usize::MAX)))
     }
@@ -390,7 +394,12 @@ impl Checks<'_> {
         request: &http::request::Parts,
         body: &Bytes,
     ) -> Result<(), Rejection> {
-        let Some(Judging { rules, small }) = request.extensions.get::<Judging>() else {
+        let Some(Judging {
+            rules,
+            small,
+            deadline,
+        }) = request.extensions.get::<Judging>()
+        else {
             return Ok(());
         };
         let (method, path) = (request.method.as_str(), request.uri.path());
@@ -401,10 +410,15 @@ impl Checks<'_> {
             path,
         };
         let coding = Coding::of(&request.headers);
-        // A body that came small takes a large one's turn as well once it decompresses to
-        // more: waited for when a rule enforces, as the first was.
-        let larger = small.then(|| self.slots.larger());
-        let wait = rules.iter().any(|(rule, _)| rule.mode == RuleMode::Enforce);
+        // A body that came small takes a large one's turn as well when decompressing it takes
+        // more: waited for when a rule enforces, as the first was, within the time left of
+        // the request's; once, and held for every judgement of it.
+        let enforced = rules.iter().any(|(rule, _)| rule.mode == RuleMode::Enforce);
+        let larger = small.then(|| Larger {
+            turns: self.slots.larger(),
+            until: enforced.then_some(*deadline),
+            taken: Arc::default(),
+        });
         // Judged once for each way the rules read it.
         let mut judged: Vec<((BodyKind, u64), Result<Judged, inspect::Unreadable>)> = Vec::new();
         let mut refused = None;
@@ -418,7 +432,7 @@ impl Checks<'_> {
                         coding.clone(),
                         body.clone(),
                         rule.max_body,
-                        larger.clone().map(|larger| (larger, wait)),
+                        larger.clone(),
                     )
                     .await;
                     judged.push((key, result.clone()));
@@ -504,27 +518,37 @@ impl Checks<'_> {
     }
 }
 
+/// The turn of a large body a body that came small may take, for all the judgements of it.
+#[derive(Clone)]
+struct Larger {
+    turns: inspect::LargerTurns,
+    /// Until when it is waited for; not at all, observing alone.
+    until: Option<tokio::time::Instant>,
+    /// Once taken, held until the last judgement is done with it.
+    taken: Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
+}
+
 /// Judges a body on a blocking thread: its parse is as slow as it is long. `larger` gives the
-/// turn of a large body to read on with, should the body decompress to more than a small
-/// one, waited for or not: held while the body is judged, and given back after.
+/// turn of a large body to read on with, should decompressing the body take more than a
+/// small one is for.
 async fn judge(
     kind: BodyKind,
     coding: Coding,
     body: Bytes,
     limit: u64,
-    larger: Option<(inspect::LargerTurns, bool)>,
+    larger: Option<Larger>,
 ) -> Result<Judged, inspect::Unreadable> {
     tokio::task::spawn_blocking(move || {
-        let mut taken = None;
-        let judged = inspect::judge_taking_turns(kind, &coding, &body, limit, &mut || {
-            let Some((larger, wait)) = &larger else {
+        inspect::judge_taking_turns(kind, &coding, &body, limit, &mut || {
+            let Some(larger) = &larger else {
                 return true;
             };
-            taken = larger.take(*wait);
+            let mut taken = larger.taken.lock().unwrap_or_else(|p| p.into_inner());
+            if taken.is_none() {
+                *taken = larger.turns.take(larger.until);
+            }
             taken.is_some()
-        });
-        drop(taken);
-        judged
+        })
     })
     .await
     .unwrap_or_else(|error| {
