@@ -385,6 +385,27 @@ async fn request_bodies_explicit_ports_and_missing_host_are_handled() {
 }
 
 #[tokio::test]
+async fn the_host_of_an_absolute_uri_is_the_one_sent_whatever_host_the_client_says() {
+    let origin = start_origin().await;
+    let (proxy, seen) = start_proxy(Ok(origin)).await;
+
+    // Decided as example.com, and sent as example.com: neither the other Host, nor a second
+    // one, nor the user information goes on.
+    let (stream, head) = send(
+        proxy,
+        "GET http://user:secret@example.com:8080/path HTTP/1.1\r\nHost: other.example.org\r\nHost: third.example.net\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+
+    assert_eq!(status_line(&head), "HTTP/1.1 200 OK");
+    assert_eq!(
+        read_all(stream).await,
+        "GET /path host=example.com:8080 proxy-connection=false body="
+    );
+    assert_eq!(seen.lock().unwrap()[0].host, "example.com");
+}
+
+#[tokio::test]
 async fn forward_rejections_are_sent_as_the_response() {
     let (proxy, _) = start_proxy(Err(Rejection::new(StatusCode::FORBIDDEN, "not allowed"))).await;
 
