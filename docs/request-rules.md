@@ -69,9 +69,15 @@ observes lets it through unseen and notes it:
 - interception not configured, which only tests run without.
 
 A tunnel already open to a host is cut when a rule comes to apply to it, as soon as the
-definitions are applied: every one a rule that enforces now applies to, and every HTTPS
-tunnel a rule now looks into. The client connects again and is looked into from then on. A
-tunnel that an observing rule let through unseen stays until the rule enforces.
+definitions are applied: every one a rule that enforces now applies to, and every one a rule
+now applies to that no rule applied to when it was made. The client connects again and is
+decided under the rules from then on. A tunnel that an observing rule let through unseen
+stays until the rule enforces. A connection whose rules change while it is being made is
+refused with `503`, for the client to connect again.
+
+A connection switched to another protocol (WebSocket, SPDY) on a declared upstream that
+relays upgrades (`upgrade = true`) is unseen from then on, as a tunnel is, and is cut the
+same way once a rule comes to apply to its host.
 
 ## What is judged
 
@@ -88,7 +94,8 @@ tunnel that an observing rule let through unseen stays until the rule enforces.
    - the tools and options that have the service reach out (the tables below);
    - images, documents, audio and files given by URL, which the service would fetch;
    - references to what the service keeps and the body does not show, whose tools cannot be
-     seen: stored prompts, conversations, earlier responses, containers by id.
+     seen: stored prompts, conversations, earlier responses, items given by their id alone,
+     containers by id.
 
    Tools declared in the conversation are judged where the APIs put them: OpenAI's input
    items (`additional_tools`, the output of a tool search, a `configuration_update`), Claude's
@@ -97,9 +104,16 @@ tunnel that an observing rule let through unseen stays until the rule enforces.
    Only the places the APIs give to tools and content by URL are read, and the rest is
    skipped unread.
 
-A body that cannot be judged is refused when the rule enforces: one compressed otherwise
-(`415`), one that is not JSON (`400`), one over `max_body` (`413`, told by `Content-Length`
-before anything is read, or as it is read).
+A body that cannot be judged is refused when the rule enforces:
+
+- one compressed otherwise (`415`);
+- one that does not decompress, is not UTF-8, or is not JSON (`400`), the text the parser
+  skips included;
+- one with a key twice in an object ProxyBox reads (`400`): JSON leaves it to each parser
+  which of the two values counts, and ProxyBox would judge one while the service acts on the
+  other;
+- one over `max_body` (`413`, told by `Content-Length` before anything is read, or as it is
+  read).
 
 ### `builtin:openai`
 
@@ -124,6 +138,10 @@ side, or takes requests from elsewhere, where ProxyBox does not see what it reac
 | `code_interpreter`, `shell`                                                                                                                                              | let through in a container made for the request whose `network_policy` is left out or `disabled`, or (`shell`) run locally |
 | `image_generation`                                                                                                                                                       | let through, its mask given as data                                                                                        |
 
+An input item without a type is a message when it has a role and content; any other is an
+item OpenAI keeps, given by its id, and refused as an `item_reference` is. Items with a type
+go through with their ids, as Codex sends them.
+
 Chat Completions takes functions and custom tools alone, and refuses `web_search_options`
 and the models that search the web by themselves (a `search` in the name). Codex's search
 is let through with `external_web_access = false` in its settings.
@@ -145,7 +163,8 @@ and voice (`/api/ws`).
 | `web_fetch_*`, `mcp_toolset`                                                                                                                                                                                                                                                                                   | refused     |
 
 `mcp_servers` with a server in it is refused, as are images and documents whose `source` is
-a URL, and a `thread` that goes on from one Anthropic keeps.
+a URL, a `thread` that goes on from one Anthropic keeps, and a `container` given by its id. A
+container given by its skills alone is a new one, and goes through.
 
 ## Observing
 
@@ -161,31 +180,45 @@ through unseen: a body over `max_body`, a body no turn was free for
 The environment's own log (`mondenkind env-log`) has none of it: nothing was refused. A switch
 of protocols is still refused with `426`, and is there.
 
-The body is never kept, nor anything said in it. Starting with `observe` and the `owners` of a
-few people's environments shows what `enforce` would break before it does.
+The body is never kept, nor anything said in it. A tool's type, a model and a coding are
+written as they are only when they are names as the APIs give them: 1 to 64 letters, digits,
+`_`, `-` and `.`; any other is written as a fixed text in its place (`(a type ProxyBox does
+not show)` for a tool's type). Why a body could not be read is said in ProxyBox's own words,
+with the line and column, and never with what is there. The same holds for the answers and
+`mondenkind env-log`.
+
+Starting with `observe` and the `owners` of a few people's environments shows what `enforce`
+would break before it does.
 
 ## Enforcing
 
 A refusal says why, and what to do about it, in the answer and in `mondenkind env-log`, under
 the host: the reason starts with the rule (`request rule openai: web_search reaches the live
 web: external_web_access is not false`), the example is the method and path, and the advice
-starts with "not a matter of permission", since no permission request changes it.
+starts with "not a matter of permission", since no permission request changes it. A request
+whose body a rule judges is in `mondenkind env-log` as allowed once the body passed; one the
+rule refuses is there as refused alone.
 
-| Answer | When                                                                          |
-| ------ | ----------------------------------------------------------------------------- |
-| `403`  | a path not listed, a feature refused by its path, a body that reaches out     |
-| `413`  | a body over `max_body`                                                        |
-| `415`  | a body compressed otherwise than with gzip or zstd                            |
-| `400`  | a body that is not JSON                                                       |
-| `426`  | a switch of protocols, observing too                                          |
-| `503`  | no turn came in time to read the body ([Bodies in memory](#bodies-in-memory)) |
+| Answer | When                                                                                                                              |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------- |
+| `403`  | a path not listed, a feature refused by its path, a body that reaches out                                                         |
+| `413`  | a body over `max_body`                                                                                                            |
+| `415`  | a body compressed otherwise than with gzip or zstd                                                                                |
+| `400`  | a body that does not decompress, is not UTF-8 or not JSON, or has a key twice in an object read                                   |
+| `426`  | a switch of protocols, observing too                                                                                              |
+| `503`  | no turn came in time to read the body ([Bodies in memory](#bodies-in-memory)), or the rules changed while the connection was made |
 
 ## Bodies in memory
 
-A body that is judged is read whole, and kept in memory until it has gone on to the service.
-So many are read at once and no more, shared by the forward proxy and the transparent
-listeners: 32 bodies of 1 MiB or less, and one larger at a time. A body that does not say its
-length takes the turn of a large one.
+A body that is judged is read whole, and kept in memory until the connection to the service
+has sent it. So many are read at once and no more, shared by the forward proxy and the
+transparent listeners: 32 bodies of 1 MiB or less, and one larger at a time. A body that does
+not say its length takes the turn of a large one.
+
+A compressed body takes its turn by the length it came with. Decompressed, it is not kept
+whole, but what reading it takes grows with it: a zstd frame's window, up to 32 MiB, and the
+tools it declares. Once more than 1 MiB comes of decompressing one that took a small turn, it
+takes the large one's turn as well while it is judged, as a large body would.
 
 A request a rule that enforces is to judge waits up to 60 seconds for its turn, and is refused
 with `503` when none comes: a long conversation, or one with many images, may wait, and while
