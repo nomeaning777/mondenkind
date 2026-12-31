@@ -82,10 +82,11 @@ fn names<'a>(rules: impl Iterator<Item = &'a RequestRule>) -> String {
 }
 
 /// Put into a request's extensions when rules are to judge its body: each with what it reads
-/// the body as.
+/// the body as, and whether the turn taken for it is a small body's.
 #[derive(Clone, Debug)]
 pub(crate) struct Judging {
     rules: Vec<(RequestRule, BodyKind)>,
+    small: bool,
 }
 
 /// What of a request is recorded and said when a rule refuses it, or would.
@@ -374,7 +375,10 @@ impl Checks<'_> {
             .map(|(rule, _)| rule.max_body)
             .max()
             .expect("a rule judges the body");
-        request.extensions.insert(Judging { rules: judging });
+        request.extensions.insert(Judging {
+            rules: judging,
+            small: BodySlots::is_small(length),
+        });
         Ok(Some(usize::try_from(most).unwrap_or(usize::MAX)))
     }
 
@@ -386,7 +390,7 @@ impl Checks<'_> {
         request: &http::request::Parts,
         body: &Bytes,
     ) -> Result<(), Rejection> {
-        let Some(Judging { rules }) = request.extensions.get::<Judging>() else {
+        let Some(Judging { rules, small }) = request.extensions.get::<Judging>() else {
             return Ok(());
         };
         let (method, path) = (request.method.as_str(), request.uri.path());
@@ -397,6 +401,10 @@ impl Checks<'_> {
             path,
         };
         let coding = Coding::of(&request.headers);
+        // A body that came small takes a large one's turn as well once it decompresses to
+        // more: waited for when a rule enforces, as the first was.
+        let larger = small.then(|| self.slots.larger());
+        let wait = rules.iter().any(|(rule, _)| rule.mode == RuleMode::Enforce);
         // Judged once for each way the rules read it.
         let mut judged: Vec<((BodyKind, u64), Result<Judged, inspect::Unreadable>)> = Vec::new();
         let mut refused = None;
@@ -405,7 +413,14 @@ impl Checks<'_> {
             let result = match judged.iter().find(|(done, _)| *done == key) {
                 Some((_, result)) => result.clone(),
                 None => {
-                    let result = judge(*kind, coding.clone(), body.clone(), rule.max_body).await;
+                    let result = judge(
+                        *kind,
+                        coding.clone(),
+                        body.clone(),
+                        rule.max_body,
+                        larger.clone().map(|larger| (larger, wait)),
+                    )
+                    .await;
                     judged.push((key, result.clone()));
                     result
                 }
@@ -453,7 +468,7 @@ impl Checks<'_> {
         request: &http::request::Parts,
         limit: usize,
     ) -> Result<(), Rejection> {
-        let Some(Judging { rules }) = request.extensions.get::<Judging>() else {
+        let Some(Judging { rules, .. }) = request.extensions.get::<Judging>() else {
             return Ok(());
         };
         let (method, path) = (request.method.as_str(), request.uri.path());
@@ -489,19 +504,33 @@ impl Checks<'_> {
     }
 }
 
-/// Judges a body on a blocking thread: its parse is as slow as it is long.
+/// Judges a body on a blocking thread: its parse is as slow as it is long. `larger` gives the
+/// turn of a large body to read on with, should the body decompress to more than a small
+/// one, waited for or not: held while the body is judged, and given back after.
 async fn judge(
     kind: BodyKind,
     coding: Coding,
     body: Bytes,
     limit: u64,
+    larger: Option<(inspect::LargerTurns, bool)>,
 ) -> Result<Judged, inspect::Unreadable> {
-    tokio::task::spawn_blocking(move || inspect::judge(kind, &coding, &body, limit))
-        .await
-        .unwrap_or_else(|error| {
-            warn!(%error, "the inspection of a request body failed");
-            Err(inspect::Unreadable::Failed)
-        })
+    tokio::task::spawn_blocking(move || {
+        let mut taken = None;
+        let judged = inspect::judge_taking_turns(kind, &coding, &body, limit, &mut || {
+            let Some((larger, wait)) = &larger else {
+                return true;
+            };
+            taken = larger.take(*wait);
+            taken.is_some()
+        });
+        drop(taken);
+        judged
+    })
+    .await
+    .unwrap_or_else(|error| {
+        warn!(%error, "the inspection of a request body failed");
+        Err(inspect::Unreadable::Failed)
+    })
 }
 
 fn too_large(rule: &RequestRule) -> Finding {
@@ -531,6 +560,9 @@ fn unreadable_finding(unreadable: &inspect::Unreadable) -> Finding {
         }
         Unreadable::Failed => {
             "not a matter of permission: try again; tell the user if it goes on, whose administrator would look into ProxyBox's log"
+        }
+        Unreadable::NoTurn => {
+            "not a matter of permission: try again later; large bodies are inspected one at a time"
         }
     };
     // Its text is ProxyBox's own, and the place in the body: nothing of the body itself.

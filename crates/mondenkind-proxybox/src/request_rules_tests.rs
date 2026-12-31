@@ -636,6 +636,60 @@ async fn bodies_wait_their_turn_enforced_and_go_unjudged_observed() {
 }
 
 #[tokio::test]
+async fn a_small_body_that_decompresses_large_takes_a_large_turn_too() {
+    use std::io::Write;
+    let json = format!(
+        r#"{{"model":"m","messages":[{{"role":"user","content":"{}"}}],"tools":[]}}"#,
+        "a".repeat(2 * 1024 * 1024)
+    );
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(json.as_bytes()).unwrap();
+    let gzipped = Bytes::from(encoder.finish().unwrap());
+    let length = gzipped.len().to_string();
+    assert!(gzipped.len() < 64 << 10);
+    let dev_peer = peer(DEV);
+
+    for mode in ["enforce", "observe"] {
+        let policy = policy(mode);
+        let log = Arc::new(EnvLog::new());
+        let slots = Arc::new(BodySlots::new(4, 1, Duration::from_millis(50)));
+        let handler = requests(&policy, &log).with_body_slots(slots.clone());
+        let send = async |handler: &PolicyRequestHandler| {
+            let mut request = parts(
+                "POST",
+                "/v1/messages",
+                &[("content-length", &length), ("content-encoding", "gzip")],
+            );
+            handler
+                .inspect(dev_peer, "api.anthropic.com", &mut request)
+                .await
+                .unwrap();
+            handler
+                .inspect_body(dev_peer, "api.anthropic.com", &request, &gzipped)
+                .await
+        };
+
+        // The one large turn taken: enforced, it is waited for, and the request refused when
+        // it does not come; observed, the body goes on unjudged, noted.
+        let held = slots.now(None).unwrap();
+        let judged = send(&handler).await;
+        if mode == "enforce" {
+            assert_eq!(judged.unwrap_err().status, StatusCode::SERVICE_UNAVAILABLE);
+        } else {
+            judged.unwrap();
+            assert_eq!(observed(&policy, "anthropic", "api.anthropic.com"), 1);
+        }
+        // Free: taken while the body is judged, and given back.
+        drop(held);
+        send(&handler).await.unwrap();
+        assert!(
+            slots.now(None).is_some(),
+            "{mode}: the large turn was not given back"
+        );
+    }
+}
+
+#[tokio::test]
 async fn tunnels_are_cut_once_a_rule_comes_to_apply_to_them() {
     let policy = policy("observe");
     let log = Arc::new(EnvLog::new());

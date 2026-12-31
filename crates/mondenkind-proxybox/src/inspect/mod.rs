@@ -123,6 +123,10 @@ pub enum Unreadable {
     },
     #[error("the inspection of the body failed")]
     Failed,
+    /// It came small, and decompresses to more than [`SMALL_BODY`]: no turn for a large
+    /// body was free, or came in time.
+    #[error("too many large request bodies are being inspected now")]
+    NoTurn,
 }
 
 impl Unreadable {
@@ -135,6 +139,7 @@ impl Unreadable {
                 http::StatusCode::BAD_REQUEST
             }
             Unreadable::Failed => http::StatusCode::INTERNAL_SERVER_ERROR,
+            Unreadable::NoTurn => http::StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 }
@@ -181,6 +186,21 @@ pub fn judge(
     body: &[u8],
     limit: u64,
 ) -> Result<Judged, Unreadable> {
+    judge_taking_turns(kind, coding, body, limit, &mut || true)
+}
+
+/// As [`judge`]; and when more than [`SMALL_BODY`] bytes come of decompressing the body,
+/// `larger` is asked, once, for the turn of a large body to read on with. What decompressing
+/// takes in memory grows with what comes of it (a zstd frame's window, up to 32 MiB, and the
+/// definitions of tools), though the body is not kept whole. Without that turn
+/// ([`Unreadable::NoTurn`]) the body is not read further.
+pub fn judge_taking_turns(
+    kind: BodyKind,
+    coding: &Coding,
+    body: &[u8],
+    limit: u64,
+    larger: &mut dyn FnMut() -> bool,
+) -> Result<Judged, Unreadable> {
     // The limit holds for the body as it came, too.
     if body.len() as u64 > limit {
         return Err(Unreadable::TooLarge(limit));
@@ -191,12 +211,17 @@ pub fn judge(
             reader: Box::new(Utf8Checked::new(Limited::new(
                 flate2::read::MultiGzDecoder::new(body),
                 limit,
+                larger,
             ))),
             coding: "gzip",
             limit,
         },
         Coding::Zstd => Source::Reader {
-            reader: Box::new(Utf8Checked::new(Limited::new(ZstdFrames::new(body), limit))),
+            reader: Box::new(Utf8Checked::new(Limited::new(
+                ZstdFrames::new(body),
+                limit,
+                larger,
+            ))),
             coding: "zstd",
             limit,
         },
@@ -239,6 +264,7 @@ impl Source<'_> {
                     let error = std::io::Error::from(error);
                     match error.get_ref().and_then(|e| e.downcast_ref::<Unread>()) {
                         Some(Unread::OverTheLimit) => Unreadable::TooLarge(limit),
+                        Some(Unread::NoTurn) => Unreadable::NoTurn,
                         Some(Unread::NotUtf8) => Unreadable::NotUtf8,
                         Some(Unread::Undecodable) | None => Unreadable::Undecodable(coding),
                     }
@@ -288,21 +314,32 @@ enum Unread {
     NotUtf8,
     #[error("the body could not be decompressed")]
     Undecodable,
+    #[error("no turn for a large body came")]
+    NoTurn,
 }
 
-/// A reader that fails once more than its limit has come through it.
-struct Limited<R> {
+/// A reader that fails once more than its limit has come through it, or when, past
+/// [`SMALL_BODY`] bytes, `larger` gives no turn for a large body.
+struct Limited<'a, R> {
     inner: R,
     left: u64,
+    /// What has come through it.
+    read: u64,
+    larger: Option<&'a mut dyn FnMut() -> bool>,
 }
 
-impl<R> Limited<R> {
-    fn new(inner: R, limit: u64) -> Self {
-        Self { inner, left: limit }
+impl<'a, R> Limited<'a, R> {
+    fn new(inner: R, limit: u64, larger: &'a mut dyn FnMut() -> bool) -> Self {
+        Self {
+            inner,
+            left: limit,
+            read: 0,
+            larger: Some(larger),
+        }
     }
 }
 
-impl<R: Read> Read for Limited<R> {
+impl<R: Read> Read for Limited<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         // One byte more than is left, to tell a body of exactly the limit from a longer one.
         let room = usize::try_from(self.left.saturating_add(1))
@@ -313,6 +350,13 @@ impl<R: Read> Read for Limited<R> {
             return Err(std::io::Error::other(Unread::OverTheLimit));
         }
         self.left -= read as u64;
+        self.read += read as u64;
+        if self.read > SMALL_BODY
+            && let Some(larger) = self.larger.take()
+            && !larger()
+        {
+            return Err(std::io::Error::other(Unread::NoTurn));
+        }
         Ok(read)
     }
 }
@@ -474,10 +518,24 @@ impl BodySlots {
         }
     }
 
+    /// Whether a body of `length` bytes, if known, takes a small turn.
+    pub fn is_small(length: Option<u64>) -> bool {
+        length.is_some_and(|length| length <= SMALL_BODY)
+    }
+
     fn for_length(&self, length: Option<u64>) -> &Arc<Semaphore> {
-        match length {
-            Some(length) if length <= SMALL_BODY => &self.small,
-            _ => &self.large,
+        if Self::is_small(length) {
+            &self.small
+        } else {
+            &self.large
+        }
+    }
+
+    /// The turns of large bodies, for a body that came small and decompresses large.
+    pub fn larger(&self) -> LargerTurns {
+        LargerTurns {
+            large: self.large.clone(),
+            wait: self.wait,
         }
     }
 
@@ -494,6 +552,28 @@ impl BodySlots {
     /// A turn for a body of `length` bytes, if one is free now.
     pub fn now(&self, length: Option<u64>) -> Option<OwnedSemaphorePermit> {
         self.for_length(length).clone().try_acquire_owned().ok()
+    }
+}
+
+/// The turns of large bodies, taken from a blocking thread.
+#[derive(Clone)]
+pub struct LargerTurns {
+    large: Arc<Semaphore>,
+    wait: Duration,
+}
+
+impl LargerTurns {
+    /// A turn, waited for as long as the slots say when `wait`, and otherwise if one is free
+    /// now. Blocks: for the blocking thread a body is judged on, within the runtime.
+    pub fn take(&self, wait: bool) -> Option<OwnedSemaphorePermit> {
+        if !wait {
+            return self.large.clone().try_acquire_owned().ok();
+        }
+        let large = self.large.clone();
+        tokio::runtime::Handle::current()
+            .block_on(async { tokio::time::timeout(self.wait, large.acquire_owned()).await })
+            .ok()
+            .and_then(Result::ok)
     }
 }
 
@@ -794,6 +874,57 @@ mod tests {
             Coding::of(&headers),
             Coding::Other("br, (a coding ProxyBox does not show)".into())
         );
+    }
+
+    #[test]
+    fn a_body_that_decompresses_large_asks_for_a_larger_turn_once() {
+        let large = format!(
+            r#"{{"messages":[{{"role":"user","content":"{}"}}],"tools":[]}}"#,
+            "a".repeat(2 * 1024 * 1024)
+        );
+        let small = r#"{"messages":[],"tools":[]}"#;
+        for (coding, coded) in coded(large.as_bytes()) {
+            let mut asked = 0;
+            let judged = judge_taking_turns(
+                BodyKind::AnthropicMessages,
+                &coding,
+                &coded,
+                32 << 20,
+                &mut || {
+                    asked += 1;
+                    true
+                },
+            );
+            assert!(judged.is_ok(), "{coding:?}");
+            // As it came, a body is in memory whole already, and took its turn by its length.
+            let expected = usize::from(coding != Coding::Identity);
+            assert_eq!(asked, expected, "{coding:?}");
+            if coding != Coding::Identity {
+                assert_eq!(
+                    judge_taking_turns(
+                        BodyKind::AnthropicMessages,
+                        &coding,
+                        &coded,
+                        32 << 20,
+                        &mut || false
+                    ),
+                    Err(Unreadable::NoTurn),
+                    "{coding:?}"
+                );
+            }
+        }
+        for (coding, coded) in coded(small.as_bytes()) {
+            assert!(
+                judge_taking_turns(
+                    BodyKind::AnthropicMessages,
+                    &coding,
+                    &coded,
+                    32 << 20,
+                    &mut || panic!("asked for a small body")
+                )
+                .is_ok()
+            );
+        }
     }
 
     #[test]
