@@ -18,6 +18,7 @@ mod policy;
 mod principal;
 mod redirect;
 mod request;
+mod request_rule;
 mod secret;
 mod ssh;
 mod tcp;
@@ -37,7 +38,7 @@ pub use http::{
 };
 pub use id::{
     BUILTIN_PREFIX, EgressName, EnvironmentId, GcpRole, GroupId, IdError, MAX_ID_LEN, McpServerId,
-    PermissionSetId, RequestId, SecretName, TEMPORARY_SECRET_PREFIX, UserId,
+    PermissionSetId, RequestId, RequestRuleName, SecretName, TEMPORARY_SECRET_PREFIX, UserId,
 };
 pub use jwt::{
     ClaimValue, Claims, JwtAccess, JwtAudience, JwtError, MAX_AUDIENCE_LEN, MAX_CLAIM_NAME_LEN,
@@ -55,6 +56,10 @@ pub use policy::{
 pub use principal::{Principal, PrincipalError};
 pub use redirect::{LoopbackError, LoopbackRedirect};
 pub use request::{DeclaredSecret, PermissionRequest, RequestError, RequestState, RequestedItem};
+pub use request_rule::{
+    DEFAULT_MAX_BODY, Inspector, MAX_MAX_BODY, MIN_MAX_BODY, RequestRule, RequestRuleError,
+    RuleMode,
+};
 pub use secret::{
     Asked, FormatError, InjectWhen, Injection, InjectionError, InjectionParts,
     MAX_PLACEHOLDER_NAME_LEN, Narrowness, PLACEHOLDER, Scope, SecretParameter, SecretRef,

@@ -595,12 +595,18 @@ impl<H: ConnectHandler> Session<H> {
     async fn forward(&self, mut request: Request<Incoming>) -> Result<Response<Body>, Rejection> {
         // A switch of protocols, where it is relayed: what it asks for is read before the
         // hop-by-hop headers go, and the client's side of it taken.
-        let upgrade = if self.interception.upgrade {
-            upgrade_asked(&request).map(|protocols| (protocols, hyper::upgrade::on(&mut request)))
-        } else {
-            None
+        let asked = upgrade_asked(&request);
+        let upgrade = match &asked {
+            Some(protocols) if self.interception.upgrade => {
+                Some((protocols.clone(), hyper::upgrade::on(&mut request)))
+            }
+            _ => None,
         };
         let (mut parts, body) = request.into_parts();
+        // The handler hears of the switch asked for, whether or not it is relayed.
+        if let Some(protocols) = asked {
+            parts.extensions.insert(crate::UpgradeAsked(protocols));
+        }
         // The request must be for the host the client named in TLS and that was checked: the
         // Host header over HTTP/1.1, `:authority` over HTTP/2.
         let named = host_header(&parts.headers)
@@ -627,7 +633,7 @@ impl<H: ConnectHandler> Session<H> {
             &*self.interception.requests,
             self.peer,
             &self.host,
-            &parts,
+            &mut parts,
             body,
             inspection,
         )
@@ -693,7 +699,7 @@ impl<H: ConnectHandler> Session<H> {
 /// The protocols a request may switch to, of those relayed: what its `Upgrade` header asks
 /// for, when `Connection` says so too, over HTTP/1.1. A switch to anything else, HTTP/2 in the
 /// clear (`h2c`) say, would carry requests nobody looks at.
-fn upgrade_asked<B>(request: &Request<B>) -> Option<String> {
+pub(crate) fn upgrade_asked<B>(request: &Request<B>) -> Option<String> {
     if request.version() != http::Version::HTTP_11 {
         return None;
     }
@@ -852,6 +858,7 @@ impl<H: ConnectHandler> Session<H> {
         requests
             .upgraded(self.peer, &self.host, sent, &chosen)
             .await;
+        let until = requests.switched_until(self.peer, &self.host, sent, &chosen);
         info!(peer = %self.peer, host = %self.host, protocol = %chosen, "switched protocols; relaying");
         let (peer, host, grace) = (self.peer, self.host.clone(), self.grace);
         tokio::spawn(async move {
@@ -862,7 +869,12 @@ impl<H: ConnectHandler> Session<H> {
                     return;
                 }
             };
-            let outcome = relay(TokioIo::new(client), TokioIo::new(origin), grace).await;
+            let Some(outcome) =
+                relay_until(TokioIo::new(client), TokioIo::new(origin), grace, until).await
+            else {
+                info!(%peer, %host, "switched connection ended by the handler");
+                return;
+            };
             debug!(
                 %peer,
                 %host,
@@ -883,33 +895,206 @@ impl<H: ConnectHandler> Session<H> {
     }
 }
 
+/// Relays between `client` and `origin` as [`relay`] does, until `until` comes, if it does:
+/// then neither is written to again, and both are dropped, which closes them (None). The end
+/// is looked at first, each time either side has something: once it has come, nothing more
+/// goes either way.
+async fn relay_until<C, O>(
+    client: C,
+    origin: O,
+    grace: Duration,
+    until: Option<crate::SwitchedUntil>,
+) -> Option<crate::server::TunnelOutcome>
+where
+    C: AsyncRead + AsyncWrite + Unpin,
+    O: AsyncRead + AsyncWrite + Unpin,
+{
+    let relayed = relay(client, origin, grace);
+    let Some(until) = until else {
+        return Some(relayed.await);
+    };
+    tokio::select! {
+        biased;
+        () = until => None,
+        outcome = relayed => Some(outcome),
+    }
+}
+
 /// The request body as it goes on: read whole and shown to the handler when it asked, else
-/// as it comes.
+/// as it comes. One over the size the handler asked to see goes on unseen where the handler
+/// says so, the part read first. What the handler holds with the body
+/// ([`HeldWithBody`](crate::HeldWithBody)) is taken out of the request and goes with it: until
+/// what was read of it is let go by the handler, that looked at it, and by the connection to
+/// the origin, that wrote it, and the rest has come.
 pub(crate) async fn request_body(
     requests: &dyn RequestHandler,
     peer: SocketAddr,
     host: &str,
-    parts: &http::request::Parts,
+    parts: &mut http::request::Parts,
     body: Incoming,
     inspection: Inspection,
 ) -> Result<Body, Rejection> {
+    let held = parts.extensions.remove::<crate::HeldWithBody>();
     let Some(limit) = inspection.request_body else {
-        return Ok(body.boxed());
+        return Ok(holding(body.boxed(), held));
     };
-    let bytes = collect_up_to(body.boxed(), limit)
-        .await
-        .map_err(|too_large| match too_large {
-            TooLarge::Failed(error) => Rejection::new(
-                http::StatusCode::BAD_REQUEST,
-                format!("the request body could not be read: {error}"),
-            ),
-            TooLarge::Over => Rejection::new(
-                http::StatusCode::PAYLOAD_TOO_LARGE,
-                format!("the request body is looked at and must be under {limit} bytes"),
-            ),
-        })?;
-    requests.inspect_body(peer, host, parts, &bytes).await?;
-    Ok(full(bytes))
+    match collect_up_to(body.boxed(), limit).await {
+        Ok(bytes) => {
+            // Held by the bytes from now on: by what the handler keeps of them too, while it
+            // looks at them, even once the request is gone.
+            let bytes = owned(bytes, held);
+            requests.inspect_body(peer, host, parts, &bytes).await?;
+            Ok(in_frames(bytes))
+        }
+        Err(TooLarge::Over { read, rest }) => {
+            requests.body_too_large(peer, host, parts, limit).await?;
+            let read = owned(read, held.clone());
+            Ok(holding(prefixed(read, rest), held))
+        }
+        Err(TooLarge::Failed(error)) => Err(Rejection::new(
+            http::StatusCode::BAD_REQUEST,
+            format!("the request body could not be read: {error}"),
+        )),
+    }
+}
+
+/// The most of a body read whole that goes in one frame. A connection takes a frame whole
+/// into its buffer, copied or not, and then no more than its buffer holds: the bytes of a
+/// body it holds beyond the frames are few.
+const FRAME: usize = 64 * 1024;
+
+/// `bytes` holding `held`: what any part of them still is anywhere, a frame in a
+/// connection's queue say, holds it, and it is let go with the last of them.
+fn owned(bytes: bytes::Bytes, held: Option<crate::HeldWithBody>) -> bytes::Bytes {
+    match held {
+        None => bytes,
+        Some(held) => bytes::Bytes::from_owner(Owned { bytes, _held: held }),
+    }
+}
+
+struct Owned {
+    bytes: bytes::Bytes,
+    _held: crate::HeldWithBody,
+}
+
+impl AsRef<[u8]> for Owned {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// `bytes` as a body, in frames of [`FRAME`] bytes at most, each a part of them.
+fn in_frames(bytes: bytes::Bytes) -> Body {
+    Frames { left: bytes }.boxed()
+}
+
+struct Frames {
+    left: bytes::Bytes,
+}
+
+impl Frames {
+    /// The next frame; the bytes left, once none are, are none of the ones split.
+    fn next(&mut self) -> Option<bytes::Bytes> {
+        (!self.left.is_empty()).then(|| {
+            let length = self.left.len().min(FRAME);
+            self.left.split_to(length)
+        })
+    }
+}
+
+impl hyper::body::Body for Frames {
+    type Data = bytes::Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        Poll::Ready(self.next().map(|data| Ok(hyper::body::Frame::data(data))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.left.is_empty()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(self.left.len() as u64)
+    }
+}
+
+/// `body`, holding `held` until it has ended, or failed, or is dropped unread.
+fn holding(body: Body, held: Option<crate::HeldWithBody>) -> Body {
+    match held {
+        None => body,
+        Some(held) => Holding {
+            inner: body,
+            held: Some(held),
+        }
+        .boxed(),
+    }
+}
+
+/// A body that holds something of the handler's while it lasts.
+struct Holding {
+    inner: Body,
+    held: Option<crate::HeldWithBody>,
+}
+
+impl hyper::body::Body for Holding {
+    type Data = bytes::Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(polled, Poll::Ready(None | Some(Err(_)))) {
+            self.held = None;
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// `read`, in frames of [`FRAME`] bytes at most, then the rest of the body it was read from.
+fn prefixed(read: bytes::Bytes, rest: Body) -> Body {
+    Prefixed {
+        read: Frames { left: read },
+        rest,
+    }
+    .boxed()
+}
+
+struct Prefixed {
+    read: Frames,
+    rest: Body,
+}
+
+impl hyper::body::Body for Prefixed {
+    type Data = bytes::Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        if let Some(read) = self.read.next() {
+            return Poll::Ready(Some(Ok(hyper::body::Frame::data(read))));
+        }
+        Pin::new(&mut self.rest).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.read.left.is_empty() && self.rest.is_end_stream()
+    }
 }
 
 /// When the handler is to read the response body: asks the origin for it without a content
@@ -958,7 +1143,7 @@ pub(crate) async fn response_body(
                 http::StatusCode::BAD_GATEWAY,
                 format!("the answer could not be read: {error}"),
             ),
-            TooLarge::Over => Rejection::new(
+            TooLarge::Over { .. } => Rejection::new(
                 http::StatusCode::BAD_GATEWAY,
                 format!("the answer is looked at and must be under {limit} bytes"),
             ),
@@ -980,7 +1165,11 @@ pub(crate) async fn response_body(
 }
 
 enum TooLarge {
-    Over,
+    /// Over the limit: what was read, the frame that went over included, and the rest.
+    Over {
+        read: bytes::Bytes,
+        rest: Body,
+    },
     Failed(hyper::Error),
 }
 
@@ -990,10 +1179,13 @@ async fn collect_up_to(mut body: Body, limit: usize) -> Result<bytes::Bytes, Too
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(TooLarge::Failed)?;
         if let Ok(data) = frame.into_data() {
-            if collected.len() + data.len() > limit {
-                return Err(TooLarge::Over);
-            }
             collected.extend_from_slice(&data);
+            if collected.len() > limit {
+                return Err(TooLarge::Over {
+                    read: collected.freeze(),
+                    rest: body,
+                });
+            }
         }
     }
     Ok(collected.freeze())
@@ -1082,6 +1274,135 @@ mod tests {
         let mut text = String::new();
         stream.read_to_string(&mut text).await.unwrap();
         assert_eq!(text, "hello world");
+    }
+
+    /// Counts itself let go.
+    struct Release(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Sends `body` over HTTP/1.1 to a peer that reads nothing for a while, then all of it:
+    /// how many times what was held with it had been let go before it read, and after.
+    async fn held_while_sent(
+        body: impl FnOnce(crate::HeldWithBody) -> Body,
+        length: usize,
+    ) -> (usize, usize, Vec<u8>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let released = Arc::new(AtomicUsize::new(0));
+        let body = body(crate::HeldWithBody(Arc::new(Release(released.clone()))));
+        let (near, mut far) = tokio::io::duplex(16 * 1024);
+        let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(near))
+            .await
+            .unwrap();
+        tokio::spawn(connection);
+        let request = Request::post("/")
+            .header(header::HOST, "origin.test")
+            .header(header::CONTENT_LENGTH, length)
+            .body(body)
+            .unwrap();
+        tokio::spawn(async move { sender.send_request(request).await });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before = released.load(Ordering::SeqCst);
+        let mut sent = Vec::new();
+        while !sent.windows(4).any(|w| w == b"\r\n\r\n") {
+            let mut byte = [0; 1];
+            far.read_exact(&mut byte).await.unwrap();
+            sent.push(byte[0]);
+        }
+        let mut body = vec![0; length];
+        far.read_exact(&mut body).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while released.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("what was held with the body was not let go once it was sent");
+        (before, released.load(Ordering::SeqCst), body)
+    }
+
+    #[tokio::test]
+    async fn once_a_switched_connection_is_to_end_nothing_more_goes() {
+        for _ in 0..100 {
+            let (client, mut client_far) = tokio::io::duplex(64);
+            let (origin, mut origin_far) = tokio::io::duplex(64);
+            // Bytes wait on both sides as the end comes.
+            tokio::io::AsyncWriteExt::write_all(&mut client_far, b"x")
+                .await
+                .unwrap();
+            tokio::io::AsyncWriteExt::write_all(&mut origin_far, b"y")
+                .await
+                .unwrap();
+            let ended: crate::SwitchedUntil = Box::pin(std::future::ready(()));
+            let outcome = relay_until(client, origin, Duration::from_secs(1), Some(ended)).await;
+            assert!(outcome.is_none());
+            let mut buf = [0; 1];
+            assert_eq!(origin_far.read(&mut buf).await.unwrap(), 0, "sent on");
+            assert_eq!(client_far.read(&mut buf).await.unwrap(), 0, "sent back");
+        }
+        // Until it comes, both ways.
+        let (client, mut client_far) = tokio::io::duplex(64);
+        let (origin, mut origin_far) = tokio::io::duplex(64);
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        let until: crate::SwitchedUntil = Box::pin(async move {
+            let _ = ended.await;
+        });
+        let relayed = tokio::spawn(relay_until(
+            client,
+            origin,
+            Duration::from_secs(1),
+            Some(until),
+        ));
+        tokio::io::AsyncWriteExt::write_all(&mut client_far, b"ping")
+            .await
+            .unwrap();
+        let mut buf = [0; 4];
+        origin_far.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        end.send(()).unwrap();
+        assert!(relayed.await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn what_is_held_with_a_body_lasts_until_the_body_is_sent() {
+        let large: bytes::Bytes = (0..4 * 1024 * 1024).map(|n| (n % 251) as u8).collect();
+        // Read whole: in frames, none of them larger than a connection is to take at once.
+        let read = large.clone();
+        let (before, after, sent) =
+            held_while_sent(|held| in_frames(owned(read, Some(held))), large.len()).await;
+        assert_eq!((before, after), (0, 1));
+        assert_eq!(sent, large);
+        let mut frames = Frames {
+            left: large.clone(),
+        };
+        let mut lengths = Vec::new();
+        while let Some(frame) = frames.next() {
+            lengths.push(frame.len());
+        }
+        assert_eq!(lengths.len(), large.len() / FRAME);
+        assert!(lengths.iter().all(|length| *length == FRAME));
+
+        // Over the size: what was read, then the rest as it comes.
+        let (read, rest) = (
+            large.slice(..3 * 1024 * 1024),
+            large.slice(3 * 1024 * 1024..),
+        );
+        let (before, after, sent) = held_while_sent(
+            |held| {
+                holding(
+                    prefixed(owned(read, Some(held.clone())), full(rest)),
+                    Some(held),
+                )
+            },
+            large.len(),
+        )
+        .await;
+        assert_eq!((before, after), (0, 1));
+        assert_eq!(sent, large);
     }
 
     #[test]

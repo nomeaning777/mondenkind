@@ -92,9 +92,32 @@ impl UpstreamFailure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OverTls;
 
+/// In the extensions of a request whose client asks to switch protocols, over HTTP/1.1
+/// (`Connection: upgrade` and `Upgrade: websocket`), when [`RequestHandler::inspect`] looks
+/// at it: the protocols asked for, of those a proxy relays (WebSocket, SPDY/3.1). The two
+/// headers are gone by then, as hop-by-hop headers; the handler may refuse the switch by
+/// this. Whether a switch it lets through is relayed is the interception's to say
+/// ([`Interception::upgrade`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpgradeAsked(pub String);
+
+/// Put into a request's extensions by [`RequestHandler::inspect`]: held with the body as it
+/// goes on to the origin, and let go once the body has gone, or the request has failed. For
+/// what a handler holds while a body it asked to see is in memory, a place among a limited
+/// number, say.
+#[derive(Clone)]
+pub struct HeldWithBody(pub Arc<dyn std::any::Any + Send + Sync>);
+
+impl std::fmt::Debug for HeldWithBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeldWithBody")
+    }
+}
+
 /// What the handler wants to see of a request beyond its head: the bodies, up to a size.
-/// Bodies are read whole before they go on, so the sizes are for the small ones a handler has
-/// business with (tokens, forms); a body over the size fails the request.
+/// Bodies are read whole before they go on, and kept in memory until they have; a request
+/// body over the size is refused, unless the handler says to send it on unseen
+/// ([`RequestHandler::body_too_large`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Inspection {
     /// Show the request body to [`RequestHandler::inspect_body`] before sending it on.
@@ -133,10 +156,27 @@ pub trait RequestHandler: Send + Sync + 'static {
         peer: SocketAddr,
         host: &str,
         request: &http::request::Parts,
-        body: &[u8],
+        body: &bytes::Bytes,
     ) -> Result<(), Rejection> {
         let _ = (peer, host, request, body);
         Ok(())
+    }
+
+    /// The request body is over the `limit` [`inspect`](Self::inspect) asked to see it up
+    /// to. A rejection stops the request; `Ok` sends the body on as it is, unseen. Refused,
+    /// unless the handler says otherwise.
+    async fn body_too_large(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        limit: usize,
+    ) -> Result<(), Rejection> {
+        let _ = (peer, host, request);
+        Err(Rejection::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the request body is looked at and must be under {limit} bytes"),
+        ))
     }
 
     /// The status of the answer to a request [`inspect`](Self::inspect) let through, as soon
@@ -201,7 +241,25 @@ pub trait RequestHandler: Send + Sync + 'static {
     ) {
         let _ = (peer, host, request, protocol);
     }
+
+    /// What ends a connection switched to `protocol` (see [`upgraded`](Self::upgraded))
+    /// before either side does: once it resolves, the relay stops and both sides are closed.
+    /// Asked as the switch is made, before the client hears of it. Nothing ends it, unless
+    /// the handler says otherwise.
+    fn switched_until(
+        &self,
+        peer: SocketAddr,
+        host: &str,
+        request: &http::request::Parts,
+        protocol: &str,
+    ) -> Option<SwitchedUntil> {
+        let _ = (peer, host, request, protocol);
+        None
+    }
 }
+
+/// What ends a switched connection: see [`RequestHandler::switched_until`].
+pub type SwitchedUntil = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 /// What it takes to look inside a connection: the certificates to present, who checks the
 /// requests, and which way the proxy's own connections for them go.

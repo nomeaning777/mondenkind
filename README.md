@@ -15,6 +15,8 @@ mondenkind provides:
   - Gives secrets directly to agents when injection is not possible.
     We recommend auth secret injection whenever possible.
 - Centralized MCP authorization proxy
+- Request rules: the requests to AI services' APIs looked into, refusing those that would have
+  the service fetch pages or call servers on its own side ([docs/request-rules.md](docs/request-rules.md))
 - SSH logins signed with keys the agents never hold ([docs/ssh.md](docs/ssh.md))
 - A user at a Warpgate bastion for each environment, with the roles its permission sets
   give and a key of ProxyBox's own ([docs/warpgate.md](docs/warpgate.md))

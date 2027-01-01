@@ -27,6 +27,7 @@ pub mod google;
 pub mod google_login;
 pub mod http;
 pub mod identity;
+pub mod inspect;
 pub mod jwt;
 pub mod kubernetes;
 pub mod mcp;
@@ -38,6 +39,9 @@ pub mod oidc;
 pub mod pagerduty;
 pub mod pagerduty_login;
 pub mod private_names;
+pub mod request_rules;
+#[cfg(test)]
+mod request_rules_tests;
 pub mod resolve;
 pub mod secrets;
 pub mod service_accounts;
