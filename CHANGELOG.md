@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.9.0](https://github.com/nomeaning777/mondenkind/compare/v0.8.0...v0.9.0) (2027-01-01)
+
+
+### Features
+
+* people sign in to Slack through an app, and their environments use their user token ([#91](https://github.com/nomeaning777/mondenkind/issues/91)) ([a60f1cb](https://github.com/nomeaning777/mondenkind/commit/a60f1cb17b0dc331b82ed2bad4112fb1cb52f196))
+
 ## [0.8.0](https://github.com/nomeaning777/mondenkind/compare/v0.7.0...v0.8.0) (2026-12-24)
 
 
