@@ -358,6 +358,35 @@ impl Client {
         .await
     }
 
+    /// Starts signing in to Slack on the user API.
+    pub async fn start_slack_login(
+        &self,
+        body: &api::StartSlackLogin,
+    ) -> Result<api::SlackLogin, ClientError> {
+        self.call(Method::POST, "/slack/logins", Some(body)).await
+    }
+
+    /// Where a sign-in to Slack is, on the user API.
+    pub async fn slack_login(&self, id: &str) -> Result<api::SlackLogin, ClientError> {
+        self.call(Method::GET, &format!("/slack/logins/{id}"), None::<&()>)
+            .await
+    }
+
+    /// Hands the code Slack sent the browser back with to a sign-in, on the user API; the
+    /// sign-in as it ended.
+    pub async fn slack_login_code(
+        &self,
+        id: &str,
+        body: &api::SlackLoginCode,
+    ) -> Result<api::SlackLogin, ClientError> {
+        self.call(
+            Method::POST,
+            &format!("/slack/logins/{id}/code"),
+            Some(body),
+        )
+        .await
+    }
+
     /// Makes a secret of `owner`'s one that is not handed out, on the user API.
     pub async fn conceal_owned_secret(
         &self,

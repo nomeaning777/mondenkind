@@ -1,7 +1,7 @@
 //! `mondenkind user`: for people, from their own devices on the tailnet, where ProxyBox's user
 //! API knows them by their device. Secrets they keep: theirs and their groups'; signing in
-//! to GitHub, to Google and to PagerDuty; the requests from the environments they approve
-//! for, and taking approvals back.
+//! to GitHub, to Google, to PagerDuty and to Slack; the requests from the environments they
+//! approve for, and taking approvals back.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -41,6 +41,10 @@ pub enum UserCommand {
     /// requests as permission sets say. Environments never see them.
     #[command(subcommand)]
     Pagerduty(PagerdutyCommand),
+    /// Slack, as you: ProxyBox keeps your user token, and puts it into requests as
+    /// permission sets say. Environments never see it.
+    #[command(subcommand)]
+    Slack(SlackCommand),
     /// SSH keys ProxyBox makes and alone holds: environments log in with them where
     /// permission sets say, and never get the private key. Only the public half is shown,
     /// for you to register where the key should be accepted.
@@ -195,6 +199,30 @@ pub enum PagerdutyCommand {
 }
 
 #[derive(Debug, clap::Subcommand)]
+pub enum SlackCommand {
+    /// Sign in to Slack through a Slack app (a `slack-oauth-app` secret that you or a group of
+    /// yours keeps): the browser opens Slack's sign-in, Slack sends it back to the app's
+    /// redirect URL, and you paste the address it ended up at here. ProxyBox keeps the
+    /// sign-in as your secret.
+    Login {
+        /// The app's secret, `owner/name`, as in `group:staff/slack-login`.
+        #[arg(long)]
+        app: String,
+        /// What to store the sign-in as: `slack` (the default, what `builtin:slack` names).
+        #[arg(long)]
+        name: Option<String>,
+        /// Ask for a user scope among the app's, as `search:read`; all the app's when none is
+        /// given. May be given more than once.
+        #[arg(long = "scope", value_name = "SCOPE")]
+        scopes: Vec<String>,
+        /// Open no browser here: print the address to sign in at, and read back the address
+        /// the browser is sent to afterwards.
+        #[arg(long)]
+        no_browser: bool,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
 pub enum SecretCommand {
     /// The secrets you keep: names, kinds, who stored them when. Never their values.
     List,
@@ -207,7 +235,7 @@ pub enum SecretCommand {
         #[arg(long)]
         owner: Option<String>,
         /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app`,
-        /// `google-oauth-client` or `pagerduty-app`.
+        /// `google-oauth-client`, `pagerduty-app` or `slack-oauth-app`.
         #[arg(long, default_value = "opaque")]
         kind: String,
         /// What it is, for approvers and environments.
@@ -220,7 +248,8 @@ pub enum SecretCommand {
         /// definitions file has them; for the App as an OAuth client, `client_id` and, on a
         /// GitHub Enterprise Server, `host`; for a Google OAuth client, `client_id`; for a
         /// PagerDuty App, `client_id`, `subdomain`, `scopes` and, where they apply, `region`
-        /// and `redirect_uri`.
+        /// and `redirect_uri`; for a Slack app, `client_id`, `scopes`, `redirect_uri` and,
+        /// where it applies, `team`.
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
         /// Let environments that hold the secret read its value (`mondenkind secret get`
@@ -363,6 +392,15 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
             };
             return crate::pagerduty_login::login(&client, wanted, no_browser, json).await;
         }
+        UserCommand::Slack(SlackCommand::Login {
+            app,
+            name,
+            scopes,
+            no_browser,
+        }) => {
+            let wanted = crate::slack_login::Wanted { app, name, scopes };
+            return crate::slack_login::login(&client, wanted, no_browser, json).await;
+        }
     };
     match command {
         SecretCommand::List => {
@@ -410,13 +448,20 @@ pub async fn run(args: UserArgs, json: bool) -> Result<String, UserError> {
                     },
                 )
                 .await?;
-            Ok(format!(
-                "stored {}/{} ({}, {})\n",
+            let done = format!(
+                "stored {}/{} ({}, {})",
                 stored.owner,
                 stored.name,
                 stored.kind,
                 handed_out(stored.readable)
-            ))
+            );
+            Ok(match &stored.replaced {
+                Some(end) => format!(
+                    "{done}; the Slack sign-in it replaced {}\n",
+                    slack_ending(end)
+                ),
+                None => format!("{done}\n"),
+            })
         }
         SecretCommand::Conceal { name, owner } => {
             let owner = owner_or_me(&client, owner).await?;
@@ -819,8 +864,8 @@ fn signed_in(login: &api::GithubLogin) -> String {
     }
 }
 
-/// What was forgotten, and for a sign-in, how ending it went: on GitHub or Google, or, of
-/// PagerDuty, which cannot revoke, what lasts.
+/// What was forgotten, and for a sign-in, how ending it went: on GitHub, Google or Slack, or,
+/// of PagerDuty, which cannot revoke, what lasts.
 fn forgot(deleted: &api::DeletedSecret) -> String {
     let id = format!("{}/{}", deleted.owner, deleted.name);
     match (&deleted.sign_in, deleted.kind.as_deref()) {
@@ -828,8 +873,23 @@ fn forgot(deleted: &api::DeletedSecret) -> String {
             "forgot {id} and the tokens ProxyBox kept of it; {}\n",
             end.reason.as_deref().unwrap_or("for no reason given")
         ),
+        (Some(end), Some("slack-user")) => {
+            format!("forgot {id}; the sign-in {}\n", slack_ending(end))
+        }
         (Some(end), _) => format!("forgot {id}; the sign-in {}\n", ending(end)),
         (None, _) => format!("forgot {id}\n"),
+    }
+}
+
+/// How ending a Slack sign-in went, after "the sign-in": what ProxyBox says of it, which for
+/// one with token rotation is what lasts, and for one ended, what may go with it.
+pub(crate) fn slack_ending(end: &api::SignInEnd) -> String {
+    let reason = end.reason.as_deref().unwrap_or("for no reason given");
+    match (end.state, &end.reason) {
+        (api::SignInEndState::Ended, None) => "is ended on Slack".to_owned(),
+        (api::SignInEndState::Ended, Some(reason)) => format!("is ended on Slack; {reason}"),
+        (api::SignInEndState::Lapsing, _) => format!("is forgotten: {reason}"),
+        (api::SignInEndState::Alive, _) => format!("is not ended on Slack: {reason}"),
     }
 }
 
@@ -840,6 +900,7 @@ pub(crate) fn ending(end: &api::SignInEnd) -> String {
         api::SignInService::Github => "GitHub",
         api::SignInService::Google => "Google",
         api::SignInService::Pagerduty => "PagerDuty",
+        api::SignInService::Slack => "Slack",
     };
     match end.state {
         api::SignInEndState::Ended => format!("is ended on {service}"),
@@ -906,6 +967,7 @@ mod tests {
                 updated_by: "alice".into(),
                 readable: true,
                 public_key: None,
+                replaced: None,
             },
             api::OwnedSecret {
                 owner: "group:ops".into(),
@@ -916,6 +978,7 @@ mod tests {
                 updated_by: "carol".into(),
                 readable: false,
                 public_key: None,
+                replaced: None,
             },
         ];
         assert_eq!(
@@ -1100,6 +1163,42 @@ mod tests {
         assert_eq!(
             forgot(&pagerduty),
             "forgot user:alice/pagerduty and the tokens ProxyBox kept of it; the access tokens lapse within a day\n"
+        );
+        // A Slack sign-in says Slack; one with token rotation, what lasts.
+        let slack = |state, reason: Option<&str>| api::DeletedSecret {
+            owner: "user:alice".into(),
+            name: "slack".into(),
+            sign_in: Some(api::SignInEnd {
+                state,
+                reason: reason.map(str::to_owned),
+                service: api::SignInService::Slack,
+            }),
+            kind: Some("slack-user".into()),
+        };
+        assert_eq!(
+            forgot(&slack(api::SignInEndState::Ended, None)),
+            "forgot user:alice/slack; the sign-in is ended on Slack\n"
+        );
+        assert_eq!(
+            forgot(&slack(
+                api::SignInEndState::Lapsing,
+                Some("the refresh token is forgotten, and a user token lapses within 12 hours")
+            )),
+            "forgot user:alice/slack; the sign-in is forgotten: the refresh token is forgotten, and a user token lapses within 12 hours\n"
+        );
+        assert_eq!(
+            forgot(&slack(
+                api::SignInEndState::Ended,
+                Some("user:alice/slack-old may stop working")
+            )),
+            "forgot user:alice/slack; the sign-in is ended on Slack; user:alice/slack-old may stop working\n"
+        );
+        assert_eq!(
+            forgot(&slack(
+                api::SignInEndState::Alive,
+                Some("user:alice/slack-too holds the same user token")
+            )),
+            "forgot user:alice/slack; the sign-in is not ended on Slack: user:alice/slack-too holds the same user token\n"
         );
         // A Google sign-in says Google.
         assert_eq!(

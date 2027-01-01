@@ -5,6 +5,10 @@ buttons, and apply the approver's decision right away. A group's requests can go
 channel instead, where they are posted once for all of its members. Nothing needs to be
 reachable from the Internet: ProxyBox connects out to Slack over Socket Mode.
 
+This app only sends approvals. For environments to call Slack's API as a person, people sign
+in through another app, whose user tokens ProxyBox keeps
+([secrets.md](secrets.md#slack-as-a-person-signing-in)).
+
 ## 1. Create the Slack app
 
 1. Open https://api.slack.com/apps and choose **Create New App** → **From a manifest**.

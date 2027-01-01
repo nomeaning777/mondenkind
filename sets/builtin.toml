@@ -308,6 +308,34 @@ inject = [
 ]
 env = { PAGERDUTY_TOKEN = "mondenkind-injected" }
 
+# Slack's Web API with a token ProxyBox puts into the requests: of the owner's secret named
+# `slack` (`token` names another), a person's sign-in (slack-user, `mondenkind user slack
+# login`) when a user keeps it, else the token as stored, a bot's say. The environment has a
+# placeholder, which tools send as `Authorization: Bearer`: one in a form's `token` field is not
+# looked for, and Slack refuses it. The token goes only where this set says, whatever else
+# another set opens on the hosts: the Web API, and the files and thumbnails people shared,
+# fetched from files.slack.com. Uploads go to the addresses Slack signs, without it: one
+# carrying the placeholder is refused.
+[permission_sets.slack]
+description = "Slack's Web API, with the owner's token"
+parameters = { token = { secret = "slack" } }
+http = [
+  { domain = "slack.com", paths = ["/api/**"] },
+  { domain = "files.slack.com", methods = ["GET", "HEAD"], paths = ["/files-pri/**", "/files-tmb/**"] },
+  { domain = "files.slack.com", methods = ["POST"], paths = ["/upload/v1/**"] },
+]
+secrets = ["${token}"]
+inject = [
+  { secret = "${token}", domain = "slack.com", paths = [
+    "/api/**",
+  ], header = "Authorization", format = "Bearer {value}" },
+  { secret = "${token}", domain = "files.slack.com", methods = [
+    "GET",
+    "HEAD",
+  ], paths = ["/files-pri/**", "/files-tmb/**"], header = "Authorization", format = "Bearer {value}" },
+]
+env = { SLACK_TOKEN = "mondenkind-injected" }
+
 # Google as the person signed in: the owner's `google-user` (`mondenkind user google login`;
 # `token` names a sign-in other than `google`). What the sign-in may do is what the person
 # allowed at sign-in; docs/secrets.md has the rest.

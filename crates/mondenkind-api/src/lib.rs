@@ -879,7 +879,7 @@ pub struct InjectionTarget {
 #[serde(deny_unknown_fields)]
 pub struct StoreSecret {
     /// `opaque` (the default), `github-token`, `github-app`, `github-oauth-app`,
-    /// `google-oauth-client` or `pagerduty-app`.
+    /// `google-oauth-client`, `pagerduty-app` or `slack-oauth-app`.
     #[serde(default = "default_secret_kind")]
     pub kind: String,
     /// The value: a token, a GitHub App's private key in PEM, or an OAuth client's secret.
@@ -890,7 +890,8 @@ pub struct StoreSecret {
     pub description: String,
     /// A GitHub App's `app_id`, `installations` and the rest, as a definitions file has them;
     /// an OAuth client's `client_id`; a PagerDuty App's `client_id`, `subdomain`, `region`,
-    /// `scopes` and `redirect_uri`.
+    /// `scopes` and `redirect_uri`; a Slack app's `client_id`, `scopes`, `redirect_uri` and
+    /// `team`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
     /// Whether environments that hold the secret may read its value. It can be said only
@@ -966,6 +967,10 @@ pub struct OwnedSecret {
     /// For an `ssh-key`: its public half, a line for an `authorized_keys` file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
+    /// In the answer of `PUT /v1/secrets/{owner}/{name}`, when it replaced a Slack sign-in
+    /// with another token: how ending that one on Slack went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<SignInEnd>,
 }
 
 /// Body of `POST /v1/ssh-keys/{owner}/{name}` on the user API: an SSH key ProxyBox makes
@@ -983,7 +988,8 @@ pub struct GenerateSshKey {
 pub struct DeletedSecret {
     pub owner: String,
     pub name: String,
-    /// For a sign-in (`github-user`, `google-user`, `pagerduty-user`): how ending it went.
+    /// For a sign-in (`github-user`, `google-user`, `pagerduty-user`, `slack-user`): how
+    /// ending it went.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<SignInEnd>,
     /// For a sign-in: its kind, which says whose `sign_in` is. A ProxyBox from before
@@ -993,8 +999,8 @@ pub struct DeletedSecret {
 }
 
 /// How ending a sign-in, forgotten or replaced, went on the service it was a sign-in to: on
-/// GitHub and Google, which revoke; for PagerDuty, which cannot, ProxyBox forgetting what it
-/// kept.
+/// GitHub, Google and Slack, which revoke; for PagerDuty, which cannot, ProxyBox forgetting
+/// what it kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignInEnd {
     pub state: SignInEndState,
@@ -1015,6 +1021,7 @@ pub enum SignInService {
     Github,
     Google,
     Pagerduty,
+    Slack,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1025,10 +1032,12 @@ pub enum SignInEndState {
     /// Its refresh token works no more, but a user token of it could not be revoked: it
     /// lapses on its own, within eight hours. Of PagerDuty, which has no way to revoke a
     /// token: ProxyBox forgot what it kept, and the access tokens it was given lapse within a
-    /// day; `reason` says how to end them sooner. Never Google's.
+    /// day; `reason` says how to end them sooner. Of Slack with token rotation: the refresh
+    /// token, which never left ProxyBox, is forgotten, and a user token made from it before
+    /// may still work, for twelve hours at most; `reason` says which. Never Google's.
     Lapsing,
-    /// Its refresh token could not be used up (GitHub) or revoked (Google), and may still
-    /// work.
+    /// Its refresh token could not be used up (GitHub) or revoked (Google), or its user
+    /// token could not be revoked (Slack), and may still work.
     Alive,
 }
 
@@ -1227,6 +1236,85 @@ pub struct PagerdutyLoginCode {
 impl std::fmt::Debug for PagerdutyLoginCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PagerdutyLoginCode").finish_non_exhaustive()
+    }
+}
+
+/// Signing in to Slack, from `POST /v1/slack/logins` on the user API: through which
+/// `slack-oauth-app`, for what, and the name the resulting `slack-user` secret is stored
+/// under. Slack sends the person back to the app's `redirect_uri`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartSlackLogin {
+    /// `owner/name` of a `slack-oauth-app` the person keeps or a group of theirs keeps.
+    pub app: String,
+    /// The secret's name; `slack` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The user scopes to ask for, among the app's; all of the app's when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+}
+
+/// Where a sign-in to Slack is: waiting for the code Slack gives the person, trading it for
+/// a token, done, or failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SlackLoginState {
+    Waiting,
+    Exchanging,
+    Done,
+    Failed,
+}
+
+/// A sign-in to Slack, from `POST /v1/slack/logins`, `GET /v1/slack/logins/{id}` and
+/// `POST /v1/slack/logins/{id}/code`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlackLogin {
+    pub id: String,
+    pub state: SlackLoginState,
+    /// Where the person signs in, with everything Slack needs to know.
+    pub authorization_url: String,
+    /// Where Slack sends them back: the app's `redirect_uri`.
+    pub redirect_uri: String,
+    /// When the sign-in stops waiting for its code.
+    pub expires_at: Timestamp,
+    /// `user:<you>/<name>`, where the sign-in is stored.
+    pub secret: String,
+    /// Who signed in, once done: `U0123ABCDE on Acme`, their member ID and the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// What the user token may do, once done: the scopes Slack gave it, all among the app's,
+    /// which may hold more than was asked, those the person gave the app before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    /// What was asked for and not given, once done.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// What was given and not asked for, once done: allowed before, which Slack keeps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<String>,
+    /// Whether, once done, the app has token rotation on: ProxyBox keeps a refresh token and
+    /// makes user tokens from it, each lasting twelve hours.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rotating: bool,
+    /// Why it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Once done, when it replaced a sign-in stored under that name with another token: how
+    /// ending that one on Slack went.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced: Option<SignInEnd>,
+}
+
+/// Body of `POST /v1/slack/logins/{id}/code`: what Slack sent the person back with.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SlackLoginCode {
+    pub code: String,
+    pub state: String,
+}
+
+impl std::fmt::Debug for SlackLoginCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlackLoginCode").finish_non_exhaustive()
     }
 }
 

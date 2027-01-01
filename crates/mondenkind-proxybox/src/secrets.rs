@@ -353,6 +353,8 @@ pub async fn resolve(
         | SecretKind::GoogleUser(_)
         | SecretKind::PagerdutyApp(_)
         | SecretKind::PagerdutyUser(_)
+        | SecretKind::SlackOauthApp(_)
+        | SecretKind::SlackUser(_)
         | SecretKind::SshKey(_)
         | SecretKind::KubernetesServiceAccount(_) => Err(SecretError::NotReadable(secret.clone())),
     }

@@ -159,6 +159,10 @@ pub enum ScopeError {
     )]
     GoogleNotLent,
     #[error(
+        "a slack-oauth-app is for people to sign in with (mondenkind user slack login); no set lends it"
+    )]
+    SlackNotLent,
+    #[error(
         "an ssh-key only signs SSH logins, where the set's `ssh` says; it is never put into requests (`inject`) or variables (`env`)"
     )]
     SshOnly,
